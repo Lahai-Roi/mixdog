@@ -1,5 +1,6 @@
 //! The `instructions` domain: the eight editable instruction texts (four orchestration modes,
-//! four output-style depths) and the instruction-files mode of the tool modules.
+//! four output-style depths), the harness presets and their rule blocks (`presets`), and the
+//! instruction-files mode of the tool modules.
 //!
 //! Each text has a shipped file and a same-named user file in the data dir that replaces it.
 
@@ -64,7 +65,11 @@ pub struct InstructionPaths {
     pub shipped_orchestration: PathBuf,
     /// Shipped `<id>.md` output styles (`<install>/output-styles`).
     pub shipped_output_styles: PathBuf,
-    /// The data dir; user files are `orchestration/<mode>.md` and `output-styles/<id>.md` in it.
+    /// The shipped rules the harness presets lay over (`<install>/rules`).
+    pub shipped_rules: PathBuf,
+    /// The shipped harness presets, one folder each (`<install>/harness/presets`).
+    pub shipped_harness: PathBuf,
+    /// The data dir; user files are `orchestration/<mode>.md`, `output-styles/<id>.md` and `harness/` in it.
     pub data_dir: PathBuf,
 }
 
@@ -308,6 +313,13 @@ fn bad_argument(message: String) -> CoreError {
     failed(DOMAIN, message)
 }
 
+/// Up to eight letters and digits of the request's op id, which names its archive folder.
+fn op_tag(req: &CoreRequest) -> String {
+    let raw = req.params.get("opId").map(js_string).unwrap_or_default();
+    let tag: String = raw.chars().filter(char::is_ascii_alphanumeric).take(8).collect();
+    if tag.is_empty() { "op".to_owned() } else { tag }
+}
+
 pub struct InstructionsService {
     paths: InstructionPaths,
     mode: Arc<dyn InstructionFilesMode>,
@@ -356,7 +368,7 @@ impl InstructionsService {
                     user: self.paths.data_dir.join("output-styles").join(format!("{id}.md")),
                 })
             }
-            _ => Err(bad_argument("instruction group must be one of delegation, outputStyle".into())),
+            _ => Err(bad_argument("instruction group must be one of delegation, outputStyle, harness, rule".into())),
         }
     }
 
@@ -384,13 +396,32 @@ impl InstructionsService {
         for (style, _) in STYLES {
             items.push(self.item("outputStyle", style)?);
         }
-        on_lane(self.interactive, &req.ctx.cancel, move |_| Value::Array(items.iter().map(Item::state).collect())).await
+        let paths = self.paths.clone();
+        on_lane(self.interactive, &req.ctx.cancel, move |lane| {
+            let mut values: Vec<Value> = items.iter().map(Item::state).collect();
+            values.extend(presets::list(lane, &paths));
+            Value::Array(values)
+        })
+        .await
     }
 
     async fn get(&self, req: &CoreRequest) -> Result<Value, CoreError> {
         let params: InstructionsGetInstructionFileParams = decode(req)?;
+        if presets::owns(&params.group) {
+            let paths = self.paths.clone();
+            return on_lane(self.interactive, &req.ctx.cancel, move |lane| presets::get(lane, &paths, &params.group, &params.id)).await?;
+        }
         let item = self.item(&params.group, &params.id)?;
         self.state(req, item).await
+    }
+
+    /// The read of a `harness` or `rule` item after a write to it, or after a reset of it, and of a duplicate of that
+    /// write.
+    fn preset_state(&self, group: &str, id: &str, reset: bool) -> impl Fn(&mixdog_rt::InLane<InteractiveIo>) -> Result<Value, CoreError> + Clone + Send + 'static + use<> {
+        let (paths, group, id) = (self.paths.clone(), group.to_owned(), id.to_owned());
+        move |lane: &mixdog_rt::InLane<InteractiveIo>| {
+            if reset { presets::after_reset(lane, &paths, &group, &id) } else { presets::get(lane, &paths, &group, &id) }
+        }
     }
 
     async fn save(&self, req: &CoreRequest) -> Result<Value, CoreError> {
@@ -398,6 +429,22 @@ impl InstructionsService {
         let input = &params.input;
         let group = js_string(&input["group"]);
         let id = js_string(&input["id"]);
+        if presets::owns(&group) {
+            let (paths, op, state) = (self.paths.clone(), op_tag(req), self.preset_state(&group, &id, false));
+            if group == "harness" {
+                let input = input.clone();
+                return self.write_then(req, state, move |lane| presets::save_harness(lane, &paths, &id, &input, &op)).await;
+            }
+            let body = js_trim(&js_string(&input["body"]).replace("\r\n", "\n")).to_owned();
+            if body.is_empty() {
+                return Err(bad_argument("instruction text must not be empty".into()));
+            }
+            if body.contains('\0') {
+                return Err(bad_argument("instruction text must be plain text".into()));
+            }
+            let expected = input.get("expectedRevision").cloned();
+            return self.write_then(req, state, move |lane| presets::save_rule(lane, &paths, &id, &body, expected.as_ref(), &op)).await;
+        }
         let item = self.item(&group, &id)?;
         let body = js_trim(&js_string(&input["body"]).replace("\r\n", "\n")).to_owned();
         if body.is_empty() {
@@ -462,11 +509,44 @@ impl InstructionsService {
         .await
     }
 
+    /// [`Self::write_then_state`] for an item `state` reads.
+    async fn write_then<S>(
+        &self,
+        req: &CoreRequest,
+        state: S,
+        write: impl FnOnce(&mixdog_rt::InLane<mixdog_rt::DurabilityIo>) -> Result<(), CoreError> + Send + 'static,
+    ) -> Result<Value, CoreError>
+    where
+        S: Fn(&mixdog_rt::InLane<InteractiveIo>) -> Result<Value, CoreError> + Clone + Send + 'static,
+    {
+        let changed = self.changed.clone();
+        let durability = self.durability;
+        let interactive = self.interactive;
+        let cancel = req.ctx.cancel.clone();
+        let replay_cancel = req.ctx.cancel.clone();
+        let again = state.clone();
+        self.ops_run(
+            req,
+            move || async move {
+                on_lane(durability, &cancel, write).await??;
+                changed.changed().await;
+                on_lane(interactive, &cancel, move |lane| state(lane)).await?
+            },
+            move || async move { on_lane(interactive, &replay_cancel, move |lane| again(lane)).await? },
+        )
+        .await
+    }
+
     async fn reset(&self, req: &CoreRequest) -> Result<Value, CoreError> {
         let params: InstructionsResetInstructionFileParams = decode(req)?;
-        let item = self.item(&params.group, &params.id)?;
         // Read raw: the typed field folds `null` into absent, and `null` must stay distinct.
         let expected = req.params.get("expectedRevision").cloned();
+        if presets::owns(&params.group) {
+            let (paths, op, state) = (self.paths.clone(), op_tag(req), self.preset_state(&params.group, &params.id, true));
+            let (group, id) = (params.group, params.id);
+            return self.write_then(req, state, move |lane| presets::reset(lane, &paths, &group, &id, expected.as_ref(), &op)).await;
+        }
+        let item = self.item(&params.group, &params.id)?;
         let target = item.clone();
         self.write_then_state(req, item, move |_| Self::remove_override(&target, expected.as_ref())).await
     }
@@ -546,5 +626,6 @@ impl DomainService for InstructionsService {
     }
 }
 
+mod presets;
 #[cfg(test)]
 mod tests;

@@ -453,11 +453,119 @@ function OAuthProvidersCard({
   );
 }
 
+const AGY_POLICIES = ['auto', 'manual', 'hold'] as const;
+
+/** The managed Antigravity CLI build behind `acp-antigravity`: what is installed and running, and the update controls
+ *  only this PC may use (the core refuses them to a phone or an SSH forward). */
+function AntigravityBinaryGroup({ binary }: { binary: RecordValue }) {
+  const host = desktopBridge();
+  const [working, setWorking] = useState(false);
+  const [failure, setFailure] = useState('');
+  const text = (value: unknown) => (typeof value === 'string' ? value : '');
+  const installed = text(binary.installedVersion);
+  const pendingVersion = text(binary.pendingVersion);
+  const available = text(binary.updateAvailable);
+  const rollback = text(binary.rollbackVersion);
+  const policy = AGY_POLICIES.find((name) => name === binary.policy) ?? 'auto';
+  const running = (Array.isArray(binary.runningVersions) ? binary.runningVersions : []).filter(
+    (version): version is string => typeof version === 'string'
+  );
+  const controls = Boolean(host?.sections) && !isSshConnectionWindow();
+  const send = async (params: Record<string, string>) => {
+    const sections = host?.sections;
+    if (!sections) return;
+    setWorking(true);
+    setFailure('');
+    try {
+      await sections.call('account/refreshProviderSetup', params);
+    } catch (reason) {
+      setFailure(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setWorking(false);
+    }
+  };
+  if (binary.external === true) {
+    return (
+      <Group className="settings-agy-binary" title={t('Antigravity CLI build')}>
+        <ResourceRow
+          title={t('External')}
+          meta={t('Runs the binary MIXDOG_AGY_BIN names; Mixdog does not manage its version.')}
+        />
+      </Group>
+    );
+  }
+  const checkTimes = [binary.latestCheckedAt, binary.checkedAt].filter((time): time is number => typeof time === 'number');
+  const checkedAt = checkTimes.length > 0 ? new Date(Math.max(...checkTimes)).toLocaleString() : '';
+  const meta = [
+    checkedAt && t('Last checked {{time}}', { time: checkedAt }),
+    available && !pendingVersion && t('Version {{version}} is available', { version: available }),
+    pendingVersion && t('Version {{version}} switches in once Antigravity is idle', { version: pendingVersion }),
+    running.length > 0 && t('Running build {{version}}', { version: running.join(', ') }),
+    policy === 'hold' && t('Held: updates stay off until you release the hold.'),
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  const policyLabels = { auto: t('Auto'), manual: t('Manual'), hold: t('Hold') };
+  const error = failure || text(binary.lastError);
+  return (
+    <Group className="settings-agy-binary" title={t('Antigravity CLI build')}>
+      <ResourceRow
+        title={installed ? t('Version {{version}}', { version: installed }) : t('Not installed')}
+        meta={meta}
+        actions={
+          controls && (
+            <>
+              <ActionButton disabled={working} onClick={() => void send({ antigravityBinaryAction: 'check' })}>
+                {t('Check now')}
+              </ActionButton>
+              <ActionButton
+                primary
+                disabled={working || policy === 'hold'}
+                onClick={() => void send({ antigravityBinaryAction: 'update' })}
+              >
+                {t('Install update')}
+              </ActionButton>
+              {rollback && (
+                <ActionButton disabled={working} onClick={() => void send({ antigravityBinaryAction: 'rollback' })}>
+                  {t('Roll back to {{version}}', { version: rollback })}
+                </ActionButton>
+              )}
+              <select
+                aria-label={t('Update policy')}
+                value={policy}
+                disabled={working}
+                onChange={(event) =>
+                  void send({
+                    antigravityBinaryAction: 'setPolicy',
+                    antigravityBinaryPolicy: event.currentTarget.value,
+                  })
+                }
+              >
+                {AGY_POLICIES.map((name) => (
+                  <option key={name} value={name}>
+                    {policyLabels[name]}
+                  </option>
+                ))}
+              </select>
+            </>
+          )
+        }
+      />
+      {error && (
+        <p className="settings-error" role="alert">
+          {error}
+        </p>
+      )}
+    </Group>
+  );
+}
+
 export function ProvidersPanel({ api, data, pending, run, confirm }: PanelContext) {
   const host = desktopBridge();
   const openKeyConsole = (url: string) => openExternalOn(host, url);
   const setup = record(data.providerSetup);
   const { custom: customProviders, otherApi: otherApiProviders, oauth: oauthProviders } = providerPageGroups(setup);
+  const agyBinary = record(oauthProviders.find((provider) => provider.id === 'acp-antigravity')?.binary);
   const busy = Boolean(pending);
   // The one API-key row whose key form is open.
   const [openKeyId, setOpenKeyId] = useState<string | null>(null);
@@ -614,6 +722,7 @@ export function ProvidersPanel({ api, data, pending, run, confirm }: PanelContex
         run={run}
         confirm={confirm}
       />
+      {Object.keys(agyBinary).length > 0 && <AntigravityBinaryGroup binary={agyBinary} />}
       {hasAcpAgents && <AcpProviders api={api} data={data} pending={pending} run={run} confirm={confirm} />}
       <Group className="settings-api-key-providers" title={t('API-key providers')}>
         {otherApiProviders.map(renderApiProvider)}

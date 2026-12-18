@@ -465,6 +465,7 @@ struct LiveSession {
     tools_hash: String,
     cwd: PathBuf,
     credential_version: Option<String>,
+    binary: PathBuf,
 }
 
 fn try_recv_incoming(buffered: &mut VecDeque<AcpIncoming>, rx: &mut mpsc::UnboundedReceiver<AcpIncoming>) -> Result<AcpIncoming, mpsc::error::TryRecvError> {
@@ -733,6 +734,8 @@ pub struct AgyHost {
     keepalive_failures: u32,
     timers: AgyHostTimers,
     transport: Arc<dyn AgyTransport>,
+    /// The binary of the live session's process, shared with the pool handle so a running turn is reported too.
+    running_binary: Arc<Mutex<Option<PathBuf>>>,
 }
 
 impl Default for AgyHost {
@@ -772,6 +775,7 @@ impl AgyHost {
             keepalive_failures: 0,
             timers,
             transport,
+            running_binary: Arc::default(),
         }
     }
 
@@ -1210,6 +1214,7 @@ impl AgyHost {
                     && s.tools_hash == tools_hash
                     && s.cwd == cwd
                     && s.credential_version == params.credential_version
+                    && s.binary == params.binary
                     && s.supports_close.load(Ordering::Acquire)
                     && !s.connection.is_transport_closed()
             });
@@ -1355,6 +1360,8 @@ impl AgyHost {
             }
         };
 
+        // A reused transport ran from the same binary: reuse requires it.
+        let started_binary = params.binary.clone();
         self.session = Some(LiveSession {
             connection,
             mcp_bridge: started.mcp_bridge,
@@ -1372,7 +1379,9 @@ impl AgyHost {
             tools_hash: tools_hash.to_owned(),
             cwd: cwd.to_path_buf(),
             credential_version: params.credential_version.clone(),
+            binary: started_binary.clone(),
         });
+        *lock(&*self.running_binary) = Some(started_binary);
         self.active_prompt = Some(prompt_future);
         self.prompt_timing.start_prompt(prompt_start);
         Ok(())
@@ -3178,6 +3187,43 @@ fn is_host_evictable(host: &AgyHost) -> bool {
         && host.hold_watchdog.as_ref().and_then(|wd| wd.handle.as_ref()).is_some_and(JoinHandle::is_finished)
 }
 
+/// Every pooled host in this process, for the managed-binary switch: it waits until none is busy.
+static BINARY_USERS: LazyLock<Mutex<Vec<std::sync::Weak<AgyHostHandle>>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// Held by every start of host use (registration, reservation, exclusive lock) and by a managed-binary switch from its
+/// idle check through publication, so no host starts a turn while the active build changes.
+static BINARY_SWITCH_GATE: Mutex<()> = Mutex::new(());
+
+fn binary_switch_gate() -> std::sync::MutexGuard<'static, ()> {
+    lock(&BINARY_SWITCH_GATE)
+}
+
+fn live_binary_users() -> Vec<Arc<AgyHostHandle>> {
+    lock(&*BINARY_USERS).iter().filter_map(std::sync::Weak::upgrade).collect()
+}
+
+fn all_binary_users_idle() -> bool {
+    live_binary_users().iter().all(|handle| handle.is_idle_for_binary_switch())
+}
+
+/// A snapshot of whether no Antigravity host in this process has a turn, reservation, keepalive, shutdown or turn-owned
+/// detached tool in flight. A switch decides under [`with_binary_switch_gate`] instead.
+pub fn binary_hosts_idle() -> bool {
+    all_binary_users_idle()
+}
+
+/// Runs `commit` with whether every host is idle, holding the switch gate from that check until `commit` returns: no host
+/// is registered, reserved or locked in between. `commit` must not await or touch the host pool.
+pub fn with_binary_switch_gate<R>(commit: impl FnOnce(bool) -> R) -> R {
+    let _gate = binary_switch_gate();
+    commit(all_binary_users_idle())
+}
+
+/// The binaries the live `agy acp` sessions of this process were started from.
+pub fn running_binaries() -> Vec<PathBuf> {
+    live_binary_users().iter().filter_map(|handle| lock(&*handle.running_binary).clone()).collect()
+}
+
 /// Exclusive handle to a pooled [`AgyHost`] serialized via [`SerialChain`] so no
 /// `std::sync::Mutex` is ever held across `.await`.
 pub struct AgyHostHandle {
@@ -3187,12 +3233,15 @@ pub struct AgyHostHandle {
     timers: AgyHostTimers,
     lifecycle: Mutex<HandleLifecycle>,
     next_timer_gen: AtomicU64,
+    /// The host's `running_binary`, readable while a turn holds the host.
+    running_binary: Arc<Mutex<Option<PathBuf>>>,
 }
 
 impl AgyHostHandle {
     fn new(mut host: AgyHost) -> Arc<Self> {
         let timers = host.timers;
-        Arc::new_cyclic(|weak: &std::sync::Weak<Self>| {
+        let running_binary = Arc::clone(&host.running_binary);
+        let handle = Arc::new_cyclic(|weak: &std::sync::Weak<Self>| {
             let weak_cb = weak.clone();
             host.on_watchdog_timeout = Some(Arc::new(move |session_broken| {
                 let Some(handle) = weak_cb.upgrade() else {
@@ -3212,8 +3261,25 @@ impl AgyHostHandle {
                 timers,
                 lifecycle: Mutex::new(HandleLifecycle::default()),
                 next_timer_gen: AtomicU64::new(0),
+                running_binary,
             }
-        })
+        });
+        let _gate = binary_switch_gate();
+        let mut users = lock(&*BINARY_USERS);
+        users.retain(|user| user.strong_count() > 0);
+        users.push(Arc::downgrade(&handle));
+        drop(users);
+        handle
+    }
+
+    /// Idle as [`Self::try_retire_for_idle`] judges it, without the idle-time threshold: an owned detached tool keeps
+    /// its watchdog unfinished and so the host busy.
+    fn is_idle_for_binary_switch(&self) -> bool {
+        let state = lock(&self.lifecycle);
+        if state.reservations > 0 || state.exclusive_locks > 0 || state.keepalive_running || state.idle_running || self.chain.is_busy() {
+            return false;
+        }
+        lock(&self.host).as_ref().is_some_and(is_host_evictable)
     }
 
     fn spawn_watchdog_cleanup(self: &Arc<Self>) {
@@ -3241,6 +3307,7 @@ impl AgyHostHandle {
     /// Acquires exclusive mutable access to the underlying [`AgyHost`].
     pub async fn lock(self: &Arc<Self>) -> AgyHostGuard {
         {
+            let _gate = binary_switch_gate();
             let mut state = lock(&self.lifecycle);
             state.exclusive_locks += 1;
             Self::cancel_timers_locked(&mut state);
@@ -3275,6 +3342,7 @@ impl AgyHostHandle {
         }
         let chain_guard = self.chain.acquire().await;
         let host = {
+            let _gate = binary_switch_gate();
             let mut state = lock(&self.lifecycle);
             if token.is_cancelled() || state.retired || state.reservations > 0 || state.exclusive_locks > 0 {
                 Self::clear_idle_if_gen_locked(&mut state, generation);
@@ -3308,6 +3376,7 @@ impl AgyHostHandle {
             guard = self.chain.acquire() => guard,
         };
         let host = {
+            let _gate = binary_switch_gate();
             let mut state = lock(&self.lifecycle);
             if token.is_cancelled() || state.retired || state.reservations > 0 || state.exclusive_locks > 0 || state.idle_running {
                 return None;
@@ -3350,6 +3419,7 @@ impl AgyHostHandle {
     }
 
     fn reserve(self: &Arc<Self>) -> AgyHostReservation {
+        let _gate = binary_switch_gate();
         let mut state = lock(&self.lifecycle);
         state.reservations += 1;
         AgyHostReservation { handle: Arc::clone(self), active: true }
@@ -3602,6 +3672,7 @@ impl Drop for AgyHostGuard {
                 let (watchdog_broken, idle) = {
                     let mut slot = lock(&self.handle.host);
                     let host = slot.insert(host);
+                    *lock(&*self.handle.running_binary) = host.session.as_ref().map(|session| session.binary.clone());
                     // A settling watchdog defers cleanup to this guard while the chain is busy.
                     drop(self._chain_guard.take());
                     let settled = host.hold_watchdog.as_ref().filter(|wd| wd.settled.load(Ordering::Acquire));
@@ -7479,6 +7550,7 @@ mod tests {
             pool.evict_idle().await;
             assert!(!stopped, "idle timer stopped the session while its owner was waiting for the tool");
             assert!(!conn.was_shut_down(), "idle sweep evicted the waiting session");
+            assert!(!handle.is_idle_for_binary_switch(), "a turn-owned detached tool keeps the binary switch waiting");
             if resume {
                 let mut result = Message::new(Role::Tool, Content::Text("late output".into()));
                 result.tool_call_id = Some("slow".into());
@@ -7506,9 +7578,100 @@ mod tests {
             assert!(!wait_for_condition(&conn.shutdown_notify(), Duration::from_secs(29 * 60), || conn.was_shut_down()).await);
             pool.evict_idle().await;
             assert!(!conn.was_shut_down(), "idle sweep counted the time spent waiting for the tool");
+            assert!(handle.is_idle_for_binary_switch(), "a settled tool frees the host for a binary switch");
             assert!(wait_for_condition(&conn.shutdown_notify(), Duration::from_secs(2 * 60), || conn.was_shut_down()).await);
             assert_eq!(idle_since.elapsed(), Duration::from_secs(30 * 60));
         }
+    }
+
+    #[tokio::test]
+    async fn a_reserved_or_locked_host_holds_back_a_binary_switch() {
+        let pool = AgyHostPool::new();
+        let handle = pool.get_or_create("acct", "binary-switch").await;
+        assert!(live_binary_users().iter().any(|user| Arc::ptr_eq(user, &handle)), "every pooled host is a binary user");
+        assert!(handle.is_idle_for_binary_switch());
+        let reservation = pool.reserve("acct", "binary-switch").await;
+        assert!(!handle.is_idle_for_binary_switch(), "a reserved turn is about to run on the active build");
+        drop(reservation);
+        let guard = handle.lock().await;
+        assert!(!handle.is_idle_for_binary_switch(), "a locked host is running a turn or shutting down");
+        drop(guard);
+        assert!(handle.is_idle_for_binary_switch());
+        assert_eq!(*lock(&*handle.running_binary), None, "a host without a live session runs no build");
+    }
+
+    #[tokio::test]
+    async fn a_binary_switch_decides_while_no_host_can_start_a_turn() {
+        let pool = AgyHostPool::new();
+        let handle = pool.get_or_create("acct", "binary-gate").await;
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let switch = std::thread::spawn(move || {
+            with_binary_switch_gate(|_| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+        });
+        entered_rx.recv().unwrap();
+        let reserving = {
+            let handle = Arc::clone(&handle);
+            std::thread::spawn(move || handle.reserve())
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!reserving.is_finished(), "a reservation waits until the switch has decided and published");
+        assert!(handle.is_idle_for_binary_switch(), "so the switch saw the host idle and it still is");
+        release_tx.send(()).unwrap();
+        switch.join().unwrap();
+        let reservation = reserving.join().unwrap();
+        assert!(!handle.is_idle_for_binary_switch(), "the turn reserved after the switch runs the new build");
+        drop(reservation);
+    }
+
+    #[tokio::test]
+    async fn a_host_reports_its_build_while_running_and_never_reuses_another_builds_transport() {
+        let (first, mut first_prompts) = FakeAcpConnection::with_session_capabilities("first", false, true);
+        let (second, mut second_prompts) = FakeAcpConnection::with_session_capabilities("second", false, true);
+        let (in1, rx1) = mpsc::unbounded_channel();
+        let (in2, rx2) = mpsc::unbounded_channel();
+        let (_tools1_tx, tools1) = mpsc::unbounded_channel();
+        let (_tools2_tx, tools2) = mpsc::unbounded_channel();
+        let transport = FakeAgyTransport::sequence(vec![
+            FakeSessionSlot { connection: first, incoming_rx: rx1, mcp_rx: tools1 },
+            FakeSessionSlot { connection: second, incoming_rx: rx2, mcp_rx: tools2 },
+        ]);
+        let mut host = AgyHost::with_transport(AgyHostTimers::default(), transport.clone());
+        let running = Arc::clone(&host.running_binary);
+        let mut history = vec![Message::new(Role::System, Content::Text("Sys".into()))];
+        for (n, binary) in ["builds/1.5.9/agy", "builds/1.6.0/agy"].into_iter().enumerate() {
+            if n == 1 {
+                history[0] = Message::new(Role::System, Content::Text("Changed".into()));
+            }
+            history.push(Message::new(Role::User, Content::Text(format!("prompt {n}").into())));
+            let mut params = make_step_params(history.clone(), sample_tools());
+            params.binary = PathBuf::from(binary);
+            let (tx, rx) = mpsc::channel(32);
+            let driver = async {
+                let call = tokio::select! {
+                    Some(call) = first_prompts.recv() => {
+                        assert_eq!(n, 0, "a switched build reused the old build's transport");
+                        call
+                    }
+                    Some(call) = second_prompts.recv() => {
+                        assert_eq!(n, 1);
+                        call
+                    }
+                };
+                assert_eq!(lock(&*running).as_deref(), Some(Path::new(binary)), "a running turn reports the build it runs");
+                let incoming = if n == 0 { &in1 } else { &in2 };
+                incoming.send(AcpIncoming::Update { session_id: call.session_id, update: AcpNotification::TextChunk("ok".into()) }).unwrap();
+                call.responder.send(Ok(PromptResult { stop_reason: Some("end_turn".into()), ..Default::default() })).unwrap();
+            };
+            tokio::join!(host.run_step(params, tx, CancellationToken::new()), driver);
+            assert!(matches!(collect_events(rx).await.last(), Some(Ok(StreamEvent::Completed { .. }))));
+            history.push(Message::new(Role::Assistant, Content::Text("ok".into())));
+        }
+        assert_eq!(transport.start_count(), 2);
+        host.shutdown().await;
     }
 
     #[tokio::test]

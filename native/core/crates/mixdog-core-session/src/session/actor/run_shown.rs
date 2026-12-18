@@ -96,6 +96,9 @@ impl SessionActor {
                 self.accept_view(Change::Barrier, vec![note]);
             }
             RunShown::Stage { stage, detail } => {
+                if matches!(stage.as_str(), "reconnecting" | "requesting" | "compacting") {
+                    self.end_stream_delta();
+                }
                 // The retained spinner takes the stage; the event stays for its readers (the CLI's exec feed).
                 if let Some(fields) = super::super::spinner::stage_fields(self.spinner(), &stage, detail.as_ref(), self.deps.clock.now_ms()) {
                     self.patch_spinner(fields);
@@ -301,6 +304,7 @@ impl SessionActor {
                 if self.run.as_mut().is_some_and(|run| run.live_call.withdraw()) {
                     self.patch_spinner([("liveCall", Value::Null)]);
                 }
+                self.end_stream_delta();
                 self.patch_spinner([("mode", json!("tool-use"))]);
             }
             super::super::run::CallMark::TaskWait(waiting) => {
@@ -322,11 +326,35 @@ impl SessionActor {
                 if self.run.as_mut().is_some_and(|run| run.live_call.next()) {
                     self.patch_spinner([("liveCall", Value::Null)]);
                 }
+                self.end_stream_delta();
                 let mode = self.spinner().and_then(|spinner| spinner.get("mode")).and_then(Value::as_str);
                 if mode.is_some_and(|mode| mode != "requesting") {
                     self.patch_spinner([("mode", json!("requesting"))]);
                 }
             }
+        }
+    }
+
+    /// A boundary where the model's stream starts over or stops being the phase (a tool call, a retry, a new request, a
+    /// compaction): the delta stamp and the one waiting for its window end, so the attempt before is never shown as this one's.
+    fn end_stream_delta(&mut self) {
+        if let Some(run) = self.run.as_mut() {
+            run.stream_deltas.clear();
+        }
+        if super::super::spinner::holds_stream_delta(self.spinner()) {
+            self.patch_spinner(super::super::spinner::stream_delta_cleared_fields());
+        }
+    }
+
+    /// When the newest stream delta held back by the rate limit may be published (the actor sleeps until then).
+    pub(super) fn stream_delta_due(&self) -> Option<tokio::time::Instant> {
+        self.run.as_ref()?.stream_deltas.due()
+    }
+
+    /// The window opened: the newest delta held back is published on the spinner the runtime section already carries.
+    pub(super) fn flush_stream_delta(&mut self) {
+        if let Some(fields) = self.run.as_mut().and_then(|run| run.stream_deltas.flush(tokio::time::Instant::now())) {
+            self.patch_spinner(fields);
         }
     }
 }

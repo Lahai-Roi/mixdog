@@ -214,6 +214,98 @@ pub(crate) fn started(turn: u64, started_at: i64) -> Value {
     })
 }
 
+/// How often a flowing stream refreshes `lastStreamDeltaAt` on the spinner.
+pub(crate) const STREAM_DELTA_PUBLISH: std::time::Duration = std::time::Duration::from_millis(3_000);
+
+/// The spinner fields of a semantic stream delta: `lastStreamDeltaAt` (the core's clock, which tells a client the value is a new
+/// one) and `lastStreamDeltaAgeMs`, how long ago the delta came, so a client counts silence on its own clock from the moment it
+/// receives the value and never subtracts its clock from the core's. A read recounts the age ([`project_stream_delta`]).
+pub(crate) fn stream_delta_fields(at: i64, age_ms: i64) -> Vec<(&'static str, Value)> {
+    vec![("lastStreamDeltaAt", json!(at)), ("lastStreamDeltaAgeMs", json!(age_ms.max(0)))]
+}
+
+/// Both stream-delta fields ending, at a boundary where the model's stream starts over or stops being the phase.
+pub(crate) fn stream_delta_cleared_fields() -> Vec<(&'static str, Value)> {
+    vec![("lastStreamDeltaAt", Value::Null), ("lastStreamDeltaAgeMs", Value::Null)]
+}
+
+/// Whether the spinner holds a stream-delta stamp to end.
+pub(crate) fn holds_stream_delta(spinner: Option<&Value>) -> bool {
+    spinner.and_then(|spinner| spinner.get("lastStreamDeltaAt")).is_some_and(|held| !held.is_null())
+}
+
+/// The rate limit of a run's stream-delta stamps: one publication per [`STREAM_DELTA_PUBLISH`], the newest delta inside the
+/// window held until it opens. The window and the wait for it run on one monotonic clock; the core's wall clock is only the
+/// stamp that is published.
+#[derive(Default)]
+pub(crate) struct StreamDeltas {
+    window_ends: Option<tokio::time::Instant>,
+    pending: Option<(i64, tokio::time::Instant)>,
+}
+
+impl StreamDeltas {
+    /// A semantic delta at `mono` (stamped `wall_ms`): the fields to publish now, else the delta waits as the pending one.
+    pub(crate) fn note(&mut self, mono: tokio::time::Instant, wall_ms: i64) -> Option<Vec<(&'static str, Value)>> {
+        if self.window_ends.is_some_and(|ends| mono < ends) {
+            self.pending = Some((wall_ms, mono));
+            return None;
+        }
+        self.window_ends = Some(mono + STREAM_DELTA_PUBLISH);
+        self.pending = None;
+        Some(stream_delta_fields(wall_ms, 0))
+    }
+
+    /// The pending delta's fields once the window has opened at `mono`.
+    pub(crate) fn flush(&mut self, mono: tokio::time::Instant) -> Option<Vec<(&'static str, Value)>> {
+        let (at, noted) = self.pending?;
+        if self.window_ends.is_some_and(|ends| mono < ends) {
+            return None;
+        }
+        self.pending = None;
+        self.window_ends = Some(mono + STREAM_DELTA_PUBLISH);
+        let age = i64::try_from(mono.saturating_duration_since(noted).as_millis()).unwrap_or(i64::MAX);
+        Some(stream_delta_fields(at, age))
+    }
+
+    /// When the pending delta may be published; `None` when none is pending.
+    pub(crate) fn due(&self) -> Option<tokio::time::Instant> {
+        self.pending?;
+        Some(self.window_ends.unwrap_or_else(tokio::time::Instant::now))
+    }
+
+    /// A boundary: nothing published or pending carries over.
+    pub(crate) fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// `lastStreamDeltaAgeMs` of a spinner at `now_ms`, from the stamp the state retains: a spinner read long after it was published
+/// shows the silence that has passed, not the age it was published with.
+pub(crate) fn project_stream_delta(spinner: &mut Value, now_ms: i64) {
+    let Some(held) = spinner.as_object_mut() else { return };
+    if let Some(at) = held.get("lastStreamDeltaAt").and_then(Value::as_i64).filter(|at| *at > 0) {
+        held.insert("lastStreamDeltaAgeMs".to_owned(), json!((now_ms - at).max(0)));
+    }
+}
+
+/// [`project_stream_delta`] on an encoded frame, as [`project_retry_bytes`] does for the retry wait: the digits of
+/// `"lastStreamDeltaAgeMs":<ms>` of the frame's spinner are replaced with the age from its `"lastStreamDeltaAt":<ms>`. `None`
+/// when the frame holds no stamp (a null has no digits).
+pub(crate) fn project_stream_delta_bytes(frame: &[u8], now_ms: i64) -> Option<Vec<u8>> {
+    const SPINNER: &[u8] = b"\"spinner\":{";
+    let from = frame.windows(SPINNER.len()).position(|window| window == SPINNER)? + SPINNER.len();
+    let body = &frame[from..];
+    let (stamp_at, stamp_len) = digits_after(body, b"\"lastStreamDeltaAt\":")?;
+    let at: i64 = std::str::from_utf8(&body[stamp_at..stamp_at + stamp_len]).ok()?.parse().ok()?;
+    let (age_at, age_len) = digits_after(body, b"\"lastStreamDeltaAgeMs\":")?;
+    let (start, end) = (from + age_at, from + age_at + age_len);
+    let mut out = Vec::with_capacity(frame.len());
+    out.extend_from_slice(&frame[..start]);
+    out.extend_from_slice((now_ms - at).max(0).to_string().as_bytes());
+    out.extend_from_slice(&frame[end..]);
+    Some(out)
+}
+
 /// Wall-clock milliseconds on the core's clock, the one `retryAt` is stamped on.
 pub(crate) fn core_now_ms() -> i64 {
     super::Clock::now_ms(&super::SystemClock)
@@ -461,6 +553,90 @@ mod tests {
             br#"{"params":{"state":{"runtime":{"spinner":{"retryInMs":15000,"mode":"reconnecting","quiet":{"quietMs":1},"retryAt":1015000,"verb":"x"}}}}}"#;
         let projected = String::from_utf8(project_retry_bytes(reordered, 1_007_500).expect("a retrying spinner")).unwrap();
         assert!(projected.contains("\"retryInMs\":7500,") && projected.contains("\"retryAt\":1015000,"), "{projected}");
+    }
+
+    fn after(base: tokio::time::Instant, ms: u64) -> tokio::time::Instant {
+        base + std::time::Duration::from_millis(ms)
+    }
+
+    #[test]
+    fn stream_delta_stamps_are_rate_limited_and_the_last_delta_of_a_window_is_flushed() {
+        let t0 = tokio::time::Instant::now();
+        let mut gate = StreamDeltas::default();
+        let first = gate.note(t0, 1_000).expect("the first delta publishes");
+        assert_eq!(first, vec![("lastStreamDeltaAt", json!(1_000)), ("lastStreamDeltaAgeMs", json!(0))]);
+        assert_eq!(gate.due(), None, "nothing pending");
+        assert!(gate.note(after(t0, 1_000), 2_000).is_none());
+        assert!(gate.note(after(t0, 2_900), 3_900).is_none(), "the newest delta inside the window replaces the pending one");
+        assert_eq!(gate.due(), Some(after(t0, 3_000)));
+        assert!(gate.flush(after(t0, 2_999)).is_none(), "the window is still shut");
+        let flushed = gate.flush(after(t0, 3_000)).expect("the pending delta publishes when the window opens");
+        assert_eq!(flushed, vec![("lastStreamDeltaAt", json!(3_900)), ("lastStreamDeltaAgeMs", json!(100))]);
+        assert_eq!(gate.due(), None);
+        assert!(gate.flush(after(t0, 9_000)).is_none(), "a flushed delta does not publish twice");
+        assert!(gate.note(after(t0, 5_999), 6_999).is_none(), "the flush opened a new window");
+        assert!(gate.note(after(t0, 6_000), 7_000).is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pending_delta_flushes_on_the_monotonic_deadline_while_the_wall_clock_stands_still() {
+        let mut gate = StreamDeltas::default();
+        gate.note(tokio::time::Instant::now(), 1_000).expect("the first delta publishes");
+        tokio::time::advance(std::time::Duration::from_millis(500)).await;
+        assert!(gate.note(tokio::time::Instant::now(), 1_500).is_none());
+        let due = gate.due().expect("a delta is pending");
+        tokio::time::sleep_until(due).await;
+        let flushed = gate.flush(tokio::time::Instant::now()).expect("the deadline is the window's end whatever the wall clock reads");
+        assert_eq!(flushed, vec![("lastStreamDeltaAt", json!(1_500)), ("lastStreamDeltaAgeMs", json!(2_500))]);
+        assert_eq!(gate.due(), None, "nothing is armed again");
+    }
+
+    #[test]
+    fn a_boundary_drops_the_stamp_and_the_pending_delta_of_the_attempt_before() {
+        let t0 = tokio::time::Instant::now();
+        let mut gate = StreamDeltas::default();
+        assert!(gate.note(t0, 1_000).is_some());
+        assert!(gate.note(after(t0, 500), 1_500).is_none());
+        let mut held = merged(&spinner("responding"), stream_delta_fields(1_000, 0));
+        assert!(holds_stream_delta(Some(&Value::Object(held.clone()))));
+        // A reconnect, then the new request, then a compaction, each ends what the attempt before streamed.
+        for stage in ["reconnecting", "requesting", "compacting"] {
+            gate.clear();
+            assert_eq!(gate.due(), None, "{stage}: no pending delta survives");
+            held.extend(stream_delta_cleared_fields().into_iter().map(|(key, value)| (key.to_owned(), value)));
+            let held_val = Value::Object(held.clone());
+            assert!(!holds_stream_delta(Some(&held_val)), "{stage}: nothing to end twice");
+            assert!(held["lastStreamDeltaAt"].is_null() && held["lastStreamDeltaAgeMs"].is_null());
+            let fields = stage_fields(Some(&held_val), stage, Some(&json!({ "message": "x" })), 5_000).expect(stage);
+            held.extend(fields.into_iter().map(|(key, value)| (key.to_owned(), value)));
+            let again = gate.note(after(t0, 10_000), 10_000).expect("the first delta of the new attempt publishes");
+            held.extend(again.into_iter().map(|(key, value)| (key.to_owned(), value)));
+            assert!(holds_stream_delta(Some(&Value::Object(held.clone()))));
+        }
+        assert!(!holds_stream_delta(None));
+    }
+
+    #[test]
+    fn a_read_long_after_the_publication_shows_the_silence_that_has_passed() {
+        let mut shown = Value::Object(merged(&spinner("thinking"), stream_delta_fields(1_000_000, 0)));
+        project_stream_delta(&mut shown, 1_060_000);
+        assert_eq!(shown["lastStreamDeltaAgeMs"], 60_000);
+        project_stream_delta(&mut shown, 999_000);
+        assert_eq!(shown["lastStreamDeltaAgeMs"], 0, "a read never shows a negative age");
+        let mut cleared = Value::Object(merged(&spinner("thinking"), stream_delta_cleared_fields()));
+        project_stream_delta(&mut cleared, 1_060_000);
+        assert!(cleared["lastStreamDeltaAgeMs"].is_null());
+    }
+
+    #[test]
+    fn an_encoded_frame_gets_the_age_at_delivery_wherever_the_keys_sit() {
+        let frame = br#"{"params":{"state":{"runtime":{"spinner":{"mode":"thinking","lastStreamDeltaAt":1000000,"lastStreamDeltaAgeMs":0,"verb":"x"}}}}}"#;
+        let projected = String::from_utf8(project_stream_delta_bytes(frame, 1_060_000).expect("a stamped spinner")).unwrap();
+        assert!(projected.contains("\"lastStreamDeltaAgeMs\":60000,") && projected.contains("\"lastStreamDeltaAt\":1000000,"), "{projected}");
+        let reordered = br#"{"state":{"runtime":{"spinner":{"lastStreamDeltaAgeMs":2900,"quiet":{"quietMs":1},"lastStreamDeltaAt":1000000,"mode":"thinking"}}}}"#;
+        let projected = String::from_utf8(project_stream_delta_bytes(reordered, 1_090_000).expect("a stamped spinner")).unwrap();
+        assert!(projected.contains("\"lastStreamDeltaAgeMs\":90000,"), "{projected}");
+        assert!(project_stream_delta_bytes(br#"{"spinner":{"mode":"requesting","lastStreamDeltaAt":null,"lastStreamDeltaAgeMs":null}}"#, 1).is_none());
     }
 
     /// `pickVerb(0)` is the pool's fourth verb (Node's recorded first turn shows `Architecting`); the index wraps over the pool.

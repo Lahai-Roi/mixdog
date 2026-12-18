@@ -69,7 +69,15 @@ export type AccountRefreshProviderSetupParams = { opId: OpId, force?: boolean, r
  * A provider id whose current account's OAuth token is refreshed now unless it lasts
  * `minimumValidityMs` more (the host preflight of a benchmark run); needs `minimumValidityMs`.
  */
-renewCredential?: string, minimumValidityMs?: number, };
+renewCredential?: string, minimumValidityMs?: number,
+/**
+ * A change of the managed Antigravity CLI binary made first: `check`, `update`, `rollback` or `setPolicy`; refused unless the request comes from this PC.
+ */
+antigravityBinaryAction?: string,
+/**
+ * The update policy `setPolicy` stores: `auto`, `manual` or `hold`.
+ */
+antigravityBinaryPolicy?: string, };
 
 /**
  * Params of `account/removeCustomProvider`.

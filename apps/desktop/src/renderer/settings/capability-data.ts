@@ -28,6 +28,7 @@ export type CapabilityApi = Partial<
     | 'setModelRoute'
     | 'setFast'
     | 'getSnapshot'
+    | 'listSessions'
     | 'subscribeState'
     | 'getUpdaterState'
     | 'subscribeUpdaterState'

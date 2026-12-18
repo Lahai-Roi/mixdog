@@ -21,6 +21,7 @@ import { cachedAutoEffortCapable, useAutoEffortShown } from './auto-effort-store
 import { cachedModelCatalogRevision, cachedModelRow, subscribeCachedModelCatalog } from './model-catalog-cache';
 import { useAgentRoute } from './acp-agent-status';
 import { subscribeUiLanguage, t, uiFormatLocale } from './i18n';
+import { anchorStreamDelta, streamLiveness, streamLivenessLabel, type StreamAnchor } from './stream-liveness';
 import { isPersistentEffort, PersistentGlyph } from './persistent-effort';
 import { modelDisplayName, modelRouteDisplayParts } from './provider-display';
 import { uiCurrency } from './ui-format';
@@ -768,6 +769,8 @@ function usePacedPhase(phase: string): { shown: string; nowMs: number } {
 function liveActivityMeta({
   activity,
   snapshot,
+  mode,
+  streamAnchor,
   elapsedMs,
   autoShown,
   quiet,
@@ -776,6 +779,8 @@ function liveActivityMeta({
 }: {
   activity: NonNullable<Snapshot['spinner'] | Snapshot['commandStatus']> | null;
   snapshot: Snapshot;
+  mode: string;
+  streamAnchor: StreamAnchor | null;
   elapsedMs: number;
   autoShown: ReturnType<typeof useAutoEffortShown>;
   quiet: ReturnType<typeof useLaneSpinnerQuiet>;
@@ -806,9 +811,13 @@ function liveActivityMeta({
   // While the quiet cue shows nothing counted moves, so the token readout
   // yields its room to the cue and the line stays one row (#326).
   const tokensLabel = meta.showTokens && !quietParts ? t('{{tokens}} tokens', { tokens: meta.tokensCount }) : '';
-  if (!elapsed && !tokensLabel && !thinkingLabel) return { line: null, quietParts };
+  const streamLabel = quietParts
+    ? ''
+    : streamLivenessLabel(streamLiveness(mode, streamAnchor, Date.now()));
+  if (!elapsed && !tokensLabel && !thinkingLabel && !streamLabel) return { line: null, quietParts };
   const tokensSeparator = elapsed ? ' · ' : '';
   const afterSeparator = elapsed || tokensLabel ? ' · ' : '';
+  const streamSeparator = elapsed || tokensLabel || thinkingLabel ? ' · ' : '';
   // The token readout is its own span: html[data-pet-over-transcript] hides it
   // (14-live-activity.css) so the row ends before the pinned bot overlay.
   const line = (
@@ -821,6 +830,7 @@ function liveActivityMeta({
         </span>
       ) : null}
       {thinkingLabel ? `${afterSeparator}${thinkingLabel}` : ''}
+      {streamLabel ? `${streamSeparator}${streamLabel}` : ''}
     </span>
   );
   return { line, quietParts };
@@ -1019,6 +1029,14 @@ export function LiveActivity({
   // The readout below reads Date.now() itself; the shared clock only
   // re-renders the band once a second while the turn's clock runs.
   useClock(Boolean(startedAt) && !clockPaused);
+  const streamAnchorRef = useRef<StreamAnchor | null>(null);
+  const streamFields = asRecord(activity);
+  streamAnchorRef.current = anchorStreamDelta(
+    streamAnchorRef.current,
+    streamFields?.lastStreamDeltaAt,
+    streamFields?.lastStreamDeltaAgeMs,
+    Date.now()
+  );
   const quiet = useLaneSpinnerQuiet(liveSessionId, asRecord(activity)?.quiet);
   const activeTurn = Boolean(
     snapshot.busy ||
@@ -1077,6 +1095,8 @@ export function LiveActivity({
   const { line: activityMeta, quietParts } = liveActivityMeta({
     activity,
     snapshot,
+    mode,
+    streamAnchor: streamAnchorRef.current,
     elapsedMs,
     autoShown,
     quiet,

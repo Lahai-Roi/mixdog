@@ -1,5 +1,6 @@
 import { readSessionNotice, type SessionNotice, type SessionNoticeCode } from '../shared/session-notice';
 import { t } from './i18n';
+import { modelDisplayName } from './provider-display';
 
 function localizedRouteReason(reason: string | undefined): string {
   switch (reason) {
@@ -210,6 +211,15 @@ export function sessionNoticeText(notice: SessionNotice): string | null {
         from: params.from || '',
         to: params.to || '',
       });
+    case 'child-route-switched': {
+      const tag = params.tag || params.label || '';
+      const to = modelDisplayName(params.toModel, params.toProvider);
+      const from = params.fromModel ? modelDisplayName(params.fromModel, params.fromProvider) : '';
+      const change = from
+        ? t('Response model changed: {{from}} → {{to}}', { from, to })
+        : t('Response model changed: {{to}}', { to });
+      return tag ? `[${tag}] ${change}` : change;
+    }
     case 'mcp-sign-in-started':
       return t('MCP sign-in started for {{name}}.', { name: params.name || '' });
     case 'mcp-signed-out':

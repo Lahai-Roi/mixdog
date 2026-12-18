@@ -42,6 +42,9 @@ const BUILT_IN: [(&str, f64); 10] = [
 
 pub const SUMMARY_MODES: [&str; 3] = ["smart", "maintainer", "self"];
 
+/// The longest summary deadline a user may set.
+pub const COMPACTION_TIMEOUT_MAX_MS: f64 = HOUR;
+
 /// Every spelling of the main-context buffer budget; a new representation replaces the old.
 pub const MAIN_BUFFER_KEYS: [&str; 6] = ["mainBufferTokens", "mainBuffer", "mainBufferPercent", "mainBufferPct", "mainBufferRatio", "mainBufferFraction"];
 
@@ -201,6 +204,17 @@ pub fn set_compaction_settings(agent: &Doc, input: &Doc) -> Result<Doc, Settings
                 next.insert("summaryMode".into(), Value::String(mode.into()));
             }
             _ => return Err(SettingsError(format!("usage: summaryMode {}", SUMMARY_MODES.join(" | ")))),
+        }
+    }
+    if let Some(timeout) = input.get("timeoutMs") {
+        if timeout.is_null() {
+            next.shift_remove("timeoutMs");
+        } else {
+            let ms = timeout.as_f64().filter(|ms| ms.fract() == 0.0 && (1.0..=COMPACTION_TIMEOUT_MAX_MS).contains(ms));
+            let Some(ms) = ms else {
+                return Err(SettingsError(format!("compaction timeoutMs must be a whole number of ms between 1 and {}", number_to_string(COMPACTION_TIMEOUT_MAX_MS))));
+            };
+            next.insert("timeoutMs".into(), num(ms));
         }
     }
     if MAIN_BUFFER_KEYS.iter().any(|key| input.contains_key(*key)) {
@@ -567,4 +581,38 @@ fn global_idle_section(mut next: Doc, input: &Doc) -> Result<Doc, SettingsError>
         }
     }
     Ok(next)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn doc(value: Value) -> Doc {
+        value.as_object().cloned().expect("object")
+    }
+
+    #[test]
+    fn compaction_timeout_is_validated_stored_and_reset() {
+        let agent = doc(json!({ "compaction": { "summaryMode": "self", "mainBufferTokens": 4000 } }));
+        let set = set_compaction_settings(&agent, &doc(json!({ "timeoutMs": 120000 }))).expect("valid timeout");
+        assert_eq!(set.get("timeoutMs"), Some(&json!(120000)));
+        assert_eq!(set.get("summaryMode"), Some(&json!("self")));
+        assert_eq!(set.get("mainBufferTokens"), Some(&json!(4000)));
+
+        let stored = doc(json!({ "compaction": set }));
+        assert_eq!(get_compaction_settings(&stored).get("timeoutMs"), Some(&json!(120000)));
+        let untouched = set_compaction_settings(&stored, &doc(json!({ "auto": false }))).expect("other field");
+        assert_eq!(untouched.get("timeoutMs"), Some(&json!(120000)));
+
+        let reset = set_compaction_settings(&stored, &doc(json!({ "timeoutMs": null }))).expect("reset");
+        assert!(!reset.contains_key("timeoutMs"));
+
+        for bad in [json!(0), json!(-5), json!(1.5), json!("60000"), json!(true), json!(COMPACTION_TIMEOUT_MAX_MS + 1.0)] {
+            let err = set_compaction_settings(&stored, &doc(json!({ "timeoutMs": bad }))).expect_err("invalid timeout");
+            assert!(err.0.contains("timeoutMs"), "unexpected message: {}", err.0);
+        }
+        assert!(set_compaction_settings(&stored, &doc(json!({ "timeoutMs": COMPACTION_TIMEOUT_MAX_MS }))).is_ok());
+    }
 }

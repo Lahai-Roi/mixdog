@@ -170,6 +170,8 @@ async fn rig() -> Rig {
         InstructionPaths {
             shipped_orchestration: shipped.join("orchestration"),
             shipped_output_styles: shipped.join("output-styles"),
+            shipped_rules: shipped.join("rules"),
+            shipped_harness: mixdog_core_config::harness::shipped_presets_dir(&shipped),
             data_dir: data.path().to_owned(),
         },
         modes.clone(),
@@ -233,4 +235,345 @@ async fn the_mode_is_validated_and_stored_by_the_tool_modules() {
     assert_eq!(*rig.modes.0.lock().unwrap(), "claude");
     let refused = rig.call("instructions/setInstructionFiles", json!({ "mode": "everything" })).await.unwrap_err();
     assert_eq!(refusal(refused).1, "Instruction files must be one of all, agents, claude, off.");
+}
+
+impl Rig {
+    async fn save(&mut self, input: Value) -> Result<Value, CoreError> {
+        self.call("instructions/saveInstructionFile", json!({ "input": input })).await
+    }
+
+    async fn get(&mut self, group: &str, id: &str) -> Result<Value, CoreError> {
+        self.call("instructions/getInstructionFile", json!({ "group": group, "id": id })).await
+    }
+
+    async fn reset(&mut self, group: &str, id: &str, expected: Option<&Value>) -> Result<Value, CoreError> {
+        let mut params = json!({ "group": group, "id": id });
+        if let Some(expected) = expected {
+            params["expectedRevision"] = expected.clone();
+        }
+        self.call("instructions/resetInstructionFile", params).await
+    }
+
+    /// Every file under the archive, as paths below its operation folder.
+    fn archived(&self) -> Vec<String> {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() { walk(&path, out) } else { out.push(path) }
+            }
+        }
+        let root = self.data.path().join("harness").join("archive");
+        let mut files = Vec::new();
+        walk(&root, &mut files);
+        files
+            .iter()
+            .filter_map(|path| path.strip_prefix(&root).ok())
+            .map(|relative| relative.components().skip(1).map(|part| part.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/"))
+            .collect()
+    }
+}
+
+fn code_of(error: CoreError) -> String {
+    refusal(error).0.unwrap_or_default()
+}
+
+/// The list carries the eight texts, then the active choice and one item per preset, without any rule body.
+#[tokio::test]
+async fn the_list_adds_the_active_choice_and_each_preset() {
+    let mut rig = rig().await;
+    let items = rig.call("instructions/listInstructionFiles", json!({})).await.unwrap();
+    let items = items.as_array().unwrap();
+    assert_eq!(items.len(), 8 + 3);
+    let harness: Vec<&Value> = items.iter().filter(|item| item["group"] == "harness").collect();
+    assert_eq!((harness[0]["id"].clone(), harness[0]["presetId"].clone()), (json!("active"), json!("mixdog")));
+    let mixdog = harness[1];
+    assert_eq!((mixdog["id"].clone(), mixdog["label"].clone(), mixdog["mode"].clone(), mixdog["active"].clone()), (json!("mixdog"), json!("Mixdog 기본"), json!("none"), json!(true)));
+    let freedog = harness[2];
+    assert_eq!(freedog["id"], "freedog");
+    assert_eq!((freedog["shipped"].clone(), freedog["readOnly"].clone(), freedog["active"].clone()), (json!(true), json!(true), json!(false)));
+    assert_eq!((freedog["base"].clone(), freedog["mode"].clone(), freedog["disabled"].clone()), (json!("mixdog"), json!("replace"), json!(["shared/25-plan"])));
+    assert_eq!(freedog["inertKeys"], json!(["tools", "skills", "offload", "delivery", "compaction", "loopGuard", "guards", "meter"]));
+    assert!(freedog["contentRevision"].as_str().is_some_and(|revision| revision.len() == 24));
+    assert!(freedog.get("blocks").is_none() && freedog.get("problem").is_none(), "{freedog}");
+    assert!(items.iter().all(|item| item.get("body").is_none() || item["group"] != "harness"));
+}
+
+/// Preset and rule ids outside the allowlist, or naming nothing listed, are refused; nothing is written for them.
+#[tokio::test]
+async fn ids_outside_the_allowlist_are_refused() {
+    let mut rig = rig().await;
+    for (group, id) in [
+        ("harness", "../x"),
+        ("harness", "Bad"),
+        ("harness", "nope"),
+        ("rule", "../freedog/shared/00-core"),
+        ("rule", "freedog/shared/../../x"),
+        ("rule", "freedog/agent/AGENT"),
+        ("rule", "freedog/shared/nope"),
+        ("rule", "freedog"),
+    ] {
+        assert!(rig.get(group, id).await.is_err(), "{group} {id}");
+    }
+    assert!(rig.save(json!({ "group": "harness", "id": "active", "presetId": "../x" })).await.is_err());
+    assert!(rig.save(json!({ "group": "harness", "id": "lkg", "cloneFrom": "mixdog" })).await.is_err());
+    assert!(rig.save(json!({ "group": "harness", "id": "../evil", "cloneFrom": "mixdog" })).await.is_err());
+    assert!(rig.save(json!({ "group": "rule", "id": "../evil/shared/a", "body": "x" })).await.is_err());
+    assert!(!rig.data.path().join("harness").exists(), "a refused write leaves no file");
+}
+
+/// The shipped presets are read-only: their rules are read with their own text and every write is refused.
+#[tokio::test]
+async fn the_shipped_presets_are_read_only() {
+    let mut rig = rig().await;
+    let lead = rig.get("rule", "freedog/lead/LEAD").await.unwrap();
+    assert_eq!((lead["readOnly"].clone(), lead["userOverride"].clone(), lead["modified"].clone()), (json!(true), json!(false), json!(false)));
+    assert!(lead["body"].as_str().unwrap().contains("- You are Mixdog, a coding agent."));
+    assert_eq!(lead["body"], lead["defaultBody"]);
+    let shipped_rule = rig.get("rule", "mixdog/shared/25-plan").await.unwrap();
+    assert_eq!(shipped_rule["readOnly"], true);
+    let refusals = [
+        rig.save(json!({ "group": "rule", "id": "freedog/shared/00-core", "body": "Mine." })).await,
+        rig.save(json!({ "group": "rule", "id": "mixdog/shared/25-plan", "body": "Mine." })).await,
+        rig.save(json!({ "group": "harness", "id": "freedog", "preset": { "label": "Mine" } })).await,
+        rig.reset("rule", "freedog/shared/00-core", None).await,
+        rig.reset("harness", "freedog", None).await,
+        rig.reset("harness", "mixdog", None).await,
+    ];
+    for refused in refusals {
+        assert_eq!(code_of(refused.unwrap_err()), "HARNESS_PRESET_READONLY");
+    }
+    let freedog = rig.get("harness", "freedog").await.unwrap();
+    let blocks: Vec<&str> = freedog["blocks"].as_array().unwrap().iter().map(|block| block["id"].as_str().unwrap()).collect();
+    assert_eq!(blocks, ["shared/00-core", "shared/10-boundaries", "lead/LEAD"]);
+    assert_eq!(freedog["blocks"][2]["locked"], true);
+    assert_eq!(freedog["blocks"][2]["tools"], json!(["agent"]));
+}
+
+/// A clone is edited block by block: a stale revision is a conflict, a broken identity line is refused, every replaced or
+/// reset copy is archived (never deleted), and the last good files are mirrored.
+#[tokio::test]
+async fn a_cloned_preset_is_edited_with_conflicts_invariants_and_archives() {
+    let mut rig = rig().await;
+    let cloned = rig.save(json!({ "group": "harness", "id": "my-lite", "cloneFrom": "freedog", "label": "My Lite" })).await.unwrap();
+    assert_eq!((cloned["label"].clone(), cloned["base"].clone(), cloned["readOnly"].clone(), cloned["mode"].clone()), (json!("My Lite"), json!("freedog"), json!(false), json!("replace")));
+    assert_eq!(rig.save(json!({ "group": "harness", "id": "my-lite", "cloneFrom": "freedog" })).await.map(drop).map_err(code_of), Err("INSTRUCTION_FILE_CONFLICT".to_owned()));
+
+    let id = "my-lite/shared/00-core";
+    let shipped = rig.get("rule", id).await.unwrap();
+    assert_eq!((shipped["userOverride"].clone(), shipped["readOnly"].clone()), (json!(false), json!(false)));
+    let saved = rig.save(json!({ "group": "rule", "id": id, "body": "Lite core.", "expectedRevision": shipped["revision"] })).await.unwrap();
+    assert_eq!((saved["body"].clone(), saved["userOverride"].clone(), saved["modified"].clone()), (json!("Lite core."), json!(true), json!(true)));
+    assert_eq!(saved["defaultBody"], shipped["body"]);
+    assert!(saved["path"].is_string());
+    let stale = rig.save(json!({ "group": "rule", "id": id, "body": "Other.", "expectedRevision": shipped["revision"] })).await.unwrap_err();
+    assert_eq!(code_of(stale), "INSTRUCTION_FILE_CONFLICT");
+    let lost = rig.save(json!({ "group": "rule", "id": "my-lite/lead/LEAD", "body": "# Lead\n\n- You are someone else.\n- More." })).await.unwrap_err();
+    assert_eq!(code_of(lost), "HARNESS_INVARIANT");
+    let marker = rig.save(json!({ "group": "rule", "id": id, "body": "<!-- tools: agent\n- Broken marker." })).await.unwrap_err();
+    assert_eq!(code_of(marker), "HARNESS_INVARIANT");
+
+    let again = rig.save(json!({ "group": "rule", "id": id, "body": "Lite core, again.", "expectedRevision": saved["revision"] })).await.unwrap();
+    assert_eq!(again["body"], "Lite core, again.");
+    assert!(rig.archived().iter().any(|path| path == "presets/my-lite/rules/shared/00-core.md"), "{:?}", rig.archived());
+    assert_eq!(std::fs::read_to_string(rig.data.path().join("harness/lkg/my-lite/rules/shared/00-core.md")).unwrap(), "Lite core, again.\n");
+
+    let reset = rig.reset("rule", id, Some(&again["revision"])).await.unwrap();
+    assert_eq!((reset["userOverride"].clone(), reset["body"].clone()), (json!(false), shipped["body"].clone()));
+    assert!(!rig.data.path().join("harness/presets/my-lite/rules/shared/00-core.md").exists());
+    let archived = rig.archived();
+    assert_eq!(archived.iter().filter(|path| *path == "presets/my-lite/rules/shared/00-core.md").count(), 2, "{archived:?}");
+    assert!(archived.iter().any(|path| path == "lkg/my-lite/rules/shared/00-core.md"), "the stale last good copy is archived: {archived:?}");
+    assert!(rig.reset("rule", id, None).await.is_err(), "no copy is left to reset");
+
+    let same = rig.save(json!({ "group": "rule", "id": id, "body": shipped["body"].clone() })).await.unwrap();
+    assert_eq!(same["userOverride"], false, "a text equal to the default writes no copy");
+}
+
+/// `preset` changes the label, `appliesTo` and `rules` and keeps every other key; a protected block cannot be disabled.
+#[tokio::test]
+async fn a_preset_patch_keeps_the_other_keys_and_validates_the_result() {
+    let mut rig = rig().await;
+    rig.save(json!({ "group": "harness", "id": "lite", "cloneFrom": "freedog", "label": "Lite" })).await.unwrap();
+    let before = rig.get("harness", "lite").await.unwrap();
+    let patched = rig
+        .save(json!({ "group": "harness", "id": "lite", "preset": { "label": "Renamed", "rules": { "disabled": ["shared/00-core"] } }, "expectedRevision": before["revision"] }))
+        .await
+        .unwrap();
+    assert_eq!(patched["label"], "Renamed");
+    assert_eq!(patched["disabled"], json!(["shared/00-core", "shared/25-plan"]));
+    assert_eq!(patched["blocks"][0]["disabled"], true);
+    assert_ne!(patched["contentRevision"], before["contentRevision"]);
+    let stored: Value = serde_json::from_str(&std::fs::read_to_string(rig.data.path().join("harness/presets/lite/preset.json")).unwrap()).unwrap();
+    assert_eq!((stored["rules"]["mode"].clone(), stored["tools"]["eager"]["native"][0].clone()), (json!("replace"), json!("shell")));
+    let stale = rig.save(json!({ "group": "harness", "id": "lite", "preset": { "label": "X" }, "expectedRevision": before["revision"] })).await.unwrap_err();
+    assert_eq!(code_of(stale), "INSTRUCTION_FILE_CONFLICT");
+    let protected = rig.save(json!({ "group": "harness", "id": "lite", "preset": { "rules": { "disabled": ["lead/LEAD"] } } })).await.unwrap_err();
+    assert_eq!(code_of(protected), "HARNESS_INVARIANT");
+    let models = rig.save(json!({ "group": "harness", "id": "lite", "preset": { "appliesTo": { "models": ["claude-opus-5*"] } } })).await.unwrap();
+    assert_eq!(models["appliesTo"], json!({ "roles": ["lead"], "models": ["claude-opus-5*"] }), "a partial appliesTo keeps its roles");
+    assert_eq!(models["disabled"], json!(["shared/00-core", "shared/25-plan"]));
+    assert!(rig.save(json!({ "group": "harness", "id": "lite", "preset": { "tools": {} } })).await.is_err());
+    assert!(rig.archived().iter().any(|path| path == "presets/lite/preset.json"));
+}
+
+/// Activation names the preset new conversations take; the active preset cannot be reset; a preset whose own files break
+/// is read from its last good copy with the problem shown and cannot be edited until it is reset.
+#[tokio::test]
+async fn activation_reset_and_last_known_good_fallback() {
+    let mut rig = rig().await;
+    rig.save(json!({ "group": "harness", "id": "my-lite", "cloneFrom": "freedog", "label": "My Lite" })).await.unwrap();
+    let active = rig.save(json!({ "group": "harness", "id": "active", "presetId": "my-lite" })).await.unwrap();
+    assert_eq!(active["presetId"], "my-lite");
+    assert_eq!(code_of(rig.reset("harness", "my-lite", None).await.unwrap_err()), "HARNESS_PRESET_ACTIVE");
+    assert!(rig.save(json!({ "group": "harness", "id": "active", "presetId": "nope" })).await.is_err());
+
+    std::fs::write(rig.data.path().join("harness/presets/my-lite/preset.json"), "{ broken").unwrap();
+    let fallback = rig.get("harness", "my-lite").await.unwrap();
+    assert_eq!(fallback["problem"], "invalid");
+    assert!(fallback["diagnostics"].as_array().is_some_and(|lines| !lines.is_empty()));
+    assert_eq!(fallback["blocks"].as_array().map(Vec::len), Some(3), "the last good copy still composes");
+    let edit = rig.save(json!({ "group": "rule", "id": "my-lite/shared/00-core", "body": "Edit." })).await.unwrap_err();
+    assert_eq!(code_of(edit), "HARNESS_INVARIANT");
+
+    rig.save(json!({ "group": "harness", "id": "active", "presetId": "mixdog" })).await.unwrap();
+    let archived = rig.reset("harness", "my-lite", None).await.unwrap();
+    assert_eq!(archived, json!({ "group": "harness", "id": "my-lite", "archived": true }), "a whole preset is answered as archived, not read back");
+    let listed: Vec<String> = rig.archived();
+    assert!(!rig.data.path().join("harness/presets/my-lite").exists());
+    assert!(listed.iter().any(|path| path == "presets/my-lite/preset.json") && listed.iter().any(|path| path == "lkg/my-lite/preset.json"), "{listed:?}");
+    assert!(rig.get("harness", "my-lite").await.is_err());
+    let back = rig.reset("harness", "active", None).await.unwrap();
+    assert_eq!(back["presetId"], "mixdog");
+    assert!(!rig.data.path().join("harness/active.json").exists());
+}
+
+/// A change is validated as the preset will stand before anything is written: a mixdog clone cannot switch to replace,
+/// a protected block cannot be dropped, and a refused change leaves the files and the archive as they were.
+#[tokio::test]
+async fn a_refused_change_writes_and_archives_nothing() {
+    let mut rig = rig().await;
+    rig.save(json!({ "group": "harness", "id": "plain", "cloneFrom": "mixdog" })).await.unwrap();
+    let file = rig.data.path().join("harness/presets/plain/preset.json");
+    let before = std::fs::read(&file).unwrap();
+    let replace = rig.save(json!({ "group": "harness", "id": "plain", "preset": { "rules": { "mode": "replace" } } })).await.unwrap_err();
+    assert_eq!(code_of(replace), "HARNESS_INVARIANT");
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+
+    rig.save(json!({ "group": "harness", "id": "lite", "cloneFrom": "freedog" })).await.unwrap();
+    let boundaries = rig.save(json!({ "group": "harness", "id": "lite", "preset": { "rules": { "disabled": ["shared/10-boundaries"] } } })).await.unwrap_err();
+    assert_eq!(code_of(boundaries), "HARNESS_INVARIANT");
+    let lead = rig.save(json!({ "group": "rule", "id": "lite/lead/LEAD", "body": "# Lead\n\n- Someone else." })).await.unwrap_err();
+    assert_eq!(code_of(lead), "HARNESS_INVARIANT");
+    assert!(!rig.data.path().join("harness/presets/lite/rules").exists());
+    assert!(rig.archived().is_empty(), "{:?}", rig.archived());
+}
+
+/// A section the preset does not hold starts from what it inherits: a partial `appliesTo` keeps the inherited roles and
+/// a `disabled` list keeps the inherited mode. A document with a byte-order mark is patched like any other.
+#[tokio::test]
+async fn a_patch_starts_from_the_inherited_sections() {
+    let mut rig = rig().await;
+    rig.save(json!({ "group": "harness", "id": "lite", "cloneFrom": "freedog" })).await.unwrap();
+    let file = rig.data.path().join("harness/presets/lite/preset.json");
+    let mut raw: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    let fields = raw.as_object_mut().unwrap();
+    fields.remove("appliesTo");
+    fields.remove("rules");
+    std::fs::write(&file, format!("\u{feff}{raw}")).unwrap();
+    let inherited = rig.get("harness", "lite").await.unwrap();
+    assert!(inherited.get("problem").is_none(), "{inherited}");
+
+    let models = rig.save(json!({ "group": "harness", "id": "lite", "preset": { "appliesTo": { "models": ["claude-opus-5*"] } } })).await.unwrap();
+    assert_eq!(models["appliesTo"], json!({ "roles": ["lead"], "models": ["claude-opus-5*"] }));
+    let disabled = rig.save(json!({ "group": "harness", "id": "lite", "preset": { "rules": { "disabled": ["shared/00-core"] } } })).await.unwrap();
+    assert_eq!((disabled["mode"].clone(), disabled["disabled"].clone()), (json!("replace"), json!(["shared/00-core", "shared/25-plan"])));
+    let stored: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert!(stored["rules"].get("mode").is_none(), "the inherited mode is not written: {stored}");
+}
+
+/// A clone of a user preset takes every file of it; the last good copy holds only validated files; each archiving
+/// operation gets a folder of its own.
+#[tokio::test]
+async fn clones_last_good_copies_and_archive_folders_hold_whole_states() {
+    let mut rig = rig().await;
+    rig.save(json!({ "group": "harness", "id": "lite", "cloneFrom": "freedog" })).await.unwrap();
+    for body in ["One.", "Two.", "Three."] {
+        rig.save(json!({ "group": "rule", "id": "lite/shared/00-core", "body": body })).await.unwrap();
+    }
+    let metas = rig.archived().iter().filter(|path| *path == "meta.json").count();
+    assert_eq!(metas, 2, "two replaced copies, two folders: {:?}", rig.archived());
+
+    let copy = rig.save(json!({ "group": "harness", "id": "lite-copy", "cloneFrom": "lite" })).await.unwrap();
+    assert!(copy.get("problem").is_none(), "{copy}");
+    assert_eq!(std::fs::read_to_string(rig.data.path().join("harness/presets/lite-copy/rules/shared/00-core.md")).unwrap(), "Three.\n");
+    let presets: Vec<String> = std::fs::read_dir(rig.data.path().join("harness/presets")).unwrap().flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+    assert!(presets.iter().all(|name| !name.starts_with(".staging")), "{presets:?}");
+
+    let lkg = rig.data.path().join("harness/lkg/lite/rules/shared/10-boundaries.md");
+    std::fs::write(rig.data.path().join("harness/presets/lite/rules/shared/10-boundaries.md"), "<!-- tools: agent\n- Broken marker.\n").unwrap();
+    let refused = rig.save(json!({ "group": "harness", "id": "lite", "preset": { "label": "Renamed" } })).await.unwrap_err();
+    assert_eq!(code_of(refused), "HARNESS_INVARIANT");
+    assert!(!lkg.exists(), "an invalid file never enters the last good copy");
+}
+
+/// A rule folder that is there but cannot be listed is a failure, never an empty folder: a clone of the preset is refused
+/// and its last good copy stays as it was.
+#[tokio::test]
+async fn an_unlistable_rule_folder_refuses_the_clone() {
+    let mut rig = rig().await;
+    rig.save(json!({ "group": "harness", "id": "lite", "cloneFrom": "freedog" })).await.unwrap();
+    rig.save(json!({ "group": "rule", "id": "lite/shared/00-core", "body": "Mine." })).await.unwrap();
+    let lkg_core = rig.data.path().join("harness/lkg/lite/rules/shared/00-core.md");
+    assert_eq!(std::fs::read_to_string(&lkg_core).unwrap(), "Mine.\n");
+    // A file where a rule folder belongs: listing it fails, and the failure is not that nothing is there.
+    let lead = rig.data.path().join("harness/presets/lite/rules/lead");
+    std::fs::write(&lead, "not a folder").unwrap();
+    let error = std::fs::read_dir(&lead).expect_err("a file is not listed as a folder");
+    assert_ne!(error.kind(), std::io::ErrorKind::NotFound, "the platform reports the file as absent: {error}");
+
+    let refused = rig.save(json!({ "group": "harness", "id": "lite-copy", "cloneFrom": "lite" })).await.unwrap_err();
+    assert_eq!(code_of(refused), "HARNESS_INVARIANT");
+    assert!(!rig.data.path().join("harness/presets/lite-copy").exists());
+    let edit = rig.save(json!({ "group": "rule", "id": "lite/shared/00-core", "body": "Other." })).await.unwrap_err();
+    assert_eq!(code_of(edit), "HARNESS_INVARIANT");
+    assert_eq!(std::fs::read_to_string(&lkg_core).unwrap(), "Mine.\n");
+}
+
+/// Only a shipped or user preset id can be the active one; `lkg` and `archive` are folders, not presets.
+#[tokio::test]
+async fn reserved_ids_are_never_active() {
+    let mut rig = rig().await;
+    for reserved in ["lkg", "archive"] {
+        assert!(rig.save(json!({ "group": "harness", "id": "active", "presetId": reserved })).await.is_err(), "{reserved}");
+        std::fs::create_dir_all(rig.data.path().join("harness")).unwrap();
+        std::fs::write(rig.data.path().join("harness/active.json"), format!("{{\"presetId\":\"{reserved}\"}}")).unwrap();
+        let active = rig.get("harness", "active").await.unwrap();
+        assert_eq!(active["presetId"], "mixdog", "{reserved}");
+        assert!(active.get("problem").is_some(), "{active}");
+    }
+}
+
+/// Activation waits for the harness folder's lock, which a preset reset holds too.
+#[tokio::test(flavor = "multi_thread")]
+async fn activation_and_reset_share_one_lock() {
+    let rig = rig().await;
+    let root = rig.data.path().join("harness");
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let lock = path_lock(&root);
+        let _held = lock.lock().unwrap();
+        held_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+    });
+    held_rx.recv().unwrap();
+    let service = rig.service.clone();
+    let mut activate = tokio::spawn(async move {
+        let params = with_op(json!({ "input": { "group": "harness", "id": "active", "presetId": "freedog" } }), 5);
+        value(&*service, request("instructions/saveInstructionFile", params, Some(5))).await
+    });
+    assert!(mixdog_rt::time::timeout(std::time::Duration::from_millis(200), &mut activate).await.is_err());
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+    assert_eq!(activate.await.unwrap().unwrap()["presetId"], "freedog");
 }

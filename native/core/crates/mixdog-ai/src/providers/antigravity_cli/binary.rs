@@ -1,6 +1,7 @@
 //! Managed `agy` binary installation, version resolution, SHA-512 verification,
-//! and pure-Rust `.tar.gz` extraction.
+//! pure-Rust `.tar.gz` extraction, and the user's update policy, idle-only switch and rollback.
 
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::io::Read;
@@ -26,7 +27,40 @@ use tokio::sync::watch;
 
 use crate::oauth::CredentialIo;
 
+use super::acp_wire::AcpClient;
+use super::acp_wire::AcpLaunchConfig;
+use super::acp_wire::AgentDefConfig;
+use super::acp_wire::write_agent_definition;
+use super::acp_wire::write_agent_definition_on_lane;
 use super::credentials::sanitize_diagnostic;
+use super::host::STARTUP_TIMEOUT;
+use super::host::binary_hosts_idle;
+use super::host::running_binaries;
+use super::host::with_binary_switch_gate;
+
+macro_rules! on_read_lane {
+    ($io:expr, |$lane:ident| $body:expr) => {
+        match $io {
+            Some(io) => io.read_job(move |$lane| Ok($body)).await.map_err(|e| sanitize_diagnostic(&e.to_string())),
+            None => {
+                let $lane = &Unlaned;
+                Ok::<_, String>($body)
+            }
+        }
+    };
+}
+
+macro_rules! on_write_lane {
+    ($io:expr, |$lane:ident| $body:expr) => {
+        match $io {
+            Some(io) => io.write_required(move |$lane| $body.map_err(std::io::Error::other)).await.map_err(|e| sanitize_diagnostic(&e.to_string())),
+            None => {
+                let $lane = &Unlaned;
+                $body
+            }
+        }
+    };
+}
 
 /// Base URL for Antigravity CLI release manifests.
 pub const MANIFEST_BASE_URL: &str = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests";
@@ -69,6 +103,145 @@ struct InstallRecord {
     version: String,
     #[serde(rename = "checkedAt")]
     checked_at: u64,
+    /// The build active before this one: the rollback target, published in the same rename as the active build.
+    #[serde(rename = "previousVersion", default, skip_serializing_if = "Option::is_none")]
+    previous_version: Option<String>,
+}
+
+const CONTROL_FILE: &str = "control.json";
+
+const VERIFIED_FILE: &str = "verified.json";
+
+const VALIDATE_AGENT_NAME: &str = "mixdog-binary-check";
+
+const HELD: &str = "Antigravity CLI is held on its current build; release the hold before updating";
+
+/// When the managed `agy` build may change without an explicit update.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdatePolicy {
+    /// Background checks stage, verify and switch to a newer build once the hosts are idle.
+    #[default]
+    Auto,
+    /// Only an explicit update installs a newer build.
+    Manual,
+    /// The active build stays until the user releases the hold.
+    Hold,
+}
+
+impl UpdatePolicy {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "auto" => Some(Self::Auto),
+            "manual" => Some(Self::Manual),
+            "hold" => Some(Self::Hold),
+            _ => None,
+        }
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// The user's control state for the managed binary, `<bin_dir>/control.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BinaryControl {
+    #[serde(default)]
+    policy: UpdatePolicy,
+    /// Changes with every policy change and rollback; an update started under another generation is not committed.
+    #[serde(default)]
+    generation: u64,
+    /// A verified build waiting for every host to be idle before it becomes active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_version: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pending_rollback: bool,
+    /// The user asked for the pending build, so the manual policy does not stop it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pending_by_user: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    latest_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    latest_checked_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_error: Option<String>,
+    /// Why an existing `control.json` could not be read. Such a state holds the build and is never written back; only
+    /// a policy choice or a rollback replaces it.
+    #[serde(skip)]
+    damaged: Option<String>,
+}
+
+impl BinaryControl {
+    fn damaged(cause: impl std::fmt::Display) -> Self {
+        let reason = format!("Antigravity CLI update settings are unreadable ({cause}); updates are held until a policy is chosen");
+        Self { policy: UpdatePolicy::Hold, damaged: Some(reason), ..Self::default() }
+    }
+}
+
+fn next_generation(current: u64) -> u64 {
+    loop {
+        let next = rand::rng().next_u64();
+        if next != current {
+            return next;
+        }
+    }
+}
+
+/// A change of the managed binary the user asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgyBinaryAction {
+    /// Reads the release manifest; switches a pending build if every host is idle.
+    Check,
+    /// Stages, verifies and switches to the manifest's build (pending until idle); refused on hold.
+    Update,
+    /// Switches back to the previous build (pending until idle) and holds it.
+    Rollback,
+    SetPolicy(UpdatePolicy),
+}
+
+impl AgyBinaryAction {
+    /// The wire action: `check`, `update` or `rollback` without a policy, or `setPolicy` with `auto`, `manual` or `hold`.
+    pub fn parse(action: &str, policy: Option<&str>) -> Option<Self> {
+        match (action, policy) {
+            ("check", None) => Some(Self::Check),
+            ("update", None) => Some(Self::Update),
+            ("rollback", None) => Some(Self::Rollback),
+            ("setPolicy", Some(policy)) => UpdatePolicy::parse(policy).map(Self::SetPolicy),
+            _ => None,
+        }
+    }
+}
+
+/// The managed binary as Settings › Providers shows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgyBinaryStatus {
+    /// `MIXDOG_AGY_BIN` names the binary: nothing below describes what runs.
+    pub external: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub installed_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checked_at: Option<u64>,
+    pub policy: UpdatePolicy,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_checked_at: Option<u64>,
+    /// The manifest's build when it is newer than the installed one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update_available: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_version: Option<String>,
+    pub pending_rollback: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rollback_version: Option<String>,
+    /// Managed builds the in-process Antigravity hosts run now.
+    pub running_versions: Vec<String>,
+    pub hosts_idle: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 /// Environment variables applied exclusively to `agy` subprocesses:
@@ -177,7 +350,10 @@ pub fn installed_agy_binary(data_dir: &Path) -> Option<(String, PathBuf)> {
 
 fn read_install_record_with_proof<P: ReadProof>(proof: &P, bin_dir: &Path) -> Option<InstallRecord> {
     let raw = mixdog_fsio::read_to_string(proof, bin_dir.join("install.json")).ok()?;
-    let record: InstallRecord = serde_json::from_str(&raw).ok()?;
+    let mut record: InstallRecord = serde_json::from_str(&raw).ok()?;
+    if record.previous_version.as_deref().is_some_and(|previous| !is_valid_version(previous)) {
+        record.previous_version = None;
+    }
     is_valid_version(&record.version).then_some(record)
 }
 
@@ -217,19 +393,21 @@ async fn resolve_agy_binary_with_version_inner(data_dir: &Path, http: &reqwest::
 }
 
 async fn resolve_managed_binary(bin_dir: &Path, http: &reqwest::Client, io: Option<CredentialIo>) -> InFlightResult {
-    let installed = match io {
-        Some(io) => {
-            let dir = bin_dir.to_path_buf();
-            io.read_job(move |lane| Ok(read_installed_record_with_proof(lane, &dir)))
-                .await
-                .map_err(|e| sanitize_diagnostic(&format!("failed to inspect Antigravity CLI bin directory: {e}")))?
-        }
-        None => read_installed_record_with_proof(&Unlaned, bin_dir),
-    };
+    let dir = bin_dir.to_path_buf();
+    let installed = on_read_lane!(io, |lane| read_installed_record_with_proof(lane, &dir)
+        .map(|(record, binary)| (record, binary, read_control_with_proof(lane, &dir))))
+    .map_err(|e| format!("failed to inspect Antigravity CLI bin directory: {e}"))?;
 
-    if let Some((record, binary)) = installed {
-        let now = mixdog_rt::time::now_ms_u64();
-        if now.saturating_sub(record.checked_at) >= UPDATE_INTERVAL_MS {
+    if let Some((record, binary, control)) = installed {
+        if control.pending_version.is_some() && binary_hosts_idle() {
+            let dir = bin_dir.to_path_buf();
+            match on_write_lane!(io, |lane| apply_pending_gated(lane, &dir)) {
+                Ok(Some(switched)) => return Ok(switched),
+                Ok(None) => {}
+                Err(err) => tracing::warn!(error = %err, "Antigravity CLI pending build switch failed; keeping the active build"),
+            }
+        }
+        if background_update_due(control.policy, record.checked_at, mixdog_rt::time::now_ms_u64()) {
             spawn_background_update(bin_dir.to_path_buf(), http.clone(), io);
         }
         return Ok((binary, record.version));
@@ -237,12 +415,17 @@ async fn resolve_managed_binary(bin_dir: &Path, http: &reqwest::Client, io: Opti
     coalesced_install(bin_dir, http, io).await
 }
 
+/// Only the `auto` policy checks for a newer build on its own, once per [`UPDATE_INTERVAL_MS`].
+fn background_update_due(policy: UpdatePolicy, checked_at: u64, now: u64) -> bool {
+    policy == UpdatePolicy::Auto && now.saturating_sub(checked_at) >= UPDATE_INTERVAL_MS
+}
+
 fn spawn_background_update(bin_dir: PathBuf, http: reqwest::Client, io: Option<CredentialIo>) {
     if IN_FLIGHT.lock().unwrap_or_else(PoisonError::into_inner).contains_key(&bin_dir) {
         return;
     }
     drop(tokio::spawn(async move {
-        if let Err(err) = coalesced_install(&bin_dir, &http, io).await {
+        if let Err(err) = coalesced_update(&bin_dir, &http, io, UpdateIntent::Automatic).await {
             tracing::warn!(error = %err, "Antigravity CLI background update failed; retaining installed version");
         }
     }));
@@ -299,14 +482,28 @@ async fn coalesced_install(bin_dir: &Path, http: &reqwest::Client, io: Option<Cr
             let result = install_from_manifest(bin_dir, http, io).await;
             guard.finish(result)
         }
-        CoalesceRole::Follower(mut rx) => match rx.wait_for(Option::is_some).await {
-            Ok(guard) => guard.clone().unwrap_or_else(|| Err("Antigravity CLI installation did not yield a result".to_owned())),
-            Err(_) => Err("Antigravity CLI installation ended unexpectedly".to_owned()),
-        },
+        CoalesceRole::Follower(rx) => follow_in_flight(rx).await,
     }
 }
 
-async fn install_from_manifest(bin_dir: &Path, http: &reqwest::Client, io: Option<CredentialIo>) -> InFlightResult {
+async fn coalesced_update(bin_dir: &Path, http: &reqwest::Client, io: Option<CredentialIo>, intent: UpdateIntent) -> InFlightResult {
+    match claim_in_flight(bin_dir) {
+        CoalesceRole::Leader(guard) => {
+            let result = update_from_manifest(bin_dir, http, io, intent).await;
+            guard.finish(result)
+        }
+        CoalesceRole::Follower(rx) => follow_in_flight(rx).await,
+    }
+}
+
+async fn follow_in_flight(mut rx: watch::Receiver<Option<InFlightResult>>) -> InFlightResult {
+    match rx.wait_for(Option::is_some).await {
+        Ok(guard) => guard.clone().unwrap_or_else(|| Err("Antigravity CLI installation did not yield a result".to_owned())),
+        Err(_) => Err("Antigravity CLI installation ended unexpectedly".to_owned()),
+    }
+}
+
+async fn fetch_release(http: &reqwest::Client, io: Option<CredentialIo>) -> Result<(ReleaseManifest, url::Url), String> {
     let platform = match io {
         Some(io) => {
             io.read_job(|lane| agy_platform_key_with_proof(lane).map_err(std::io::Error::other)).await.map_err(|e| sanitize_diagnostic(&e.to_string()))?
@@ -315,32 +512,209 @@ async fn install_from_manifest(bin_dir: &Path, http: &reqwest::Client, io: Optio
     };
     let manifest_url = format!("{MANIFEST_BASE_URL}/{platform}.json");
     let manifest_raw = fetch_manifest_text(http, &manifest_url).await?;
-    let (manifest, download_url) = parse_manifest(&manifest_raw)?;
+    parse_manifest(&manifest_raw)
+}
+
+async fn install_from_manifest(bin_dir: &Path, http: &reqwest::Client, io: Option<CredentialIo>) -> InFlightResult {
+    let (manifest, download_url) = fetch_release(http, io).await?;
 
     let target_binary = release_binary_path(bin_dir, &manifest.version);
-    let already_present = match io {
-        Some(io) => {
-            let check = target_binary.clone();
-            io.read_job(move |lane| Ok(mixdog_fsio::is_file(lane, &check))).await.map_err(|e| sanitize_diagnostic(&e.to_string()))?
-        }
-        None => mixdog_fsio::is_file(&Unlaned, &target_binary),
-    };
+    let (check, expected, version) = (target_binary.clone(), manifest.sha512.clone(), manifest.version.clone());
+    let already_present = on_read_lane!(io, |lane| reusable_first_install(lane, &check, &expected, &version))??;
 
     let payload = if already_present { None } else { Some(download_verified(http, &manifest.url, &manifest.sha512).await?) };
     let is_tar_gz = download_url.path().ends_with(".tar.gz");
-    let version = manifest.version;
+    let (version, sha512) = (manifest.version, manifest.sha512);
 
-    match io {
-        Some(io) => {
-            let bin_dir = bin_dir.to_path_buf();
-            io.write_required(move |lane| {
-                finalize_install_with_proof(lane, &bin_dir, &version, &target_binary, payload, is_tar_gz).map_err(std::io::Error::other)
-            })
-            .await
-            .map_err(|e| sanitize_diagnostic(&e.to_string()))
-        }
-        None => finalize_install_with_proof(&Unlaned, bin_dir, &version, &target_binary, payload, is_tar_gz),
+    let dir = bin_dir.to_path_buf();
+    on_write_lane!(io, |lane| finalize_install_with_proof(lane, &dir, &version, &target_binary, payload, is_tar_gz, &sha512))
+}
+
+/// A first install reuses a build already on disk only while its bytes are the ones that passed their ACP check for this
+/// manifest; a build that failed it is never installed, and anything else is downloaded and verified again.
+fn reusable_first_install<P: ReadProof>(proof: &P, binary: &Path, manifest_sha512: &str, version: &str) -> Result<bool, String> {
+    match read_verified(proof, binary) {
+        Some(verified) if verified.manifest_sha512.eq_ignore_ascii_case(manifest_sha512) => match verified.handshake {
+            Handshake::Passed => Ok(true),
+            Handshake::Failed => Err(format!("Antigravity CLI {version} failed its ACP check and is not installed")),
+            Handshake::Unchecked => Ok(false),
+        },
+        _ => Ok(false),
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpdateIntent {
+    Automatic,
+    User,
+}
+
+/// The state an update started from: its build is committed only while that state still holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct UpdateBasis {
+    active: Option<String>,
+    generation: u64,
+    intent: UpdateIntent,
+}
+
+impl UpdateBasis {
+    fn start(control: &BinaryControl, active: Option<String>, intent: UpdateIntent) -> Result<Self, String> {
+        let basis = Self { active, generation: control.generation, intent };
+        match basis.refusal(control, basis.active.as_deref()) {
+            Some(reason) => Err(reason),
+            None => Ok(basis),
+        }
+    }
+
+    /// Why the update may not switch builds while `control` holds and `active` is the active build.
+    fn refusal(&self, control: &BinaryControl, active: Option<&str>) -> Option<String> {
+        if let Some(damaged) = &control.damaged {
+            return Some(damaged.clone());
+        }
+        if control.policy == UpdatePolicy::Hold {
+            return Some(HELD.to_owned());
+        }
+        if self.intent == UpdateIntent::Automatic && (control.policy != UpdatePolicy::Auto || control.pending_rollback) {
+            return Some("The Antigravity CLI update policy no longer allows an automatic update".to_owned());
+        }
+        if control.generation != self.generation || active != self.active.as_deref() {
+            return Some("A policy change, rollback or switch superseded this Antigravity CLI update; nothing was changed".to_owned());
+        }
+        None
+    }
+}
+
+/// Checks the manifest and moves the managed binary to its build: the build is staged, verified and pre-validated with
+/// an ACP handshake, then committed under the switch gate only if nothing superseded the update, switched while every
+/// host is idle and recorded as pending otherwise.
+async fn update_from_manifest(bin_dir: &Path, http: &reqwest::Client, io: Option<CredentialIo>, intent: UpdateIntent) -> InFlightResult {
+    let dir = bin_dir.to_path_buf();
+    let (installed, control) = on_read_lane!(io, |lane| (read_installed_record_with_proof(lane, &dir), read_control_with_proof(lane, &dir)))?;
+    let basis = UpdateBasis::start(&control, installed.as_ref().map(|(record, _)| record.version.clone()), intent)?;
+
+    let (manifest, download_url) = match fetch_release(http, io).await {
+        Ok(release) => release,
+        Err(err) => {
+            let (dir, note) = (bin_dir.to_path_buf(), err.clone());
+            let _ = on_write_lane!(io, |lane| with_binary_switch_gate(|_| record_check_with_proof(lane, &dir, None, Some(note))));
+            return Err(err);
+        }
+    };
+    let version = manifest.version.clone();
+    let (dir, latest) = (bin_dir.to_path_buf(), version.clone());
+    on_write_lane!(io, |lane| with_binary_switch_gate(|_| record_check_with_proof(lane, &dir, Some(latest.as_str()), None)))?;
+
+    if let Some((record, active_binary)) = &installed
+        && version == record.version
+    {
+        let dir = bin_dir.to_path_buf();
+        on_write_lane!(io, |lane| decide_under_gate(lane, &dir, |_| confirm_current_with_proof(lane, &dir), |_| true))?;
+        return Ok((active_binary.clone(), record.version.clone()));
+    }
+
+    let target_binary = release_binary_path(bin_dir, &version);
+    let (check, expected) = (target_binary.clone(), manifest.sha512.clone());
+    if !on_read_lane!(io, |lane| staged_build_verified(lane, &check, &expected))? {
+        let payload = download_verified(http, &manifest.url, &manifest.sha512).await?;
+        let is_tar_gz = download_url.path().ends_with(".tar.gz");
+        let (staged, sha512) = (target_binary.clone(), manifest.sha512.clone());
+        on_write_lane!(io, |lane| stage_payload_with_proof(lane, &staged, payload, is_tar_gz, &sha512))?;
+    }
+
+    if let Err(err) = validate_candidate(&target_binary, bin_dir, io).await {
+        let (dir, note, staged) = (bin_dir.to_path_buf(), err.clone(), target_binary.clone());
+        let _ = on_write_lane!(io, |lane| reject_staged_with_proof(lane, &dir, &staged, note));
+        return Err(err);
+    }
+    let staged = target_binary.clone();
+    on_write_lane!(io, |lane| record_handshake_with_proof(lane, &staged, Handshake::Passed))?;
+
+    let (dir, staged_version) = (bin_dir.to_path_buf(), version.clone());
+    let outcome = on_write_lane!(io, |lane| commit_update_gated(lane, &dir, &staged_version, &basis))?;
+    match (outcome, installed) {
+        (SwitchOutcome::Activated, _) => Ok((target_binary, version)),
+        (SwitchOutcome::Pending, Some((record, active_binary))) => Ok((active_binary, record.version)),
+        (SwitchOutcome::Pending, None) => Err(format!("Antigravity CLI {version} is verified and becomes active once every Antigravity session is idle")),
+    }
+}
+
+/// A staged build is reused only while its bytes still hash to what was verified for this manifest's download.
+fn staged_build_verified<P: ReadProof>(proof: &P, binary: &Path, manifest_sha512: &str) -> bool {
+    read_verified(proof, binary).is_some_and(|verified| verified.manifest_sha512.eq_ignore_ascii_case(manifest_sha512))
+}
+
+/// The verification record of `binary`, only while the bytes on disk still hash to it.
+fn read_verified<P: ReadProof>(proof: &P, binary: &Path) -> Option<VerifiedBuild> {
+    let raw = mixdog_fsio::read_to_string(proof, binary.parent()?.join(VERIFIED_FILE)).ok()?;
+    let verified = serde_json::from_str::<VerifiedBuild>(&raw).ok()?;
+    let intact = mixdog_fsio::read(proof, binary).is_ok_and(|bytes| verify_sha512(&bytes, &verified.binary_sha512).is_ok());
+    intact.then_some(verified)
+}
+
+/// Whether `binary` is the very build that passed its ACP check.
+fn candidate_passed<P: ReadProof>(proof: &P, binary: &Path) -> bool {
+    read_verified(proof, binary).is_some_and(|verified| verified.handshake == Handshake::Passed)
+}
+
+fn record_handshake_with_proof<P: WriteProof>(proof: &P, binary: &Path, handshake: Handshake) -> Result<(), String> {
+    let mut verified = read_verified(proof, binary).ok_or("The staged Antigravity CLI build no longer matches its verification record")?;
+    verified.handshake = handshake;
+    let record = serde_json::to_vec(&verified).map_err(|e| format!("failed to serialize Antigravity CLI verification record: {e}"))?;
+    let version_dir = binary.parent().ok_or("invalid Antigravity CLI binary destination")?;
+    write_install_file(proof, &version_dir.join(VERIFIED_FILE), &record, InstallFile::Verified)
+}
+
+/// The outcome of a build's ACP check, kept with its verification record: a pending switch or a later reuse adopts only
+/// a build whose check passed on these exact bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Handshake {
+    #[default]
+    Unchecked,
+    Passed,
+    Failed,
+}
+
+/// What a staged build was verified against, `<version>/verified.json`.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VerifiedBuild {
+    manifest_sha512: String,
+    binary_sha512: String,
+    #[serde(default)]
+    handshake: Handshake,
+}
+
+fn validation_gemini_dir(bin_dir: &Path) -> PathBuf {
+    bin_dir.with_file_name("antigravity-cli-validate")
+}
+
+/// Starts `binary` as `agy acp` in a gemini directory of its own and completes the ACP `initialize` handshake.
+async fn validate_candidate(binary: &Path, bin_dir: &Path, io: Option<CredentialIo>) -> Result<(), String> {
+    let gemini_dir = validation_gemini_dir(bin_dir);
+    let agent = AgentDefConfig {
+        name: VALIDATE_AGENT_NAME.to_owned(),
+        description: "Mixdog binary check".to_owned(),
+        builtin_tools: Vec::new(),
+        mcp_server: None,
+        body: String::new(),
+    };
+    match io {
+        Some(io) => write_agent_definition_on_lane(&gemini_dir, &agent, io).await?,
+        None => write_agent_definition(&gemini_dir, &agent)?,
+    };
+    let launch = AcpLaunchConfig {
+        binary: binary.to_path_buf(),
+        agent_name: agent.name,
+        gemini_dir: gemini_dir.clone(),
+        cwd: gemini_dir,
+        env: agy_base_env().into_iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect(),
+        extra_args: Vec::new(),
+    };
+    let (client, _incoming) = AcpClient::spawn(&launch).map_err(|e| sanitize_diagnostic(&format!("Antigravity CLI build failed to start: {e}")))?;
+    let handshake = client.initialize(STARTUP_TIMEOUT).await;
+    client.shutdown().await;
+    handshake.map(|_| ()).map_err(|e| sanitize_diagnostic(&format!("Antigravity CLI build failed the ACP handshake: {e}")))
 }
 
 fn finalize_install_with_proof<P: WriteProof>(
@@ -350,19 +724,375 @@ fn finalize_install_with_proof<P: WriteProof>(
     target_binary: &Path,
     payload: Option<Vec<u8>>,
     is_tar_gz: bool,
+    manifest_sha512: &str,
 ) -> InFlightResult {
     mixdog_fsio::create_dir_all(proof, bin_dir).map_err(|e| format!("failed to create Antigravity CLI bin directory: {e}"))?;
     let previous_version = read_install_record_with_proof(proof, bin_dir).map(|r| r.version).filter(|prev| prev != version);
-
     if let Some(payload) = payload {
-        let binary_bytes = if is_tar_gz { extract_tar_gz_entry(&payload, "antigravity")? } else { payload };
-        write_install_file(proof, target_binary, &binary_bytes, InstallFile::Binary)?;
+        stage_payload_with_proof(proof, target_binary, payload, is_tar_gz, manifest_sha512)?;
     }
-
-    let record = InstallRecord { version: version.to_owned(), checked_at: mixdog_rt::time::now_ms_u64() };
-    write_install_record_atomic_with_proof(proof, bin_dir, &record)?;
+    let activated = with_binary_switch_gate(|_| activate_with_proof(proof, bin_dir, read_control_with_proof(proof, bin_dir), version))?;
     let _ = cleanup_old_versions_with_proof(proof, bin_dir, previous_version.as_deref());
-    Ok((target_binary.to_path_buf(), version.to_owned()))
+    Ok(activated)
+}
+
+fn stage_payload_with_proof<P: WriteProof>(proof: &P, target_binary: &Path, payload: Vec<u8>, is_tar_gz: bool, manifest_sha512: &str) -> Result<(), String> {
+    let binary_bytes = if is_tar_gz { extract_tar_gz_entry(&payload, "antigravity")? } else { payload };
+    write_install_file(proof, target_binary, &binary_bytes, InstallFile::Binary)?;
+    let verified = VerifiedBuild {
+        manifest_sha512: manifest_sha512.to_ascii_lowercase(),
+        binary_sha512: encode_hex(&Sha512::digest(&binary_bytes)),
+        handshake: Handshake::Unchecked,
+    };
+    let record = serde_json::to_vec(&verified).map_err(|e| format!("failed to serialize Antigravity CLI verification record: {e}"))?;
+    let version_dir = target_binary.parent().ok_or("invalid Antigravity CLI binary destination")?;
+    write_install_file(proof, &version_dir.join(VERIFIED_FILE), &record, InstallFile::Verified)
+}
+
+/// `control.json`, the default `auto` state when it does not exist. Any other failure reads as a damaged state that
+/// holds the active build.
+fn read_control_with_proof<P: ReadProof>(proof: &P, bin_dir: &Path) -> BinaryControl {
+    let raw = match mixdog_fsio::read_to_string(proof, bin_dir.join(CONTROL_FILE)) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return BinaryControl::default(),
+        Err(err) => return BinaryControl::damaged(err),
+    };
+    let mut control: BinaryControl = match serde_json::from_str(&raw) {
+        Ok(control) => control,
+        Err(err) => return BinaryControl::damaged(err),
+    };
+    for version in [&mut control.pending_version, &mut control.latest_version] {
+        if version.as_deref().is_some_and(|v| !is_valid_version(v)) {
+            *version = None;
+        }
+    }
+    if control.pending_version.is_none() {
+        control.pending_rollback = false;
+        control.pending_by_user = false;
+    }
+    control
+}
+
+fn write_control_with_proof<P: WriteProof>(proof: &P, bin_dir: &Path, control: &BinaryControl) -> Result<(), String> {
+    if let Some(damaged) = &control.damaged {
+        return Err(damaged.clone());
+    }
+    mixdog_fsio::create_dir_all(proof, bin_dir).map_err(|e| format!("failed to create Antigravity CLI bin directory: {e}"))?;
+    let payload = serde_json::to_vec(control).map_err(|e| format!("failed to serialize Antigravity CLI control state: {e}"))?;
+    write_install_file(proof, &bin_dir.join(CONTROL_FILE), &payload, InstallFile::Control)
+}
+
+fn touch_install_record_with_proof<P: WriteProof>(proof: &P, bin_dir: &Path) -> Result<(), String> {
+    match read_install_record_with_proof(proof, bin_dir) {
+        Some(record) => write_install_record_atomic_with_proof(proof, bin_dir, &InstallRecord { checked_at: mixdog_rt::time::now_ms_u64(), ..record }),
+        None => Ok(()),
+    }
+}
+
+fn record_check_with_proof<P: WriteProof>(proof: &P, bin_dir: &Path, latest: Option<&str>, error: Option<String>) -> Result<(), String> {
+    let mut control = read_control_with_proof(proof, bin_dir);
+    if let Some(latest) = latest {
+        control.latest_version = Some(latest.to_owned());
+        control.latest_checked_at = Some(mixdog_rt::time::now_ms_u64());
+    }
+    control.last_error = error;
+    write_control_with_proof(proof, bin_dir, &control)
+}
+
+/// The manifest names the active build: the check is recorded and a pending upgrade is dropped.
+fn confirm_current_with_proof<P: WriteProof>(proof: &P, bin_dir: &Path) -> Result<(), String> {
+    let mut control = read_control_with_proof(proof, bin_dir);
+    if control.pending_version.is_some() && !control.pending_rollback {
+        control.pending_version = None;
+        control.pending_by_user = false;
+        write_control_with_proof(proof, bin_dir, &control)?;
+    }
+    touch_install_record_with_proof(proof, bin_dir)
+}
+
+/// A build that failed its handshake stays inactive; the check counts as done so it is not retried on every launch.
+fn reject_candidate_with_proof<P: WriteProof>(proof: &P, bin_dir: &Path, error: String) -> Result<(), String> {
+    let mut control = read_control_with_proof(proof, bin_dir);
+    control.last_error = Some(error);
+    write_control_with_proof(proof, bin_dir, &control)?;
+    touch_install_record_with_proof(proof, bin_dir)
+}
+
+/// Marks the staged bytes as failed, so no pending switch or later first install adopts them, then rejects the build.
+fn reject_staged_with_proof<P: WriteProof>(proof: &P, bin_dir: &Path, staged: &Path, error: String) -> Result<(), String> {
+    let _ = record_handshake_with_proof(proof, staged, Handshake::Failed);
+    with_binary_switch_gate(|_| reject_candidate_with_proof(proof, bin_dir, error))
+}
+
+/// Runs `decide` under the switch gate with whether every host is idle, then the pre-existing cleanup outside the gate
+/// when `switched` says `decide` changed the active build.
+fn decide_under_gate<P: WriteProof, R>(
+    proof: &P,
+    bin_dir: &Path,
+    decide: impl FnOnce(bool) -> Result<R, String>,
+    switched: impl FnOnce(&R) -> bool,
+) -> Result<R, String> {
+    let decided = with_binary_switch_gate(decide)?;
+    if switched(&decided) {
+        let _ = cleanup_old_versions_with_proof(proof, bin_dir, None);
+    }
+    Ok(decided)
+}
+
+/// Makes the staged `version` the active build under `control`. The new `install.json` names the build it replaces as
+/// the rollback target in the same rename, after `control.json` drops the pending switch, so a failure in between
+/// leaves the active build and its rollback target as they were.
+fn activate_with_proof<P: WriteProof>(proof: &P, bin_dir: &Path, mut control: BinaryControl, version: &str) -> InFlightResult {
+    let target = release_binary_path(bin_dir, version);
+    if !mixdog_fsio::is_file(proof, &target) {
+        return Err(format!("Antigravity CLI {version} is not on disk"));
+    }
+    let previous_version = match read_install_record_with_proof(proof, bin_dir) {
+        Some(record) if record.version != version => Some(record.version),
+        Some(record) => record.previous_version,
+        None => None,
+    };
+    let unchanged = control.clone();
+    control.pending_version = None;
+    control.pending_rollback = false;
+    control.pending_by_user = false;
+    control.last_error = None;
+    if control.damaged.is_none() && control != unchanged {
+        write_control_with_proof(proof, bin_dir, &control)?;
+    }
+    let record = InstallRecord { version: version.to_owned(), checked_at: mixdog_rt::time::now_ms_u64(), previous_version };
+    write_install_record_atomic_with_proof(proof, bin_dir, &record)?;
+    Ok((target, version.to_owned()))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SwitchOutcome {
+    Activated,
+    Pending,
+}
+
+/// Switches to the staged `version` when every host is `idle`; otherwise it waits as the pending build.
+fn switch_or_defer_with_proof<P: WriteProof>(
+    proof: &P,
+    bin_dir: &Path,
+    mut control: BinaryControl,
+    version: &str,
+    idle: bool,
+    rollback: bool,
+    by_user: bool,
+) -> Result<SwitchOutcome, String> {
+    if idle {
+        activate_with_proof(proof, bin_dir, control, version)?;
+        return Ok(SwitchOutcome::Activated);
+    }
+    control.pending_version = Some(version.to_owned());
+    control.pending_rollback = rollback;
+    control.pending_by_user = by_user;
+    write_control_with_proof(proof, bin_dir, &control)?;
+    touch_install_record_with_proof(proof, bin_dir)?;
+    Ok(SwitchOutcome::Pending)
+}
+
+/// Commits the verified `version` an update prepared from `basis`, re-reading the state it must still match.
+fn commit_update_with_proof<P: WriteProof>(proof: &P, bin_dir: &Path, version: &str, basis: &UpdateBasis, idle: bool) -> Result<SwitchOutcome, String> {
+    let control = read_control_with_proof(proof, bin_dir);
+    let active = read_installed_record_with_proof(proof, bin_dir).map(|(record, _)| record.version);
+    if let Some(reason) = basis.refusal(&control, active.as_deref()) {
+        return Err(reason);
+    }
+    switch_or_defer_with_proof(proof, bin_dir, control, version, idle, false, basis.intent == UpdateIntent::User)
+}
+
+fn commit_update_gated<P: WriteProof>(proof: &P, bin_dir: &Path, version: &str, basis: &UpdateBasis) -> Result<SwitchOutcome, String> {
+    decide_under_gate(proof, bin_dir, |idle| commit_update_with_proof(proof, bin_dir, version, basis, idle), |outcome| *outcome == SwitchOutcome::Activated)
+}
+
+/// Switches to the pending build when every host is `idle`. A pending upgrade the policy no longer allows, or a
+/// pending build gone from disk, is dropped instead.
+fn apply_pending_with_proof<P: WriteProof>(proof: &P, bin_dir: &Path, idle: bool) -> Result<Option<(PathBuf, String)>, String> {
+    if !idle {
+        return Ok(None);
+    }
+    let mut control = read_control_with_proof(proof, bin_dir);
+    let Some(pending) = control.pending_version.clone() else {
+        return Ok(None);
+    };
+    let active = read_install_record_with_proof(proof, bin_dir).map(|record| record.version);
+    let allowed = control.pending_rollback
+        || match control.policy {
+            UpdatePolicy::Auto => true,
+            UpdatePolicy::Manual => control.pending_by_user,
+            UpdatePolicy::Hold => false,
+        };
+    let dropped = if active.as_deref() == Some(pending.as_str()) {
+        Some(None)
+    } else if !allowed {
+        Some(Some(format!("The pending Antigravity CLI {pending} was dropped: the update policy does not allow it")))
+    } else if !mixdog_fsio::is_file(proof, &release_binary_path(bin_dir, &pending)) {
+        Some(Some(format!("Antigravity CLI {pending} is no longer on disk; the pending switch was dropped")))
+    } else if !control.pending_rollback && !candidate_passed(proof, &release_binary_path(bin_dir, &pending)) {
+        Some(Some(format!("Antigravity CLI {pending} no longer matches the build that passed its check; the pending switch was dropped")))
+    } else {
+        None
+    };
+    if let Some(note) = dropped {
+        control.pending_version = None;
+        control.pending_rollback = false;
+        control.pending_by_user = false;
+        if note.is_some() {
+            control.last_error = note;
+        }
+        write_control_with_proof(proof, bin_dir, &control)?;
+        return Ok(None);
+    }
+    activate_with_proof(proof, bin_dir, control, &pending).map(Some)
+}
+
+fn apply_pending_gated<P: WriteProof>(proof: &P, bin_dir: &Path) -> Result<Option<(PathBuf, String)>, String> {
+    decide_under_gate(proof, bin_dir, |idle| apply_pending_with_proof(proof, bin_dir, idle), Option::is_some)
+}
+
+/// Holds the previous build and switches back to it (pending until every host is idle). A damaged control state is
+/// replaced, since the rollback holds the build either way.
+fn rollback_with_proof<P: WriteProof>(proof: &P, bin_dir: &Path, idle: bool) -> Result<SwitchOutcome, String> {
+    let (record, _) = read_installed_record_with_proof(proof, bin_dir).ok_or_else(|| "No managed Antigravity CLI build is active".to_owned())?;
+    let target = record.previous_version.clone().filter(|v| *v != record.version).ok_or_else(|| "No previous Antigravity CLI build is kept".to_owned())?;
+    if !mixdog_fsio::is_file(proof, &release_binary_path(bin_dir, &target)) {
+        return Err(format!("The previous Antigravity CLI build {target} is no longer on disk"));
+    }
+    let mut control = read_control_with_proof(proof, bin_dir);
+    if control.damaged.is_some() {
+        control = BinaryControl::default();
+    }
+    control.policy = UpdatePolicy::Hold;
+    control.generation = next_generation(control.generation);
+    write_control_with_proof(proof, bin_dir, &control)?;
+    switch_or_defer_with_proof(proof, bin_dir, control, &target, idle, true, true)
+}
+
+fn rollback_gated<P: WriteProof>(proof: &P, bin_dir: &Path) -> Result<SwitchOutcome, String> {
+    decide_under_gate(proof, bin_dir, |idle| rollback_with_proof(proof, bin_dir, idle), |outcome| *outcome == SwitchOutcome::Activated)
+}
+
+/// A policy change supersedes updates in flight and drops a pending upgrade the new policy does not allow; a pending
+/// rollback stays. Choosing a policy also replaces a damaged control state.
+fn set_policy_with_proof<P: WriteProof>(proof: &P, bin_dir: &Path, policy: UpdatePolicy) -> Result<(), String> {
+    let mut control = read_control_with_proof(proof, bin_dir);
+    if control.damaged.is_some() {
+        control = BinaryControl::default();
+    } else if control.policy == policy {
+        return Ok(());
+    }
+    let keeps_pending = control.pending_rollback
+        || match policy {
+            UpdatePolicy::Auto => true,
+            UpdatePolicy::Manual => control.pending_by_user,
+            UpdatePolicy::Hold => false,
+        };
+    if !keeps_pending {
+        control.pending_version = None;
+        control.pending_by_user = false;
+    }
+    control.policy = policy;
+    control.generation = next_generation(control.generation);
+    write_control_with_proof(proof, bin_dir, &control)
+}
+
+fn is_newer_version(candidate: &str, current: &str) -> bool {
+    match (parse_managed_version(candidate), parse_managed_version(current)) {
+        (Some(candidate), Some(current)) => candidate > current,
+        _ => candidate != current,
+    }
+}
+
+/// The managed build a running binary path belongs to, `None` for anything outside `bin_dir`.
+fn managed_version_of(bin_dir: &Path, binary: &Path) -> Option<String> {
+    let version_dir = binary.parent()?;
+    if version_dir.parent()? != bin_dir {
+        return None;
+    }
+    let version = version_dir.file_name()?.to_str()?;
+    is_valid_version(version).then(|| version.to_owned())
+}
+
+fn read_status_with_proof<P: ReadProof>(proof: &P, bin_dir: &Path, external: bool, running: &[PathBuf], hosts_idle: bool) -> AgyBinaryStatus {
+    let control = read_control_with_proof(proof, bin_dir);
+    let last_error = control.damaged.clone().or_else(|| control.last_error.clone());
+    let running_versions: BTreeSet<String> = running.iter().filter_map(|path| managed_version_of(bin_dir, path)).collect();
+    let running_versions = running_versions.into_iter().collect();
+    if external {
+        return AgyBinaryStatus { external: true, policy: control.policy, running_versions, hosts_idle, ..AgyBinaryStatus::default() };
+    }
+    let installed = read_installed_record_with_proof(proof, bin_dir).map(|(record, _)| record);
+    let active = installed.as_ref().map(|record| record.version.clone());
+    let update_available = control.latest_version.clone().filter(|latest| active.as_deref().is_none_or(|current| is_newer_version(latest, current)));
+    let pending_version = control.pending_version.clone().filter(|pending| Some(pending) != active.as_ref());
+    let rollback_version = installed
+        .as_ref()
+        .and_then(|record| record.previous_version.clone())
+        .filter(|previous| Some(previous) != active.as_ref() && mixdog_fsio::is_file(proof, &release_binary_path(bin_dir, previous)));
+    AgyBinaryStatus {
+        external: false,
+        checked_at: installed.map(|record| record.checked_at),
+        installed_version: active,
+        policy: control.policy,
+        latest_version: control.latest_version,
+        latest_checked_at: control.latest_checked_at,
+        update_available,
+        pending_rollback: control.pending_rollback && pending_version.is_some(),
+        pending_version,
+        rollback_version,
+        running_versions,
+        hosts_idle,
+        last_error,
+    }
+}
+
+fn external_binary() -> bool {
+    std::env::var(BIN_ENV_OVERRIDE).is_ok_and(|path| !path.trim().is_empty())
+}
+
+/// The managed binary under `data_dir`, with the builds the in-process hosts run.
+pub async fn binary_status(data_dir: &Path, io: CredentialIo) -> Result<AgyBinaryStatus, String> {
+    let dir = agy_bin_dir(data_dir);
+    let (external, running, idle) = (external_binary(), running_binaries(), binary_hosts_idle());
+    on_read_lane!(Some(io), |lane| read_status_with_proof(lane, &dir, external, &running, idle))
+}
+
+/// Runs `action` on the managed binary under `data_dir` and returns its state afterwards. An external
+/// `MIXDOG_AGY_BIN` binary is not Mixdog's to change.
+pub async fn control_binary(data_dir: &Path, io: CredentialIo, action: AgyBinaryAction) -> Result<AgyBinaryStatus, String> {
+    if external_binary() {
+        return Err(format!("Antigravity CLI runs the external binary {BIN_ENV_OVERRIDE} names; Mixdog does not manage its build"));
+    }
+    let bin_dir = agy_bin_dir(data_dir);
+    let lane = Some(io);
+    match action {
+        AgyBinaryAction::Check => {
+            let release = fetch_release(&reqwest::Client::new(), lane).await;
+            let (latest, error) = match &release {
+                Ok((manifest, _)) => (Some(manifest.version.clone()), None),
+                Err(err) => (None, Some(err.clone())),
+            };
+            let dir = bin_dir.clone();
+            on_write_lane!(lane, |proof| with_binary_switch_gate(|_| record_check_with_proof(proof, &dir, latest.as_deref(), error)))?;
+            release?;
+            let dir = bin_dir.clone();
+            on_write_lane!(lane, |proof| apply_pending_gated(proof, &dir))?;
+        }
+        AgyBinaryAction::Update => {
+            coalesced_update(&bin_dir, &reqwest::Client::new(), lane, UpdateIntent::User).await?;
+        }
+        AgyBinaryAction::Rollback => {
+            let dir = bin_dir.clone();
+            on_write_lane!(lane, |proof| rollback_gated(proof, &dir))?;
+        }
+        AgyBinaryAction::SetPolicy(policy) => {
+            let dir = bin_dir.clone();
+            on_write_lane!(lane, |proof| with_binary_switch_gate(|_| set_policy_with_proof(proof, &dir, policy)))?;
+        }
+    }
+    binary_status(data_dir, io).await
 }
 
 async fn fetch_manifest_text(http: &reqwest::Client, url: &str) -> Result<String, String> {
@@ -627,6 +1357,8 @@ fn tar_entry_matches(raw_name: &str, target_name: &str) -> bool {
 enum InstallFile {
     Binary,
     Record,
+    Control,
+    Verified,
 }
 
 fn write_install_file<P: WriteProof>(proof: &P, target: &Path, bytes: &[u8], kind: InstallFile) -> Result<(), String> {
@@ -637,6 +1369,8 @@ fn write_install_file<P: WriteProof>(proof: &P, target: &Path, bytes: &[u8], kin
             (binary_filename(), "binary")
         }
         InstallFile::Record => ("install", "install.json"),
+        InstallFile::Control => ("control", CONTROL_FILE),
+        InstallFile::Verified => ("verified", VERIFIED_FILE),
     };
     let mut suffix = [0u8; 8];
     rand::rng().fill_bytes(&mut suffix);
@@ -712,7 +1446,17 @@ fn cleanup_old_versions_with_proof<P: WriteProof>(proof: &P, bin_dir: &Path, pre
         Err(e) => return Err(format!("failed to read Antigravity CLI bin directory: {e}")),
     };
 
-    let active_version = read_installed_record_with_proof(proof, bin_dir).map(|(record, _)| record.version);
+    let control = read_control_with_proof(proof, bin_dir);
+    // A damaged control state may name a pending build nobody can see, so nothing at all is removed.
+    if control.damaged.is_some() {
+        return Ok(0);
+    }
+    let installed = read_installed_record_with_proof(proof, bin_dir).map(|(record, _)| record);
+    let active_version = installed.as_ref().map(|record| record.version.clone());
+    let kept_previous = installed.and_then(|record| record.previous_version);
+    let retained = |name: &str| {
+        Some(name) == previous_active || Some(name) == kept_previous.as_deref() || Some(name) == control.pending_version.as_deref()
+    };
 
     let mut removed = 0usize;
     let mut managed_dirs = Vec::new();
@@ -744,7 +1488,7 @@ fn cleanup_old_versions_with_proof<P: WriteProof>(proof: &P, bin_dir: &Path, pre
         if index >= 2
             && let Some(active) = active_version.as_deref()
             && name != active
-            && Some(name.as_str()) != previous_active
+            && !retained(name.as_str())
         {
             if mixdog_fsio::remove_dir_all(proof, &path).is_ok() {
                 removed += 1;
@@ -957,7 +1701,7 @@ mod tests {
 
         // Valid install.json: removes oldest (0.9.0), keeps active (1.5.10) + previous (1.5.9),
         // and never touches unrecognized sibling directories.
-        write_install_record_atomic_with_proof(&Unlaned, &bin_dir, &InstallRecord { version: "1.5.10".to_owned(), checked_at: 1_700_000_000_000 }).unwrap();
+        write_record(&bin_dir, "1.5.10", None);
         let (ver, path) = installed_agy_binary(tmp.path()).expect("installed binary");
         assert_eq!(ver, "1.5.10");
         assert_eq!(path, cur_bin);
@@ -981,7 +1725,7 @@ mod tests {
             mixdog_fsio::create_dir_all(&Unlaned, &dir).unwrap();
             mixdog_fsio::write(&Unlaned, release_binary_path(&bin_dir, ver), ver.as_bytes()).unwrap();
         }
-        write_install_record_atomic_with_proof(&Unlaned, &bin_dir, &InstallRecord { version: "1.5.8".to_owned(), checked_at: 1_700_000_000_000 }).unwrap();
+        write_record(&bin_dir, "1.5.8", None);
 
         let removed = cleanup_old_versions_with_proof(&Unlaned, &bin_dir, Some("1.5.9")).expect("cleanup rollback");
         assert_eq!(removed, 1);
@@ -989,6 +1733,429 @@ mod tests {
         assert!(mixdog_fsio::is_dir(&Unlaned, bin_dir.join("1.5.8")));
         assert!(mixdog_fsio::is_dir(&Unlaned, bin_dir.join("1.5.9")));
         assert!(mixdog_fsio::is_dir(&Unlaned, bin_dir.join("1.6.0")));
+    }
+
+    fn write_record(bin_dir: &Path, version: &str, previous: Option<&str>) {
+        let record = InstallRecord { version: version.to_owned(), checked_at: 1_700_000_000_000, previous_version: previous.map(str::to_owned) };
+        write_install_record_atomic_with_proof(&Unlaned, bin_dir, &record).unwrap();
+    }
+
+    fn managed_dir_with(versions: &[&str], active: &str) -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let bin_dir = agy_bin_dir(tmp.path());
+        for ver in versions {
+            mixdog_fsio::create_dir_all(&Unlaned, bin_dir.join(ver)).unwrap();
+            mixdog_fsio::write(&Unlaned, release_binary_path(&bin_dir, ver), ver.as_bytes()).unwrap();
+        }
+        write_record(&bin_dir, active, None);
+        (tmp, bin_dir)
+    }
+
+    fn active_of(bin_dir: &Path) -> String {
+        read_installed_record_with_proof(&Unlaned, bin_dir).expect("active build").0.version
+    }
+
+    fn previous_of(bin_dir: &Path) -> Option<String> {
+        read_install_record_with_proof(&Unlaned, bin_dir).and_then(|record| record.previous_version)
+    }
+
+    fn control_of(bin_dir: &Path) -> BinaryControl {
+        read_control_with_proof(&Unlaned, bin_dir)
+    }
+
+    fn activate(bin_dir: &Path, version: &str) -> InFlightResult {
+        decide_under_gate(&Unlaned, bin_dir, |_| activate_with_proof(&Unlaned, bin_dir, control_of(bin_dir), version), |_| true)
+    }
+
+    fn defer(bin_dir: &Path, version: &str, idle: bool, by_user: bool) -> SwitchOutcome {
+        switch_or_defer_with_proof(&Unlaned, bin_dir, control_of(bin_dir), version, idle, false, by_user).unwrap()
+    }
+
+    fn basis(bin_dir: &Path, intent: UpdateIntent) -> Result<UpdateBasis, String> {
+        UpdateBasis::start(&control_of(bin_dir), read_installed_record_with_proof(&Unlaned, bin_dir).map(|(record, _)| record.version), intent)
+    }
+
+    fn pending_switch(bin_dir: &Path) -> Option<String> {
+        apply_pending_with_proof(&Unlaned, bin_dir, true).unwrap().map(|(_, version)| version)
+    }
+
+    fn record_check(bin_dir: &Path, version: &str, handshake: Handshake) {
+        let binary = release_binary_path(bin_dir, version);
+        let bytes = mixdog_fsio::read(&Unlaned, &binary).unwrap();
+        let verified = VerifiedBuild { manifest_sha512: "ab".repeat(64), binary_sha512: encode_hex(&Sha512::digest(&bytes)), handshake };
+        mixdog_fsio::write(&Unlaned, bin_dir.join(version).join(VERIFIED_FILE), serde_json::to_vec(&verified).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn only_the_auto_policy_checks_for_a_newer_build_on_its_own() {
+        let checked = 1_000;
+        let due = checked + UPDATE_INTERVAL_MS;
+        assert!(background_update_due(UpdatePolicy::Auto, checked, due));
+        assert!(!background_update_due(UpdatePolicy::Auto, checked, due - 1));
+        assert!(!background_update_due(UpdatePolicy::Manual, checked, due), "manual suppresses the background update");
+        assert!(!background_update_due(UpdatePolicy::Hold, checked, due), "hold suppresses the background update");
+
+        let (_tmp, bin_dir) = managed_dir_with(&["1.5.9"], "1.5.9");
+        assert_eq!(control_of(&bin_dir).policy, UpdatePolicy::Auto, "no control file is the auto policy");
+        assert_eq!(control_of(&bin_dir).damaged, None);
+        set_policy_with_proof(&Unlaned, &bin_dir, UpdatePolicy::Manual).unwrap();
+        assert_eq!(control_of(&bin_dir).policy, UpdatePolicy::Manual, "the policy is persisted");
+    }
+
+    #[test]
+    fn binary_actions_are_a_closed_vocabulary_without_paths() {
+        assert_eq!(AgyBinaryAction::parse("check", None), Some(AgyBinaryAction::Check));
+        assert_eq!(AgyBinaryAction::parse("update", None), Some(AgyBinaryAction::Update));
+        assert_eq!(AgyBinaryAction::parse("rollback", None), Some(AgyBinaryAction::Rollback));
+        assert_eq!(AgyBinaryAction::parse("setPolicy", Some("hold")), Some(AgyBinaryAction::SetPolicy(UpdatePolicy::Hold)));
+        for action in ["check", "update", "rollback"] {
+            assert_eq!(AgyBinaryAction::parse(action, Some("hold")), None, "{action} takes no policy");
+        }
+        assert_eq!(AgyBinaryAction::parse("setPolicy", None), None);
+        assert_eq!(AgyBinaryAction::parse("setPolicy", Some("/usr/bin/agy")), None);
+        assert_eq!(AgyBinaryAction::parse("/usr/bin/agy", None), None);
+    }
+
+    #[test]
+    fn state_files_naming_a_path_instead_of_a_version_name_nothing() {
+        let (_tmp, bin_dir) = managed_dir_with(&["1.5.9"], "1.5.9");
+        let raw = serde_json::json!({ "policy": "hold", "pendingVersion": "/opt/agy", "pendingRollback": true, "pendingByUser": true });
+        mixdog_fsio::write(&Unlaned, bin_dir.join(CONTROL_FILE), raw.to_string().as_bytes()).unwrap();
+        let control = control_of(&bin_dir);
+        assert_eq!(control.policy, UpdatePolicy::Hold);
+        assert_eq!(control.pending_version, None);
+        assert!(!control.pending_rollback && !control.pending_by_user);
+
+        write_record(&bin_dir, "1.5.9", Some("../../evil"));
+        assert_eq!(previous_of(&bin_dir), None);
+        assert!(rollback_with_proof(&Unlaned, &bin_dir, true).is_err());
+    }
+
+    #[test]
+    fn a_malformed_control_file_holds_the_build_until_a_policy_is_chosen() {
+        let versions = ["1.0.0", "1.4.0", "1.5.8", "1.5.9", "1.6.0"];
+        let (_tmp, bin_dir) = managed_dir_with(&versions, "1.6.0");
+        mixdog_fsio::write(&Unlaned, bin_dir.join(CONTROL_FILE), b"{\"policy\":\"auto\",\"pendingVersion\":").unwrap();
+        let control = control_of(&bin_dir);
+        assert!(control.damaged.is_some());
+        assert_eq!(control.policy, UpdatePolicy::Hold);
+        assert!(!background_update_due(control.policy, 0, u64::MAX), "a damaged state starts no background update");
+        assert!(basis(&bin_dir, UpdateIntent::User).is_err(), "nor an update the user asks for");
+        assert_eq!(pending_switch(&bin_dir), None);
+        assert!(record_check_with_proof(&Unlaned, &bin_dir, Some("1.7.0"), None).is_err(), "a damaged state is never written back");
+        let stray = bin_dir.join("install.json.tmp");
+        let nested = bin_dir.join("1.0.0").join("agy.tmp");
+        mixdog_fsio::write(&Unlaned, &stray, b"partial").unwrap();
+        mixdog_fsio::write(&Unlaned, &nested, b"partial").unwrap();
+        assert_eq!(cleanup_old_versions(&bin_dir).unwrap(), 0, "it may name a pending build, so nothing is removed");
+        for kept in versions {
+            assert!(mixdog_fsio::is_file(&Unlaned, release_binary_path(&bin_dir, kept)), "{kept} must stay on disk");
+        }
+        assert!(mixdog_fsio::is_file(&Unlaned, &stray) && mixdog_fsio::is_file(&Unlaned, &nested), "temporary files stay too");
+        let status = read_status_with_proof(&Unlaned, &bin_dir, false, &[], true);
+        assert_eq!(status.policy, UpdatePolicy::Hold);
+        assert!(status.last_error.as_deref().is_some_and(|error| error.contains("held until a policy is chosen")), "the damage is reported");
+
+        set_policy_with_proof(&Unlaned, &bin_dir, UpdatePolicy::Manual).unwrap();
+        let control = control_of(&bin_dir);
+        assert_eq!((control.policy, control.damaged), (UpdatePolicy::Manual, None), "choosing a policy replaces the damaged state");
+    }
+
+    #[test]
+    fn an_unreadable_control_file_is_damaged_rather_than_auto() {
+        let (_tmp, bin_dir) = managed_dir_with(&["1.5.9"], "1.5.9");
+        mixdog_fsio::create_dir_all(&Unlaned, bin_dir.join(CONTROL_FILE)).unwrap();
+        let control = control_of(&bin_dir);
+        assert!(control.damaged.is_some());
+        assert_eq!(control.policy, UpdatePolicy::Hold);
+        assert!(read_status_with_proof(&Unlaned, &bin_dir, false, &[], true).last_error.is_some());
+    }
+
+    #[test]
+    fn cleanup_never_removes_the_kept_rollback_target_or_the_pending_build() {
+        let (_tmp, bin_dir) = managed_dir_with(&["1.0.0", "1.4.0", "1.5.8", "1.5.9", "1.6.0"], "1.6.0");
+        write_record(&bin_dir, "1.6.0", Some("1.0.0"));
+        let control = BinaryControl { pending_version: Some("1.4.0".to_owned()), ..BinaryControl::default() };
+        write_control_with_proof(&Unlaned, &bin_dir, &control).unwrap();
+
+        let removed = cleanup_old_versions(&bin_dir).expect("cleanup");
+        assert_eq!(removed, 1);
+        assert!(!mixdog_fsio::exists(&Unlaned, bin_dir.join("1.5.8")).unwrap());
+        for kept in ["1.0.0", "1.4.0", "1.5.9", "1.6.0"] {
+            assert!(mixdog_fsio::is_file(&Unlaned, release_binary_path(&bin_dir, kept)), "{kept} must stay on disk");
+        }
+    }
+
+    #[test]
+    fn activation_publishes_the_replaced_build_as_the_rollback_target_with_it() {
+        let (_tmp, bin_dir) = managed_dir_with(&["1.5.8", "1.5.9", "1.6.0", "1.7.0"], "1.5.8");
+        let (path, version) = activate(&bin_dir, "1.7.0").expect("activate");
+        assert_eq!((path, version.as_str()), (release_binary_path(&bin_dir, "1.7.0"), "1.7.0"));
+        assert_eq!(active_of(&bin_dir), "1.7.0");
+        let raw = mixdog_fsio::read_to_string(&Unlaned, bin_dir.join("install.json")).unwrap();
+        let record: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!((record["version"].as_str(), record["previousVersion"].as_str()), (Some("1.7.0"), Some("1.5.8")), "one rename publishes both");
+        assert!(!mixdog_fsio::exists(&Unlaned, bin_dir.join(CONTROL_FILE)).unwrap(), "nothing pending, so no control state is written");
+        assert!(mixdog_fsio::is_file(&Unlaned, release_binary_path(&bin_dir, "1.5.8")), "the oldest build is the rollback target and stays");
+        assert!(!mixdog_fsio::exists(&Unlaned, bin_dir.join("1.5.9")).unwrap());
+        assert!(activate(&bin_dir, "9.9.9").is_err(), "a build that is not on disk never becomes active");
+        assert_eq!((active_of(&bin_dir), previous_of(&bin_dir)), ("1.7.0".to_owned(), Some("1.5.8".to_owned())));
+    }
+
+    #[test]
+    fn the_rollback_target_comes_from_install_json_alone() {
+        let (_tmp, bin_dir) = managed_dir_with(&["1.5.8", "1.5.9", "1.6.0"], "1.6.0");
+        let stale = serde_json::json!({ "policy": "auto", "previousVersion": "1.5.8", "pendingVersion": "1.6.0" });
+        mixdog_fsio::write(&Unlaned, bin_dir.join(CONTROL_FILE), stale.to_string().as_bytes()).unwrap();
+        assert!(rollback_with_proof(&Unlaned, &bin_dir, true).is_err(), "control.json names no rollback target");
+        assert_eq!(pending_switch(&bin_dir), None, "a pending switch to the active build is cleared, not re-applied");
+        assert_eq!(control_of(&bin_dir).pending_version, None);
+
+        write_record(&bin_dir, "1.6.0", Some("1.5.9"));
+        assert_eq!(read_status_with_proof(&Unlaned, &bin_dir, false, &[], true).rollback_version.as_deref(), Some("1.5.9"));
+        assert_eq!(rollback_with_proof(&Unlaned, &bin_dir, true).unwrap(), SwitchOutcome::Activated);
+        assert_eq!((active_of(&bin_dir), previous_of(&bin_dir)), ("1.5.9".to_owned(), Some("1.6.0".to_owned())));
+    }
+
+    #[test]
+    fn a_busy_host_defers_the_switch_until_every_host_is_idle() {
+        let (_tmp, bin_dir) = managed_dir_with(&["1.5.9", "1.6.0"], "1.5.9");
+        record_check(&bin_dir, "1.6.0", Handshake::Passed);
+        assert_eq!(defer(&bin_dir, "1.6.0", false, false), SwitchOutcome::Pending);
+        assert_eq!(active_of(&bin_dir), "1.5.9", "a busy host keeps the active build");
+        assert_eq!(control_of(&bin_dir).pending_version.as_deref(), Some("1.6.0"));
+
+        assert_eq!(apply_pending_with_proof(&Unlaned, &bin_dir, false).unwrap(), None);
+        assert_eq!(active_of(&bin_dir), "1.5.9");
+
+        let switched = apply_pending_with_proof(&Unlaned, &bin_dir, true).unwrap();
+        assert_eq!(switched, Some((release_binary_path(&bin_dir, "1.6.0"), "1.6.0".to_owned())));
+        assert_eq!(active_of(&bin_dir), "1.6.0");
+        assert_eq!(control_of(&bin_dir).pending_version, None);
+        assert_eq!(previous_of(&bin_dir).as_deref(), Some("1.5.9"));
+        assert_eq!(pending_switch(&bin_dir), None, "nothing is pending any more");
+
+        assert_eq!(defer(&bin_dir, "1.5.9", true, false), SwitchOutcome::Activated, "an idle pool switches at once");
+        assert_eq!(active_of(&bin_dir), "1.5.9");
+    }
+
+    #[test]
+    fn a_pending_build_gone_from_disk_is_dropped_instead_of_switched() {
+        let (_tmp, bin_dir) = managed_dir_with(&["1.5.9", "1.6.0"], "1.5.9");
+        defer(&bin_dir, "1.6.0", false, false);
+        mixdog_fsio::remove_file(&Unlaned, release_binary_path(&bin_dir, "1.6.0")).unwrap();
+        assert_eq!(pending_switch(&bin_dir), None);
+        assert_eq!(active_of(&bin_dir), "1.5.9");
+        let control = control_of(&bin_dir);
+        assert_eq!(control.pending_version, None);
+        assert!(control.last_error.is_some());
+    }
+
+    #[test]
+    fn rollback_holds_the_previous_build_until_the_hold_is_released() {
+        let (_tmp, bin_dir) = managed_dir_with(&["1.5.9", "1.6.0"], "1.5.9");
+        activate(&bin_dir, "1.6.0").unwrap();
+        let generation = control_of(&bin_dir).generation;
+
+        assert_eq!(rollback_with_proof(&Unlaned, &bin_dir, true).unwrap(), SwitchOutcome::Activated);
+        assert_eq!(active_of(&bin_dir), "1.5.9");
+        let control = control_of(&bin_dir);
+        assert_eq!(control.policy, UpdatePolicy::Hold);
+        assert_ne!(control.generation, generation, "a rollback supersedes updates in flight");
+        assert_eq!(previous_of(&bin_dir).as_deref(), Some("1.6.0"), "the build rolled back from stays kept");
+        assert!(!background_update_due(control.policy, 0, u64::MAX), "a rollback is not undone by the background update");
+
+        assert_eq!(rollback_with_proof(&Unlaned, &bin_dir, false).unwrap(), SwitchOutcome::Pending);
+        assert_eq!(active_of(&bin_dir), "1.5.9", "a rollback also waits for idle hosts");
+        set_policy_with_proof(&Unlaned, &bin_dir, UpdatePolicy::Hold).unwrap();
+        let control = control_of(&bin_dir);
+        assert!(control.pending_rollback && control.pending_version.as_deref() == Some("1.6.0"), "a pending rollback survives policy changes");
+
+        set_policy_with_proof(&Unlaned, &bin_dir, UpdatePolicy::Auto).unwrap();
+        let control = control_of(&bin_dir);
+        assert_eq!(control.policy, UpdatePolicy::Auto, "only an explicit release ends the hold");
+        assert!(background_update_due(control.policy, 0, UPDATE_INTERVAL_MS));
+        assert_eq!(pending_switch(&bin_dir).as_deref(), Some("1.6.0"));
+    }
+
+    #[test]
+    fn a_policy_change_drops_a_pending_upgrade_it_does_not_allow() {
+        let (_tmp, bin_dir) = managed_dir_with(&["1.5.9", "1.6.0"], "1.5.9");
+        defer(&bin_dir, "1.6.0", false, false);
+        set_policy_with_proof(&Unlaned, &bin_dir, UpdatePolicy::Manual).unwrap();
+        assert_eq!(control_of(&bin_dir).pending_version, None, "an automatic upgrade does not outlive the auto policy");
+
+        defer(&bin_dir, "1.6.0", false, true);
+        set_policy_with_proof(&Unlaned, &bin_dir, UpdatePolicy::Auto).unwrap();
+        set_policy_with_proof(&Unlaned, &bin_dir, UpdatePolicy::Manual).unwrap();
+        assert_eq!(control_of(&bin_dir).pending_version.as_deref(), Some("1.6.0"), "an upgrade the user asked for stays under manual");
+        set_policy_with_proof(&Unlaned, &bin_dir, UpdatePolicy::Hold).unwrap();
+        assert_eq!(control_of(&bin_dir).pending_version, None, "but not under hold");
+        assert_eq!(pending_switch(&bin_dir), None);
+        assert_eq!(active_of(&bin_dir), "1.5.9");
+    }
+
+    #[test]
+    fn an_update_superseded_while_it_was_prepared_is_discarded_at_commit() {
+        let (_tmp, bin_dir) = managed_dir_with(&["1.5.9", "1.6.0", "1.7.0"], "1.6.0");
+        write_record(&bin_dir, "1.6.0", Some("1.5.9"));
+
+        let automatic = basis(&bin_dir, UpdateIntent::Automatic).unwrap();
+        set_policy_with_proof(&Unlaned, &bin_dir, UpdatePolicy::Hold).unwrap();
+        assert!(commit_update_with_proof(&Unlaned, &bin_dir, "1.7.0", &automatic, true).is_err(), "a hold discards it");
+        assert_eq!((active_of(&bin_dir), control_of(&bin_dir).pending_version), ("1.6.0".to_owned(), None));
+
+        set_policy_with_proof(&Unlaned, &bin_dir, UpdatePolicy::Auto).unwrap();
+        let automatic = basis(&bin_dir, UpdateIntent::Automatic).unwrap();
+        set_policy_with_proof(&Unlaned, &bin_dir, UpdatePolicy::Manual).unwrap();
+        set_policy_with_proof(&Unlaned, &bin_dir, UpdatePolicy::Auto).unwrap();
+        assert!(commit_update_with_proof(&Unlaned, &bin_dir, "1.7.0", &automatic, false).is_err(), "a policy round trip still supersedes it");
+        assert_eq!(control_of(&bin_dir).pending_version, None, "a superseded update queues nothing");
+
+        let user = basis(&bin_dir, UpdateIntent::User).unwrap();
+        assert_eq!(rollback_with_proof(&Unlaned, &bin_dir, true).unwrap(), SwitchOutcome::Activated);
+        assert!(commit_update_with_proof(&Unlaned, &bin_dir, "1.7.0", &user, true).is_err(), "a rollback supersedes even a user update");
+        assert_eq!(active_of(&bin_dir), "1.5.9");
+        assert!(basis(&bin_dir, UpdateIntent::User).is_err(), "and the hold it sets refuses new updates");
+    }
+
+    #[test]
+    fn a_pending_upgrade_switches_under_manual_only_when_the_user_asked_for_it() {
+        let (_tmp, bin_dir) = managed_dir_with(&["1.5.9", "1.6.0"], "1.5.9");
+        record_check(&bin_dir, "1.6.0", Handshake::Passed);
+        let automatic = basis(&bin_dir, UpdateIntent::Automatic).unwrap();
+        assert_eq!(commit_update_with_proof(&Unlaned, &bin_dir, "1.6.0", &automatic, false).unwrap(), SwitchOutcome::Pending);
+        assert!(!control_of(&bin_dir).pending_by_user);
+        let mut control = control_of(&bin_dir);
+        control.policy = UpdatePolicy::Manual;
+        write_control_with_proof(&Unlaned, &bin_dir, &control).unwrap();
+        assert_eq!(pending_switch(&bin_dir), None, "an automatic pending upgrade never switches under manual");
+        assert_eq!(active_of(&bin_dir), "1.5.9");
+        let control = control_of(&bin_dir);
+        assert!(control.pending_version.is_none() && control.last_error.is_some());
+
+        let user = basis(&bin_dir, UpdateIntent::User).unwrap();
+        assert_eq!(commit_update_with_proof(&Unlaned, &bin_dir, "1.6.0", &user, false).unwrap(), SwitchOutcome::Pending);
+        assert!(control_of(&bin_dir).pending_by_user);
+        assert_eq!(pending_switch(&bin_dir).as_deref(), Some("1.6.0"), "a pending update the user asked for switches under manual");
+        assert_eq!(previous_of(&bin_dir).as_deref(), Some("1.5.9"));
+    }
+
+    #[test]
+    fn an_update_without_an_active_build_commits_through_the_same_idle_gate() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let bin_dir = agy_bin_dir(tmp.path());
+        mixdog_fsio::create_dir_all(&Unlaned, bin_dir.join("1.6.0")).unwrap();
+        mixdog_fsio::write(&Unlaned, release_binary_path(&bin_dir, "1.6.0"), b"1.6.0").unwrap();
+
+        let user = basis(&bin_dir, UpdateIntent::User).unwrap();
+        assert_eq!(user.active, None);
+        assert_eq!(commit_update_with_proof(&Unlaned, &bin_dir, "1.6.0", &user, false).unwrap(), SwitchOutcome::Pending);
+        assert!(read_install_record_with_proof(&Unlaned, &bin_dir).is_none(), "a busy pool gets no active build");
+        assert_eq!(commit_update_with_proof(&Unlaned, &bin_dir, "1.6.0", &user, true).unwrap(), SwitchOutcome::Activated);
+        assert_eq!(active_of(&bin_dir), "1.6.0");
+        assert!(commit_update_with_proof(&Unlaned, &bin_dir, "1.6.0", &user, true).is_err(), "prepared before a build became active");
+    }
+
+    #[test]
+    fn a_staged_build_is_reused_only_while_it_matches_what_was_verified() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let bin_dir = agy_bin_dir(tmp.path());
+        let target = release_binary_path(&bin_dir, "1.6.0");
+        let manifest_sha = "AB".repeat(64);
+        assert!(!staged_build_verified(&Unlaned, &target, &manifest_sha), "nothing is staged");
+
+        stage_payload_with_proof(&Unlaned, &target, b"agy-1.6.0".to_vec(), false, &manifest_sha).unwrap();
+        assert!(staged_build_verified(&Unlaned, &target, &manifest_sha));
+        assert!(staged_build_verified(&Unlaned, &target, &manifest_sha.to_lowercase()));
+        assert!(!staged_build_verified(&Unlaned, &target, &"cd".repeat(64)), "another manifest's download is fetched again");
+        mixdog_fsio::write(&Unlaned, &target, b"tampered").unwrap();
+        assert!(!staged_build_verified(&Unlaned, &target, &manifest_sha), "changed bytes are fetched again");
+
+        let unverified = release_binary_path(&bin_dir, "1.7.0");
+        mixdog_fsio::create_dir_all(&Unlaned, bin_dir.join("1.7.0")).unwrap();
+        mixdog_fsio::write(&Unlaned, &unverified, b"agy-1.7.0").unwrap();
+        assert!(!staged_build_verified(&Unlaned, &unverified, &manifest_sha), "a directory nobody verified is fetched again");
+    }
+
+    #[test]
+    fn a_pending_build_switches_only_while_its_bytes_are_the_ones_that_passed_the_check() {
+        let (_tmp, bin_dir) = managed_dir_with(&["1.5.9", "1.6.0"], "1.5.9");
+        defer(&bin_dir, "1.6.0", false, true);
+        assert_eq!(pending_switch(&bin_dir), None, "a build with no passed check is dropped");
+        assert_eq!(active_of(&bin_dir), "1.5.9");
+        assert!(control_of(&bin_dir).last_error.is_some());
+
+        record_check(&bin_dir, "1.6.0", Handshake::Failed);
+        defer(&bin_dir, "1.6.0", false, true);
+        assert_eq!(pending_switch(&bin_dir), None, "a build that failed its check is dropped");
+
+        record_check(&bin_dir, "1.6.0", Handshake::Passed);
+        mixdog_fsio::write(&Unlaned, release_binary_path(&bin_dir, "1.6.0"), b"restaged").unwrap();
+        defer(&bin_dir, "1.6.0", false, true);
+        assert_eq!(pending_switch(&bin_dir), None, "bytes rewritten after the check are dropped");
+
+        record_check(&bin_dir, "1.6.0", Handshake::Passed);
+        defer(&bin_dir, "1.6.0", false, true);
+        assert_eq!(pending_switch(&bin_dir).as_deref(), Some("1.6.0"));
+    }
+
+    #[test]
+    fn a_first_install_never_adopts_a_build_that_failed_its_check() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let bin_dir = agy_bin_dir(tmp.path());
+        let target = release_binary_path(&bin_dir, "1.6.0");
+        let manifest_sha = "ab".repeat(64);
+        assert_eq!(reusable_first_install(&Unlaned, &target, &manifest_sha, "1.6.0"), Ok(false), "nothing staged is downloaded");
+
+        stage_payload_with_proof(&Unlaned, &target, b"agy-1.6.0".to_vec(), false, &manifest_sha).unwrap();
+        assert_eq!(reusable_first_install(&Unlaned, &target, &manifest_sha, "1.6.0"), Ok(false), "unchecked bytes are downloaded again");
+        record_handshake_with_proof(&Unlaned, &target, Handshake::Passed).unwrap();
+        assert_eq!(reusable_first_install(&Unlaned, &target, &manifest_sha, "1.6.0"), Ok(true), "bytes that passed are reused");
+
+        let rejected = reject_staged_with_proof(&Unlaned, &bin_dir, &target, "handshake failed".to_owned());
+        assert!(rejected.is_ok());
+        assert_eq!(read_verified(&Unlaned, &target).map(|verified| verified.handshake), Some(Handshake::Failed));
+        assert!(reusable_first_install(&Unlaned, &target, &manifest_sha, "1.6.0").is_err(), "a failed build is not installed");
+
+        record_handshake_with_proof(&Unlaned, &target, Handshake::Passed).unwrap();
+        assert!(candidate_passed(&Unlaned, &target));
+        mixdog_fsio::write(&Unlaned, &target, b"tampered").unwrap();
+        assert!(!candidate_passed(&Unlaned, &target), "a pass belongs to the bytes that were checked");
+        assert_eq!(reusable_first_install(&Unlaned, &target, &manifest_sha, "1.6.0"), Ok(false), "changed bytes are downloaded again");
+    }
+
+    #[test]
+    fn an_external_binary_is_reported_without_a_managed_version() {
+        let (_tmp, bin_dir) = managed_dir_with(&["1.5.9", "1.6.0"], "1.6.0");
+        write_record(&bin_dir, "1.6.0", Some("1.5.9"));
+        let control = BinaryControl { policy: UpdatePolicy::Hold, latest_version: Some("1.7.0".to_owned()), ..BinaryControl::default() };
+        write_control_with_proof(&Unlaned, &bin_dir, &control).unwrap();
+        let external_path = PathBuf::from("/opt/agy/agy");
+
+        let external = read_status_with_proof(&Unlaned, &bin_dir, true, std::slice::from_ref(&external_path), true);
+        assert!(external.external);
+        assert_eq!((external.installed_version, external.checked_at, external.update_available), (None, None, None));
+        assert_eq!((external.pending_version, external.rollback_version), (None, None));
+        assert!(external.running_versions.is_empty(), "an external binary has no managed version to show");
+        let wire = serde_json::to_value(read_status_with_proof(&Unlaned, &bin_dir, true, &[], true)).unwrap();
+        assert_eq!(wire["external"], serde_json::json!(true));
+        assert!(wire.get("installedVersion").is_none() && wire.get("updateAvailable").is_none());
+
+        let running = [release_binary_path(&bin_dir, "1.5.9"), release_binary_path(&bin_dir, "1.6.0"), external_path];
+        let managed = read_status_with_proof(&Unlaned, &bin_dir, false, &running, false);
+        assert!(!managed.external);
+        assert_eq!(managed.installed_version.as_deref(), Some("1.6.0"));
+        assert_eq!(managed.checked_at, Some(1_700_000_000_000));
+        assert_eq!(managed.update_available.as_deref(), Some("1.7.0"));
+        assert_eq!(managed.rollback_version.as_deref(), Some("1.5.9"));
+        assert_eq!(managed.running_versions, vec!["1.5.9".to_owned(), "1.6.0".to_owned()], "the installed build is reported running too");
+        assert_eq!(managed.policy, UpdatePolicy::Hold);
+        assert!(!managed.hosts_idle);
+        let wire = serde_json::to_value(&managed).unwrap();
+        assert_eq!(wire["policy"], serde_json::json!("hold"));
+        assert_eq!(wire["installedVersion"], serde_json::json!("1.6.0"));
+        assert_eq!(wire["runningVersions"], serde_json::json!(["1.5.9", "1.6.0"]));
     }
 
     #[tokio::test]
@@ -1001,8 +2168,12 @@ mod tests {
         mixdog_fsio::create_dir_all(&Unlaned, &ver_dir).unwrap();
         let bin_path = release_binary_path(&bin_dir, "1.5.9");
         mixdog_fsio::write(&Unlaned, &bin_path, b"fake-agy").unwrap();
-        write_install_record_atomic_with_proof(&Unlaned, &bin_dir, &InstallRecord { version: "1.5.9".to_owned(), checked_at: mixdog_rt::time::now_ms_u64() })
-            .unwrap();
+        write_install_record_atomic_with_proof(
+            &Unlaned,
+            &bin_dir,
+            &InstallRecord { version: "1.5.9".to_owned(), checked_at: mixdog_rt::time::now_ms_u64(), previous_version: None },
+        )
+        .unwrap();
 
         let http = reqwest::Client::new();
         let (resolved, version) = resolve_agy_binary_with_version_on_lane(tmp.path(), &http, io).await.expect("resolve on lane");

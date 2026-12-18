@@ -29,6 +29,7 @@ export const SESSION_NOTICE_CODES = [
   'provider-images-not-sent',
   'route-switched',
   'route-recovered',
+  'child-route-switched',
   'mcp-sign-in-started',
   'mcp-signed-out',
   'acp-agent-off',

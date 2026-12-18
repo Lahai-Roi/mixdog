@@ -256,6 +256,20 @@
     "AccountRefreshProviderSetupParams": {
       "description": "Params of `account/refreshProviderSetup`.",
       "properties": {
+        "antigravityBinaryAction": {
+          "description": "A change of the managed Antigravity CLI binary made first: `check`, `update`, `rollback` or `setPolicy`; refused unless the request comes from this PC.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "antigravityBinaryPolicy": {
+          "description": "The update policy `setPolicy` stores: `auto`, `manual` or `hold`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "force": {
           "type": [
             "boolean",

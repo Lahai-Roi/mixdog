@@ -12,18 +12,20 @@ use serde_json::Value;
 use super::tool_pool::model_surface::workflow_disallows_agent_tool;
 use super::tool_surface::unused_model_edit_tool_name;
 use mixdog_core_config::config::hidden_agents::hidden_agents;
+use mixdog_core_config::harness::LEAD_IDENTITY_PATTERN;
+use mixdog_core_config::harness::TOOL_MARKER_PATTERN;
 use mixdog_store::agent_mode::session_mode_of;
 
 static FRONTMATTER: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)", ""));
 static FRONTMATTER_STRIP: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"^---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)", ""));
 static LINE_BREAK: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"\r?\n", ""));
-static TOOL_MARKER: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"^[ \t]*<!--[ \t]*tools:[ \t]*([^>]*?)[ \t]*-->[ \t]*$", ""));
+static TOOL_MARKER: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(TOOL_MARKER_PATTERN, ""));
 static FIRST_NON_SPACE: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"\S", ""));
 static TRAILING_BLANKS: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"[ \t]+\n", "g"));
 static BLANK_RUNS: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"\n{3,}", "g"));
 pub(super) static KEY_VALUE: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"^([A-Za-z0-9_-]+):\s*(.*?)\s*$", ""));
 pub(super) static QUOTE_EDGES: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r#"^['"]|['"]$"#, "g"));
-static LEAD_IDENTITY_LINE: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"^- (You are Mixdog, a coding agent\.)\n", "m"));
+static LEAD_IDENTITY_LINE: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(LEAD_IDENTITY_PATTERN, "m"));
 static LEAD_PROGRESS_PASSAGE: LazyLock<JsRegex> =
     LazyLock::new(|| JsRegex::new_static(r" (Before\s+your\s+first\s+tool\s+call,[\s\S]*?narration\s+or\s+plan\s+repeats\.)", ""));
 static LEAD_PROGRESS_MISSING_WARNED: AtomicBool = AtomicBool::new(false);
@@ -211,7 +213,7 @@ fn route_list(value: Option<&str>) -> Vec<String> {
 }
 
 /// `routePatternMatches`: `*` is any run of characters, the rest is literal.
-fn route_pattern_matches(pattern: &str, value: &str) -> bool {
+pub(super) fn route_pattern_matches(pattern: &str, value: &str) -> bool {
     let parts: Vec<&str> = pattern.split('*').collect();
     let (first, last) = (parts[0], parts[parts.len() - 1]);
     if parts.len() == 1 {

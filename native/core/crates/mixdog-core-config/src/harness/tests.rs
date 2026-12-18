@@ -1,0 +1,320 @@
+#![allow(clippy::disallowed_methods, reason = "tests read the shipped tree on the test thread")]
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::path::PathBuf;
+
+use serde_json::json;
+
+use super::*;
+
+/// Files held in memory: a path's bytes, and a folder's names derived from the paths under it.
+#[derive(Default)]
+struct Mem(BTreeMap<PathBuf, Vec<u8>>);
+
+impl Mem {
+    fn put(&mut self, path: impl AsRef<Path>, text: &str) {
+        self.0.insert(path.as_ref().to_owned(), text.as_bytes().to_vec());
+    }
+}
+
+impl HarnessFiles for Mem {
+    fn read(&self, path: &Path) -> Option<Vec<u8>> {
+        self.0.get(path).cloned()
+    }
+
+    fn names(&self, dir: &Path) -> Result<Option<Vec<String>>, String> {
+        let mut names: Vec<String> = self
+            .0
+            .keys()
+            .filter_map(|path| path.strip_prefix(dir).ok())
+            .filter_map(|rest| rest.components().next())
+            .map(|first| first.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        names.dedup();
+        Ok((!names.is_empty()).then_some(names))
+    }
+}
+
+/// `Mem` with one folder that is there but cannot be listed.
+struct Unlistable<'a>(&'a Mem, PathBuf);
+
+impl HarnessFiles for Unlistable<'_> {
+    fn read(&self, path: &Path) -> Option<Vec<u8>> {
+        self.0.read(path)
+    }
+
+    fn names(&self, dir: &Path) -> Result<Option<Vec<String>>, String> {
+        if dir == self.1 { Err(format!("{} cannot be listed", dir.display())) } else { self.0.names(dir) }
+    }
+}
+
+/// The disk.
+struct Disk;
+
+impl HarnessFiles for Disk {
+    fn read(&self, path: &Path) -> Option<Vec<u8>> {
+        std::fs::read(path).ok()
+    }
+
+    fn names(&self, dir: &Path) -> Result<Option<Vec<String>>, String> {
+        match std::fs::read_dir(dir) {
+            Ok(entries) => Ok(Some(entries.flatten().filter_map(|entry| entry.file_name().into_string().ok()).collect())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+}
+
+const LEAD: &str = "# Lead\n\n- You are Mixdog, a coding agent.\n- Be brief.\n";
+
+fn roots() -> (PathBuf, PathBuf, PathBuf) {
+    (PathBuf::from("/plugin/rules"), PathBuf::from("/plugin/harness/presets"), PathBuf::from("/data"))
+}
+
+/// Shipped rules `shared/{05-a,25-plan}` and `lead/LEAD`, and a shipped `freedog` that replaces `shared` and `lead`.
+fn world() -> Mem {
+    let (rules, shipped, _) = roots();
+    let mut mem = Mem::default();
+    mem.put(rules.join("shared/05-a.md"), "Upstream A.");
+    mem.put(rules.join("shared/25-plan.md"), "<!-- tools: todo -->\n- Plan.");
+    mem.put(rules.join("lead/LEAD.md"), LEAD);
+    mem.put(
+        shipped.join("freedog/preset.json"),
+        &json!({ "schemaVersion": 1, "id": "freedog", "label": "Freedog", "base": "mixdog", "rules": { "mode": "replace", "disabled": ["shared/25-plan"] } })
+            .to_string(),
+    );
+    mem.put(shipped.join("freedog/rules/shared/00-core.md"), "Core.");
+    mem.put(shipped.join("freedog/rules/shared/10-boundaries.md"), "Boundaries.");
+    mem.put(shipped.join("freedog/rules/lead/LEAD.md"), LEAD);
+    mem
+}
+
+fn user(mem: &mut Mem, id: &str, preset: serde_json::Value) {
+    mem.put(user_presets_dir(Path::new("/data")).join(id).join(PRESET_FILE), &preset.to_string());
+}
+
+fn enabled_ids(loaded: &Loaded) -> Vec<String> {
+    loaded.blocks.iter().filter(|block| !block.disabled).map(|block| block.id.clone()).collect()
+}
+
+fn layout<'a>(roots: &'a (PathBuf, PathBuf, PathBuf)) -> Layout<'a> {
+    Layout { upstream_rules: &roots.0, shipped_presets: &roots.1, data_dir: &roots.2 }
+}
+
+#[test]
+fn preset_ids_are_a_lowercase_allowlist_and_reserved_ids_are_refused() {
+    for id in ["my-lite", "a", "0x", "abcdefghijklmnopqrstuvwxyz012345"] {
+        assert!(valid_preset_id(id), "{id}");
+    }
+    for id in ["", "-a", "My", "a_b", "a/b", "..", "../x", "a.b", "abcdefghijklmnopqrstuvwxyz0123456", "a b", "a\\b"] {
+        assert!(!valid_preset_id(id), "{id}");
+    }
+    for id in RESERVED_IDS {
+        assert!(!user_preset_id(id), "{id}");
+    }
+    assert!(user_preset_id("my-lite"));
+}
+
+#[test]
+fn block_ids_name_a_rule_dir_and_a_safe_file_stem() {
+    assert_eq!(parse_block_id("shared/00-core"), Some(("shared", "00-core")));
+    assert_eq!(parse_block_id("lead/LEAD"), Some(("lead", "LEAD")));
+    for id in ["agent/AGENT", "shared/../x", "shared/a/b", "shared/", "shared/.hidden", "shared/a..b", "lead"] {
+        assert_eq!(parse_block_id(id), None, "{id}");
+    }
+    assert_eq!(block_stem("00-core.md"), Some("00-core"));
+    assert_eq!(block_stem("notes.txt"), None);
+}
+
+/// The preset the build ships parses and validates as it stands.
+#[test]
+fn the_shipped_freedog_preset_parses_cleanly() {
+    let plugin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../src");
+    let bytes = std::fs::read(shipped_presets_dir(&plugin).join("freedog").join(PRESET_FILE)).expect("the shipped freedog preset");
+    let (preset, raw) = parse_preset(&bytes, FREEDOG).expect("valid");
+    assert_eq!(preset.base, MIXDOG);
+    assert_eq!(preset.rules.as_ref().and_then(|rules| rules.mode), Some(RulesMode::Replace));
+    assert_eq!(inert_keys(&raw), INERT_KEYS.to_vec());
+    let compaction = preset.compaction.as_ref().expect("compaction");
+    assert_eq!((compaction.summary_mode, compaction.idle_auto_clear), (Some(SummaryMode::OwnModel), Some(false)));
+    assert_eq!(preset.offload.as_ref().and_then(|offload| offload.preview_chars), Some(8000));
+    assert_eq!(preset.delivery.as_ref().and_then(|delivery| delivery.shell_chars), Some(24000));
+    assert_eq!(preset.guards.as_ref().map(|guards| (guards.todo_nudges, guards.shell_file_read_note)), Some((Some(false), Some(false))));
+    assert_eq!(preset.meter.as_ref().and_then(|meter| meter.fields.clone()), Some(vec!["context".to_owned(), "elapsed".to_owned()]));
+    let eager = preset.tools.as_ref().and_then(|tools| tools.eager.clone()).expect("eager");
+    assert_eq!((eager.native.as_ref().map(Vec::len), eager.bridge.as_ref().map(Vec::len)), (Some(16), Some(16)));
+    assert!(preset.applies_to.as_ref().is_some_and(|applies| applies.models.iter().any(|model| model == "gemini-4-carbon*")));
+    let rules = plugin.join("rules");
+    let shipped = shipped_presets_dir(&plugin);
+    let loaded = load(&Disk, &Layout { upstream_rules: &rules, shipped_presets: &shipped, data_dir: Path::new("/no-data") }, FREEDOG).expect("freedog resolves");
+    assert_eq!(enabled_ids(&loaded), ["shared/00-core", "shared/10-boundaries", "lead/LEAD"]);
+    assert!(loaded.fallback.is_none());
+}
+
+#[test]
+fn unknown_keys_tools_and_protected_blocks_are_refused() {
+    let base = json!({ "schemaVersion": 1, "id": "x", "label": "X", "base": "mixdog" });
+    assert!(preset_from_value(&base, "x").is_ok());
+    let with = |key: &str, value: serde_json::Value| {
+        let mut doc = base.clone();
+        doc[key] = value;
+        preset_from_value(&doc, "x").unwrap_err().join("\n")
+    };
+    assert!(with("extra", json!(1)).contains("unknown field"));
+    assert!(with("rules", json!({ "mode": "replace", "extra": true })).contains("unknown field"));
+    assert!(with("rules", json!({ "mode": "sideways" })).contains("unknown variant"));
+    assert!(with("tools", json!({ "eager": { "native": ["shell", "load_tool"] } })).contains("unknown name \"load_tool\""));
+    assert!(with("rules", json!({ "disabled": ["lead/LEAD"] })).contains("cannot be disabled"));
+    assert!(with("rules", json!({ "disabled": ["shared/10-boundaries"] })).contains("cannot be disabled"));
+    assert!(with("rules", json!({ "disabled": ["agent/AGENT"] })).contains("is not a block id"));
+    assert!(with("meter", json!({ "fields": ["context", "mood"] })).contains("unknown name \"mood\""));
+    assert!(with("meter", json!({ "fields": [] })).contains("at least one"));
+    assert!(with("offload", json!({ "previewChars": 0 })).contains("offload.previewChars"));
+    assert!(with("delivery", json!({ "shellChars": 0 })).contains("delivery.shellChars"));
+    assert!(with("delivery", json!({ "shellChars": 1, "extra": 1 })).contains("unknown field"));
+    assert!(with("guards", json!({ "todoNudges": "no" })).contains("invalid type"));
+    assert!(with("guards", json!({ "other": true })).contains("unknown field"));
+    assert!(with("compaction", json!({ "summaryMode": "others" })).contains("unknown variant"));
+    assert!(with("compaction", json!({ "idleAutoClear": 1 })).contains("invalid type"));
+    for (key, value) in [
+        ("meter", json!({ "enabled": true, "fields": ["elapsed"] })),
+        ("compaction", json!({ "summaryMode": "smart", "idleAutoClear": true })),
+        ("compaction", json!({ "summaryMode": "maintainer" })),
+        ("guards", json!({ "todoNudges": true })),
+        ("delivery", json!({})),
+        ("tools", json!({ "eager": { "native": ["find", "list", "code_graph", "explore", "web_search"] } })),
+    ] {
+        let mut doc = base.clone();
+        doc[key] = value;
+        assert!(preset_from_value(&doc, "x").is_ok(), "{doc}");
+    }
+    assert!(with("compaction", json!({ "autoCompactTokenLimit": 0 })).contains("autoCompactTokenLimit"));
+    let mut no_limit = base.clone();
+    no_limit["compaction"] = json!({ "autoCompactTokenLimit": null, "timeoutMs": 300000 });
+    assert_eq!(preset_from_value(&no_limit, "x").expect("null is no limit").compaction.and_then(|c| c.auto_compact_token_limit), Some(None));
+    for (key, value) in [
+        ("offload", json!({ "previewChars": null })),
+        ("delivery", json!({ "shellChars": null })),
+        ("compaction", json!({ "summaryMode": null })),
+        ("compaction", json!({ "idleAutoClear": null })),
+        ("guards", json!({ "todoNudges": null })),
+        ("meter", json!({ "fields": null })),
+        ("rules", json!({ "mode": null })),
+        ("tools", json!({ "eager": { "native": null } })),
+        ("loopGuard", json!({ "repeatFailLimit": null })),
+        ("guards", serde_json::Value::Null),
+        ("appliesTo", serde_json::Value::Null),
+    ] {
+        assert!(with(key, value.clone()).contains("invalid type: null"), "{key}: {value}");
+    }
+    assert!(preset_from_value(&base, "y").unwrap_err().join("\n").contains("must equal its folder"));
+    let mut wrong_base = base.clone();
+    wrong_base["base"] = json!("other");
+    assert!(preset_from_value(&wrong_base, "x").is_err());
+}
+
+#[test]
+fn replace_drops_the_shipped_listing_of_a_provided_dir_only() {
+    let mem = world();
+    let roots = roots();
+    let loaded = load(&mem, &layout(&roots), FREEDOG).expect("freedog");
+    assert_eq!(enabled_ids(&loaded), ["shared/00-core", "shared/10-boundaries", "lead/LEAD"]);
+    assert_eq!(loaded.mode_name(), "replace");
+    assert!(loaded.disabled.contains("shared/25-plan"), "a disabled shipped block is still known");
+}
+
+#[test]
+fn merge_shadows_by_name_and_disabled_blocks_drop_out() {
+    let mut mem = world();
+    let roots = roots();
+    user(&mut mem, "mine", json!({ "schemaVersion": 1, "id": "mine", "label": "Mine", "base": "mixdog", "rules": { "mode": "merge", "disabled": ["shared/25-plan"] } }));
+    mem.put(user_presets_dir(Path::new("/data")).join("mine/rules/shared/05-a.md"), "Mine A.");
+    let loaded = load(&mem, &layout(&roots), "mine").expect("mine");
+    assert_eq!(enabled_ids(&loaded), ["shared/05-a", "lead/LEAD"]);
+    let shadowed = loaded.block("shared/05-a").expect("block");
+    assert_eq!(shadowed.layer, Some(0));
+    assert_eq!(loaded.bodies["shared/05-a"], b"Mine A.");
+    assert_eq!(loaded.below(shadowed), Some(roots.0.join("shared/05-a.md")));
+    assert!(loaded.block("shared/25-plan").expect("listed").disabled);
+}
+
+#[test]
+fn a_user_preset_over_freedog_accumulates_disabled_ids_and_validates_them() {
+    let mut mem = world();
+    let roots = roots();
+    user(&mut mem, "lite", json!({ "schemaVersion": 1, "id": "lite", "label": "Lite", "base": "freedog", "rules": { "mode": "replace", "disabled": ["shared/00-core"] } }));
+    let loaded = load(&mem, &layout(&roots), "lite").expect("lite");
+    assert_eq!(enabled_ids(&loaded), ["shared/10-boundaries", "lead/LEAD"]);
+    assert!(loaded.disabled.contains("shared/25-plan") && loaded.disabled.contains("shared/00-core"));
+    user(&mut mem, "lite", json!({ "schemaVersion": 1, "id": "lite", "label": "Lite", "base": "freedog", "rules": { "disabled": ["shared/99-none"] } }));
+    let failure = load(&mem, &layout(&roots), "lite").unwrap_err();
+    assert_eq!(failure.problem, "invalid");
+    assert!(failure.diagnostics.join("\n").contains("names no block"), "{failure:?}");
+}
+
+#[test]
+fn a_broken_preset_falls_back_to_its_last_known_good_copy() {
+    let mut mem = world();
+    let roots = roots();
+    mem.put(user_presets_dir(Path::new("/data")).join("mine").join(PRESET_FILE), "{ not json");
+    assert_eq!(load(&mem, &layout(&roots), "mine").unwrap_err().problem, "invalid");
+    mem.put(lkg_root(Path::new("/data")).join("mine").join(PRESET_FILE), &json!({ "schemaVersion": 1, "id": "mine", "label": "Mine", "base": "mixdog" }).to_string());
+    let loaded = load(&mem, &layout(&roots), "mine").expect("the last good copy");
+    assert_eq!(loaded.fallback.as_ref().map(|failure| failure.problem), Some("invalid"));
+    assert_eq!(enabled_ids(&loaded), ["shared/05-a", "shared/25-plan", "lead/LEAD"]);
+}
+
+/// A rule folder that is there but cannot be listed makes the preset unusable, never one with fewer blocks; an absent one
+/// is a folder with no blocks.
+#[test]
+fn an_unlistable_rule_folder_is_a_failure_not_an_empty_one() {
+    let mut mem = world();
+    let roots = roots();
+    user(&mut mem, "mine", json!({ "schemaVersion": 1, "id": "mine", "label": "Mine", "base": "mixdog" }));
+    let shared = user_presets_dir(Path::new("/data")).join("mine").join(RULES_DIR).join("shared");
+    mem.put(shared.join("05-a.md"), "Mine A.");
+    assert!(load(&mem, &layout(&roots), "mine").is_ok());
+    let broken = Unlistable(&mem, shared.clone());
+    let failure = load(&broken, &layout(&roots), "mine").unwrap_err();
+    assert_eq!(failure.problem, "invalid");
+    assert!(failure.diagnostics.join("\n").contains("cannot be listed"), "{failure:?}");
+    assert!(Staged::over(&broken).names(&shared).is_err(), "a staged view keeps the failure");
+}
+
+#[test]
+fn a_lead_override_without_the_identity_line_or_with_a_broken_marker_is_invalid() {
+    assert!(rule_body_problems(LEAD_BLOCK, LEAD).is_empty());
+    assert!(rule_body_problems(LEAD_BLOCK, "# Lead\n\n- You are someone else.\n").join("\n").contains(LEAD_IDENTITY_TEXT));
+    assert!(rule_body_problems("shared/a", "<!-- tools: agent -->\n- ok").is_empty());
+    assert!(!rule_body_problems("shared/a", "<!-- tools: agent\n- broken").is_empty());
+    assert!(!rule_body_problems("shared/a", "  ").is_empty());
+    assert_eq!(marked_tools("<!-- tools: Skill, agent -->\n- a\n<!-- tools: agent -->\n- b"), ["Skill", "agent"]);
+}
+
+#[test]
+fn the_active_choice_falls_back_to_its_last_good_copy_then_mixdog() {
+    let mut mem = Mem::default();
+    let data = Path::new("/data");
+    assert_eq!(read_active(&mem, data).preset_id, MIXDOG);
+    mem.put(active_file(data), &String::from_utf8(active_bytes("freedog")).expect("utf8"));
+    assert_eq!(read_active(&mem, data), Active { preset_id: FREEDOG.to_owned(), raw: Some(active_bytes("freedog")), failure: None });
+    mem.put(active_file(data), "{\"presetId\":\"../x\"}");
+    let broken = read_active(&mem, data);
+    assert_eq!((broken.preset_id.as_str(), broken.failure.as_ref().map(|failure| failure.problem)), (MIXDOG, Some("invalid")));
+    mem.put(lkg_root(data).join(ACTIVE_FILE), "{\"presetId\":\"freedog\"}");
+    assert_eq!(read_active(&mem, data).preset_id, FREEDOG);
+}
+
+#[test]
+fn revisions_follow_their_inputs() {
+    assert_eq!(revision(&["a", "b"]).len(), 24);
+    assert_ne!(rule_revision("p", "shared/a", "preset", false, "", "x"), rule_revision("p", "shared/a", "preset", true, "", "x"));
+    assert_ne!(preset_revision("p", Some(b"{}"), ""), preset_revision("p", None, ""));
+    let mem = world();
+    let roots = roots();
+    let mixdog = load(&mem, &layout(&roots), MIXDOG).expect("mixdog");
+    let freedog = load(&mem, &layout(&roots), FREEDOG).expect("freedog");
+    assert_ne!(mixdog.content_revision, freedog.content_revision);
+    assert_eq!(mixdog.mode_name(), "none");
+}

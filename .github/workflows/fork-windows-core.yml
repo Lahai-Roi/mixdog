@@ -22,7 +22,7 @@ concurrency:
 jobs:
   windows-core:
     runs-on: windows-2022
-    timeout-minutes: 90
+    timeout-minutes: 180
     defaults:
       run:
         shell: bash
@@ -45,6 +45,40 @@ jobs:
           toolchain: "1.99.1"
           targets: x86_64-pc-windows-msvc
 
+      - name: Install cargo-nextest
+        uses: ./.github/actions/install-nextest
+
+      # The mixdog preset must compose exactly what upstream composes (plan D1); this gate fails before any release build.
+      - name: Golden check (mixdog preset byte-identical)
+        run: |
+          set -euo pipefail
+          for filter in 'test(/mixdog_preset_byte_identical/)' 'test(/mixdog_preset_stored_golden_rules_hash/)'; do
+            cargo nextest run --locked \
+              --manifest-path native/core/Cargo.toml \
+              --config-file native/core/.config/nextest.toml --profile ci \
+              --no-tests=fail -p mixdog-core \
+              -E "$filter"
+          done
+
+      - name: Test the fork-touched core crates
+        env:
+          MIXDOG_TEST_OTHER_VOLUME: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          cargo nextest run --locked \
+            --manifest-path native/core/Cargo.toml \
+            --config-file native/core/.config/nextest.toml --profile ci \
+            --no-tests=fail \
+            -p mixdog-agent \
+            -p mixdog-ai \
+            -p mixdog-app-protocol \
+            -p mixdog-app-protocol-params \
+            -p mixdog-app-server-daemon \
+            -p mixdog-core \
+            -p mixdog-core-config \
+            -p mixdog-core-domains \
+            -p mixdog-core-session
+
       - name: Build Windows core binaries
         run: |
           set -euo pipefail
@@ -57,6 +91,7 @@ jobs:
           release="native/core/target/x86_64-pc-windows-msvc/release"
           cp "$release/mixdogd.exe" "$release/mixdog-askpass.exe" out/
           cp -R native/core/crates/mixdog-office-design/assets/templates out/assets/templates
+          cp -R src/harness out/assets/harness
 
       - name: Verify binaries
         env:
@@ -80,6 +115,7 @@ jobs:
             out/mixdogd.exe
             out/mixdog-askpass.exe
             out/assets/templates
+            out/assets/harness
           if-no-files-found: error
           overwrite: true
           retention-days: 7

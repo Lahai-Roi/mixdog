@@ -11,6 +11,7 @@ use mixdog_core_api::domain::tool::Tool;
 use mixdog_core_api::ids::ThreadId;
 use mixdog_core_base::rooms::ids::MIXY_AGENT_ID;
 use mixdog_core_base::support::failed;
+use mixdog_core_config::harness;
 use mixdog_core_domains::domains::ai_admin::route_set_service::PRE_SESSION;
 use mixdog_core_ports::ports::gate::connector_policy_agent;
 use mixdog_core_ports::ports::memory_source::ThreadMessages;
@@ -619,6 +620,9 @@ impl LeadSurfaceHost {
             apply_initial_manifest(&mut session, &pool, true, s.clock.as_ref());
             // The first-turn MCP fold may rebuild the prompt in place too (an empty thread reopened from disk was never marked).
             session["deferredInitialRefreshPending"] = json!(true);
+            if let Some(map) = session.as_object_mut() {
+                note_harness_applied(map, &composed);
+            }
             land_prompt(&mut session, composed, &model)?;
         }
         let map = session.as_object_mut().expect("session object");
@@ -826,6 +830,7 @@ impl LeadSurfaceHost {
             next.shift_remove(key);
         }
         note_presented(&mut next, &composed.sections);
+        note_harness_applied(&mut next, composed);
         let prefix = |header: &Header| (SystemBlocks::from_header(header).node_messages(), header.get("tools").cloned());
         let moved = prefix(header) != prefix(&next);
         if !moved {
@@ -1353,7 +1358,7 @@ impl NewThreadTools for LeadSurfaceHost {
         s.scopes.start(&scope, thread.as_str(), &cwd).map_err(|error| format!("mcp scope {scope}: {error}"))?;
         let mut scoped = header.clone();
         scoped.insert("mcpScopeId".to_owned(), json!(scope));
-        self.seed_scoped(thread, &scoped, Some(scope.as_str())).await
+        self.seed_scoped(thread, &scoped, Some(scope.as_str()), true).await
     }
 
     async fn seed_control(&self, thread: &ThreadId, header: &Header) -> Result<Header, String> {
@@ -1361,13 +1366,13 @@ impl NewThreadTools for LeadSurfaceHost {
         let scope = s.scopes.start_runtime(&s.cwd).map_err(|error| format!("mcp scope of the runtime: {error}"))?;
         let mut scoped = header.clone();
         scoped.insert("mcpScopeId".to_owned(), json!(scope));
-        self.seed_scoped(thread, &scoped, Some(scope.as_str())).await
+        self.seed_scoped(thread, &scoped, Some(scope.as_str()), false).await
     }
 
     /// An imported conversation (`createImportedSession`) is seeded as a new thread is, in no scope of its own: the header
     /// keeps the null `mcpScopeId` `importedSessionOptions` leaves it, so it lists the default scope's servers.
     async fn seed_imported(&self, thread: &ThreadId, header: &Header) -> Result<Header, String> {
-        self.seed_scoped(thread, header, None).await
+        self.seed_scoped(thread, header, None, false).await
     }
 
     async fn seed_agent(&self, _thread: &ThreadId, header: &Header) -> Result<Header, String> {
@@ -1431,8 +1436,9 @@ impl NewThreadTools for LeadSurfaceHost {
 
 impl LeadSurfaceHost {
     /// `seed` in the MCP scope `scope`, which is open and which the header already names; `None`: the header names none
-    /// (an imported conversation) and the default scope's servers are read.
-    async fn seed_scoped(&self, thread: &ThreadId, header: &Header, scope: Option<&str>) -> Result<Header, String> {
+    /// (an imported conversation) and the default scope's servers are read. `pin`: a new interactive Lead conversation,
+    /// which is pinned to the active harness preset when that preset applies to it.
+    async fn seed_scoped(&self, thread: &ThreadId, header: &Header, scope: Option<&str>, pin: bool) -> Result<Header, String> {
         let s = &self.sources;
         // `new-session-config.mjs:39`: a new session reloads the config and ends with `invalidatePreSessionToolSurface()`;
         // moved before the thread's key is taken, so the new thread is brought to the key it starts on.
@@ -1469,6 +1475,12 @@ impl LeadSurfaceHost {
             },
         );
         let omit = rule_omissions(&identified, &omitted_names(&denied, allowed.is_some(), &routing, &resolved));
+        let readonly = header.get("toolSpec") == Some(&tool_spec_for_mode("readonly"));
+        let pinnable =
+            pin && mode != "agent" && !readonly && mixdog_core_session::session::session_options::header_profile_allowlist(header).is_none();
+        if pinnable && let Some(preset) = s.prompt.harness_pin(&provider, &model).await.filter(|preset| preset != harness::MIXDOG) {
+            identified.insert(harness::HEADER_PRESET.to_owned(), json!(preset));
+        }
         let mut session = Value::Object(identified.clone());
         session["tools"] = Value::Array(resolved.iter().map(|tool| session_doc(&s.pool, tool)).collect());
         session["disallowedTools"] = json!(denied);
@@ -1507,9 +1519,10 @@ impl LeadSurfaceHost {
         };
         let composed = s.prompt.rebuild(request).await?;
         let profile_revision = composed.profile_revision.clone();
+        let harness_revision = composed.harness_revision.clone();
         session["messages"] = Value::Array(composed.blocks.node_messages());
         // `deferredSurfaceModeForLead(mode)` of the mode the spec was made from.
-        let mode = if header.get("toolSpec") == Some(&tool_spec_for_mode("readonly")) { "readonly" } else { "lead" };
+        let mode = if readonly { "readonly" } else { "lead" };
         let options = ApplyOptions { provider: Some(provider), model: Some(model.clone()), disallowed: Vec::new() };
         self.surface().apply(&mut session, mode, &extra, &options);
         // `seedToolSurface`: a fresh session (never a resumed one) is eligible for the first turn's MCP fold, which
@@ -1530,7 +1543,29 @@ impl LeadSurfaceHost {
         // The stamp of the profile files the prompt was composed from (`agentProfileRevision`): Mixy's own thread and a
         // bot's home thread change with their `agent.json`, `AGENT.md` and `PERSONA.md`; a coding Lead's is a constant.
         stamp_profile_revisions(&mut seeded, &profile_revision, roster);
+        // A preset that could not serve between the pin and the composition left the shipped rules: no pin is kept for it.
+        if seeded.contains_key(harness::HEADER_PRESET) {
+            if harness_revision.is_empty() {
+                seeded.shift_remove(harness::HEADER_PRESET);
+            } else {
+                seeded.insert(harness::HEADER_REVISION.to_owned(), json!(harness_revision));
+                seeded.insert(harness::HEADER_APPLIED_REVISION.to_owned(), json!(harness_revision));
+            }
+        }
         Ok(seeded)
+    }
+}
+
+/// A conversation pinned to a harness preset records the preset content its prompt was last composed from; a prompt that
+/// fell back to the shipped rules records none, the pin and the creation revision kept.
+fn note_harness_applied(header: &mut Header, composed: &SessionPrompt) {
+    if !header.contains_key(harness::HEADER_PRESET) {
+        return;
+    }
+    if composed.harness_revision.is_empty() {
+        header.shift_remove(harness::HEADER_APPLIED_REVISION);
+    } else {
+        header.insert(harness::HEADER_APPLIED_REVISION.to_owned(), json!(composed.harness_revision));
     }
 }
 

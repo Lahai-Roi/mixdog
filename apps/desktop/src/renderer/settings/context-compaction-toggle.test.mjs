@@ -129,6 +129,55 @@ test('cache warming: one switch, off by default, with the learning note; saves o
   }
 });
 
+test('compaction timeout saves seconds as timeoutMs and resets to the default', async () => {
+  const calls = [];
+  const run = async (capability, args) => {
+    calls.push([capability, args]);
+    return {};
+  };
+  const timeoutInput = () => document.querySelector('input[aria-label="Compaction summary timeout (seconds)"]');
+  const resetButton = () =>
+    [...document.querySelectorAll('.settings-form-row')]
+      .find((row) => row.contains(timeoutInput()))
+      ?.querySelector('button');
+  let view = await renderContext({}, run);
+  try {
+    assert.equal(timeoutInput().value, '');
+    assert.equal(timeoutInput().placeholder, '300');
+    assert.equal(resetButton() ?? null, null);
+    await act(async () => {
+      const input = timeoutInput();
+      input.value = '120';
+      input.dispatchEvent(new window.FocusEvent('focusout', { bubbles: true }));
+    });
+    assert.deepEqual(calls, [['setCompactionSettings', [{ timeoutMs: 120000 }]]]);
+    for (const [typed, sent] of [
+      ['1.5', 1500],
+      ['0.001', 1],
+      ['0.0005', '0.0005'],
+      ['abc', 'abc'],
+    ]) {
+      calls.length = 0;
+      await act(async () => {
+        const input = timeoutInput();
+        input.value = typed;
+        input.dispatchEvent(new window.FocusEvent('focusout', { bubbles: true }));
+      });
+      assert.deepEqual(calls, [['setCompactionSettings', [{ timeoutMs: sent }]]], typed);
+    }
+  } finally {
+    await view.cleanup();
+  }
+  view = await renderContext({ timeoutMs: 90000 }, run);
+  try {
+    assert.equal(timeoutInput().value, '90');
+    await act(async () => resetButton().click());
+    assert.deepEqual(calls.at(-1), ['setCompactionSettings', [{ timeoutMs: null }]]);
+  } finally {
+    await view.cleanup();
+  }
+});
+
 test('compaction summary select shows each saved mode', async () => {
   for (const [summaryMode, label] of [
     ['smart', 'Smart'],

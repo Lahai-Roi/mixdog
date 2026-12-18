@@ -24,6 +24,7 @@ import { writeDesktopStatus } from './desktop-status-cache';
 import { useDesktopStatus } from './use-desktop-status';
 import { DisplayPanel, GeneralPanel, WorkPanel } from './general-panel';
 import { DelegationPanel, InstructionBadges, useInstructionEditor } from './instruction-editor';
+import { HarnessPanel } from './harness-panel';
 import { SkinPanel } from './skin-panel';
 import { BotsPanel } from './desktop-pet-toggle';
 import { NotificationsPanel } from './notification-panel';
@@ -75,6 +76,7 @@ export function CategoryPanel({ category, context }: { category: CapabilityCateg
   if (category === 'work') return <WorkPanel {...context} />;
   if (category === 'worktrees') return <WorktreesPanel active={context.active} />;
   if (category === 'delegation') return <DelegationPanel {...context} />;
+  if (category === 'harness') return <HarnessPanel {...context} />;
   return <GeneralPanel {...context} />;
 }
 
@@ -382,6 +384,8 @@ function UpdatePanel({
 
 // Typed/shown for a provider that never auto-clears; the runtime stores 0.
 const AUTO_CLEAR_UNLIMITED_INPUT = 'unlimited';
+// The runtime's summary deadline when none is set (HANDOFF_TIMEOUT_MAX_MS).
+const COMPACTION_TIMEOUT_DEFAULT_MS = 300_000;
 
 function autoClearSource(autoClear: ReturnType<typeof record>): string {
   if (autoClear.providerCustom) return t('{{value0}} override', { value0: String(autoClear.provider) });
@@ -459,6 +463,31 @@ function ContextPanel({ data, pending, run }: PanelContext) {
             { value: 'self', label: t('Conversation model') },
           ]}
           onChange={(summaryMode) => void run('setCompactionSettings', [{ summaryMode }])}
+        />
+        <AutoSaveRow
+          title={t('Compaction summary timeout (seconds)')}
+          name="compactionTimeoutSeconds"
+          value={typeof compaction.timeoutMs === 'number' ? String(compaction.timeoutMs / 1000) : ''}
+          placeholder={String(COMPACTION_TIMEOUT_DEFAULT_MS / 1000)}
+          disabled={busy}
+          onSave={(input) => {
+            const seconds = input.trim();
+            const ms = Number(seconds) * 1000;
+            const wholeMs = /^\d+(\.\d+)?$/.test(seconds) && Math.abs(ms - Math.round(ms)) < 1e-6;
+            // An entry that is not whole milliseconds is sent as typed so the runtime's validation message is shown.
+            const timeoutMs = seconds === '' ? null : wholeMs ? Math.round(ms) : seconds;
+            void run('setCompactionSettings', [{ timeoutMs }], 'compaction-timeout');
+          }}
+          actions={
+            typeof compaction.timeoutMs === 'number' && (
+              <ActionButton
+                disabled={busy}
+                onClick={() => void run('setCompactionSettings', [{ timeoutMs: null }], 'compaction-timeout-reset')}
+              >
+                {t('Reset')}
+              </ActionButton>
+            )
+          }
         />
       </Group>
       <CacheWarmingGroup enabled={cacheWarming.enabled === true} busy={busy} run={run} />

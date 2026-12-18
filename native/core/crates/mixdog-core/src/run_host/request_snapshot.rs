@@ -5,6 +5,7 @@
 //! `benchmarks/terminal-bench-2.1/analysis/contract-hash.mjs` took from Node's request builders.
 
 use mixdog_core_api::domain::provider::{Content, ContentPart, ModelRequest, ProviderAdapter, Role, ToolDefinition};
+use mixdog_core_config::harness::{HEADER_APPLIED_REVISION, HEADER_PRESET, HEADER_REVISION, MIXDOG};
 use mixdog_store::schema::record::Header;
 use serde_json::{Map, Value, json};
 
@@ -44,7 +45,7 @@ fn docs(header: &Header, key: &str) -> Value {
 pub fn snapshot(header: &Header, provider: &dyn ProviderAdapter, request: &ModelRequest) -> Result<Value, String> {
     let wire = provider.codec().encode(request).map_err(|error| format!("the {} request could not be encoded: {}", provider.id().as_str(), error.message))?;
     let body = serde_json::from_slice::<Value>(&wire.body).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&wire.body).into_owned()));
-    Ok(json!({
+    let mut snapshot = json!({
         "provider": provider.id().as_str(),
         "model": request.model,
         "providerMode": header.get("deferredProviderMode").cloned().unwrap_or(Value::Null),
@@ -58,7 +59,17 @@ pub fn snapshot(header: &Header, provider: &dyn ProviderAdapter, request: &Model
         "active": docs(header, "tools"),
         "disallowedTools": docs(header, "disallowedTools"),
         "body": body,
-    }))
+    });
+    // The harness pin of the thread; an unpinned or `mixdog` thread's snapshot stays as it was before presets.
+    let pinned = header.get(HEADER_PRESET).and_then(Value::as_str).is_some_and(|preset| preset != MIXDOG);
+    if let (true, Some(out)) = (pinned, snapshot.as_object_mut()) {
+        for key in [HEADER_PRESET, HEADER_REVISION, HEADER_APPLIED_REVISION] {
+            if let Some(value) = header.get(key).filter(|value| value.is_string()) {
+                out.insert(key.to_owned(), value.clone());
+            }
+        }
+    }
+    Ok(snapshot)
 }
 
 #[cfg(test)]
@@ -176,5 +187,32 @@ mod tests {
         assert_eq!(got["active"], json!([]));
         assert_eq!(got["disallowedTools"], json!([]));
         assert_eq!(got["providerMode"], Value::Null);
+        assert!(got.get(HEADER_PRESET).is_none() && got.get(HEADER_REVISION).is_none() && got.get(HEADER_APPLIED_REVISION).is_none());
+    }
+
+    #[test]
+    fn a_pinned_threads_snapshot_names_its_harness_preset_and_revisions() {
+        let request = ModelRequest { model: "m".into(), messages: Vec::new(), tools: Vec::new(), options: RequestOptions::default() };
+        let header = json!({ "harnessPresetId": "freedog", "harnessRevision": "r1", "harnessAppliedRevision": "r2" }).as_object().unwrap().clone();
+        let got = snapshot(&header, &adapter(), &request).unwrap();
+        assert_eq!((got["harnessPresetId"].clone(), got["harnessRevision"].clone(), got["harnessAppliedRevision"].clone()), (json!("freedog"), json!("r1"), json!("r2")));
+    }
+
+    #[test]
+    fn mixdog_preset_byte_identical_snapshot_for_an_absent_or_explicit_mixdog_pin() {
+        let request = ModelRequest {
+            model: "m".into(),
+            messages: vec![Message::new(Role::System, Content::Text("rules".into()))],
+            tools: Vec::new(),
+            options: RequestOptions::default(),
+        };
+        let unpinned = serde_json::to_vec(&snapshot(&Header::new(), &adapter(), &request).unwrap()).unwrap();
+        for header in [
+            json!({ "harnessPresetId": "mixdog", "harnessRevision": "r1", "harnessAppliedRevision": "r2" }),
+            json!({ "harnessRevision": "r1", "harnessAppliedRevision": "r2" }),
+        ] {
+            let got = serde_json::to_vec(&snapshot(header.as_object().unwrap(), &adapter(), &request).unwrap()).unwrap();
+            assert_eq!(got, unpinned, "{header}");
+        }
     }
 }

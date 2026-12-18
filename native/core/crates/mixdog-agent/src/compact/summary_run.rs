@@ -1610,6 +1610,86 @@ fn written(route: SummaryRoute, mut done: Generated, prior_spend: Vec<ForkSpend>
     (route.step, Generated { provider_name: route.provider_name, model: route.model, ..done })
 }
 
+fn compact_error_text(error: &CompactError) -> &str {
+    match error {
+        CompactError::Overflow(text) | CompactError::Failed(text) | CompactError::RouteFailed(text, _) => text,
+        CompactError::Aborted => "aborted",
+    }
+}
+
+fn same_failure(a: &CompactError, b: &CompactError) -> bool {
+    match (a, b) {
+        (CompactError::Overflow(x), CompactError::Overflow(y)) | (CompactError::Failed(x), CompactError::Failed(y)) => x == y,
+        (CompactError::RouteFailed(x, rx), CompactError::RouteFailed(y, ry)) => x == y && rx.provider == ry.provider && rx.model == ry.model,
+        (CompactError::Aborted, CompactError::Aborted) => true,
+        _ => false,
+    }
+}
+
+/// The distinct route failures of one plan run, in the order they happened. The error reported when no
+/// route writes a summary leads with the first request that was sent, then lists every later failure.
+#[derive(Default)]
+struct RouteFailures {
+    sent: Vec<CompactError>,
+    unsent: Vec<CompactError>,
+}
+
+impl RouteFailures {
+    fn push_sent(&mut self, error: CompactError) {
+        if !self.sent.iter().any(|seen| same_failure(seen, &error)) {
+            self.sent.push(error);
+        }
+    }
+
+    fn push_unsent(&mut self, error: CompactError) {
+        if !self.unsent.iter().any(|seen| same_failure(seen, &error)) {
+            self.unsent.push(error);
+        }
+    }
+
+    /// A failure that ends the run: cancellation is reported alone, anything else joins the earlier failures.
+    fn terminal(mut self, error: CompactError, sent: bool) -> CompactError {
+        if matches!(error, CompactError::Aborted) {
+            return error;
+        }
+        if sent {
+            self.push_sent(error);
+        } else {
+            self.push_unsent(error);
+        }
+        self.into_error()
+    }
+
+    fn into_error(self) -> CompactError {
+        let mut entries = self.sent;
+        for error in self.unsent {
+            if !entries.iter().any(|seen| same_failure(seen, &error)) {
+                entries.push(error);
+            }
+        }
+        let mut entries = entries.into_iter();
+        let Some(first) = entries.next() else {
+            return CompactError::Failed("compact summary route unavailable".into());
+        };
+        let later: Vec<String> = entries
+            .map(|error| match error {
+                CompactError::RouteFailed(text, route) => format!("{text} ({}/{})", route.provider, route.model),
+                other => compact_error_text(&other).to_owned(),
+            })
+            .collect();
+        if later.is_empty() {
+            return first;
+        }
+        let joined = format!("{}; then {}", compact_error_text(&first), later.join("; then "));
+        match first {
+            CompactError::Overflow(_) => CompactError::Overflow(joined),
+            CompactError::Failed(_) => CompactError::Failed(joined),
+            CompactError::RouteFailed(_, route) => CompactError::RouteFailed(joined, route),
+            CompactError::Aborted => CompactError::Aborted,
+        }
+    }
+}
+
 /// Tries the plan's fork, then its routes in order, each with one request. A route that is out of
 /// quota, unavailable, timed out, overflowing, or returns a refused/empty/truncated
 /// isolated answer fails that route and falls to the next distinct route;
@@ -1628,8 +1708,7 @@ pub(crate) async fn summarize_on_plan_with_trim_plan(
     let warm = cx.fork.warm();
     let session = cx.resolver.session_id();
     let mut tried: HashSet<(String, String)> = HashSet::new();
-    let mut sent_failure: Option<CompactError> = None;
-    let mut unsent_failure: Option<CompactError> = None;
+    let mut failures = RouteFailures::default();
     let mut prior_spend: Vec<ForkSpend> = Vec::new();
     // The routes the whole history did not fit, so were sent nothing, in the order tried.
     let mut overflowed: Vec<(SummaryRoute, &'static str)> = Vec::new();
@@ -1657,24 +1736,24 @@ pub(crate) async fn summarize_on_plan_with_trim_plan(
                     }
                     if not_forked.sent {
                         tried.insert((route.provider_name.clone(), route.model.clone()));
-                        sent_failure = Some(unanswered(&not_forked, &route));
+                        failures.push_sent(unanswered(&not_forked, &route));
                     }
                     unforked_reason = Some(not_forked.reason);
                 }
                 Err((reason, error)) if matches!(error, SummaryFailure::NextRoute(_) | SummaryFailure::Overflow(_)) => {
                     log_route_fallback(session, route.step.name(), Some(&route.provider_name), &route.model, RequestKind::Fork, reason.as_str());
                     tried.insert((route.provider_name.clone(), route.model.clone()));
-                    sent_failure = Some(on_route(error, &route));
+                    failures.push_sent(on_route(error, &route));
                     unforked_reason = Some("timeout");
                 }
-                Err((_, error)) => return Err(on_route(error, &route)),
+                Err((_, error)) => return Err(failures.terminal(on_route(error, &route), true)),
             },
             Ok(None) => {}
             Err(error) if matches!(error, SummaryFailure::NextRoute(_)) => {
                 log_route_fallback(session, RouteStep::Session.name(), None, "unresolved", RequestKind::Fork, FailureReason::ProviderUnavailable.as_str());
-                sent_failure = Some(error.into());
+                failures.push_unsent(error.into());
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(failures.terminal(error.into(), false)),
         }
     }
     let candidates = plan.steps.iter().flat_map(|&step| std::iter::repeat(step).zip(cx.resolver.candidates(step)));
@@ -1683,10 +1762,10 @@ pub(crate) async fn summarize_on_plan_with_trim_plan(
             Ok(route) => route,
             Err(error) if matches!(error, SummaryFailure::NextRoute(_)) => {
                 log_route_fallback(session, step.name(), None, "unresolved", RequestKind::Isolated, FailureReason::ProviderUnavailable.as_str());
-                sent_failure = Some(error.into());
+                failures.push_unsent(error.into());
                 continue;
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(failures.terminal(error.into(), false)),
         };
         let Some(route) = route else { continue };
         if !tried.insert((route.provider_name.clone(), route.model.clone())) {
@@ -1703,17 +1782,17 @@ pub(crate) async fn summarize_on_plan_with_trim_plan(
                         prior_spend.push(spent);
                     }
                     if not_forked.sent {
-                        sent_failure = Some(unanswered(&not_forked, &route));
+                        failures.push_sent(unanswered(&not_forked, &route));
                         continue;
                     }
                     not_forked.reason
                 }
                 Err((reason, error)) if matches!(error, SummaryFailure::NextRoute(_) | SummaryFailure::Overflow(_)) => {
                     log_route_fallback(session, route.step.name(), Some(&route.provider_name), &route.model, RequestKind::Fork, reason.as_str());
-                    sent_failure = Some(on_route(error, &route));
+                    failures.push_sent(on_route(error, &route));
                     continue;
                 }
-                Err((_, error)) => return Err(on_route(error, &route)),
+                Err((_, error)) => return Err(failures.terminal(on_route(error, &route), true)),
             }
         } else {
             "cold_cache"
@@ -1725,15 +1804,18 @@ pub(crate) async fn summarize_on_plan_with_trim_plan(
                 log_route_fallback(session, route.step.name(), Some(&route.provider_name), &route.model, RequestKind::Isolated, err.reason.as_str());
                 let unfit = err.unsent && matches!(err.failure, SummaryFailure::Overflow(_));
                 if err.unsent {
-                    unsent_failure = Some(on_route(err.failure, &route));
+                    failures.push_unsent(on_route(err.failure, &route));
                 } else {
-                    sent_failure = Some(on_route(err.failure, &route));
+                    failures.push_sent(on_route(err.failure, &route));
                 }
                 if unfit {
                     overflowed.push((route, reason));
                 }
             }
-            Err(err) => return Err(on_route(err.failure, &route)),
+            Err(err) => {
+                let sent = !err.unsent;
+                return Err(failures.terminal(on_route(err.failure, &route), sent));
+            }
         }
     }
     // When no route wrote the whole history, try each untouched route whose window was too small:
@@ -1746,15 +1828,18 @@ pub(crate) async fn summarize_on_plan_with_trim_plan(
                 prior_spend.extend(route_spend);
                 log_route_fallback(session, route.step.name(), Some(&route.provider_name), &route.model, RequestKind::Isolated, err.reason.as_str());
                 if err.unsent {
-                    unsent_failure = Some(on_route(err.failure, &route));
+                    failures.push_unsent(on_route(err.failure, &route));
                 } else {
-                    sent_failure = Some(on_route(err.failure, &route));
+                    failures.push_sent(on_route(err.failure, &route));
                 }
             }
-            Err(err) => return Err(on_route(err.failure, &route)),
+            Err(err) => {
+                let sent = !err.unsent;
+                return Err(failures.terminal(on_route(err.failure, &route), sent));
+            }
         }
     }
-    Err(sent_failure.or(unsent_failure).unwrap_or_else(|| CompactError::Failed("compact summary route unavailable".into())))
+    Err(failures.into_error())
 }
 
 #[cfg(test)]
@@ -2872,5 +2957,78 @@ mod tests {
             "window 2 must be able to exceed window 1's halved retry ceiling when provider budget permits"
         );
         assert!(accepted[0].contains("GROW_MSG_00") && accepted.last().expect("final window").contains("GROW_MSG_15"));
+    }
+
+    fn route_failed(text: &str, provider: &str, model: &str) -> CompactError {
+        CompactError::RouteFailed(text.into(), CompactRoute { provider: provider.into(), model: model.into() })
+    }
+
+    #[test]
+    fn failures_lead_with_the_first_sent_cause_and_list_each_distinct_later_one_once() {
+        let mut failures = RouteFailures::default();
+        failures.push_unsent(CompactError::Failed("no provider resolved".into()));
+        failures.push_sent(route_failed("summary timed out after 300000ms", "p-a", "m-a"));
+        failures.push_sent(route_failed("summary timed out after 300000ms", "p-a", "m-a"));
+        failures.push_sent(route_failed("summary timed out after 300000ms", "p-b", "m-b"));
+        failures.push_unsent(CompactError::Failed("no provider resolved".into()));
+        match failures.into_error() {
+            CompactError::RouteFailed(message, route) => {
+                assert_eq!(
+                    message,
+                    "summary timed out after 300000ms; then summary timed out after 300000ms (p-b/m-b); then no provider resolved"
+                );
+                assert_eq!((route.provider.as_str(), route.model.as_str()), ("p-a", "m-a"));
+            }
+            other => panic!("expected the first sent failure to lead, got {other:?}"),
+        }
+        assert!(matches!(RouteFailures::default().into_error(), CompactError::Failed(message) if message == "compact summary route unavailable"));
+    }
+
+    #[test]
+    fn terminal_failure_joins_earlier_failures_but_abort_stands_alone() {
+        let mut failures = RouteFailures::default();
+        failures.push_sent(route_failed("summary timed out after 300000ms", "p-a", "m-a"));
+        match failures.terminal(route_failed("invalid api key", "p-b", "m-b"), true) {
+            CompactError::RouteFailed(message, route) => {
+                assert_eq!(message, "summary timed out after 300000ms; then invalid api key (p-b/m-b)");
+                assert_eq!(route.model, "m-a");
+            }
+            other => panic!("expected the timeout to lead, got {other:?}"),
+        }
+        let mut failures = RouteFailures::default();
+        failures.push_sent(route_failed("summary timed out after 300000ms", "p-a", "m-a"));
+        assert!(matches!(failures.terminal(CompactError::Aborted, true), CompactError::Aborted));
+    }
+
+    #[tokio::test]
+    async fn non_retryable_failure_after_a_timeout_keeps_the_timeout_as_the_cause() {
+        let owner = ProviderId::from("test");
+        let meter = MessageMeter { media: &NoMedia, replay_owner: &owner };
+        let fresh = FreshContext {
+            tail: TailContext { meter: &meter, rows: &RawRows, archive: &NoArchive, redactor: &NoRedaction, preview: true },
+            attachments: &NoAttachments,
+        };
+        let messages = six_records();
+        let maint = Arc::new(QueueSender::new(vec![StepReply::Err(SummaryFailure::NextRoute("summary timed out after 300000ms".into()))]));
+        let session = Arc::new(QueueSender::new(vec![StepReply::Err(SummaryFailure::Failed("invalid api key".into()))]));
+        let resolver = StaticResolver {
+            session: Some("sess-timeout-then-reject"),
+            routes: vec![
+                RouteEntry { step: RouteStep::Maintainer, provider: "p-cheap", model: "cheap-m", context_window: 3_000, sender: maint.clone() },
+                RouteEntry { step: RouteStep::Session, provider: "p-main", model: "main-m", context_window: 3_000, sender: session.clone() },
+            ],
+        };
+
+        let err = summarize_on_plan(&plan_context(&fresh, &resolver, &messages), &plan(SummaryMode::Maintainer, false)).await.expect_err("both routes fail");
+
+        assert_eq!((maint.prompts().len(), session.prompts().len()), (1, 1));
+        match err {
+            CompactError::RouteFailed(message, route) => {
+                assert!(message.starts_with("summary timed out after 300000ms"), "unexpected message: {message}");
+                assert!(message.contains("invalid api key"), "unexpected message: {message}");
+                assert_eq!(route.model, "cheap-m");
+            }
+            other => panic!("expected the timeout RouteFailed to lead, got {other:?}"),
+        }
     }
 }

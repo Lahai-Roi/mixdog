@@ -1,0 +1,90 @@
+{
+  "schemaVersion": 1,
+  "id": "freedog",
+  "label": "Freedog",
+  "base": "mixdog",
+  "appliesTo": {
+    "roles": ["lead"],
+    "models": [
+      "claude-opus-5*",
+      "claude-fable-5*",
+      "gpt-6*-astra*",
+      "gemini-4-neon*",
+      "gemini-4-carbon*"
+    ]
+  },
+  "rules": {
+    "mode": "replace",
+    "disabled": ["shared/25-plan"]
+  },
+  "tools": {
+    "eager": {
+      "native": [
+        "shell",
+        "task",
+        "read",
+        "grep",
+        "glob",
+        "find",
+        "list",
+        "code_graph",
+        "explore",
+        "edit",
+        "apply_patch",
+        "agent",
+        "ask_user",
+        "web_search",
+        "todo",
+        "Skill"
+      ],
+      "bridge": [
+        "shell",
+        "task",
+        "read",
+        "grep",
+        "glob",
+        "find",
+        "list",
+        "code_graph",
+        "explore",
+        "edit",
+        "apply_patch",
+        "agent",
+        "ask_user",
+        "web_search",
+        "todo",
+        "Skill"
+      ]
+    }
+  },
+  "skills": {
+    "listing": "trigger"
+  },
+  "offload": {
+    "defaultChars": 50000,
+    "grepChars": 50000,
+    "shellChars": 30000,
+    "previewChars": 8000
+  },
+  "delivery": {
+    "shellChars": 24000
+  },
+  "compaction": {
+    "auto": true,
+    "autoCompactTokenLimit": null,
+    "idleAutoClear": false,
+    "summaryMode": "self",
+    "timeoutMs": 300000
+  },
+  "loopGuard": {
+    "repeatFailLimit": 3
+  },
+  "guards": {
+    "todoNudges": false,
+    "shellFileReadNote": false
+  },
+  "meter": {
+    "enabled": false,
+    "fields": ["context", "elapsed"]
+  }
+}

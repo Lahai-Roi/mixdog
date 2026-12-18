@@ -409,7 +409,10 @@ function noticeBody(item: TranscriptItem): ReactNode {
   const rawDetail =
     coded?.detail ?? (typeof item.detail === 'string' && item.detail.trim() ? item.detail.trim() : undefined);
   const detail = rawDetail && rawDetail !== body ? rawDetail : undefined;
-  if (coded && (coded.code === 'route-switched' || coded.code === 'route-recovered')) {
+  if (
+    coded &&
+    (coded.code === 'route-switched' || coded.code === 'route-recovered' || coded.code === 'child-route-switched')
+  ) {
     return <ModelSwitchDivider label={coded.text} detail={detail} />;
   }
   return (

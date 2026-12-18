@@ -9,6 +9,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use mixdog_agent::compact::blob_reads::turn_cancel;
 use mixdog_core_api::domain::tool::ToolIo;
+use mixdog_core_base::support::on_lane;
+use mixdog_core_config::harness;
+use mixdog_core_prompt::prompt::source_files::LiveFiles;
 use mixdog_core_prompt::prompt::compose::ProfileSkip;
 use mixdog_core_prompt::prompt::notice::OwnedSections;
 use mixdog_core_prompt::prompt::real_sources::RealSources;
@@ -23,6 +26,8 @@ use mixdog_store::agent_mode::session_mode_of;
 use mixdog_store::schema::record::Header;
 use serde_json::Value;
 
+use super::harness_overlay::OverlayFiles;
+use super::harness_overlay::harness_pin;
 use super::prewarm::ComposeJob;
 use super::prewarm::PromptFacts;
 use super::prewarm::StartupProbes;
@@ -68,6 +73,11 @@ pub trait PromptRebuild: Send + Sync + 'static {
     /// separate lightweight path (callers fall back to [`Self::rebuild`]).
     async fn sections(&self, _request: &RebuildRequest) -> Result<Option<OwnedSections>, String> {
         Ok(None)
+    }
+
+    /// The harness preset a new Lead conversation on this route is pinned to; `None` composes the shipped rules.
+    async fn harness_pin(&self, _provider: &str, _model: &str) -> Option<String> {
+        None
     }
 }
 
@@ -124,6 +134,8 @@ struct Owned {
     core_memory: String,
     skill_manifest: String,
     isolated_worktree_root: Option<String>,
+    /// The harness preset the header pins, `None` for none or `mixdog`.
+    harness: Option<String>,
 }
 
 impl Owned {
@@ -213,6 +225,7 @@ impl ComposedPrompt {
             ["name", "id"].iter().find_map(|key| request.target.summary.get(*key).and_then(Value::as_str).filter(|name| !name.is_empty())).map(str::to_owned);
         let isolated_worktree_root =
             header.get("isolatedWorktreeRoot").and_then(Value::as_str).map(str::trim).filter(|root| !root.is_empty()).map(str::to_owned);
+        let harness = header.get(harness::HEADER_PRESET).and_then(Value::as_str).filter(|id| *id != harness::MIXDOG).map(str::to_owned);
         let owned = Arc::new(Owned {
             session_id: text("id"),
             system_prompt: identity.get("systemPrompt").and_then(Value::as_str).unwrap_or_default().to_owned(),
@@ -228,6 +241,7 @@ impl ComposedPrompt {
             core_memory,
             skill_manifest,
             isolated_worktree_root,
+            harness,
             config,
             request,
         });
@@ -241,14 +255,29 @@ impl PromptRebuild for ComposedPrompt {
         let (owned, workflow_name) = self.prepare_owned(request).await?;
         let reads = {
             let owned = owned.clone();
-            Arc::new(move |paths: PromptPaths<'_>| read_session_prompt_files(&owned.input(), &paths))
+            Arc::new(move |paths: PromptPaths<'_>| match owned.harness.as_deref() {
+                None => read_session_prompt_files(&owned.input(), &paths),
+                Some(preset) => {
+                    let overlay = OverlayFiles::new(paths.files, paths.plugin_root, paths.data_dir, preset);
+                    read_session_prompt_files(&owned.input(), &PromptPaths { plugin_root: paths.plugin_root, data_dir: paths.data_dir, files: &overlay });
+                }
+            })
         };
         // The stamp of the profile the prompt is composed from. An agent's own session keeps no stamp.
         let stamp = owned.agent.clone().filter(|_| !owned.owner_is_agent).map(|agent| (agent, owned.agent_mode));
         let wants = SourceWants { profile_revision: stamp.clone(), ..session_prompt_wants(&owned.input()) };
         let assemble = Arc::new(move |paths: PromptPaths<'_>, sources: &RealSources<'_>| {
             let profile_revision = stamp.as_ref().map(|(agent, mixy)| sources.agent_profile_revision(agent, *mixy)).unwrap_or_default();
-            let mut prompt = compose_session_prompt(&owned.input(), &paths, sources);
+            let mut prompt = match owned.harness.as_deref() {
+                None => compose_session_prompt(&owned.input(), &paths, sources),
+                Some(preset) => {
+                    let overlay = OverlayFiles::new(paths.files, paths.plugin_root, paths.data_dir, preset);
+                    let overlaid = PromptPaths { plugin_root: paths.plugin_root, data_dir: paths.data_dir, files: &overlay };
+                    let mut prompt = compose_session_prompt(&owned.input(), &overlaid, sources);
+                    prompt.harness_revision = overlay.revision().to_owned();
+                    prompt
+                }
+            };
             prompt.profile_revision = profile_revision;
             prompt
         });
@@ -270,6 +299,11 @@ impl PromptRebuild for ComposedPrompt {
         let mut sections = compose(&self.io, &self.probes, &self.observed, self.facts.clone(), &turn_cancel(), job).await?;
         sections.workflow_name = workflow_name;
         Ok(Some(sections))
+    }
+
+    async fn harness_pin(&self, _provider: &str, model: &str) -> Option<String> {
+        let (facts, model) = (self.facts.clone(), model.to_owned());
+        on_lane(self.io.interactive, &turn_cancel(), move |_lane| harness_pin(&LiveFiles, &facts.plugin_root, &facts.data_dir, &model)).await.ok().flatten()
     }
 }
 
@@ -450,5 +484,66 @@ mod tests {
         assert!(core.contains("# Core Memory\n- prefers tabs\n- alpha builds with make"), "{core}");
         let moved = session_core_memory(&composer.core_memory, &header, &copy.path().to_string_lossy(), "", false).await.unwrap_or_default();
         assert!(moved.contains("- alpha builds with make"), "{moved}");
+    }
+
+    /// A coding Lead's header in `cwd`, with `extra` keys over it.
+    fn lead_header(cwd: &Path, extra: Value) -> Header {
+        let mut header = serde_json::json!({
+            "id": "t-lead",
+            "sessionMode": "coding",
+            "cwd": cwd.to_string_lossy(),
+            "promptIdentity": { "systemPrompt": "", "skipAgentRules": false, "profileSkip": {}, "agent": "lead" },
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        header.extend(extra.as_object().cloned().unwrap_or_default());
+        header
+    }
+
+    #[allow(clippy::disallowed_methods, reason = "the test writes its harness files on the test thread")]
+    fn write_harness(data: &Path, files: &[(&str, &str)]) {
+        for (path, text) in files {
+            let target = data.join(path);
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::write(target, text).unwrap();
+        }
+    }
+
+    /// D1: the `mixdog` preset composes exactly today's prompt. A Lead with no pin, the same Lead pinned to `mixdog`, and
+    /// the unpinned Lead while `active.json` names freedog and a broken user preset sits in the data folder all compose
+    /// the same full prompt, with no harness revision; a freedog pin is what changes it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mixdog_preset_byte_identical_to_the_unpinned_prompt() {
+        let data = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let composer = composer(data.path());
+        let lead = |extra: Value| request(lead_header(project.path(), extra), None);
+        let plain = composer.rebuild(lead(Value::Null)).await.unwrap();
+        let pinned = composer.rebuild(lead(serde_json::json!({ "harnessPresetId": "mixdog" }))).await.unwrap();
+        assert_eq!(plain, pinned);
+        write_harness(
+            data.path(),
+            &[("harness/active.json", r#"{"presetId":"freedog"}"#), ("harness/presets/broken/preset.json", "{ not json"), ("harness/lkg/active.json", "{")],
+        );
+        let unpinned = composer.rebuild(lead(Value::Null)).await.unwrap();
+        assert_eq!(plain, unpinned);
+        assert_eq!(plain.harness_revision, "");
+        let freedog = composer.rebuild(lead(serde_json::json!({ "harnessPresetId": "freedog" }))).await.unwrap();
+        assert_ne!(freedog.blocks.base, plain.blocks.base);
+        assert_eq!(freedog.harness_revision.len(), 24);
+        let broken = composer.rebuild(lead(serde_json::json!({ "harnessPresetId": "broken" }))).await.unwrap();
+        assert_eq!(broken.blocks, plain.blocks, "an unusable pin composes the shipped rules");
+    }
+
+    /// The pin a new conversation takes follows `active.json` and the preset's `appliesTo` models.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_pin_follows_the_active_preset_and_its_models() {
+        let data = tempfile::tempdir().unwrap();
+        let composer = composer(data.path());
+        assert_eq!(composer.harness_pin("anthropic-oauth", "claude-opus-5-5").await, None);
+        write_harness(data.path(), &[("harness/active.json", r#"{"presetId":"freedog"}"#)]);
+        assert_eq!(composer.harness_pin("anthropic-oauth", "claude-opus-5-5").await.as_deref(), Some("freedog"));
+        assert_eq!(composer.harness_pin("anthropic", "claude-sonnet-4-5").await, None);
     }
 }

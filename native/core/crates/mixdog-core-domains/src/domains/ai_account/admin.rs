@@ -16,6 +16,8 @@ use mixdog_ai::accounts::policy::Limit;
 use mixdog_ai::accounts::policy::account_blocked_until;
 use mixdog_ai::accounts::policy::account_limit;
 use mixdog_ai::oauth::CredentialIo;
+use mixdog_ai::providers::antigravity_cli::binary as agy_binary;
+use mixdog_ai::providers::antigravity_cli::binary::AgyBinaryAction;
 use mixdog_ai::providers::google::auth::vertex::parse_service_account;
 use mixdog_ai::registry::keys::SecretVault;
 use mixdog_ai::registry::keys::api_key_account;
@@ -508,6 +510,36 @@ impl ProviderAdmin {
             }
             Err(_) => tracing::warn!("[acp] Previous sign-in unavailable; check again on provider refresh"),
         }
+    }
+
+    /// `account/refreshProviderSetup`'s `antigravityBinaryAction`: a check, update, rollback or policy change of the
+    /// managed Antigravity CLI binary. The caller has refused it to any origin but this PC.
+    pub(super) async fn control_antigravity_binary(&self, action: AgyBinaryAction) -> Result<(), Failure> {
+        Self::require_local()?;
+        agy_binary::control_binary(self.accounts.data_dir(), self.credential_io, action).await.map(|_| ()).map_err(Failure::error)
+    }
+
+    /// The setup with the managed Antigravity CLI binary's state as `binary` on the `acp-antigravity` row. Read fresh
+    /// on every publish: the setup itself is cached, and the hosts' builds change under it.
+    pub(super) async fn with_antigravity_binary(&self, mut setup: Value) -> Value {
+        let id = mixdog_ai::providers::antigravity_cli::PROVIDER_ID;
+        let is_row = |row: &Value| row.get("id").and_then(Value::as_str) == Some(id);
+        let listed = setup.get("oauth").and_then(Value::as_array).is_some_and(|rows| rows.iter().any(is_row));
+        if setup.get("managedByClient") == Some(&Value::Bool(true)) || !listed {
+            return setup;
+        }
+        let status = match agy_binary::binary_status(self.accounts.data_dir(), self.credential_io).await {
+            Ok(status) => serde_json::to_value(status).unwrap_or(Value::Null),
+            Err(error) => {
+                tracing::warn!(%error, "[acp] Antigravity CLI binary state unavailable");
+                return setup;
+            }
+        };
+        let rows = setup.get_mut("oauth").and_then(Value::as_array_mut);
+        if let Some(row) = rows.and_then(|rows| rows.iter_mut().find(|row| is_row(row))).and_then(Value::as_object_mut) {
+            row.insert("binary".into(), status);
+        }
+        setup
     }
 
     async fn claim_sign_in(&self, id: &str) {

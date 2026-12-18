@@ -687,6 +687,7 @@ impl SessionActor {
             live: Default::default(),
             verb: super::super::live_end::done_verb(self.turns_closed),
             live_call: Default::default(),
+            stream_deltas: Default::default(),
             tokens_at_start: self.stats.tokens(),
             shown: shown.clone(),
             _core_abort: core_abort,

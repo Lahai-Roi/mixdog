@@ -1249,7 +1249,9 @@ impl SessionState {
         runtime.storage = (storage != StorageState::Ok).then_some(storage);
         // A retrying spinner shows the wait left now, from the deadline the state retains.
         if let Some(spinner) = runtime.spinner.as_mut() {
-            super::spinner::project_retry(spinner, super::spinner::core_now_ms());
+            let now = super::spinner::core_now_ms();
+            super::spinner::project_retry(spinner, now);
+            super::spinner::project_stream_delta(spinner, now);
         }
         // Node's runtime.clientHostPid: this process hosts the session runtime.
         runtime.client_host_pid = Some(std::process::id());

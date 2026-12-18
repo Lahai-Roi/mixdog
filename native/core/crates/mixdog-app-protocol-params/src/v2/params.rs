@@ -3147,6 +3147,12 @@ pub struct AccountRefreshProviderSetupParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "codegen", ts(type = "number"))]
     pub minimum_validity_ms: Option<u64>,
+    /// A change of the managed Antigravity CLI binary made first: `check`, `update`, `rollback` or `setPolicy`; refused unless the request comes from this PC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub antigravity_binary_action: Option<String>,
+    /// The update policy `setPolicy` stores: `auto`, `manual` or `hold`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub antigravity_binary_policy: Option<String>,
 }
 
 has_op_id!(AccountRefreshProviderSetupParams);

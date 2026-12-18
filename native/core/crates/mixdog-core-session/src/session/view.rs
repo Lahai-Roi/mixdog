@@ -319,25 +319,26 @@ impl FeedView for SessionView {
         Bytes::from(out)
     }
 
-    /// A thread that is retrying shows the wait left when the snapshot is delivered, not when it was first encoded: the cached bytes
-    /// serve every attach at the seq, so each delivery gets a copy with the digits of `retryInMs` set (the frame's size in copying,
-    /// nothing in encoding), and only while the view's spinner is `reconnecting`.
+    /// A thread that is retrying shows the wait left when the snapshot is delivered, not when it was first encoded, and one that
+    /// streams shows the silence so far: the cached bytes serve every attach at the seq, so each delivery gets a copy with the
+    /// digits of `retryInMs` / `lastStreamDeltaAgeMs` set (the frame's size in copying, nothing in encoding), and only while the
+    /// view's spinner is `reconnecting` or holds a stream-delta stamp.
     fn at_delivery(&self, frame: Bytes) -> Bytes {
-        let reconnecting = self
-            .state
-            .runtime
-            .as_ref()
-            .and_then(|runtime| runtime.spinner.as_ref())
-            .and_then(|spinner| spinner.get("mode"))
-            .and_then(serde_json::Value::as_str)
-            == Some("reconnecting");
-        if !reconnecting {
+        let spinner = self.state.runtime.as_ref().and_then(|runtime| runtime.spinner.as_ref());
+        let reconnecting = spinner.and_then(|spinner| spinner.get("mode")).and_then(serde_json::Value::as_str) == Some("reconnecting");
+        let streaming = super::spinner::holds_stream_delta(spinner);
+        if !reconnecting && !streaming {
             return frame;
         }
-        match super::spinner::project_retry_bytes(&frame, super::spinner::core_now_ms()) {
-            Some(projected) => Bytes::from(projected),
-            None => frame,
+        let now = super::spinner::core_now_ms();
+        let mut frame = frame;
+        if reconnecting && let Some(projected) = super::spinner::project_retry_bytes(&frame, now) {
+            frame = Bytes::from(projected);
         }
+        if streaming && let Some(projected) = super::spinner::project_stream_delta_bytes(&frame, now) {
+            frame = Bytes::from(projected);
+        }
+        frame
     }
 }
 

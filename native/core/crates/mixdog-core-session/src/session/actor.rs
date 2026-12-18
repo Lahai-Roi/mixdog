@@ -668,6 +668,8 @@ struct RunSlot {
     verb: &'static str,
     /// The spinner's `liveCall` (`turn-live-call.mjs`).
     live_call: super::live_call::LiveCall,
+    /// The rate limit of the spinner's `lastStreamDeltaAt`.
+    stream_deltas: super::spinner::StreamDeltas,
     /// The session's input and output tokens as the turn began (`turn.inputBaseline`, `turn.outputBaseline`).
     tokens_at_start: (u64, u64),
     /// The port's first-output mark ([`RunPort::schedule_title`]), set when the run ends.
@@ -2665,6 +2667,7 @@ impl SessionActor {
         self.stepped();
         loop {
             let deadline = self.book.next_deadline();
+            let stream_delta_at = self.stream_delta_due();
             let producers_open = self.outbox.producer_room() && self.producers.places.len() < self.ch.prod_rx.max_capacity();
             let marking = self.delete_closed.is_none() && self.delete_mark.is_some();
             tokio::select! {
@@ -2689,6 +2692,7 @@ impl SessionActor {
                 _ = sleep_until(self.idle_evict_at), if self.idle_evict_at.is_some() => { self.stepping(); self.on_idle_evict() }
                 _ = sleep_until(self.rest_at), if self.rest_at.is_some() => { self.stepping(); self.on_rest() }
                 _ = sleep_until(self.agent_idle_at), if self.agent_idle_at.is_some() => { self.stepping(); self.on_agent_process_idle() }
+                _ = sleep_until(stream_delta_at), if stream_delta_at.is_some() => { self.stepping(); self.flush_stream_delta() }
                 _ = sleep_until(self.frames.due()), if self.frames.due().is_some() => {
                     self.stepping();
                     let flushed = self.frames.flush();

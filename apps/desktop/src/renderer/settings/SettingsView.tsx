@@ -12,6 +12,7 @@ import {
   Heart,
   Keyboard,
   KeyRound,
+  Layers,
   ListChecks,
   Paintbrush,
   Palette,
@@ -95,6 +96,7 @@ const CATEGORY_ICONS = {
   work: Hammer,
   worktrees: FolderGit2,
   delegation: ScrollText,
+  harness: Layers,
 } satisfies Record<SettingsCategory, typeof Settings>;
 
 /** Warms the active tab's cache immediately and defers non-active tab IPC

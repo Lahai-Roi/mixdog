@@ -996,7 +996,10 @@ impl SessionActor {
                 if let Some(detail) = params.detail.filter(|detail| !detail.trim().is_empty()) {
                     payload = payload.detail(detail);
                 }
-                self.notice_coded(None, &value, tone, payload)
+                match payload.params.get("dedupId").filter(|key| !key.is_empty()).cloned() {
+                    Some(key) => self.notice_coded_once(&key, &value, tone, payload),
+                    None => self.notice_coded(None, &value, tone, payload),
+                }
             }
             None => self.notice(None, &value, tone),
         };
