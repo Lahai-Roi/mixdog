@@ -279,6 +279,14 @@ impl ToolModules {
         Ok(serde_json::json!({ "enabled": enabled }))
     }
 
+    /// What follows an imported settings bundle that wrote the recap switch or the auto reasoning base: the caches the
+    /// switch changes are dropped and the published value is recomputed, as `set_recap_enabled` does after its write.
+    pub async fn settings_imported(&self) {
+        self.host.invalidate_pre_session_tool_surface();
+        self.host.invalidate_context_status_cache();
+        self.refresh().await;
+    }
+
     /// `setMemoryToolsEnabled`: the memory master toggle (tools, injection, recap together).
     pub async fn set_memory_tools_enabled(&self, enabled: bool) -> Result<Value, ToolModulesError> {
         self.write(move |doc| {

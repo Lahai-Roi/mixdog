@@ -10,19 +10,17 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::path::PathBuf;
 
 use mixdog_core_api::CoreError;
 use mixdog_core_api::CoreRequest;
 use mixdog_core_base::support::coded;
 use mixdog_core_base::support::failed;
 use mixdog_core_base::support::on_lane;
-use mixdog_core_base::support::write_atomic;
 use mixdog_core_config::config::Config;
+use mixdog_core_config::config::ConfigError;
 use mixdog_core_config::config::bundle as cfg;
 use mixdog_core_config::harness;
 use mixdog_core_config::harness::HarnessFiles;
-use mixdog_core_config::harness::Layout;
 use mixdog_core_config::harness::PRESET_FILE;
 use mixdog_core_config::harness::RULE_DIRS;
 use mixdog_core_config::harness::RULES_DIR;
@@ -43,10 +41,17 @@ use super::FILE_MAX_BYTES;
 use super::InstructionPaths;
 use super::InstructionsService;
 use super::MODES;
+use super::STYLES;
 use super::bad_argument;
 use super::decode_file;
 use super::locked;
 use super::op_tag;
+use super::presets::Archive;
+use super::presets::Disk;
+use super::presets::exclusive;
+use super::presets::layout;
+use super::presets::put;
+use super::presets::reserve;
 use super::style_id_of;
 use super::style_slug;
 
@@ -74,34 +79,6 @@ type Files = BTreeMap<String, String>;
 type Doc = Map<String, Value>;
 
 // the disk
-
-struct Disk<'a, P>(&'a P);
-
-impl<P: ReadProof> HarnessFiles for Disk<'_, P> {
-    fn read(&self, path: &Path) -> Option<Vec<u8>> {
-        mixdog_fsio::read(self.0, path).ok()
-    }
-
-    fn names(&self, dir: &Path) -> Result<Option<Vec<String>>, String> {
-        let unlistable = |error: std::io::Error| format!("{} cannot be listed: {error}", dir.display());
-        let entries = match mixdog_fsio::read_dir(self.0, dir) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(unlistable(error)),
-        };
-        let mut names = Vec::new();
-        for entry in entries {
-            if let Ok(name) = entry.map_err(unlistable)?.file_name().into_string() {
-                names.push(name);
-            }
-        }
-        Ok(Some(names))
-    }
-}
-
-fn layout(paths: &InstructionPaths) -> Layout<'_> {
-    Layout { upstream_rules: &paths.shipped_rules, shipped_presets: &paths.shipped_harness, data_dir: &paths.data_dir }
-}
 
 /// `None` when there is no file, else its text or why it cannot serve.
 fn read_text<P: ReadProof>(lane: &P, path: &Path) -> Option<Result<String, &'static str>> {
@@ -524,10 +501,20 @@ fn plan_one<P: ReadProof>(lane: &P, paths: &InstructionPaths, doc: &Doc, parsed:
         return plan;
     }
     let Some(section) = incoming.and_then(Value::as_object) else { return plan };
-    let items = match file_items(id, section) {
+    let mut items = match file_items(id, section) {
         Ok(items) => items,
         Err(reason) => return plan.invalid(reason),
     };
+    if relay {
+        // A phone's own setter writes the shipped output styles only.
+        let (kept, shut): (Vec<Item>, Vec<Item>) =
+            items.into_iter().partition(|item| !matches!(&item.file, File::OutputStyle(stem) if !STYLES.iter().any(|(style, _)| *style == stem.as_str())));
+        for item in shut {
+            plan.warnings.push(format!("{}: {}, not applied from this device", item.rel, cfg::DESKTOP_ONLY));
+            plan.config.blocked = true;
+        }
+        items = kept;
+    }
     if items.is_empty() {
         return plan.settle();
     }
@@ -585,114 +572,36 @@ fn preview_json(plans: &[Plan], parsed: &Parsed) -> Value {
 
 // writing
 
-fn exclusive<T>(paths: &InstructionPaths, job: impl FnOnce() -> T) -> T {
-    locked(&harness::harness_root(&paths.data_dir), job)
-}
-
-fn put(lane: &InLane<DurabilityIo>, path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        mixdog_fsio::create_dir_all(lane, parent).map_err(|error| format!("creating {}: {error}", parent.display()))?;
-    }
-    write_atomic(lane, path, bytes, false).map_err(|failure| format!("writing {}: {}", path.display(), failure.error))
-}
-
-/// A new folder `<parent>/<stem>`, or `<stem>-<n>` when that name is taken, for the caller alone.
-fn reserve(lane: &InLane<DurabilityIo>, parent: &Path, stem: &str) -> Result<PathBuf, String> {
-    mixdog_fsio::create_dir_all(lane, parent).map_err(|error| format!("creating {}: {error}", parent.display()))?;
-    for attempt in 0..1000_u32 {
-        let candidate = parent.join(if attempt == 0 { stem.to_owned() } else { format!("{stem}-{attempt}") });
-        match mixdog_fsio::create_dir(lane, &candidate) {
-            Ok(()) => return Ok(candidate),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(format!("creating {}: {error}", candidate.display())),
-        }
-    }
-    Err(format!("no free folder for {stem} in {}", parent.display()))
-}
-
-/// The operation's folder in `<data>/harness/archive`, made before anything is written.
-struct Archive<'l> {
-    lane: &'l InLane<DurabilityIo>,
-    data: PathBuf,
-    folder: PathBuf,
-    op: String,
-    entries: Vec<Value>,
-}
-
-impl<'l> Archive<'l> {
-    fn create(lane: &'l InLane<DurabilityIo>, data: &Path, op: &str) -> Result<Self, String> {
-        let stem = format!("{}-import-{op}", chrono::Utc::now().format("%Y%m%dT%H%M%S%3fZ"));
-        let folder = reserve(lane, &harness::archive_root(data), &stem)?;
-        Ok(Self { lane, data: data.to_owned(), folder, op: op.to_owned(), entries: Vec::new() })
-    }
-
-    /// The folder's path below the data folder.
-    fn relative(&self) -> String {
-        format!("harness/archive/{}", self.folder.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default())
-    }
-
-    fn undo(&self, bytes: &[u8]) -> Result<(), String> {
-        put(self.lane, &self.folder.join("settings-bundle.json"), bytes)
-    }
-
-    fn target(&self, path: &Path) -> Result<(PathBuf, String), String> {
-        let rel = path.strip_prefix(&self.data).map_err(|_| format!("{} is outside the data folder", path.display()))?;
-        Ok((self.folder.join("files").join(rel), rel.to_string_lossy().replace('\\', "/")))
-    }
-
-    /// Copies the file at `path` here when there is one; it stays until it is replaced.
-    fn keep(&mut self, path: &Path) -> Result<(), String> {
-        let bytes = match mixdog_fsio::read(self.lane, path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(format!("reading {}: {error}", path.display())),
-        };
-        let (target, name) = self.target(path)?;
-        put(self.lane, &target, &bytes)?;
-        self.entries.push(json!({ "path": name, "action": "copied" }));
-        Ok(())
-    }
-
-    /// Moves the file or folder at `path` here when it exists; where it went.
-    fn take(&mut self, path: &Path) -> Result<Option<PathBuf>, String> {
-        if !mixdog_fsio::exists(self.lane, path).unwrap_or(false) {
-            return Ok(None);
-        }
-        let (target, name) = self.target(path)?;
-        if let Some(parent) = target.parent() {
-            mixdog_fsio::create_dir_all(self.lane, parent).map_err(|error| format!("creating {}: {error}", parent.display()))?;
-        }
-        mixdog_fsio::rename(self.lane, path, &target).map_err(|error| format!("archiving {}: {error}", path.display()))?;
-        self.entries.push(json!({ "path": name, "action": "moved" }));
-        Ok(Some(target))
-    }
-
-    fn finish(self) -> Result<(), String> {
-        let meta = json!({ "kind": "settings-import", "opId": self.op, "at": chrono::Utc::now().to_rfc3339(), "entries": self.entries });
-        put(self.lane, &self.folder.join("meta.json"), &harness::preset_bytes(&meta))
+fn text_of(error: &CoreError) -> String {
+    match error {
+        CoreError::DomainError { message: Some(message), .. } => message.to_string(),
+        other => format!("{other:?}"),
     }
 }
 
 /// A preset written whole to a staging folder and published by renaming it over the preset's folder, which moves to the
-/// archive first; a failed publish puts the old folder back.
-fn publish_preset(lane: &InLane<DurabilityIo>, paths: &InstructionPaths, archive: &mut Archive, preset: &PresetWrite, op: &str) -> Result<(), String> {
+/// archive first; a failed publish puts the old folder back, and the archive no longer lists it as moved.
+fn publish_preset(lane: &InLane<DurabilityIo>, paths: &InstructionPaths, archive: &mut Archive, preset: &PresetWrite, op: &str) -> Result<(), CoreError> {
     let presets_dir = harness::user_presets_dir(&paths.data_dir);
     let dir = presets_dir.join(&preset.id);
     let staging = reserve(lane, &presets_dir, &format!(".staging-{}-{op}", preset.id))?;
     for (sub, bytes) in &preset.files {
         put(lane, &staging.join(sub), bytes)?;
     }
-    let moved = archive.take(&dir)?;
+    let moved = archive.take_to(&dir)?;
     if let Err(error) = mixdog_fsio::rename(lane, &staging, &dir) {
-        if let Some(old) = moved {
-            let _ = mixdog_fsio::rename(lane, &old, &dir);
+        let mut message = format!("publishing {}: {error}", dir.display());
+        if let Some(old) = moved
+            && let Err(restore) = archive.untake(&old, &dir)
+        {
+            message.push_str(&format!("; {}", text_of(&restore)));
         }
-        return Err(format!("publishing {}: {error}", dir.display()));
+        return Err(failed(DOMAIN, message));
     }
     Ok(())
 }
 
-fn write_files(lane: &InLane<DurabilityIo>, paths: &InstructionPaths, archive: &mut Archive, plan: &Plan, op: &str) -> Result<(), String> {
+fn write_files(lane: &InLane<DurabilityIo>, paths: &InstructionPaths, archive: &mut Archive, plan: &Plan, op: &str) -> Result<(), CoreError> {
     let data = &paths.data_dir;
     for file in &plan.files {
         let target = data.join(&file.rel);
@@ -709,7 +618,7 @@ fn write_files(lane: &InLane<DurabilityIo>, paths: &InstructionPaths, archive: &
     Ok(())
 }
 
-fn write_active(lane: &InLane<DurabilityIo>, paths: &InstructionPaths, target: &str) -> Result<(), String> {
+fn write_active(lane: &InLane<DurabilityIo>, paths: &InstructionPaths, target: &str) -> Result<(), CoreError> {
     let bytes = harness::active_bytes(target);
     put(lane, &harness::active_file(&paths.data_dir), &bytes)?;
     put(lane, &harness::lkg_root(&paths.data_dir).join(harness::ACTIVE_FILE), &bytes)
@@ -721,26 +630,30 @@ struct FilesOutcome {
     /// The sections whose files are all written, in order.
     ready: Vec<&'static str>,
     stopped: Option<(String, String)>,
+    warnings: Vec<String>,
 }
 
 /// The archive, then each section's inert files until one fails.
 fn apply_files(lane: &InLane<DurabilityIo>, paths: &InstructionPaths, op: &str, work: &[Plan], undo: &[u8]) -> Result<FilesOutcome, CoreError> {
-    let mut archive = Archive::create(lane, &paths.data_dir, op).map_err(|message| failed(DOMAIN, message))?;
-    archive.undo(undo).map_err(|message| failed(DOMAIN, message))?;
+    let mut archive = Archive::for_import(lane, &paths.data_dir, op);
+    archive.record("settings-bundle.json", undo)?;
     let mut ready = Vec::new();
     let mut stopped = None;
     for plan in work {
         match write_files(lane, paths, &mut archive, plan, op) {
             Ok(()) => ready.push(plan.id),
-            Err(message) => {
-                stopped = Some((plan.id.to_owned(), message));
+            Err(error) => {
+                stopped = Some((plan.id.to_owned(), text_of(&error)));
                 break;
             }
         }
     }
-    let name = archive.relative();
-    let _ = archive.finish();
-    Ok(FilesOutcome { archive: name, ready, stopped })
+    let name = archive.reported();
+    let mut warnings = Vec::new();
+    if let Err(error) = archive.finish() {
+        warnings.push(format!("{name}/meta.json: not written ({})", text_of(&error)));
+    }
+    Ok(FilesOutcome { archive: name, ready, stopped, warnings })
 }
 
 // the service
@@ -766,6 +679,7 @@ struct Job {
     durability: DurabilityIo,
     cancel: tokio_util::sync::CancellationToken,
     changed: std::sync::Arc<dyn super::InstructionsChanged>,
+    mode: std::sync::Arc<dyn super::InstructionFilesMode>,
 }
 
 impl Job {
@@ -819,13 +733,24 @@ impl Job {
         let mut stopped = outcome.stopped.clone();
         let ready: Vec<&Plan> = work.iter().filter(|plan| outcome.ready.contains(&plan.id)).collect();
         let writing: Vec<&Plan> = ready.iter().copied().filter(|plan| plan.config.writes_config()).collect();
-        let mut config_failed: Vec<&'static str> = Vec::new();
-        if !writing.is_empty()
-            && let Err(error) = self.config.apply_bundle(writing.iter().map(|plan| plan.config.clone()).collect()).await
-        {
-            config_failed = writing.iter().map(|plan| plan.id).collect();
-            if stopped.is_none() {
-                stopped = Some((config_failed[0].to_owned(), error.node_message()));
+        let mut config_failed = false;
+        if !writing.is_empty() {
+            match self.config.apply_bundle(writing.iter().map(|plan| plan.config.clone()).collect()).await {
+                Ok(_) => {
+                    if writing.iter().any(|plan| plan.config.touches_published()) {
+                        self.mode.settings_imported().await;
+                    }
+                }
+                Err(error) => {
+                    config_failed = true;
+                    if stopped.is_none() {
+                        let message = match &error {
+                            ConfigError::Rejected(core) => text_of(core),
+                            other => other.node_message(),
+                        };
+                        stopped = Some((writing[0].id.to_owned(), message));
+                    }
+                }
             }
         }
         let mut active_pending = false;
@@ -835,16 +760,17 @@ impl Job {
                 let paths = self.paths.clone();
                 match on_lane(self.durability, &self.cancel, move |lane| exclusive(&paths, || write_active(lane, &paths, &target))).await? {
                     Ok(()) => active_pending = false,
-                    Err(message) => stopped = Some(("harness".to_owned(), message)),
+                    Err(error) => stopped = Some(("harness".to_owned(), text_of(&error))),
                 }
             }
         }
+        // A section is applied once everything its plan holds has landed: its files, its config keys, its active preset.
         let applied: Vec<&'static str> = wanted
             .iter()
             .copied()
-            .filter(|id| {
-                let planned = work.iter().any(|plan| plan.id == *id);
-                !planned || (outcome.ready.contains(id) && !config_failed.contains(id) && !(*id == "harness" && active_pending))
+            .filter(|id| match work.iter().find(|plan| plan.id == *id) {
+                None => true,
+                Some(plan) => outcome.ready.contains(id) && !(config_failed && plan.config.writes_config()) && !(plan.active.is_some() && active_pending),
             })
             .collect();
         if !outcome.ready.is_empty() {
@@ -857,6 +783,9 @@ impl Job {
             "archive": outcome.archive,
             "revision": self.revision().await?,
         });
+        if !outcome.warnings.is_empty() {
+            result["warnings"] = json!(outcome.warnings);
+        }
         if let Some((section, message)) = stopped {
             result["failed"] = json!({ "section": section, "message": message });
         }
@@ -929,6 +858,7 @@ impl InstructionsService {
             durability: self.durability,
             cancel: req.ctx.cancel.clone(),
             changed: self.changed.clone(),
+            mode: self.mode.clone(),
         };
         let again = (self.paths.clone(), host.config.clone(), host.app_version.clone(), self.interactive, req.ctx.cancel.clone());
         self.ops_run(

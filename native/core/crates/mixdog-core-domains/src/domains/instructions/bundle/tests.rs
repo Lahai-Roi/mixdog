@@ -19,7 +19,9 @@ use super::super::InstructionFilesMode;
 use super::super::InstructionsChanged;
 use super::*;
 
-struct Modes;
+/// The calls of `settings_imported` it has seen.
+#[derive(Default)]
+struct Modes(Arc<Mutex<usize>>);
 
 #[async_trait]
 impl InstructionFilesMode for Modes {
@@ -29,6 +31,10 @@ impl InstructionFilesMode for Modes {
 
     async fn current(&self) -> Value {
         json!({})
+    }
+
+    async fn settings_imported(&self) {
+        *self.0.lock().unwrap() += 1;
     }
 }
 
@@ -46,6 +52,7 @@ struct Rig {
     service: Arc<InstructionsService>,
     config: Config,
     announced: Arc<Announced>,
+    imported: Arc<Mutex<usize>>,
     data: tempfile::TempDir,
     next_op: u64,
 }
@@ -62,6 +69,8 @@ async fn rig(initial: Value) -> Rig {
     let lanes = ConfigLanes { read: tokens.interactive_io, write: tokens.durability_io };
     let (config, _) = Config::open(config_path, Arc::new(MockStatePublisher::default()), lanes).await.unwrap();
     let announced = Arc::new(Announced::default());
+    let modes = Modes::default();
+    let imported = modes.0.clone();
     let service = InstructionsService::new(
         InstructionPaths {
             shipped_orchestration: shipped.join("orchestration"),
@@ -70,13 +79,13 @@ async fn rig(initial: Value) -> Rig {
             shipped_harness: harness::shipped_presets_dir(&shipped),
             data_dir: data.path().to_owned(),
         },
-        Arc::new(Modes),
+        Arc::new(modes),
         announced.clone(),
         scopes(data.path(), "instructions").await,
         &tokens,
     );
     service.bind_settings_bundle(config.clone(), "9.9.9");
-    Rig { service, config, announced, data, next_op: 1 }
+    Rig { service, config, announced, imported, data, next_op: 1 }
 }
 
 /// The source install: settings of every section, the secrets a bundle must not carry, and the files of each section.
@@ -204,7 +213,9 @@ async fn an_export_holds_the_allowed_settings_and_files_and_no_secret() {
     let harness_files = sections["harness"]["files"].as_object().unwrap();
     assert!(harness_files.contains_key("harness/presets/my-lite/preset.json"));
     assert_eq!(serde_json::from_str::<Value>(harness_files["harness/active.json"].as_str().unwrap()).unwrap(), json!({ "presetId": "my-lite" }));
-    assert_eq!(sections["general"]["desktop"], json!({ "keepAwake": false }));
+    assert_eq!(sections["general"]["desktop"]["keepAwake"], false);
+    assert_eq!(sections["general"]["desktop"]["sessionAutoDeleteDays"], 30, "a default is exported as the value in force");
+    assert!(sections["general"]["desktop"].get("computerControl").is_none() && sections["general"]["desktop"].get("workspaceRoot").is_none());
     assert!(export["revision"].as_str().is_some_and(|revision| revision.len() == 24));
     assert_eq!(export["group"], "settings");
 }
@@ -306,6 +317,8 @@ async fn a_phone_may_not_import_routes_or_workflow() {
     let result = target.apply_as(&exported["bundle"], Some(json!(["harness", "style", "general"])), None, Origin::Relay).await.unwrap();
     assert_eq!(result["applied"], json!(["style", "harness", "general"]));
     assert!(target.data.path().join("harness/presets/my-lite/preset.json").exists());
+    assert!(!target.data.path().join("output-styles/mine.md").exists(), "a custom output style stays with the desktop");
+    assert!(target.data.path().join("orchestration/balanced.md").exists());
     assert_eq!(target.config.get("ui.theme"), Some(json!("nord")));
     assert_eq!(target.config.get("outputStyle"), None, "the output style stays with the desktop");
     assert_eq!(target.config.get("desktop.keepAwake"), Some(json!(false)));
@@ -395,4 +408,67 @@ async fn a_request_without_dry_run_false_only_previews() {
     assert!(answer.get("preview").is_some());
     assert!(target.archives().is_empty());
     assert_eq!(target.config.get("agent.default"), None);
+}
+
+const DETAILED: &str = "---\nname: detailed\ntitle: Detailed\n---\nBe thorough.\n";
+
+fn style_only(files: Value) -> Value {
+    json!({ "format": "freedog-settings-bundle", "schemaVersion": 1, "app": { "defaultsVersion": 3 }, "sections": { "style": { "files": files } } })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_imports_only_the_output_styles_its_own_setter_writes() {
+    let mut target = rig(json!({ "defaultsVersion": 3 })).await;
+    let custom = style_only(json!({ "output-styles/mine.md": STYLE }));
+    let preview = target.preview_as(&custom, Origin::Relay).await.unwrap();
+    assert_eq!(status_of(&preview, "style"), ("refused".into(), Some("desktopOnly".into())));
+    let result = target.apply_as(&custom, None, None, Origin::Relay).await.unwrap();
+    assert_eq!(result["applied"], json!([]));
+    assert!(!target.data.path().join("output-styles/mine.md").exists());
+    assert_eq!(status_of(&target.preview_as(&custom, Origin::Local).await.unwrap(), "style").0, "change");
+
+    let mixed = style_only(json!({ "output-styles/mine.md": STYLE, "output-styles/detailed.md": DETAILED }));
+    let result = target.apply_as(&mixed, Some(json!(["style"])), None, Origin::Relay).await.unwrap();
+    assert_eq!(result["applied"], json!(["style"]));
+    assert!(target.data.path().join("output-styles/detailed.md").exists(), "a shipped style id is the phone's to write");
+    assert!(!target.data.path().join("output-styles/mine.md").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_of_the_recap_switch_refreshes_what_the_setter_refreshes() {
+    let mut source = source().await;
+    let mut exported = source.export().await;
+    exported["bundle"]["sections"]["general"]["agent"]["recap"]["enabled"] = json!(false);
+    let mut target = rig(json!({ "defaultsVersion": 3 })).await;
+    let result = target.apply_as(&exported["bundle"], Some(json!(["general"])), None, Origin::Local).await.unwrap();
+    assert_eq!(result["applied"], json!(["general"]));
+    assert_eq!(target.config.get("agent.recap.enabled"), Some(json!(false)));
+    assert_eq!(*target.imported.lock().unwrap(), 1);
+    let again = target.apply_as(&exported["bundle"], Some(json!(["general"])), None, Origin::Local).await.unwrap();
+    assert_eq!(again["applied"], json!(["general"]));
+    assert_eq!(*target.imported.lock().unwrap(), 1, "nothing written, nothing refreshed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_archive_that_moved_a_folder_back_does_not_list_it_as_moved() {
+    let rig = rig(json!({ "defaultsVersion": 3 })).await;
+    let data = rig.data.path().to_owned();
+    let dir = data.join("harness/presets/p");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("preset.json"), "{}").unwrap();
+    let tokens = mixdog_rt::testing::tokens();
+    let (root, folder) = (data.clone(), dir.clone());
+    let meta = on_lane(tokens.durability_io, &tokio_util::sync::CancellationToken::new(), move |lane| {
+        let mut archive = Archive::for_import(lane, &root, "op");
+        let moved = archive.take_to(&folder).unwrap().unwrap();
+        assert!(!folder.exists());
+        archive.untake(&moved, &folder).unwrap();
+        let name = archive.reported();
+        archive.finish().unwrap();
+        std::fs::read_to_string(root.join(name).join("meta.json")).unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(dir.join("preset.json").exists());
+    assert_eq!(serde_json::from_str::<Value>(&meta).unwrap()["entries"], json!([]));
 }

@@ -86,10 +86,16 @@ pub trait InstructionFilesMode: Send + Sync {
     async fn set(&self, mode: &str) -> Result<Value, ToolModulesError>;
     /// The current tool-module settings, which a duplicate request answers.
     async fn current(&self) -> Value;
+    /// What follows an imported settings bundle that changed config the tool modules publish.
+    async fn settings_imported(&self) {}
 }
 
 #[async_trait]
 impl InstructionFilesMode for ToolModules {
+    async fn settings_imported(&self) {
+        ToolModules::settings_imported(self).await;
+    }
+
     async fn set(&self, mode: &str) -> Result<Value, ToolModulesError> {
         self.set_instruction_files(mode).await
     }

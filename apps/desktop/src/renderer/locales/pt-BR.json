@@ -11,7 +11,6 @@
   "\"{{path}}\" must be an object.": "\"{{path}}\" precisa ser um objeto.",
   "\"{{value0}}\" is not a reset mode — choose soft, mixed or hard.": "\"{{value0}}\" não é um modo de redefinição — escolha soft, mixed ou hard.",
   "(not set)": "(não definido)",
-  "(removed)": "(removido)",
   "[{{agent}}] Response model changed: {{from}} → {{to}}": "[{{agent}}] Modelo de resposta alterado: {{from}} → {{to}}",
   "[{{agent}}] Response model changed: {{to}}": "[{{agent}}] Modelo de resposta alterado: {{to}}",
   "{{current}}/{{total}} messages": "{{current}}/{{total}} mensagens",

@@ -151,6 +151,37 @@ test('the preview lists every section; PC-only parts cannot be picked and change
   await unmount();
 });
 
+test('general settings show their real before → after values; a key the file leaves out is not listed', async () => {
+  const general = {
+    id: 'general',
+    status: 'change',
+    changes: [
+      { key: 'compaction.autoCompactTokenLimit', before: 120000, after: 180000 },
+      { key: 'notifications.sound', before: false, after: true },
+      { key: 'profile.nickname', before: '', after: 'Hasu' },
+      { key: 'context.autoClear', before: 'off' },
+    ],
+  };
+  const run = fixtureRun([], {
+    saveInstructionFile: () => ({ ...PREVIEW, preview: { ...PREVIEW.preview, sections: [general] } }),
+  });
+  const { host, pick, unmount } = await mount({ run });
+  await pick(JSON.stringify(BUNDLE));
+  assert.match(section(host, 'general').textContent, /Changes: 3/);
+  const rows = [...section(host, 'general').querySelectorAll('.settings-bundle-changes li')].map((row) => [
+    row.querySelector('code').textContent,
+    row.querySelector('.settings-bundle-before').textContent,
+    row.querySelector('.settings-bundle-after').textContent,
+  ]);
+  assert.deepEqual(rows, [
+    ['compaction.autoCompactTokenLimit', '120000', '180000'],
+    ['notifications.sound', 'false', 'true'],
+    ['profile.nickname', '""', 'Hasu'],
+  ]);
+  assert.doesNotMatch(section(host, 'general').textContent, /removed|context\.autoClear/);
+  await unmount();
+});
+
 test('confirming applies the picked core sections with the preview revision, then the client section', async () => {
   window.localStorage.setItem('mixdog.desktop.chat-text-size.v1', 'large');
   const calls = [];
@@ -182,9 +213,10 @@ test('confirming applies the picked core sections with the preview revision, the
   assert.equal(clientAtApply, 'large', 'this device changes only after the core import succeeded');
   assert.equal(window.localStorage.getItem('mixdog.desktop.chat-text-size.v1'), 'small');
   assert.equal(window.localStorage.getItem('mixdog.remote-token'), null);
-  assert.deepEqual(JSON.parse(window.localStorage.getItem(CLIENT_BACKUP_KEY)).values, {
-    'mixdog.desktop.chat-text-size.v1': 'large',
-  });
+  assert.deepEqual(
+    JSON.parse(window.localStorage.getItem(CLIENT_BACKUP_KEY)).backups.map((backup) => backup.values),
+    [{ 'mixdog.desktop.chat-text-size.v1': 'large' }]
+  );
   const outcome = host.querySelector('.settings-bundle-outcome').textContent;
   assert.match(outcome, /Imported: Models, roles and fallbacks, Display preferences on this device/);
   assert.match(outcome, /C:\/data\/settings\/archive\/20261218/);

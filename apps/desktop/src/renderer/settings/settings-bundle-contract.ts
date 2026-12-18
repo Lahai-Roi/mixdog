@@ -12,8 +12,9 @@ export type SectionStatus = 'change' | 'same' | 'refused' | 'invalid' | 'absent'
 
 export interface BundleChange {
   key: string;
+  /** Absent: the key is not set now. */
   before?: unknown;
-  after?: unknown;
+  after: unknown;
 }
 
 export interface BundleSectionPreview {
@@ -97,13 +98,14 @@ export function exportedBundle(value: unknown): SettingsBundle | undefined {
   return parsed.ok ? parsed.bundle : undefined;
 }
 
+/** A change sets `after`: a key the bundle leaves out is left unchanged, so an
+ *  entry without `after` changes nothing and is dropped. */
 function parseChange(value: unknown): BundleChange | undefined {
   const raw = object(value);
   const key = str(raw?.key);
-  if (!raw || !key) return undefined;
-  const change: BundleChange = { key };
+  if (!raw || !key || !('after' in raw)) return undefined;
+  const change: BundleChange = { key, after: raw.after };
   if ('before' in raw) change.before = raw.before;
-  if ('after' in raw) change.after = raw.after;
   return change;
 }
 
@@ -266,8 +268,33 @@ export function previewClientSection(section: unknown, storage: ReadStorage | nu
   return { id: CLIENT_SECTION, status: changes.length ? 'change' : 'same', changes };
 }
 
-/** Writes `values`, first keeping the current value of every key it changes
- *  (null: was unset) under CLIENT_BACKUP_KEY. Returns the keys written. */
+export interface ClientBackup {
+  savedAt: string;
+  /** Each key's value before the import; null: it was unset. */
+  values: Record<string, string | null>;
+}
+
+/** How many earlier device backups CLIENT_BACKUP_KEY keeps; the oldest goes first. */
+export const CLIENT_BACKUP_LIMIT = 5;
+
+const isBackup = (value: unknown): value is ClientBackup => {
+  const raw = object(value);
+  return Boolean(raw && typeof raw.savedAt === 'string' && object(raw.values));
+};
+
+/** The kept device backups, oldest first; none when the slot is empty or unreadable. */
+export function readClientBackups(storage: ReadStorage): ClientBackup[] {
+  try {
+    const backups = object(JSON.parse(storedValue(storage, CLIENT_BACKUP_KEY) ?? 'null'))?.backups;
+    return Array.isArray(backups) ? backups.filter(isBackup) : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Writes `values`, first adding the current value of every key it changes
+ *  (null: was unset) to the backups under CLIENT_BACKUP_KEY, which keeps the
+ *  newest CLIENT_BACKUP_LIMIT. Returns the keys written. */
 export function applyClientValues(
   values: Readonly<Record<string, string>>,
   storage: WriteStorage,
@@ -281,7 +308,8 @@ export function applyClientValues(
   }
   const keys = Object.keys(previous);
   if (!keys.length) return [];
-  storage.setItem(CLIENT_BACKUP_KEY, JSON.stringify({ savedAt: now.toISOString(), values: previous }));
+  const backups = [...readClientBackups(storage), { savedAt: now.toISOString(), values: previous }];
+  storage.setItem(CLIENT_BACKUP_KEY, JSON.stringify({ backups: backups.slice(-CLIENT_BACKUP_LIMIT) }));
   for (const key of keys) storage.setItem(key, values[key]);
   return keys;
 }
@@ -298,6 +326,7 @@ export const bundleFileName = (now: Date): string =>
 
 /** A change value as one short line. */
 export function changeText(value: unknown, limit = 120): string {
+  if (value === '') return '""';
   const text = typeof value === 'string' ? value : (JSON.stringify(value) ?? String(value));
   const line = text.replace(/\s+/g, ' ').trim();
   return line.length > limit ? `${line.slice(0, limit - 1)}…` : line;

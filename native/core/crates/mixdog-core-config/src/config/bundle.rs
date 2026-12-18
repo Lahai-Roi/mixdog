@@ -9,12 +9,14 @@
 //! A section object mirrors the config document (`{ "agent": { "default": … } }`); its `files` member belongs to the
 //! instructions domain, which owns the files a section also carries.
 //!
-//! An import replaces what a section's keys hold with what the bundle holds: a key the bundle lacks goes back to its
-//! default, so the restored settings equal the exported ones. The writes of every selected section are one
-//! [`Config::apply_bundle`] update.
+//! An export names the value in force of every scalar key (the stored one, else the code default), and an import changes
+//! only the keys the bundle names: a key it lacks is never reset. A route entry laid over a local one keeps the local
+//! members outside the allowlist while its provider is unchanged. The writes of every selected section are one
+//! [`Config::apply_bundle`] update, which refuses to write over an entry that changed since it was planned.
 
 use std::collections::BTreeSet;
 
+use mixdog_core_api::CoreError;
 use mixdog_protocol::ConfigWriteMode;
 use serde_json::Map;
 use serde_json::Value;
@@ -29,6 +31,7 @@ use super::PROFILE_LANGUAGES;
 use super::Shared;
 use super::get_in;
 use super::normalize_profile;
+use super::on_lane;
 use super::parts_of;
 use super::remove_in;
 use super::schema;
@@ -48,6 +51,7 @@ pub const DESKTOP_ONLY: &str = "desktopOnly";
 const MAX_ENTRIES: usize = 500;
 const MAX_NAME_CHARS: usize = 200;
 const MAX_ID_CHARS: usize = 128;
+const MAX_PARAMETERS: usize = 64;
 
 /// The `defaultsVersion` this build writes; a bundle written against a newer one cannot carry routes or workflow.
 pub fn defaults_version() -> i64 {
@@ -74,6 +78,17 @@ enum Shape {
     List(&'static Shape, usize),
     Profile,
     Pins,
+    /// The model parameters of a route: scalars under names that do not look like a secret.
+    Params,
+    /// A theme id the registry knows.
+    Theme,
+}
+
+/// Names a model parameter may not carry: they look like a secret. A name ending in `tokens` counts tokens
+/// (`max_output_tokens`) and stays.
+fn secret_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    ["key", "secret", "password", "auth", "cookie", "credential"].iter().any(|word| lower.contains(word)) || (lower.contains("token") && !lower.ends_with("tokens"))
 }
 
 /// Who may import a key from a paired phone. A phone never widens what its own setters could change.
@@ -98,8 +113,16 @@ const fn entry(section: &'static str, path: &'static str, shape: Shape, relay: R
     Entry { section, path, shape, relay }
 }
 
-const MODEL_PARAMETERS: Shape = Shape::Map(&Shape::Scalar);
-const AGENT_ROUTE: Shape = Shape::Obj(&[("provider", Shape::Text(64)), ("model", Shape::Text(MAX_NAME_CHARS)), ("effort", Shape::Text(32))]);
+const MODEL_PARAMETERS: Shape = Shape::Params;
+const AGENT_ROUTE: Shape = Shape::Obj(&[
+    ("provider", Shape::Text(64)),
+    ("model", Shape::Text(MAX_NAME_CHARS)),
+    ("effort", Shape::Text(32)),
+    ("fast", Shape::Bool),
+    ("effortAuto", Shape::Bool),
+    ("modelParameters", MODEL_PARAMETERS),
+    ("fallbacks", Shape::List(&LEAF_ROUTE, 8)),
+]);
 const MAINTENANCE_ROUTE: Shape = Shape::Obj(&[
     ("provider", Shape::Text(64)),
     ("model", Shape::Text(MAX_NAME_CHARS)),
@@ -166,7 +189,7 @@ const ENTRIES: &[Entry] = &[
     // style: how the answers read (the overrides are files)
     entry("style", "outputStyle", Shape::Text(64), Relay::Desk),
     entry("style", "agent.profile", Shape::Profile, Relay::Open),
-    entry("style", "ui.theme", Shape::Text(32), Relay::Open),
+    entry("style", "ui.theme", Shape::Theme, Relay::Open),
     // general
     entry("general", "agent.autoClear.enabled", Shape::Bool, Relay::Setting),
     entry("general", "agent.autoClear.idleMs", Shape::Int(0, 1 << 40), Relay::Desk),
@@ -184,7 +207,6 @@ const ENTRIES: &[Entry] = &[
     entry("general", "agent.heartbeatIntervalMinutes", Shape::Choice(&[30, 60, 120, 240]), Relay::Open),
     entry("general", "agent.reactions", Shape::Bool, Relay::Open),
     entry("general", "agent.aiSessionTitles", Shape::Bool, Relay::Open),
-    entry("general", "agent.promptCacheWarming", Shape::Bool, Relay::Open),
     entry("general", "quotaAutoResume", Shape::Bool, Relay::Open),
     entry("general", "desktop.keepAwake", Shape::Bool, Relay::Setting),
     entry("general", "desktop.runInBackground", Shape::Bool, Relay::Setting),
@@ -373,6 +395,36 @@ fn walk(shape: Shape, value: &Value, strict: bool, at: &str) -> Result<Option<Va
             Some(pins) => Ok(Some(Value::from(pins))),
             None => refuse("expected a list of activity-rail destinations"),
         },
+        Shape::Params => {
+            let Some(map) = value.as_object() else { return refuse("expected an object") };
+            if map.len() > MAX_PARAMETERS {
+                return refuse("too many parameters");
+            }
+            let mut names: Vec<&String> = map.keys().collect();
+            names.sort();
+            let mut out = Map::new();
+            for name in names {
+                if secret_name(name) || !text_ok(name, 64) {
+                    if strict {
+                        return Err(format!("{at}.{name}: not a parameter name a bundle can carry"));
+                    }
+                    continue;
+                }
+                if let Some(found) = map.get(name).filter(|found| !found.is_null())
+                    && let Some(clean) = walk(Shape::Scalar, found, strict, &format!("{at}.{name}"))?
+                {
+                    out.insert(name.clone(), clean);
+                }
+            }
+            Ok(Some(Value::Object(out)))
+        }
+        Shape::Theme => {
+            let id = super::settings::resolve_theme(Some(value)).0;
+            if strict && value.as_str() != Some(id) {
+                return Err(format!("{at}: not a known theme"));
+            }
+            Ok(Some(Value::from(id)))
+        }
     }
 }
 
@@ -415,11 +467,41 @@ fn stored_clean(doc: &Doc, entry: &Entry) -> Option<Value> {
     walk(entry.shape, stored, false, entry.path).ok().flatten()
 }
 
+/// The code defaults of the registered keys.
+fn registry() -> &'static [schema::Key] {
+    static KEYS: std::sync::OnceLock<Vec<schema::Key>> = std::sync::OnceLock::new();
+    KEYS.get_or_init(schema::registry)
+}
+
+/// The entry as this install runs it: what the document stores, else the default the code applies. Scalars always have
+/// one, so an export names the value in force, not an absence; an object entry has none and is exported when stored.
+fn effective(doc: &Doc, entry: &Entry) -> Option<Value> {
+    match entry.path {
+        "quotaAutoResume" => return Some(Value::Bool(super::quota::auto_resume_enabled_in(doc))),
+        "ui.theme" => return Some(Value::from(super::settings::resolve_theme(get_in(doc, &["ui", "theme"])).0)),
+        _ => {}
+    }
+    if let Some(stored) = stored_clean(doc, entry) {
+        return Some(stored);
+    }
+    let default = match entry.path {
+        "desktop.activityRailPins" => json!(schema::DEFAULT_ACTIVITY_RAIL_PINS),
+        "desktop.editor.markdownDefaultView" => json!("preview"),
+        "outputStyle" => json!("simple"),
+        "agent.autoClear.minContextPercent" => json!(10),
+        "agent.recap.enabled" | "agent.reactions" | "agent.aiSessionTitles" => json!(true),
+        "agent.heartbeat" => json!(false),
+        "agent.heartbeatIntervalMinutes" => json!(60),
+        path => schema::lookup(registry(), path)?.default.clone()?,
+    };
+    Some(default)
+}
+
 /// The config sections of `doc` for an export: each of [`CONFIG_SECTIONS`], holding what the allowlist projects.
 pub fn export_sections(doc: &Doc) -> Map<String, Value> {
     let mut sections: Map<String, Value> = CONFIG_SECTIONS.iter().map(|id| ((*id).to_owned(), Value::Object(Map::new()))).collect();
     for entry in ENTRIES {
-        let Some(value) = stored_clean(doc, entry) else { continue };
+        let Some(value) = effective(doc, entry) else { continue };
         if let Some(Value::Object(section)) = sections.get_mut(entry.section) {
             set_in(section, &parts_of(entry.path), value);
         }
@@ -459,8 +541,12 @@ pub struct Change {
 
 #[derive(Clone, Debug)]
 struct Write {
-    path: &'static str,
-    value: Option<Value>,
+    /// The index of the entry in [`ENTRIES`].
+    entry: usize,
+    /// What the bundle carries for the entry.
+    incoming: Value,
+    /// The entry's effective value when planned; the update refuses to write over any other.
+    before: Option<Value>,
 }
 
 /// What importing one section's config keys would do.
@@ -479,6 +565,12 @@ impl SectionPlan {
     /// Whether applying the plan writes the config document.
     pub fn writes_config(&self) -> bool {
         !self.writes.is_empty()
+    }
+
+    /// Whether applying the plan writes a key whose setter also refreshes what the tool modules publish (the recap switch,
+    /// the auto reasoning base), which the caller must do after the write.
+    pub fn touches_published(&self) -> bool {
+        self.writes.iter().any(|write| matches!(ENTRIES[write.entry].path, "agent.recap.enabled" | "agent.autoEffortBase"))
     }
 
     fn of(status: Status, reason: Option<String>) -> Self {
@@ -523,15 +615,18 @@ pub fn plan_section(id: &str, doc: &Doc, incoming: Option<&Value>, relay: bool, 
     }
     let mut plan = SectionPlan::of(Status::Same, None);
     for entry in entries {
-        let after = match get_in(section, &parts_of(entry.path)).filter(|value| !value.is_null()) {
-            None => None,
-            Some(value) => match walk(entry.shape, value, true, entry.path) {
-                Ok(clean) => clean,
-                Err(reason) => return invalid(reason),
-            },
+        // A key the bundle lacks stays as it is here.
+        let Some(value) = get_in(section, &parts_of(entry.path)).filter(|value| !value.is_null()) else { continue };
+        let incoming = match walk(entry.shape, value, true, entry.path) {
+            Ok(Some(clean)) => clean,
+            Ok(None) => continue,
+            Err(reason) => return invalid(reason),
         };
-        let before = stored_clean(doc, entry);
-        if before == after {
+        let before = effective(doc, entry);
+        let Some(after) = after_value(doc, entry, &incoming) else {
+            return invalid(format!("{}: too many entries", entry.path));
+        };
+        if before.as_ref() == Some(&after) {
             continue;
         }
         if relay && !relay_allows(entry) {
@@ -539,8 +634,9 @@ pub fn plan_section(id: &str, doc: &Doc, incoming: Option<&Value>, relay: bool, 
             plan.warnings.push(format!("{}: {DESKTOP_ONLY}, not applied from this device", entry.path));
             continue;
         }
-        diff(entry.path, before.as_ref(), after.as_ref(), &mut plan.changes);
-        plan.writes.push(Write { path: entry.path, value: after });
+        diff(entry.path, before.as_ref(), Some(&after), &mut plan.changes);
+        let index = ENTRIES.iter().position(|known| known.path == entry.path).unwrap_or_default();
+        plan.writes.push(Write { entry: index, incoming, before });
     }
     if !plan.changes.is_empty() {
         plan.status = Status::Change;
@@ -550,92 +646,168 @@ pub fn plan_section(id: &str, doc: &Doc, incoming: Option<&Value>, relay: bool, 
 
 // applying
 
-/// The entries whose members outside the allowlist (an `account`, say) stay with the entry this machine already holds.
-const OVERLAID: [&str; 2] = ["agent.agents", "agent.presets"];
+/// The entries whose members outside the allowlist (an `account`, say) stay with the entry this machine already holds, and
+/// whose entries the bundle does not name stay too.
+const OVERLAID: [&str; 5] = ["agent.agents", "agent.presets", "agent.maintenance", "agent.webSearchRoute", "agent.modelSettings"];
 
-/// `incoming` laid over `existing`: an object entry keeps every member of the existing one outside the shape's
-/// members and takes the shape's members from `incoming` alone; a list entry is matched to the existing one by `id`.
-fn overlay(shape: Shape, existing: Option<&Value>, incoming: &Value) -> Value {
+/// `incoming` laid over `existing`. An object entry keeps the members of the existing one outside the shape and takes the
+/// shape's members from `incoming` alone, unless its provider changes: a pin or extra of the old provider means nothing to
+/// the new one, so only `incoming` stands. At `top`, the entries (or list items, matched by `id`) the bundle does not name
+/// stay; below it a map or list is the bundle's alone, a list matched by position.
+fn overlay(shape: Shape, existing: Option<&Value>, incoming: &Value, top: bool) -> Value {
     match (shape, incoming) {
-        (Shape::Map(inner), Value::Object(entries)) => Value::Object(
-            entries.iter().map(|(name, value)| (name.clone(), overlay(*inner, existing.and_then(|held| held.get(name.as_str())), value))).collect(),
-        ),
-        (Shape::List(inner, _), Value::Array(items)) => Value::Array(
-            items
-                .iter()
-                .map(|item| {
-                    let id = item.get("id").and_then(Value::as_str);
-                    let held = id.and_then(|id| existing?.as_array()?.iter().find(|held| held.get("id").and_then(Value::as_str) == Some(id)));
-                    overlay(*inner, held, item)
-                })
-                .collect(),
-        ),
-        (Shape::Obj(fields), Value::Object(set)) => match existing {
-            Some(Value::Object(held)) => {
-                let mut merged = held.clone();
-                for (name, _) in fields.iter() {
-                    match set.get(*name) {
-                        Some(value) => {
-                            merged.insert((*name).to_owned(), value.clone());
-                        }
-                        None => {
-                            merged.shift_remove(*name);
-                        }
+        (Shape::Map(inner), Value::Object(entries)) => {
+            let mut out = if top { existing.and_then(Value::as_object).cloned().unwrap_or_default() } else { Map::new() };
+            for (name, value) in entries {
+                let merged = overlay(*inner, existing.and_then(|held| held.get(name.as_str())), value, false);
+                out.insert(name.clone(), merged);
+            }
+            Value::Object(out)
+        }
+        (Shape::List(inner, _), Value::Array(items)) => {
+            let held = existing.and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+            let mut used = vec![false; held.len()];
+            let mut out: Vec<Value> = Vec::new();
+            for (index, item) in items.iter().enumerate() {
+                let position = match item.get("id").and_then(Value::as_str) {
+                    Some(id) => held.iter().position(|known| known.get("id").and_then(Value::as_str) == Some(id)),
+                    None => (index < held.len()).then_some(index),
+                };
+                if let Some(position) = position {
+                    used[position] = true;
+                }
+                out.push(overlay(*inner, position.map(|position| &held[position]), item, false));
+            }
+            if top {
+                out.extend(held.iter().zip(&used).filter(|(_, used)| !**used).map(|(known, _)| known.clone()));
+            }
+            Value::Array(out)
+        }
+        (Shape::Obj(fields), Value::Object(set)) => {
+            let Some(Value::Object(held)) = existing else { return incoming.clone() };
+            if fields.iter().any(|(name, _)| *name == "provider") && held.get("provider") != set.get("provider") {
+                return incoming.clone();
+            }
+            let mut merged = held.clone();
+            for (name, inner) in fields.iter() {
+                match set.get(*name) {
+                    Some(value) => {
+                        merged.insert((*name).to_owned(), overlay(*inner, held.get(*name), value, false));
+                    }
+                    None => {
+                        merged.shift_remove(*name);
                     }
                 }
-                Value::Object(merged)
             }
-            _ => incoming.clone(),
-        },
+            Value::Object(merged)
+        }
         _ => incoming.clone(),
     }
 }
 
+/// What the entry holds once `incoming` is imported, as an export would show it; `None` when that is more than it may hold.
+fn after_value(doc: &Doc, entry: &Entry, incoming: &Value) -> Option<Value> {
+    if !OVERLAID.contains(&entry.path) {
+        return Some(incoming.clone());
+    }
+    let merged = overlay(entry.shape, get_in(doc, &parts_of(entry.path)), incoming, true);
+    walk(entry.shape, &merged, false, entry.path).ok().flatten()
+}
+
+fn conflict(path: &str) -> ConfigError {
+    ConfigError::Rejected(CoreError::DomainError {
+        domain: "instructions".into(),
+        code: Some("INSTRUCTION_FILE_CONFLICT".into()),
+        message: Some(format!("INSTRUCTION_FILE_CONFLICT: {path} changed since the bundle was previewed").into()),
+        detail: None,
+    })
+}
+
+/// `doc`'s agent section edited by `change`.
+fn with_agent(doc: &mut Doc, change: impl FnOnce(&mut Doc)) {
+    let mut agent = doc.get("agent").and_then(Value::as_object).cloned().unwrap_or_default();
+    change(&mut agent);
+    doc.insert("agent".into(), Value::Object(agent));
+}
+
+/// A setter's own write where it does more than set the key; the writer `config/value/write` uses where the schema registers
+/// the key; else the key is set.
 fn apply_write(shared: &Shared, doc: &mut Doc, write: &Write) -> Result<(), ConfigError> {
-    let parts = parts_of(write.path);
-    if let Some(incoming) = &write.value
-        && OVERLAID.contains(&write.path)
-        && let Some(entry) = ENTRIES.iter().find(|entry| entry.path == write.path)
-    {
-        let merged = overlay(entry.shape, get_in(doc, &parts), incoming);
+    let entry = &ENTRIES[write.entry];
+    let parts = parts_of(entry.path);
+    let value = &write.incoming;
+    if OVERLAID.contains(&entry.path) {
+        let merged = overlay(entry.shape, get_in(doc, &parts), value, true);
         set_in(doc, &parts, merged);
         return Ok(());
     }
-    let Some(key) = schema::lookup(&shared.keys, write.path) else {
-        match &write.value {
-            Some(value) => set_in(doc, &parts, value.clone()),
-            None => remove_in(doc, &parts),
+    match entry.path {
+        // `setRecapEnabled`: also drops the legacy `modules.memory` flag that carried the disabled state.
+        "agent.recap.enabled" => {
+            with_agent(doc, |agent| crate::tool_modules::edit::set_recap_enabled(agent, value.as_bool().unwrap_or(true)));
+            return Ok(());
         }
-        return Ok(());
-    };
-    let edit = |value: Value| ConfigEdit { path: write.path.to_owned(), value, mode: ConfigWriteMode::Replace };
-    match &write.value {
-        Some(value) => shared.apply_edit(doc, &edit(value.clone())),
-        None => match key.kind {
-            schema::Kind::Pins => {
-                if get_in(doc, &parts).is_some() { shared.apply_edit(doc, &edit(json!(schema::DEFAULT_ACTIVITY_RAIL_PINS))) } else { Ok(()) }
-            }
-            schema::Kind::MarkdownView => {
-                remove_in(doc, &parts);
-                Ok(())
-            }
-            _ => shared.apply_edit(doc, &edit(key.default.clone().unwrap_or(Value::Null))),
-        },
+        // `setOutputStyle`: the default style is an absent key.
+        "outputStyle" if value.as_str() == Some("simple") => {
+            remove_in(doc, &parts);
+            return Ok(());
+        }
+        _ => {}
     }
+    if schema::lookup(&shared.keys, entry.path).is_some() {
+        return shared.apply_edit(doc, &ConfigEdit { path: entry.path.to_owned(), value: value.clone(), mode: ConfigWriteMode::Replace });
+    }
+    set_in(doc, &parts, value.clone());
+    Ok(())
+}
+
+/// `saveConfigAndAdopt`'s seed: the first write into an agent section without `builtins` stores the adopted one, so a fresh
+/// profile stays fresh and a grandfathered one keeps what it had.
+fn builtins_seed(doc: &Doc, origin: crate::tool_modules::Origin) -> Option<Value> {
+    let agent = doc.get("agent").and_then(Value::as_object).cloned().unwrap_or_default();
+    if agent.contains_key("builtins") {
+        return None;
+    }
+    crate::tool_modules::adopt(&agent, origin).swap_remove("builtins")
 }
 
 impl Config {
-    /// The writes of every plan, as one update of the document under the writer lock: all of them land or none does. A
-    /// key goes through the writer `config/value/write` uses where the schema registers it.
+    /// The writes of every plan, as one update of the document under the writer lock: all of them land or none does. Each
+    /// write is checked against the document the update starts from, and an entry that changed since it was planned is a
+    /// conflict. The update announces `desktop` settings as `config/value/write` does.
     pub async fn apply_bundle(&self, plans: Vec<SectionPlan>) -> Result<super::Applied, ConfigError> {
         let shared = self.shared.clone();
-        self.update(move |doc| {
-            for write in plans.iter().flat_map(|plan| plan.writes.iter()) {
-                apply_write(&shared, doc, write)?;
-            }
-            Ok(())
+        let applying = self.shared.clone();
+        let origin = self.origin;
+        let touches = |prefix: &str| plans.iter().flat_map(|plan| plan.writes.iter()).any(|write| ENTRIES[write.entry].path.starts_with(prefix));
+        let announced: Vec<&'static str> = if touches("desktop.") { vec!["desktop"] } else { Vec::new() };
+        let agent_write = touches("agent.");
+        let (applied, ()) = on_lane(self.lanes.write, move |lane| {
+            shared.update_viewed(
+                lane,
+                &announced,
+                false,
+                move |doc| {
+                    let fresh = super::canonical::canonicalize(doc.clone());
+                    for write in plans.iter().flat_map(|plan| plan.writes.iter()) {
+                        if effective(&fresh, &ENTRIES[write.entry]) != write.before {
+                            return Err(conflict(ENTRIES[write.entry].path));
+                        }
+                    }
+                    let seed = if agent_write { builtins_seed(doc, origin) } else { None };
+                    for write in plans.iter().flat_map(|plan| plan.writes.iter()) {
+                        apply_write(&applying, doc, write)?;
+                    }
+                    if let Some(seed) = seed {
+                        set_in(doc, &["agent", "builtins"], seed);
+                    }
+                    Ok(())
+                },
+                |_| (),
+            )
         })
-        .await
+        .await??;
+        Ok(applied)
     }
 }
 

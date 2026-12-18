@@ -11,7 +11,6 @@
   "\"{{path}}\" must be an object.": "\"{{path}}\" はオブジェクトである必要があります。",
   "\"{{value0}}\" is not a reset mode — choose soft, mixed or hard.": "「{{value0}}」はリセットモードではありません。soft、mixed、または hard を選択してください。",
   "(not set)": "(未設定)",
-  "(removed)": "(削除)",
   "[{{agent}}] Response model changed: {{from}} → {{to}}": "[{{agent}}] 応答モデル変更: {{from}} → {{to}}",
   "[{{agent}}] Response model changed: {{to}}": "[{{agent}}] 応答モデル変更: {{to}}",
   "{{current}}/{{total}} messages": "{{current}}/{{total}} 件のメッセージ",

@@ -59,7 +59,11 @@ fn stuffed() -> Value {
                 "apiKey": "preset-CANARY-key", "account": "acct-CANARY", "tools": "full",
                 "fallbacks": [{ "provider": "openai", "model": "gpt-x", "baseURL": "https://fallback-CANARY.example" }]
             }],
-            "agents": { "worker": { "provider": "openai", "model": "gpt-x", "effort": "low", "apiKey": "agent-CANARY-key", "baseURL": "https://agent-CANARY.example" } },
+            "agents": { "worker": {
+                "provider": "openai", "model": "gpt-x", "effort": "low", "apiKey": "agent-CANARY-key", "baseURL": "https://agent-CANARY.example",
+                "modelParameters": { "temperature": 0.2, "max_output_tokens": 100, "api_key": "param-CANARY-key", "authToken": "param-CANARY-token", "bearer_token": "param-CANARY-bearer" },
+                "fallbacks": [{ "provider": "anthropic", "model": "fb", "account": "fallback-CANARY-account" }]
+            } },
             "maintenance": { "title": { "provider": "openai", "model": "mini", "fast": true, "token": "maint-CANARY-token" } },
             "webSearchRoute": { "provider": "openai", "model": "gpt-search", "apiKey": "web-CANARY-key" },
             "modelSettings": { "openai/gpt-x": { "favorite": true, "effort": "low", "secret": "model-CANARY-secret" } },
@@ -94,7 +98,14 @@ fn an_export_carries_only_the_allowlist_and_leaks_nothing() {
     assert!(!text.contains("CANARY"), "{text}");
     assert!(!text.contains("pwsh") && !text.contains("C:\\"), "no path: {text}");
     let export = exported(&doc);
-    assert_eq!(export["routes"]["agent"]["agents"]["worker"], json!({ "provider": "openai", "model": "gpt-x", "effort": "low" }));
+    assert_eq!(
+        export["routes"]["agent"]["agents"]["worker"],
+        json!({
+            "provider": "openai", "model": "gpt-x", "effort": "low",
+            "modelParameters": { "temperature": 0.2, "max_output_tokens": 100 },
+            "fallbacks": [{ "provider": "anthropic", "model": "fb" }]
+        })
+    );
     assert_eq!(export["routes"]["agent"]["presets"][0]["fallbacks"][0], json!({ "provider": "openai", "model": "gpt-x" }));
     assert_eq!(export["routes"]["agent"]["default"], "sonnet-high");
     assert_eq!(export["workflow"], json!({ "agent": { "workflow": { "active": "my-flow" }, "orchestrationMode": "swarm" } }));
@@ -144,6 +155,7 @@ fn a_bundle_carrying_what_is_denied_is_invalid_in_that_section() {
     assert!(invalid("style", json!({ "ui": { "theme": "nord", "token": "x" } })).contains("ui.token"));
     assert!(invalid("workflow", json!({ "agent": { "workflow": { "active": "a", "path": "x" } } })).contains("path"));
     assert!(invalid("general", json!({ "desktop": { "notificationVolume": 9_999 } })).contains("desktop.notificationVolume"));
+    assert!(invalid("routes", json!({ "agent": { "agents": { "w": { "provider": "p", "model": "m", "modelParameters": { "apiKey": "x" } } } } })).contains("apiKey"));
     assert!(invalid("general", json!("not an object")).contains("object"));
 }
 
@@ -180,20 +192,6 @@ fn an_import_makes_the_allowed_settings_equal_and_touches_nothing_else() {
         let again = plan_section(id, &target.full(), Some(&bundle[id]), false, None);
         assert_eq!(again.status, Status::Same, "{id} converges");
     }
-}
-
-#[test]
-fn a_key_the_bundle_lacks_goes_back_to_its_default() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = open(&dir, json!({ "defaultsVersion": 3, "desktop": { "keepAwake": false, "notificationVolume": 20 }, "quotaAutoResume": false }));
-    let bundle = json!({ "general": { "desktop": { "notificationVolume": 20 } } });
-    let plan = plan_section("general", &config.full(), Some(&bundle["general"]), false, None);
-    let keys: Vec<&str> = plan.changes.iter().map(|change| change.key.as_str()).collect();
-    assert_eq!(keys, ["quotaAutoResume", "desktop.keepAwake"]);
-    block_on(config.apply_bundle(vec![plan])).unwrap();
-    assert_eq!(config.get("desktop.keepAwake"), None);
-    assert_eq!(config.get("quotaAutoResume"), None);
-    assert_eq!(config.get("desktop.notificationVolume"), Some(json!(20)));
 }
 
 #[test]
@@ -246,10 +244,12 @@ fn an_import_keeps_the_local_only_fields_of_the_routes_and_presets_it_replaces()
             "agent": {
                 "agents": {
                     "worker": { "provider": "openai", "model": "old", "effort": "low", "account": "acct-local", "note": "mine" },
+                    "keeper": { "provider": "openai", "model": "old", "effort": "low", "account": "acct-keep", "note": "n" },
                     "gone": { "provider": "openai", "model": "x", "account": "acct-gone" }
                 },
                 "presets": [
                     { "id": "mine", "name": "mine", "type": "agent", "provider": "openai", "model": "old", "effort": "high", "account": "acct-preset", "tools": "full" },
+                    { "id": "same", "name": "same", "type": "agent", "provider": "openai", "model": "m", "account": "acct-same", "tools": "full" },
                     { "id": "other", "name": "other", "type": "agent", "provider": "openai", "model": "m", "account": "acct-other" }
                 ]
             }
@@ -258,10 +258,12 @@ fn an_import_keeps_the_local_only_fields_of_the_routes_and_presets_it_replaces()
     let bundle = json!({ "agent": {
         "agents": {
             "worker": { "provider": "anthropic", "model": "new" },
+            "keeper": { "provider": "openai", "model": "new" },
             "fresh": { "provider": "openai", "model": "f", "effort": "low" }
         },
         "presets": [
             { "id": "mine", "name": "mine", "type": "agent", "provider": "anthropic", "model": "new" },
+            { "id": "same", "name": "same", "type": "agent", "provider": "openai", "model": "m2" },
             { "id": "added", "name": "added", "type": "agent", "provider": "openai", "model": "a" }
         ]
     } });
@@ -272,12 +274,15 @@ fn an_import_keeps_the_local_only_fields_of_the_routes_and_presets_it_replaces()
     block_on(config.apply_bundle(vec![plan])).unwrap();
 
     let agents = config.get("agent.agents").unwrap();
-    assert_eq!(agents["worker"], json!({ "provider": "anthropic", "model": "new", "account": "acct-local", "note": "mine" }));
+    assert_eq!(agents["worker"], json!({ "provider": "anthropic", "model": "new" }), "a changed provider drops the old provider's pin and extras");
+    assert_eq!(agents["keeper"], json!({ "provider": "openai", "model": "new", "account": "acct-keep", "note": "n" }));
     assert_eq!(agents["fresh"], json!({ "provider": "openai", "model": "f", "effort": "low" }), "a new route holds the allowlisted fields only");
-    assert!(agents.get("gone").is_none(), "a route the bundle lacks goes with the snapshot");
+    assert_eq!(agents["gone"]["account"], "acct-gone", "a route the bundle does not name stays");
     let presets = config.get("agent.presets").unwrap();
-    assert_eq!(presets[0], json!({ "id": "mine", "name": "mine", "type": "agent", "provider": "anthropic", "model": "new", "account": "acct-preset" }));
-    assert_eq!(presets[1], json!({ "id": "added", "name": "added", "type": "agent", "provider": "openai", "model": "a" }));
+    assert_eq!(presets[0], json!({ "id": "mine", "name": "mine", "type": "agent", "provider": "anthropic", "model": "new" }));
+    assert_eq!(presets[1], json!({ "id": "same", "name": "same", "type": "agent", "provider": "openai", "model": "m2", "account": "acct-same" }));
+    assert_eq!(presets[2], json!({ "id": "added", "name": "added", "type": "agent", "provider": "openai", "model": "a" }));
+    assert_eq!(presets[3]["account"], "acct-other");
     assert_eq!(plan_section("routes", &config.full(), Some(&bundle), false, None).status, Status::Same);
 }
 
@@ -290,4 +295,139 @@ fn an_imported_route_carrying_an_account_is_refused() {
     assert!(plan.reason.unwrap().contains("account"));
     let preset = json!({ "agent": { "presets": [{ "id": "p", "name": "p", "provider": "openai", "model": "m", "account": "acct-x" }] } });
     assert_eq!(plan_section("routes", &local, Some(&preset), false, None).status, Status::Invalid);
+}
+
+#[test]
+fn the_maintenance_and_web_search_routes_keep_their_local_only_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = open(
+        &dir,
+        json!({
+            "defaultsVersion": 3,
+            "agent": {
+                "maintenance": { "title": { "provider": "openai", "model": "mini", "account": "acct-m", "modelParameters": { "temperature": 1 }, "contextTokens": 5000 } },
+                "webSearchRoute": { "provider": "openai", "model": "s", "account": "acct-w", "contextTokens": 7 },
+                "modelSettings": { "openai/gpt-x": { "favorite": true, "account": "acct-ms" } }
+            }
+        }),
+    );
+    let bundle = json!({ "agent": {
+        "maintenance": { "title": { "provider": "openai", "model": "mid" } },
+        "webSearchRoute": { "provider": "openai", "model": "s2" },
+        "modelSettings": { "openai/gpt-x": { "favorite": false } }
+    } });
+    let plan = plan_section("routes", &config.full(), Some(&bundle), false, None);
+    assert_eq!(plan.status, Status::Change, "{:?}", plan.reason);
+    let shown = serde_json::to_string(&plan.changes.iter().map(|change| (&change.key, &change.before, &change.after)).collect::<Vec<_>>()).unwrap();
+    assert!(!shown.contains("acct-") && !shown.contains("contextTokens"), "{shown}");
+    block_on(config.apply_bundle(vec![plan])).unwrap();
+    assert_eq!(
+        config.get("agent.maintenance.title").unwrap(),
+        json!({ "provider": "openai", "model": "mid", "account": "acct-m", "modelParameters": { "temperature": 1 }, "contextTokens": 5000 })
+    );
+    assert_eq!(config.get("agent.webSearchRoute").unwrap(), json!({ "provider": "openai", "model": "s2", "account": "acct-w", "contextTokens": 7 }));
+    assert_eq!(config.get("agent.modelSettings").unwrap(), json!({ "openai/gpt-x": { "favorite": false, "account": "acct-ms" } }));
+}
+
+#[test]
+fn a_route_that_changes_provider_drops_the_local_account_and_extras() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = open(
+        &dir,
+        json!({ "defaultsVersion": 3, "agent": { "webSearchRoute": { "provider": "openai", "model": "s", "account": "acct-w", "contextTokens": 7 } } }),
+    );
+    let bundle = json!({ "agent": { "webSearchRoute": { "provider": "anthropic", "model": "s2" } } });
+    let plan = plan_section("routes", &config.full(), Some(&bundle), false, None);
+    block_on(config.apply_bundle(vec![plan])).unwrap();
+    assert_eq!(config.get("agent.webSearchRoute").unwrap(), json!({ "provider": "anthropic", "model": "s2" }));
+}
+
+#[test]
+fn the_fallbacks_fast_and_parameters_of_a_route_are_compared() {
+    let local = doc(json!({ "agent": { "agents": { "w": {
+        "provider": "openai", "model": "m", "fast": true, "effortAuto": true, "modelParameters": { "temperature": 0.5 },
+        "fallbacks": [{ "provider": "anthropic", "model": "a", "account": "acct-f" }]
+    } } } }));
+    let same = exported(&local);
+    assert_eq!(
+        same["routes"]["agent"]["agents"]["w"],
+        json!({ "provider": "openai", "model": "m", "fast": true, "effortAuto": true, "modelParameters": { "temperature": 0.5 }, "fallbacks": [{ "provider": "anthropic", "model": "a" }] })
+    );
+    assert_eq!(plan_section("routes", &local, Some(&same["routes"]), false, None).status, Status::Same);
+    for (key, value) in [("fast", json!(false)), ("effortAuto", json!(false)), ("modelParameters", json!({ "temperature": 0.9 })), ("fallbacks", json!([{ "provider": "anthropic", "model": "b" }]))] {
+        let mut other = same["routes"].clone();
+        other["agent"]["agents"]["w"][key] = value;
+        let plan = plan_section("routes", &local, Some(&other), false, None);
+        assert_eq!(plan.status, Status::Change, "{key}");
+    }
+}
+
+#[test]
+fn an_absent_key_is_left_alone_and_an_export_names_the_value_in_force() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = open(&dir, json!({ "defaultsVersion": 3, "desktop": { "keepAwake": false, "notificationVolume": 20, "sessionAutoDeleteDays": 0 }, "quotaAutoResume": false }));
+    let general = exported(&config.full())["general"].clone();
+    assert_eq!(general["desktop"]["sessionAutoDeleteDays"], 0);
+    assert_eq!(general["desktop"]["sessionAutoArchiveDays"], schema::SESSION_AUTO_ARCHIVE_DAYS_DEFAULT, "a default is exported as the value in force");
+    assert_eq!(general["quotaAutoResume"], false);
+
+    let fresh = Doc::new();
+    let export = exported(&fresh);
+    assert_eq!(export["general"]["desktop"]["sessionAutoDeleteDays"], schema::SESSION_AUTO_DELETE_DAYS_DEFAULT);
+    assert_eq!(export["general"]["desktop"]["keepAwake"], true);
+    assert_eq!(export["general"]["agent"]["recap"]["enabled"], true);
+    assert!(export["style"]["ui"]["theme"].is_string());
+
+    let bundle = json!({ "desktop": { "notificationVolume": 30 } });
+    let plan = plan_section("general", &config.full(), Some(&bundle), false, None);
+    assert_eq!(plan.changes, [Change { key: "desktop.notificationVolume".into(), before: Some(json!(20)), after: Some(json!(30)) }]);
+    block_on(config.apply_bundle(vec![plan])).unwrap();
+    assert_eq!(config.get("desktop.keepAwake"), Some(json!(false)));
+    assert_eq!(config.get("quotaAutoResume"), Some(json!(false)));
+    assert_eq!(config.get("desktop.sessionAutoDeleteDays"), Some(json!(0)), "no import turns on a deletion the target had off");
+
+    let before_default = plan_section("general", &fresh, Some(&json!({ "desktop": { "keepAwake": false } })), false, None);
+    assert_eq!(before_default.changes, [Change { key: "desktop.keepAwake".into(), before: Some(json!(true)), after: Some(json!(false)) }]);
+}
+
+#[test]
+fn an_edit_made_after_the_preview_is_a_conflict_not_an_overwrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = open(&dir, json!({ "defaultsVersion": 3, "desktop": { "notificationVolume": 20 } }));
+    let plan = plan_section("general", &config.full(), Some(&json!({ "desktop": { "notificationVolume": 30 } })), false, None);
+    block_on(config.write("desktop.notificationVolume", json!(40), ConfigWriteMode::Replace)).unwrap();
+    let error = block_on(config.apply_bundle(vec![plan])).unwrap_err();
+    assert!(matches!(&error, ConfigError::Rejected(CoreError::DomainError { code: Some(code), .. }) if code.to_string() == "INSTRUCTION_FILE_CONFLICT"), "{error}");
+    assert_eq!(config.get("desktop.notificationVolume"), Some(json!(40)));
+}
+
+#[test]
+fn an_unknown_theme_is_refused_and_the_recap_switch_follows_its_setter() {
+    let local = Doc::new();
+    let unknown = plan_section("style", &local, Some(&json!({ "ui": { "theme": "not-a-theme" } })), false, None);
+    assert_eq!(unknown.status, Status::Invalid);
+    let dir = tempfile::tempdir().unwrap();
+    let config = open(&dir, json!({ "defaultsVersion": 3, "agent": { "modules": { "memory": false } } }));
+    let plan = plan_section("general", &config.full(), Some(&json!({ "agent": { "recap": { "enabled": false } } })), false, None);
+    assert!(plan.touches_published());
+    block_on(config.apply_bundle(vec![plan])).unwrap();
+    assert_eq!(config.get("agent.recap.enabled"), Some(json!(false)));
+    assert_eq!(config.get("agent.modules.memory"), None, "the setter's own write drops the legacy flag");
+}
+
+#[test]
+fn a_secret_looking_model_parameter_is_dropped_on_export_and_refused_on_import() {
+    let local = doc(json!({ "agent": { "agents": { "w": {
+        "provider": "openai", "model": "m",
+        "modelParameters": { "temperature": 0.2, "max_output_tokens": 100, "api_key": "p-CANARY", "Authorization": "p-CANARY", "accessToken": "p-CANARY", "token_value": "p-CANARY", "client_secret": "p-CANARY", "sessionCookie": "p-CANARY", "credentials": "p-CANARY", "passwd_password": "p-CANARY" }
+    } } } }));
+    let export = exported(&local);
+    assert!(!export.to_string().contains("CANARY"), "{export}");
+    assert_eq!(export["routes"]["agent"]["agents"]["w"]["modelParameters"], json!({ "temperature": 0.2, "max_output_tokens": 100 }));
+    for name in ["api_key", "Authorization", "accessToken", "token_value", "client_secret", "sessionCookie", "credentials", "passwd_password"] {
+        let route = json!({ "agent": { "agents": { "w": { "provider": "p", "model": "m", "modelParameters": { name: "x" } } } } });
+        let plan = plan_section("routes", &Doc::new(), Some(&route), false, None);
+        assert_eq!(plan.status, Status::Invalid, "{name}");
+        assert!(plan.reason.unwrap().contains(name));
+    }
 }

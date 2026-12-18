@@ -8,6 +8,7 @@ const {
   bundleFileName,
   bundleWithClient,
   CLIENT_BACKUP_KEY,
+  CLIENT_BACKUP_LIMIT,
   CLIENT_PREFERENCE_KEYS,
   clientValues,
   defaultSelection,
@@ -18,6 +19,7 @@ const {
   parseBundleText,
   parsePreview,
   previewClientSection,
+  readClientBackups,
   readClientSection,
   selectable,
 } = await import('./settings-bundle-contract.ts');
@@ -155,15 +157,49 @@ test('applying client values backs up the previous values first and never writes
   );
   assert.deepEqual(written, ['mixdog.desktop.chat-text-size.v1', 'mixdog.desktop.link-preview.v1']);
   assert.deepEqual(JSON.parse(storage.getItem(CLIENT_BACKUP_KEY)), {
-    savedAt: '2026-12-18T08:00:00.000Z',
-    values: { 'mixdog.desktop.chat-text-size.v1': 'large', 'mixdog.desktop.link-preview.v1': null },
+    backups: [
+      {
+        savedAt: '2026-12-18T08:00:00.000Z',
+        values: { 'mixdog.desktop.chat-text-size.v1': 'large', 'mixdog.desktop.link-preview.v1': null },
+      },
+    ],
   });
   assert.equal(storage.getItem('mixdog.desktop.chat-text-size.v1'), 'small');
   assert.equal(storage.getItem('mixdog.remote-token'), 'mine');
 
   const before = storage.getItem(CLIENT_BACKUP_KEY);
   assert.deepEqual(applyClientValues({ 'mixdog.desktop.chat-text-size.v1': 'small' }, storage), []);
-  assert.equal(storage.getItem(CLIENT_BACKUP_KEY), before, 'nothing changed: the backup is kept');
+  assert.equal(storage.getItem(CLIENT_BACKUP_KEY), before, 'nothing changed: no backup is added');
+});
+
+test('the device keeps its last five backups, oldest dropped first, newest always kept', () => {
+  const storage = memoryStorage({ 'mixdog.desktop.chat-text-size.v1': 'v0' });
+  for (let index = 1; index <= 7; index += 1) {
+    applyClientValues(
+      { 'mixdog.desktop.chat-text-size.v1': `v${index}` },
+      storage,
+      new Date(Date.UTC(2026, 11, 18, 8, index))
+    );
+  }
+  const backups = readClientBackups(storage);
+  assert.equal(CLIENT_BACKUP_LIMIT, 5);
+  assert.deepEqual(
+    backups.map((backup) => [backup.savedAt, backup.values['mixdog.desktop.chat-text-size.v1']]),
+    [
+      ['2026-12-18T08:03:00.000Z', 'v2'],
+      ['2026-12-18T08:04:00.000Z', 'v3'],
+      ['2026-12-18T08:05:00.000Z', 'v4'],
+      ['2026-12-18T08:06:00.000Z', 'v5'],
+      ['2026-12-18T08:07:00.000Z', 'v6'],
+    ]
+  );
+
+  storage.setItem(CLIENT_BACKUP_KEY, '{not json');
+  assert.deepEqual(readClientBackups(storage), []);
+  applyClientValues({ 'mixdog.desktop.chat-text-size.v1': 'v8' }, storage, new Date('2026-12-18T09:00:00Z'));
+  assert.deepEqual(readClientBackups(storage), [
+    { savedAt: '2026-12-18T09:00:00.000Z', values: { 'mixdog.desktop.chat-text-size.v1': 'v7' } },
+  ]);
 });
 
 test('the preview answer is parsed, its client entry dropped, and only change sections preselected', () => {
@@ -171,7 +207,11 @@ test('the preview answer is parsed, its client entry dropped, and only change se
     preview: {
       sections: [
         { id: 'general', status: 'same', changes: [] },
-        { id: 'routes', status: 'change', changes: [{ key: 'lead', before: 'a', after: 'b' }, { nokey: 1 }] },
+        {
+          id: 'routes',
+          status: 'change',
+          changes: [{ key: 'lead', before: 'a', after: 'b' }, { nokey: 1 }, { key: 'kept', before: 'x' }],
+        },
         { id: 'harness', status: 'refused', reason: 'desktopOnly', changes: [] },
         { id: 'client', status: 'change', changes: [] },
         { id: 'style', status: 'bogus' },

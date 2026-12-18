@@ -68,7 +68,7 @@ fn unusable(preset: &str, failure: &Failure) -> CoreError {
 }
 
 /// The disk, through a lane's proof.
-struct Disk<'a, P>(&'a P);
+pub(super) struct Disk<'a, P>(pub(super) &'a P);
 
 impl<P: ReadProof> HarnessFiles for Disk<'_, P> {
     fn read(&self, path: &Path) -> Option<Vec<u8>> {
@@ -92,7 +92,7 @@ impl<P: ReadProof> HarnessFiles for Disk<'_, P> {
     }
 }
 
-fn layout(paths: &InstructionPaths) -> Layout<'_> {
+pub(super) fn layout(paths: &InstructionPaths) -> Layout<'_> {
     Layout { upstream_rules: &paths.shipped_rules, shipped_presets: &paths.shipped_harness, data_dir: &paths.data_dir }
 }
 
@@ -302,7 +302,7 @@ pub(super) fn after_reset<P: ReadProof>(lane: &P, paths: &InstructionPaths, grou
 
 /// Runs `job` holding the one lock of the harness folder: every write to presets, rules and the active choice is
 /// serialized under it.
-fn exclusive<T>(paths: &InstructionPaths, job: impl FnOnce() -> T) -> T {
+pub(super) fn exclusive<T>(paths: &InstructionPaths, job: impl FnOnce() -> T) -> T {
     locked(&harness::harness_root(&paths.data_dir), job)
 }
 
@@ -310,12 +310,12 @@ fn io_error(what: &str, path: &Path, error: &std::io::Error) -> CoreError {
     failed(DOMAIN, format!("{what} {}: {error}", path.display()))
 }
 
-fn put(lane: &InLane<DurabilityIo>, path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+pub(super) fn put(lane: &InLane<DurabilityIo>, path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
     write_atomic(lane, path, bytes, false).map_err(|error| io_failure(DOMAIN, &error))
 }
 
 /// A new folder `<parent>/<stem>`, or `<stem>-<n>` when that name is taken, created for the caller alone.
-fn reserve(lane: &InLane<DurabilityIo>, parent: &Path, stem: &str) -> Result<PathBuf, CoreError> {
+pub(super) fn reserve(lane: &InLane<DurabilityIo>, parent: &Path, stem: &str) -> Result<PathBuf, CoreError> {
     mixdog_fsio::create_dir_all(lane, parent).map_err(|error| io_error("creating", parent, &error))?;
     for attempt in 0..1000_u32 {
         let candidate = parent.join(if attempt == 0 { stem.to_owned() } else { format!("{stem}-{attempt}") });
@@ -330,14 +330,18 @@ fn reserve(lane: &InLane<DurabilityIo>, parent: &Path, stem: &str) -> Result<Pat
 
 /// One operation's folder `<data>/harness/archive/<UTC time>-<op>[-<n>]/`, reserved for it alone. A file moved or copied
 /// there keeps its path below `<data>/harness`; `meta.json` lists them.
-struct Archive<'l> {
+pub(super) struct Archive<'l> {
     lane: &'l InLane<DurabilityIo>,
     /// `<data>/harness`, which the archived paths are kept relative to.
     root: PathBuf,
     archive: PathBuf,
     folder: Option<PathBuf>,
     op: String,
+    /// What follows the time in the folder's name.
+    label: String,
     kind: &'static str,
+    /// The folder below the operation's one that archived paths go into; empty for the path itself.
+    inside: &'static str,
     entries: Vec<Value>,
 }
 
@@ -349,25 +353,53 @@ impl<'l> Archive<'l> {
             archive: harness::archive_root(data_dir),
             folder: None,
             op: op.to_owned(),
+            label: op.to_owned(),
             kind,
+            inside: "",
             entries: Vec::new(),
         }
+    }
+
+    /// The archive of a settings import: paths are kept relative to the data folder, below `files/`.
+    pub(super) fn for_import(lane: &'l InLane<DurabilityIo>, data_dir: &Path, op: &str) -> Self {
+        Self {
+            root: data_dir.to_owned(),
+            label: format!("import-{op}"),
+            kind: "settings-import",
+            inside: "files",
+            ..Self::new(lane, data_dir, op, "settings-import")
+        }
+    }
+
+    /// The operation's folder, reserved on first use.
+    pub(super) fn folder(&mut self) -> Result<PathBuf, CoreError> {
+        if let Some(folder) = &self.folder {
+            return Ok(folder.clone());
+        }
+        let stem = format!("{}-{}", chrono::Utc::now().format("%Y%m%dT%H%M%S%3fZ"), self.label);
+        let folder = reserve(self.lane, &self.archive, &stem)?;
+        self.folder = Some(folder.clone());
+        Ok(folder)
+    }
+
+    /// The folder as reported to a caller: its path below the data folder.
+    pub(super) fn reported(&self) -> String {
+        let name = self.folder.as_ref().and_then(|folder| folder.file_name()).map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        format!("harness/archive/{name}")
+    }
+
+    /// Writes `bytes` as `name` in the operation's folder itself.
+    pub(super) fn record(&mut self, name: &str, bytes: &[u8]) -> Result<(), CoreError> {
+        let folder = self.folder()?;
+        put(self.lane, &folder.join(name), bytes)
     }
 
     /// Where `path` goes in the operation's folder (reserved on first use), its parent created, and its path below
     /// `<data>/harness`.
     fn target(&mut self, path: &Path) -> Result<(PathBuf, String), CoreError> {
         let relative = path.strip_prefix(&self.root).map_err(|_| failed(DOMAIN, format!("{} is outside the harness folder", path.display())))?.to_owned();
-        let folder = match &self.folder {
-            Some(folder) => folder.clone(),
-            None => {
-                let stem = format!("{}-{}", chrono::Utc::now().format("%Y%m%dT%H%M%S%3fZ"), self.op);
-                let folder = reserve(self.lane, &self.archive, &stem)?;
-                self.folder = Some(folder.clone());
-                folder
-            }
-        };
-        let target = folder.join(&relative);
+        let folder = self.folder()?;
+        let target = if self.inside.is_empty() { folder.join(&relative) } else { folder.join(self.inside).join(&relative) };
         if let Some(parent) = target.parent() {
             mixdog_fsio::create_dir_all(self.lane, parent).map_err(|error| io_error("creating", parent, &error))?;
         }
@@ -376,17 +408,29 @@ impl<'l> Archive<'l> {
 
     /// Moves `path` here when it exists.
     fn take(&mut self, path: &Path) -> Result<(), CoreError> {
+        self.take_to(path).map(|_| ())
+    }
+
+    /// `take`, and where `path` went.
+    pub(super) fn take_to(&mut self, path: &Path) -> Result<Option<PathBuf>, CoreError> {
         if !mixdog_fsio::exists(self.lane, path).unwrap_or(false) {
-            return Ok(());
+            return Ok(None);
         }
         let (target, relative) = self.target(path)?;
         mixdog_fsio::rename(self.lane, path, &target).map_err(|error| io_error("archiving", path, &error))?;
         self.entries.push(json!({ "path": relative, "action": "moved" }));
+        Ok(Some(target))
+    }
+
+    /// Puts what `take_to` moved (the latest entry) back at `path`, and forgets that it was moved.
+    pub(super) fn untake(&mut self, moved: &Path, path: &Path) -> Result<(), CoreError> {
+        mixdog_fsio::rename(self.lane, moved, path).map_err(|error| io_error("restoring", path, &error))?;
+        self.entries.pop();
         Ok(())
     }
 
     /// Copies the file at `path` here when there is one; the file itself stays until it is replaced.
-    fn keep(&mut self, path: &Path) -> Result<(), CoreError> {
+    pub(super) fn keep(&mut self, path: &Path) -> Result<(), CoreError> {
         let bytes = match mixdog_fsio::read(self.lane, path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -398,7 +442,7 @@ impl<'l> Archive<'l> {
         Ok(())
     }
 
-    fn finish(self) -> Result<(), CoreError> {
+    pub(super) fn finish(self) -> Result<(), CoreError> {
         let Some(folder) = self.folder else {
             return Ok(());
         };

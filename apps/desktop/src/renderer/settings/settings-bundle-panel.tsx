@@ -431,9 +431,7 @@ function BundleReview({
                             {'before' in change ? changeText(change.before) : t('(not set)')}
                           </span>
                           <span aria-hidden="true">→</span>
-                          <span className="settings-bundle-after">
-                            {'after' in change ? changeText(change.after) : t('(removed)')}
-                          </span>
+                          <span className="settings-bundle-after">{changeText(change.after)}</span>
                         </span>
                       </li>
                     ))}
