@@ -20,7 +20,15 @@ use super::text::strip_ansi;
 const HEAD_LINES: usize = 10;
 const HEAD_MAX_CHARS: f64 = 1_000.0;
 const TAIL_CHARS: f64 = 2_000.0;
+const DEFAULT_FULL_CHARS: f64 = 6_000.0;
 const LINE_MAX_CHARS: usize = 2_000;
+
+fn env_full_chars() -> f64 {
+    static ENV: LazyLock<f64> = LazyLock::new(|| {
+        std::env::var("MIXDOG_SHELL_DELIVERY_MAX_CHARS").ok().and_then(|raw| parse_int_prefix(&raw)).filter(|n| *n > 0).map_or(DEFAULT_FULL_CHARS, |n| n as f64)
+    });
+    *ENV
+}
 
 pub use mixdog_js::parse_int_prefix;
 
@@ -336,15 +344,43 @@ mod tests {
         assert_eq!(by_knob, by_literal);
         assert!(by_literal[0].starts_with(&(0..10).map(|i| format!("line {i}\n")).collect::<String>()));
     }
+
+    #[test]
+    fn small_shell_chars_bounds_head_and_tail_without_overlap() {
+        let line = "x".repeat(1_800);
+        let full = delivery_full_chars(Some(1_024));
+        let scale_base = delivery_scale_base(Some(1_024));
+        assert_eq!(full, 1_024.0);
+        assert_eq!(scale_base, 6_000.0);
+        let delivered = fit_pieces(&[shell_text_piece(&line, "/l")], full, scale_base).remove(0);
+        assert!(utf16_len(&delivered) <= 1_024, "delivered exceeded cap: {} chars\n{delivered}", utf16_len(&delivered));
+        assert!(!delivered.contains("0 lines, 0.0 KB omitted"), "head and tail overlapped:\n{delivered}");
+        assert!(delivered.contains("KB omitted"), "{delivered}");
+
+        let two = fit_pieces(&[shell_text_piece(&line, "/out"), shell_text_piece(&line, "/err")], full, scale_base);
+        let combined: usize = two.iter().map(|part| utf16_len(part)).sum();
+        assert!(combined <= 1_024, "combined {combined} exceeded 1024: {two:?}");
+
+        // Explicit preset caps below 6000 clamp the scale base at 6000, while default (`None`) keeps exact env scaling.
+        assert_eq!(delivery_scale_base(None), delivery_full_chars(None));
+        assert_eq!(delivery_scale_base(Some(0)), delivery_full_chars(None));
+        assert_eq!(delivery_scale_base(Some(24_000)), 24_000.0);
+    }
 }
 
 /// The whole-delivery cap: the calling conversation's `delivery.shellChars` knob (a positive count), else
 /// `MIXDOG_SHELL_DELIVERY_MAX_CHARS` (a positive integer), else 6000.
 pub fn delivery_full_chars(knob: Option<u64>) -> f64 {
-    static ENV: LazyLock<f64> = LazyLock::new(|| {
-        std::env::var("MIXDOG_SHELL_DELIVERY_MAX_CHARS").ok().and_then(|raw| parse_int_prefix(&raw)).filter(|n| *n > 0).map_or(6_000.0, |n| n as f64)
-    });
-    knob.filter(|n| *n > 0).map_or(*ENV, |n| n as f64)
+    knob.filter(|n| *n > 0).map_or_else(env_full_chars, |n| n as f64)
+}
+
+/// The scaling denominator paired with [`delivery_full_chars`]: explicit preset overrides below 6000 still scale head/tail
+/// against the 6000 baseline so outputs stay within the smaller cap, while `None` keeps legacy env scaling verbatim.
+pub fn delivery_scale_base(knob: Option<u64>) -> f64 {
+    match knob.filter(|n| *n > 0) {
+        Some(n) => (n as f64).max(DEFAULT_FULL_CHARS),
+        None => env_full_chars(),
+    }
 }
 /// Step 3 when only the two ends of a long range were read: `total_*` describe the whole range.
 /// `stderr` folds each end's line-ending warnings after the cut, so the marker still counts the middle.

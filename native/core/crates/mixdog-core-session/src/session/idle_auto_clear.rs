@@ -79,10 +79,10 @@ pub fn idle_config_of(auto_clear: &Value) -> Option<IdleConfig> {
     Some(IdleConfig { enabled: truthy(auto_clear.get("enabled")), idle_ms, min_context_percent })
 }
 
-/// The conversation's pinned preset turns the idle auto-clear off (`compaction.idleAutoClear: false`), whatever the route's
-/// `autoClear` says; an unpinned or `mixdog` conversation follows the route.
-pub fn idle_clear_switched_off(header: &serde_json::Map<String, Value>) -> bool {
-    HarnessKnobs::from_header(header).and_then(|knobs| knobs.idle_auto_clear) == Some(false)
+/// The conversation's pinned preset override for idle auto-clear (`compaction.idleAutoClear`), whatever the route's
+/// `autoClear.enabled` says; `None` for an unpinned or `mixdog` conversation, or when the preset sets no override.
+pub fn idle_clear_override(header: &serde_json::Map<String, Value>) -> Option<bool> {
+    HarnessKnobs::from_header(header).and_then(|knobs| knobs.idle_auto_clear)
 }
 
 /// `runtime.contextStatus()` as the gate reads it: `Number(x) || 0` of each meter field (a missing or non-numeric one is 0);
@@ -162,16 +162,17 @@ mod tests {
 
     const IDLE: IdleConfig = IdleConfig { enabled: true, idle_ms: 1000.0, min_context_percent: None };
 
-    /// Only a non-`mixdog` pin's knobs switch the idle clear off.
+    /// Only a non-`mixdog` pin's knobs override the idle clear.
     #[test]
-    fn only_a_pinned_presets_knob_switches_the_idle_clear_off() {
+    fn only_a_pinned_presets_knob_overrides_the_idle_clear() {
         let header = |value: Value| value.as_object().cloned().unwrap_or_default();
         let off = json!({ "idleAutoClear": false });
-        assert!(idle_clear_switched_off(&header(json!({ "harnessPresetId": "freedog", "harnessKnobs": off }))));
-        assert!(!idle_clear_switched_off(&header(json!({ "harnessPresetId": "freedog", "harnessKnobs": { "idleAutoClear": true } }))));
-        assert!(!idle_clear_switched_off(&header(json!({ "harnessPresetId": "freedog" }))));
-        assert!(!idle_clear_switched_off(&header(json!({ "harnessKnobs": off }))));
-        assert!(!idle_clear_switched_off(&header(json!({ "harnessPresetId": "mixdog", "harnessKnobs": off }))));
+        assert_eq!(idle_clear_override(&header(json!({ "harnessPresetId": "freedog", "harnessKnobs": off }))), Some(false));
+        assert_eq!(idle_clear_override(&header(json!({ "harnessPresetId": "freedog", "harnessKnobs": { "idleAutoClear": true } }))), Some(true));
+        assert_eq!(idle_clear_override(&header(json!({ "harnessPresetId": "freedog" }))), None);
+        assert_eq!(idle_clear_override(&header(json!({ "harnessKnobs": off }))), None);
+        assert_eq!(idle_clear_override(&header(json!({ "harnessPresetId": "mixdog", "harnessKnobs": off }))), None);
+        assert_eq!(idle_clear_override(&header(json!({ "harnessPresetId": "mixdog", "harnessKnobs": { "idleAutoClear": true } }))), None);
     }
 
     fn half_full() -> ContextStatus {

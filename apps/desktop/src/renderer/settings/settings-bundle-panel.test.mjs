@@ -18,8 +18,7 @@ window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventL
 
 const { createRoot } = await import('react-dom/client');
 const { SettingsBundleGroup } = await import('./settings-bundle-panel.tsx');
-const { CLIENT_BACKUP_KEY } = await import('./settings-bundle-contract.ts');
-
+const { BUNDLE_FILE_MAX_BYTES, CLIENT_BACKUP_KEY, CLIENT_VALUE_MAX_BYTES } = await import('./settings-bundle-contract.ts');
 const BUNDLE = {
   format: 'freedog-settings-bundle',
   schemaVersion: 1,
@@ -343,5 +342,365 @@ test('an older core without the bundle says so instead of failing silently', asy
   const { host, pick, unmount } = await mount({ run });
   await pick(JSON.stringify(BUNDLE));
   assert.match(host.querySelector('[role="alert"]').textContent, /cannot import settings yet/);
+  await unmount();
+});
+
+test('files larger than 8 MiB are rejected before reading or parsing', async () => {
+  const calls = [];
+  let textCalls = 0;
+  const { host, unmount } = await mount({ run: fixtureRun(calls) });
+  const input = host.querySelector('input[type="file"]');
+  Object.defineProperty(input, 'files', {
+    configurable: true,
+    value: [
+      {
+        name: 'huge.json',
+        size: BUNDLE_FILE_MAX_BYTES + 1,
+        text: async () => {
+          textCalls += 1;
+          return JSON.stringify(BUNDLE);
+        },
+      },
+    ],
+  });
+  await act(async () => input.dispatchEvent(new dom.window.Event('change', { bubbles: true })));
+  await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+
+  assert.equal(textCalls, 0);
+  assert.deepEqual(calls, []);
+  assert.match(host.querySelector('[role="alert"]').textContent, /too large/i);
+  await unmount();
+});
+
+test('invalid sections display their reason and oversized client preferences are marked invalid', async () => {
+  const invalidRoutes = {
+    ...PREVIEW,
+    preview: {
+      ...PREVIEW.preview,
+      sections: [{ id: 'routes', status: 'invalid', reason: 'Invalid routes schema', changes: [] }],
+    },
+  };
+  const oversizedBundle = {
+    ...BUNDLE,
+    sections: {
+      ...BUNDLE.sections,
+      client: { storage: { 'mixdog.desktop.skin.v1': 'x'.repeat(CLIENT_VALUE_MAX_BYTES + 1) } },
+    },
+  };
+  const { host, pick, unmount } = await mount({
+    run: fixtureRun([], { saveInstructionFile: () => invalidRoutes }),
+  });
+  await pick(JSON.stringify(oversizedBundle));
+
+  assert.match(section(host, 'routes').textContent, /Invalid routes schema/);
+  assert.equal(checkbox(host, 'routes').disabled, true);
+  assert.equal(section(host, 'client').dataset.status, 'invalid');
+  assert.match(section(host, 'client').textContent, /exceed the size limit/i);
+  assert.equal(checkbox(host, 'client').disabled, true);
+  await unmount();
+});
+
+test('export and import warnings are displayed in the UI', async () => {
+  const originalCreate = URL.createObjectURL;
+  const originalRevoke = URL.revokeObjectURL;
+  URL.createObjectURL = () => 'blob:https://mixdog.test/export';
+  URL.revokeObjectURL = () => {};
+  try {
+    const run = fixtureRun([], {
+      getInstructionFile: () => ({
+        group: 'settings',
+        id: 'bundle',
+        bundle: BUNDLE,
+        revision: 'r1',
+        warnings: ['style/broken.md: unreadable, left out'],
+      }),
+      saveInstructionFile: (input) =>
+        input.dryRun
+          ? PREVIEW
+          : {
+              applied: input.sections,
+              archive: 'C:/data/settings/archive/20261218',
+              warnings: ['C:/data/settings/archive/20261218/meta.json: not written'],
+              revision: 'rev-2',
+            },
+    });
+    const { host, notices, pick, click, confirmLast, unmount } = await mount({ run });
+
+    await click(button(host, 'Export'));
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+    assert.match(host.textContent, /style\/broken\.md: unreadable, left out/);
+    assert.equal(notices.at(-1)[1], 'warn');
+
+    await pick(JSON.stringify(BUNDLE));
+    await click(button(host, 'Import selected'));
+    await confirmLast();
+    assert.match(
+      host.querySelector('.settings-bundle-outcome').textContent,
+      /C:\/data\/settings\/archive\/20261218\/meta\.json: not written/
+    );
+    await unmount();
+  } finally {
+    URL.createObjectURL = originalCreate;
+    URL.revokeObjectURL = originalRevoke;
+  }
+});
+
+test('conflict retry preserves the archive path and warnings alongside the refreshed preview', async () => {
+  const calls = [];
+  let applies = 0;
+  const run = fixtureRun(calls, {
+    saveInstructionFile: (input) => {
+      if (input.dryRun) return { ...PREVIEW, revision: applies ? 'rev-9' : 'rev-1' };
+      applies += 1;
+      return {
+        applied: ['routes'],
+        failed: { section: 'general', message: 'INSTRUCTION_FILE_CONFLICT: config.json changed' },
+        archive: 'C:/data/archive/conflict-1',
+        warnings: ['C:/data/archive/conflict-1/meta.json: permission denied'],
+        revision: 'rev-9',
+      };
+    },
+  });
+  const { host, pick, click, confirmLast, unmount } = await mount({ run });
+  await pick(JSON.stringify(BUNDLE));
+  await click(button(host, 'Import selected'));
+  await confirmLast();
+
+  const reviewText = host.querySelector('.settings-bundle-review').textContent;
+  assert.match(reviewText, /C:\/data\/archive\/conflict-1/);
+  assert.match(reviewText, /C:\/data\/archive\/conflict-1\/meta\.json: permission denied/);
+  assert.match(reviewText, /Already imported before the settings changed: Models, roles and fallbacks/);
+  await unmount();
+});
+
+test('a QuotaExceededError while writing device preferences rolls back partial writes', async () => {
+  window.localStorage.setItem('mixdog.desktop.chat-text-size.v1', 'large');
+  const twoClientBundle = {
+    ...BUNDLE,
+    sections: {
+      ...BUNDLE.sections,
+      client: {
+        storage: {
+          'mixdog.desktop.chat-text-size.v1': 'small',
+          'mixdog.desktop.link-preview.v1': 'off',
+        },
+      },
+    },
+  };
+  const proto = Object.getPrototypeOf(window.localStorage);
+  const originalSetItem = proto.setItem;
+  proto.setItem = function (key, value) {
+    if (key === 'mixdog.desktop.link-preview.v1') throw new Error('QuotaExceededError');
+    return originalSetItem.call(this, key, value);
+  };
+  try {
+    const { host, pick, click, confirmLast, unmount } = await mount({ run: fixtureRun([]) });
+    await pick(JSON.stringify(twoClientBundle));
+    await click(checkbox(host, 'routes'));
+    await click(button(host, 'Import selected'));
+    await confirmLast();
+
+    assert.equal(window.localStorage.getItem('mixdog.desktop.chat-text-size.v1'), 'large');
+    assert.equal(window.localStorage.getItem('mixdog.desktop.link-preview.v1'), null);
+    assert.equal(window.localStorage.getItem(CLIENT_BACKUP_KEY), null);
+    assert.match(host.querySelector('.settings-bundle-outcome').textContent, /QuotaExceededError/);
+    await unmount();
+  } finally {
+    proto.setItem = originalSetItem;
+  }
+});
+
+test('concurrent device preference changes refuse to overwrite and refresh the preview', async () => {
+  window.localStorage.setItem('mixdog.desktop.chat-text-size.v1', 'large');
+  const calls = [];
+  const { host, notices, pick, click, confirmLast, unmount } = await mount({ run: fixtureRun(calls) });
+  await pick(JSON.stringify(BUNDLE));
+
+  window.localStorage.setItem('mixdog.desktop.chat-text-size.v1', 'medium');
+  await click(button(host, 'Import selected'));
+  await confirmLast();
+
+  assert.equal(window.localStorage.getItem('mixdog.desktop.chat-text-size.v1'), 'medium');
+  assert.equal(window.localStorage.getItem(CLIENT_BACKUP_KEY), null);
+  assert.equal(calls.filter((call) => call.input?.dryRun === false).length, 0);
+  assert.equal(notices.at(-1)[1], 'warn');
+  assert.match(section(host, 'client').querySelector('details').textContent, /medium/);
+  await unmount();
+});
+
+test('export omits oversized client preferences with a warning and rejects bundles over 8 MiB', async () => {
+  const originalCreate = URL.createObjectURL;
+  const originalRevoke = URL.revokeObjectURL;
+  const blobs = [];
+  URL.createObjectURL = (file) => {
+    blobs.push(file);
+    return 'blob:https://mixdog.test/export';
+  };
+  URL.revokeObjectURL = () => {};
+  try {
+    window.localStorage.setItem('mixdog.desktop.chat-text-size.v1', 'small');
+    window.localStorage.setItem('mixdog.desktop.skin.v1', 's'.repeat(CLIENT_VALUE_MAX_BYTES + 1));
+    let returnHuge = false;
+    const run = fixtureRun([], {
+      getInstructionFile: () => ({
+        group: 'settings',
+        id: 'bundle',
+        bundle: returnHuge
+          ? { ...BUNDLE, sections: { ...BUNDLE.sections, general: { blob: 'z'.repeat(BUNDLE_FILE_MAX_BYTES) } } }
+          : BUNDLE,
+        revision: 'r1',
+        warnings: [],
+      }),
+    });
+    const { host, notices, click, unmount } = await mount({ run });
+
+    await click(button(host, 'Export'));
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+    assert.equal(blobs.length, 1);
+    assert.match(host.textContent, /client\.mixdog\.desktop\.skin\.v1: larger than 512 KB, left out/);
+    assert.equal(notices.at(-1)[1], 'warn');
+    const exportedJson = JSON.parse(await blobs[0].text());
+    assert.equal(exportedJson.sections.client.storage['mixdog.desktop.skin.v1'], undefined);
+    assert.equal(exportedJson.sections.client.storage['mixdog.desktop.chat-text-size.v1'], 'small');
+
+    returnHuge = true;
+    await click(button(host, 'Export'));
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+    assert.equal(blobs.length, 1, 'oversized bundle is never downloaded');
+    assert.match(host.querySelector('[role="alert"]').textContent, /too large to export/i);
+    await unmount();
+  } finally {
+    URL.createObjectURL = originalCreate;
+    URL.revokeObjectURL = originalRevoke;
+  }
+});
+
+test('accumulated archive paths and warnings survive a failed preview refresh and subsequent successful retry', async () => {
+  let stage = 'initial';
+  const run = fixtureRun([], {
+    saveInstructionFile: (input) => {
+      if (input.dryRun) {
+        if (stage === 'fail-refresh') throw new Error('network lost');
+        return { ...PREVIEW, revision: stage === 'initial' ? 'rev-1' : 'rev-9' };
+      }
+      if (stage === 'initial') {
+        stage = 'fail-refresh';
+        return {
+          applied: ['routes'],
+          failed: { section: 'general', message: 'INSTRUCTION_FILE_CONFLICT: config changed' },
+          archive: 'C:/data/archive/conflict-1',
+          warnings: ['C:/data/archive/conflict-1/meta.json: locked'],
+          revision: 'rev-9',
+        };
+      }
+      return {
+        applied: ['routes'],
+        archive: 'C:/data/archive/retry-2',
+        warnings: ['C:/data/archive/retry-2/meta.json: notice'],
+        revision: 'rev-10',
+      };
+    },
+  });
+  const { host, pick, click, confirmLast, unmount } = await mount({ run });
+  await pick(JSON.stringify(BUNDLE));
+  await click(button(host, 'Import selected'));
+  await confirmLast();
+
+  assert.match(host.querySelector('[role="alert"]').textContent, /network lost/);
+  assert.match(host.textContent, /C:\/data\/archive\/conflict-1/);
+  assert.match(host.textContent, /C:\/data\/archive\/conflict-1\/meta\.json: locked/);
+
+  stage = 'retry';
+  await pick(JSON.stringify(BUNDLE));
+  assert.doesNotMatch(host.textContent, /C:\/data\/archive\/conflict-1/, 'fresh file pick resets prior history');
+
+  stage = 'initial';
+  await pick(JSON.stringify(BUNDLE));
+  await click(button(host, 'Import selected'));
+  await confirmLast();
+  stage = 'retry';
+
+  // Trigger a second conflict directly on a refreshed preview, then succeed on the retry.
+  const runRetry = fixtureRun([], {
+    saveInstructionFile: (input) => {
+      if (input.dryRun) return { ...PREVIEW, revision: stage === 'initial' ? 'rev-1' : 'rev-9' };
+      if (stage === 'initial') {
+        stage = 'retry';
+        return {
+          applied: ['routes'],
+          failed: { section: 'general', message: 'INSTRUCTION_FILE_CONFLICT: config changed' },
+          archive: 'C:/data/archive/conflict-a',
+          warnings: ['warning-a'],
+          revision: 'rev-9',
+        };
+      }
+      return {
+        applied: ['routes'],
+        archive: 'C:/data/archive/success-b',
+        warnings: ['warning-b'],
+        revision: 'rev-10',
+      };
+    },
+  });
+  stage = 'initial';
+  const second = await mount({ run: runRetry });
+  await second.pick(JSON.stringify(BUNDLE));
+  await second.click(button(second.host, 'Import selected'));
+  await second.confirmLast();
+  await second.click(button(second.host, 'Import selected'));
+  await second.confirmLast();
+
+  const outcomeText = second.host.querySelector('.settings-bundle-outcome').textContent;
+  assert.match(outcomeText, /C:\/data\/archive\/conflict-a/);
+  assert.match(outcomeText, /C:\/data\/archive\/success-b/);
+  assert.match(outcomeText, /warning-a/);
+  assert.match(outcomeText, /warning-b/);
+
+  await second.click(button(second.host, 'Close'));
+  assert.equal(second.host.querySelector('.settings-bundle-outcome'), null);
+  assert.doesNotMatch(second.host.textContent, /C:\/data\/archive\/conflict-a/);
+  await second.unmount();
+  await unmount();
+});
+
+test('final outcome retains previously committed core sections across a client-only retry', async () => {
+  window.localStorage.setItem('mixdog.desktop.chat-text-size.v1', 'large');
+  let stage = 'initial';
+  const run = fixtureRun([], {
+    saveInstructionFile: (input) => {
+      if (input.dryRun) {
+        if (stage === 'initial') return PREVIEW;
+        return {
+          ...PREVIEW,
+          revision: 'rev-2',
+          preview: {
+            sections: [
+              { id: 'routes', status: 'same', summary: 'no changes' },
+              { id: 'general', status: 'same', summary: 'no changes' },
+            ],
+          },
+        };
+      }
+      stage = 'client-retry';
+      window.localStorage.setItem('mixdog.desktop.chat-text-size.v1', 'medium');
+      return {
+        applied: ['routes'],
+        archive: 'C:/data/archive/core-done',
+        revision: 'rev-2',
+      };
+    },
+  });
+  const { host, pick, click, confirmLast, unmount } = await mount({ run });
+  await pick(JSON.stringify(BUNDLE));
+  await click(button(host, 'Import selected'));
+  await confirmLast();
+
+  await click(button(host, 'Import selected'));
+  await confirmLast();
+
+  const outcomeText = host.querySelector('.settings-bundle-outcome').textContent;
+  assert.match(outcomeText, /Models, roles and fallbacks/);
+  assert.match(outcomeText, /Display preferences/);
+  assert.match(outcomeText, /C:\/data\/archive\/core-done/);
   await unmount();
 });

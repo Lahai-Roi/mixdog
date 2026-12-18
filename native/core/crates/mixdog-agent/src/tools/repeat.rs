@@ -58,7 +58,8 @@ fn pattern_would_continue(history: &[String], signature: &str, limit: u32) -> us
     if limit == 0 {
         return 0;
     }
-    for cycle_len in 1..=5 {
+    let max_cycle = if limit < 2 { 1 } else { 5 };
+    for cycle_len in 1..=max_cycle {
         let required = cycle_len * limit;
         if n < required {
             continue;
@@ -321,6 +322,23 @@ mod tests {
         let cycle = h(&["a", "b", "a", "b", "a", "b"]);
         assert_eq!(pattern_would_continue(&cycle, "a", 3), 2);
         assert_eq!(pattern_would_continue(&cycle, "b", 3), 0);
+        assert_eq!(pattern_would_continue(&h(&["a", "b"]), "a", 1), 0);
+        assert_eq!(pattern_would_continue(&h(&["a"]), "a", 1), 1);
+    }
+
+    #[test]
+    fn repeat_fail_limit_one_does_not_report_bogus_multi_call_cycle() {
+        let header = serde_json::json!({ "harnessPresetId": "freedog", "harnessKnobs": { "repeatFailLimit": 1 } })
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        let mut guards = RepeatGuards::from_saved(&header);
+        assert_eq!(guards.limit(), 1);
+        guards.record(true, "read:{}".into(), "read:{}".into(), false);
+        guards.record(true, "grep:{}".into(), "grep:{}".into(), false);
+        assert!(guards.skip("read", "read:{}", "read:{}").is_none());
+        let repeated = guards.skip("grep", "grep:{}", "grep:{}").expect("consecutive repeat at limit 1");
+        assert!(repeated.contains("Identical normalized `grep` call failed 1 times"), "{repeated}");
     }
 
     #[test]

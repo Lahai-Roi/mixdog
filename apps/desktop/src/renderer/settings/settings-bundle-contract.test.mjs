@@ -5,24 +5,32 @@ import test from 'node:test';
 
 const {
   applyClientValues,
+  BUNDLE_FILE_MAX_BYTES,
   bundleFileName,
   bundleWithClient,
   CLIENT_BACKUP_KEY,
   CLIENT_BACKUP_LIMIT,
   CLIENT_PREFERENCE_KEYS,
+  CLIENT_TOTAL_MAX_BYTES,
+  CLIENT_VALUE_MAX_BYTES,
+  clientStorageChanged,
   clientValues,
   defaultSelection,
+  exportClientSection,
   exportedBundle,
   isClientPreferenceKey,
   isConflictFailure,
   orderSections,
   parseApplyResult,
   parseBundleText,
+  parseExportResult,
   parsePreview,
   previewClientSection,
   readClientBackups,
   readClientSection,
   selectable,
+  serializeExportBundle,
+  snapshotClientStorage,
 } = await import('./settings-bundle-contract.ts');
 
 const BUNDLE = {
@@ -39,6 +47,7 @@ function memoryStorage(entries = {}) {
     values,
     getItem: (key) => (values.has(key) ? values.get(key) : null),
     setItem: (key, value) => values.set(key, String(value)),
+    removeItem: (key) => values.delete(key),
   };
 }
 
@@ -263,4 +272,136 @@ test('the apply answer is parsed', () => {
 
 test('the export file name carries the local date and time', () => {
   assert.equal(bundleFileName(new Date(2026, 11, 8, 9, 5)), 'freedog-settings-20261208-0905.json');
+});
+
+test('export and apply answers preserve warnings when present', () => {
+  assert.deepEqual(
+    parseExportResult({ group: 'settings', id: 'bundle', bundle: BUNDLE, revision: 'r1', warnings: ['style/x.md: left out', 42] }),
+    { bundle: BUNDLE, warnings: ['style/x.md: left out'] }
+  );
+  assert.equal(parseExportResult({ group: 'settings', id: 'bundle', revision: 'r1', warnings: ['ignored'] }), undefined);
+  assert.deepEqual(
+    parseApplyResult({
+      applied: ['routes'],
+      archive: 'C:/a',
+      warnings: ['C:/a/meta.json: not written'],
+      revision: 'r2',
+    }),
+    {
+      applied: ['routes'],
+      failed: undefined,
+      archive: 'C:/a',
+      warnings: ['C:/a/meta.json: not written'],
+      revision: 'r2',
+    }
+  );
+});
+
+test('clientValues and previewClientSection enforce per-key and total byte caps', () => {
+  const storage = memoryStorage();
+  const atKeyLimit = 'a'.repeat(CLIENT_VALUE_MAX_BYTES);
+  assert.deepEqual(clientValues({ storage: { 'mixdog.desktop.skin.v1': atKeyLimit } }), {
+    'mixdog.desktop.skin.v1': atKeyLimit,
+  });
+
+  const overKeyLimit = 'a'.repeat(CLIENT_VALUE_MAX_BYTES + 1);
+  assert.equal(clientValues({ storage: { 'mixdog.desktop.skin.v1': overKeyLimit } }), undefined);
+  assert.deepEqual(previewClientSection({ storage: { 'mixdog.desktop.skin.v1': overKeyLimit } }, storage), {
+    id: 'client',
+    status: 'invalid',
+    reason: 'sizeLimit',
+    changes: [],
+  });
+
+  const chunk = 'b'.repeat(CLIENT_VALUE_MAX_BYTES);
+  const overTotal = {
+    storage: {
+      'mixdog.desktop.skin.v1': chunk,
+      'mixdog.desktop.skin-plate.v1': chunk,
+      'mixdog.desktop.skin-photo.v1': chunk,
+      'mixdog.desktop.skin-accent.v1': chunk,
+      'mixdog.desktop.skin-buddy.v1': 'x',
+    },
+  };
+  assert.ok(4 * CLIENT_VALUE_MAX_BYTES === CLIENT_TOTAL_MAX_BYTES);
+  assert.equal(clientValues(overTotal), undefined);
+  assert.equal(previewClientSection(overTotal, storage).status, 'invalid');
+});
+
+test('applyClientValues rolls back written keys and backup slot when setItem fails mid-loop', () => {
+  const inner = memoryStorage({
+    'mixdog.desktop.chat-text-size.v1': 'large',
+  });
+  const storage = {
+    getItem: inner.getItem,
+    removeItem: inner.removeItem,
+    setItem: (key, value) => {
+      if (key === 'mixdog.desktop.time-format.v1') throw new Error('QuotaExceededError');
+      inner.setItem(key, value);
+    },
+  };
+
+  assert.throws(
+    () =>
+      applyClientValues(
+        {
+          'mixdog.desktop.chat-text-size.v1': 'small',
+          'mixdog.desktop.link-preview.v1': 'off',
+          'mixdog.desktop.time-format.v1': '24h',
+        },
+        storage,
+        new Date('2026-12-18T10:00:00Z')
+      ),
+    /QuotaExceededError/
+  );
+
+  assert.equal(inner.getItem('mixdog.desktop.chat-text-size.v1'), 'large');
+  assert.equal(inner.getItem('mixdog.desktop.link-preview.v1'), null);
+  assert.equal(inner.getItem('mixdog.desktop.time-format.v1'), null);
+  assert.equal(inner.getItem(CLIENT_BACKUP_KEY), null);
+});
+
+test('snapshotClientStorage detects concurrent edits, additions and removals', () => {
+  const storage = memoryStorage({ 'mixdog.desktop.chat-text-size.v1': 'large' });
+  const snapshot = snapshotClientStorage(storage);
+  assert.equal(clientStorageChanged(snapshot, storage), false);
+
+  storage.setItem('mixdog.desktop.chat-text-size.v1', 'small');
+  assert.equal(clientStorageChanged(snapshot, storage), true);
+
+  storage.setItem('mixdog.desktop.chat-text-size.v1', 'large');
+  assert.equal(clientStorageChanged(snapshot, storage), false);
+
+  storage.setItem('mixdog.desktop.time-format.v1', '24h');
+  assert.equal(clientStorageChanged(snapshot, storage), true);
+
+  storage.removeItem('mixdog.desktop.time-format.v1');
+  storage.removeItem('mixdog.desktop.chat-text-size.v1');
+  assert.equal(clientStorageChanged(snapshot, storage), true);
+});
+
+test('exportClientSection and serializeExportBundle enforce client and bundle size caps', () => {
+  const oversizedKey = 'k'.repeat(CLIENT_VALUE_MAX_BYTES + 1);
+  const chunk = 'c'.repeat(CLIENT_VALUE_MAX_BYTES);
+  const storage = memoryStorage({
+    'mixdog.desktop.chat-text-size.v1': 'small',
+    'mixdog.desktop.skin.v1': oversizedKey,
+    'mixdog.desktop.skin-plate.v1': chunk,
+    'mixdog.desktop.skin-photo.v1': chunk,
+    'mixdog.desktop.skin-accent.v1': chunk,
+    'mixdog.desktop.skin-buddy.v1': chunk,
+  });
+  const clientOut = exportClientSection(storage);
+  assert.equal(clientOut.section.storage['mixdog.desktop.chat-text-size.v1'], 'small');
+  assert.equal(clientOut.section.storage['mixdog.desktop.skin.v1'], undefined);
+  assert.equal(clientOut.section.storage['mixdog.desktop.skin-buddy.v1'], undefined);
+  assert.ok(clientValues(clientOut.section), 'exported client section is importable');
+  assert.equal(clientOut.warnings.length, 2);
+  const hugeBundle = {
+    ...BUNDLE,
+    sections: { ...BUNDLE.sections, general: { blob: 'x'.repeat(BUNDLE_FILE_MAX_BYTES) } },
+  };
+  const rejected = serializeExportBundle({ bundle: hugeBundle, warnings: [] }, memoryStorage());
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.problem, 'sizeLimit');
 });

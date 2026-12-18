@@ -551,7 +551,7 @@ fn compacted_payload(job: &Job, compaction: &Compaction) -> String {
             if stream == "stderr" { stripped_shell_piece(ansi_stripped(compacted), &path, true) } else { shell_text_piece(compacted, &path) }
         },
     );
-    let bodies = fit_pieces(&pieces, job.delivery_full() - 1.0, job.delivery_full());
+    let bodies = fit_pieces(&pieces, job.delivery_full() - 1.0, job.delivery_scale_base());
     body_with_hint(&bodies[0], &bodies[1], &recovery_hint(compaction.plan.kind, &compaction.recovery))
 }
 
@@ -639,7 +639,7 @@ fn foreground_payload(
             out_edge.unwrap_or_else(|| stripped_shell_piece(out_text, &shown_path(out.log), false)),
             err_edge.unwrap_or_else(|| stripped_shell_piece(err_text, &shown_path(err.log), true)),
         ];
-        let bodies = fit_pieces(&pieces, job.delivery_full() - 1.0, job.delivery_full());
+        let bodies = fit_pieces(&pieces, job.delivery_full() - 1.0, job.delivery_scale_base());
         ForegroundOutput {
             payload: render_shell_output_body(&bodies[0], &bodies[1]),
             exit,

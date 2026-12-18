@@ -449,3 +449,64 @@ fn a_secret_looking_model_parameter_is_dropped_on_export_and_refused_on_import()
         assert!(plan.reason.unwrap().contains(name));
     }
 }
+
+#[test]
+fn a_partial_profile_merge_preserves_omitted_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = open(
+        &dir,
+        json!({
+            "defaultsVersion": 3,
+            "agent": { "profile": { "title": "Hasu", "language": "ko", "experienceLevel": "expert" } }
+        }),
+    );
+    let partial = json!({ "agent": { "profile": { "title": "New" } } });
+    let plan = plan_section("style", &config.full(), Some(&partial), false, None);
+    assert_eq!(plan.status, Status::Change, "{:?}", plan.reason);
+    assert_eq!(plan.changes, [Change { key: "agent.profile.title".into(), before: Some(json!("Hasu")), after: Some(json!("New")) }]);
+    block_on(config.apply_bundle(vec![plan])).unwrap();
+    assert_eq!(config.get("agent.profile"), Some(json!({ "title": "New", "language": "ko", "experienceLevel": "expert" })));
+
+    assert_eq!(plan_section("style", &config.full(), Some(&partial), false, None).status, Status::Same);
+    let padded = json!({ "agent": { "profile": { "title": "  New  " } } });
+    assert_eq!(plan_section("style", &config.full(), Some(&padded), false, None).status, Status::Same);
+
+    let lang_only = json!({ "agent": { "profile": { "language": "en" } } });
+    let plan = plan_section("style", &config.full(), Some(&lang_only), false, None);
+    assert_eq!(plan.status, Status::Change);
+    block_on(config.apply_bundle(vec![plan])).unwrap();
+    assert_eq!(config.get("agent.profile"), Some(json!({ "title": "New", "language": "en", "experienceLevel": "expert" })));
+}
+
+#[test]
+fn agent_workflow_import_preserves_sibling_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = open(
+        &dir,
+        json!({
+            "defaultsVersion": 3,
+            "agent": { "workflow": { "active": "old-flow", "extra": "keep-me", "nested": { "flag": true } } }
+        }),
+    );
+    let incoming = json!({ "agent": { "workflow": { "active": "new-flow" } } });
+    let plan = plan_section("workflow", &config.full(), Some(&incoming), false, None);
+    assert_eq!(plan.status, Status::Change, "{:?}", plan.reason);
+    assert_eq!(plan.changes, [Change { key: "agent.workflow.active".into(), before: Some(json!("old-flow")), after: Some(json!("new-flow")) }]);
+    block_on(config.apply_bundle(vec![plan])).unwrap();
+    assert_eq!(config.get("agent.workflow"), Some(json!({ "active": "new-flow", "extra": "keep-me", "nested": { "flag": true } })));
+    assert_eq!(plan_section("workflow", &config.full(), Some(&incoming), false, None).status, Status::Same);
+}
+
+#[test]
+fn apply_bundle_section_reports_the_actual_conflicting_section() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = open(&dir, json!({ "defaultsVersion": 3, "agent": { "default": "a" }, "desktop": { "notificationVolume": 20 } }));
+    let routes_plan = plan_section("routes", &config.full(), Some(&json!({ "agent": { "default": "b" } })), false, None);
+    let general_plan = plan_section("general", &config.full(), Some(&json!({ "desktop": { "notificationVolume": 30 } })), false, None);
+    block_on(config.write("desktop.notificationVolume", json!(99), ConfigWriteMode::Replace)).unwrap();
+    let (section, error) = block_on(config.apply_bundle_section(vec![routes_plan, general_plan])).unwrap_err();
+    assert_eq!(section, Some("general"));
+    assert!(matches!(&error, ConfigError::Rejected(CoreError::DomainError { code: Some(code), .. }) if code.to_string() == "INSTRUCTION_FILE_CONFLICT"), "{error}");
+    assert_eq!(config.get("agent.default"), Some(json!("a")));
+    assert_eq!(config.get("desktop.notificationVolume"), Some(json!(99)));
+}

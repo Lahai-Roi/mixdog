@@ -396,7 +396,6 @@ impl SessionActor {
     }
 
     pub(super) fn idle_gate(&self, input: &TurnInput, wake: bool) -> Option<(super::super::idle_auto_clear::IdleConfig, f64, f64)> {
-        use super::super::idle_auto_clear::idle_config_of;
         use super::super::idle_auto_clear::idle_window_elapsed;
         use super::super::idle_auto_clear::session_activity_timestamp;
         let header = &self.acked.header;
@@ -418,11 +417,7 @@ impl SessionActor {
                 return None;
             }
         }
-        // A pinned preset that turns the idle clear off does so for this conversation, over the route's `autoClear`.
-        if super::super::idle_auto_clear::idle_clear_switched_off(&self.acked.header) {
-            return None;
-        }
-        let config = self.deps.compaction.route_config(&self.acked.header).auto_clear.as_ref().and_then(idle_config_of)?;
+        let config = idle_config_for_header(&self.acked.header, self.deps.compaction.route_config(&self.acked.header).auto_clear.as_ref())?;
         // A stamped turn is a conversation the model sees (the stamp is written when a turn settles); a thread with none has
         // nothing to clear.
         let header = &self.acked.header;
@@ -1120,5 +1115,57 @@ impl SessionActor {
             };
             let _ = tx.send(answer);
         });
+    }
+}
+
+fn idle_config_for_header(header: &serde_json::Map<String, Value>, auto_clear: Option<&Value>) -> Option<super::super::idle_auto_clear::IdleConfig> {
+    use super::super::idle_auto_clear::idle_clear_override;
+    use super::super::idle_auto_clear::idle_config_of;
+    let idle_override = idle_clear_override(header);
+    if idle_override == Some(false) {
+        return None;
+    }
+    let mut config = auto_clear.and_then(idle_config_of)?;
+    if idle_override == Some(true) {
+        config.enabled = true;
+    }
+    Some(config)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::Value;
+    use serde_json::json;
+
+    use super::idle_config_for_header;
+
+    #[test]
+    fn pinned_idle_auto_clear_override_enables_or_disables_over_route_config() {
+        let header = |value: Value| value.as_object().cloned().unwrap_or_default();
+        let route_off = json!({ "enabled": false, "idleMs": 60_000, "minContextPercent": 15 });
+        let route_on = json!({ "enabled": true, "idleMs": 60_000, "minContextPercent": 15 });
+
+        let forced_on = idle_config_for_header(
+            &header(json!({ "harnessPresetId": "freedog", "harnessKnobs": { "idleAutoClear": true } })),
+            Some(&route_off),
+        )
+        .expect("idleAutoClear: true enables despite global autoClear.enabled = false");
+        assert!(forced_on.enabled);
+        assert_eq!(forced_on.idle_ms, 60_000.0);
+        assert_eq!(forced_on.min_context_percent, Some(15.0));
+
+        assert_eq!(
+            idle_config_for_header(&header(json!({ "harnessPresetId": "freedog", "harnessKnobs": { "idleAutoClear": false } })), Some(&route_on)),
+            None
+        );
+
+        let untouched_off = idle_config_for_header(&header(json!({ "harnessPresetId": "freedog" })), Some(&route_off)).expect("config present");
+        assert!(!untouched_off.enabled);
+        let mixdog_untouched = idle_config_for_header(
+            &header(json!({ "harnessPresetId": "mixdog", "harnessKnobs": { "idleAutoClear": true } })),
+            Some(&route_off),
+        )
+        .expect("mixdog ignores knobs");
+        assert!(!mixdog_untouched.enabled);
     }
 }

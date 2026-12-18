@@ -239,6 +239,10 @@ impl Job {
         delivery_full_chars(self.delivery_chars)
     }
 
+    pub(in crate::exec) fn delivery_scale_base(&self) -> f64 {
+        delivery_scale_base(self.delivery_chars)
+    }
+
     /// What the logs lack: a log whose write failed or stalled holds the output only up to the
     /// byte named, though the result points at it for the rest. `None` while both are whole.
     pub fn log_note(&self) -> Option<String> {
@@ -653,7 +657,7 @@ impl Job {
         }
         let fixed: usize = sections.iter().map(|(p, _)| mixdog_js::utf16_len(p)).sum::<usize>() + 2 * sections.len().saturating_sub(1);
         let (prefixes, pieces): (Vec<String>, Vec<Piece>) = sections.into_iter().unzip();
-        let bodies = fit_pieces(&pieces, self.delivery_full() - fixed as f64, self.delivery_full());
+        let bodies = fit_pieces(&pieces, self.delivery_full() - fixed as f64, self.delivery_scale_base());
         let empty = prefixes.is_empty();
         if options.initial && empty {
             return (String::new(), true, TailDigest::default());

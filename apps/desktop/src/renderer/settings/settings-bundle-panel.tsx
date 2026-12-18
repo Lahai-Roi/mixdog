@@ -8,25 +8,30 @@ import { ActionButton, Group, ResourceRow } from './capability-controls';
 import type { PanelContext } from './capability-data';
 import {
   applyClientValues,
+  BUNDLE_FILE_MAX_BYTES,
   bundleFileName,
-  bundleWithClient,
   CLIENT_SECTION,
   changeText,
+  clientStorageChanged,
   clientValues,
   defaultSelection,
-  exportedBundle,
   isConflict,
   isConflictFailure,
   orderSections,
   parseApplyResult,
   parseBundleText,
+  parseExportResult,
   parsePreview,
   previewClientSection,
   selectable,
+  serializeExportBundle,
+  snapshotClientStorage,
   type BundleApplyResult,
+  type BundleExportResult,
   type BundleParse,
   type BundlePreview,
   type BundleSectionPreview,
+  type ClientStorageSnapshot,
   type SettingsBundle,
 } from './settings-bundle-contract';
 import './settings-bundle-panel.css';
@@ -40,10 +45,18 @@ interface Review {
   /** Core sections and this device's `client`, in display order. */
   sections: BundleSectionPreview[];
   client: Record<string, string>;
+  clientSnapshot: ClientStorageSnapshot | null;
   selected: string[];
+}
+
+interface ImportHistory {
   /** Sections an import stopped by a conflict had already applied. */
   alreadyApplied: string[];
+  archives: string[];
+  warnings: string[];
 }
+
+const EMPTY_HISTORY: ImportHistory = { alreadyApplied: [], archives: [], warnings: [] };
 
 type ClientOutcome = 'none' | 'applied' | 'skipped' | 'failed';
 
@@ -108,6 +121,8 @@ export function SettingsBundleGroup({ context }: { context: BundleContext }) {
   const picker = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState<'' | 'export' | 'preview' | 'apply'>('');
   const [error, setError] = useState('');
+  const [exportWarnings, setExportWarnings] = useState<string[]>([]);
+  const [history, setHistory] = useState<ImportHistory>(EMPTY_HISTORY);
   const [review, setReview] = useState<Review>();
   const [outcome, setOutcome] = useState<Outcome>();
   const blocked = Boolean(busy || pending);
@@ -115,24 +130,35 @@ export function SettingsBundleGroup({ context }: { context: BundleContext }) {
   const exportBundle = async () => {
     setBusy('export');
     setError('');
+    setExportWarnings([]);
     try {
-      let bundle: SettingsBundle | undefined;
+      let exported: BundleExportResult | undefined;
       try {
         const value = await run('getInstructionFile', ['settings', 'bundle'], 'settings-bundle-export', false, true, 'throw');
         if (value === undefined) return;
-        bundle = exportedBundle(value);
+        exported = parseExportResult(value);
       } catch (reason) {
         setError(t('Could not read the settings: {{message}}', { message: errorMessage(reason) }));
         return;
       }
-      if (!bundle) {
+      if (!exported) {
         setError(t('The core on the PC cannot export settings yet. Update Freedog on the PC.'));
         return;
       }
-      const text = `${JSON.stringify(bundleWithClient(bundle, safeLocalStorage()), null, 2)}\n`;
+      const serialized = serializeExportBundle(exported, safeLocalStorage());
+      if (!serialized.ok) {
+        setError(t('The settings backup is too large to export (maximum 8 MB).'));
+        return;
+      }
       try {
-        const saved = await saveBlobOnDevice(new Blob([text], { type: 'application/json' }), bundleFileName(new Date()));
-        if (saved !== 'dismissed') notice(t('Settings exported.'));
+        const saved = await saveBlobOnDevice(
+          new Blob([serialized.text], { type: 'application/json' }),
+          bundleFileName(new Date())
+        );
+        if (saved !== 'dismissed') {
+          setExportWarnings([...new Set(serialized.warnings)]);
+          notice(t('Settings exported.'), serialized.warnings.length ? 'warn' : undefined);
+        }
       } catch (reason) {
         setError(fileDownloadFailureMessage(reason));
       }
@@ -141,9 +167,10 @@ export function SettingsBundleGroup({ context }: { context: BundleContext }) {
     }
   };
 
-  const previewBundle = async (bundle: SettingsBundle, fileName: string, alreadyApplied: string[] = []) => {
+  const previewBundle = async (bundle: SettingsBundle, fileName: string) => {
     setBusy('preview');
     setError('');
+    setExportWarnings([]);
     setReview(undefined);
     setOutcome(undefined);
     try {
@@ -170,6 +197,7 @@ export function SettingsBundleGroup({ context }: { context: BundleContext }) {
       const storage = safeLocalStorage();
       const clientSection = bundle.sections[CLIENT_SECTION];
       const clientPreview = previewClientSection(clientSection, storage);
+      const clientSnapshot = snapshotClientStorage(storage);
       const sections = orderSections([...preview.sections, clientPreview]);
       setReview({
         bundle,
@@ -177,8 +205,8 @@ export function SettingsBundleGroup({ context }: { context: BundleContext }) {
         preview,
         sections,
         client: clientValues(clientSection) ?? {},
+        clientSnapshot,
         selected: defaultSelection(sections),
-        alreadyApplied,
       });
     } finally {
       setBusy('');
@@ -188,7 +216,14 @@ export function SettingsBundleGroup({ context }: { context: BundleContext }) {
   const pickFile = async (file: File | undefined) => {
     if (!file) return;
     setError('');
+    setExportWarnings([]);
+    setHistory(EMPTY_HISTORY);
     setOutcome(undefined);
+    if (typeof file.size === 'number' && file.size > BUNDLE_FILE_MAX_BYTES) {
+      setReview(undefined);
+      setError(t('This settings file is too large (maximum 8 MB).'));
+      return;
+    }
     let text: string;
     try {
       text = await file.text();
@@ -210,16 +245,26 @@ export function SettingsBundleGroup({ context }: { context: BundleContext }) {
     const withClient = current.selected.includes(CLIENT_SECTION);
     setBusy('apply');
     setError('');
+    setExportWarnings([]);
     let result: BundleApplyResult | undefined;
-    const reviewAgain = async (applied: string[]) => {
+    const reviewAgain = async (applied: string[], archive?: string, warnings: string[] = []) => {
+      setHistory((prev) => ({
+        alreadyApplied: [...new Set([...prev.alreadyApplied, ...applied])],
+        archives: archive && !prev.archives.includes(archive) ? [...prev.archives, archive] : prev.archives,
+        warnings: warnings.length ? [...new Set([...prev.warnings, ...warnings])] : prev.warnings,
+      }));
       notice(
         t('The settings changed while you were reviewing. The preview is updated; check it and import again.'),
         'warn'
       );
       setBusy('');
-      await previewBundle(current.bundle, current.fileName, applied);
+      await previewBundle(current.bundle, current.fileName);
     };
     try {
+      if (withClient && clientStorageChanged(current.clientSnapshot, safeLocalStorage())) {
+        await reviewAgain([]);
+        return;
+      }
       if (core.length) {
         try {
           const value = await run(
@@ -252,7 +297,7 @@ export function SettingsBundleGroup({ context }: { context: BundleContext }) {
           return;
         }
         if (isConflictFailure(result.failed)) {
-          await reviewAgain(result.applied);
+          await reviewAgain(result.applied, result.archive, result.warnings ?? []);
           return;
         }
       }
@@ -263,6 +308,9 @@ export function SettingsBundleGroup({ context }: { context: BundleContext }) {
         else if (!storage) {
           next.client = 'failed';
           next.clientError = t('This device has no storage for preferences.');
+        } else if (clientStorageChanged(current.clientSnapshot, storage)) {
+          await reviewAgain(result?.applied ?? [], result?.archive, result?.warnings ?? []);
+          return;
         } else {
           try {
             applyClientValues(current.client, storage);
@@ -350,28 +398,62 @@ export function SettingsBundleGroup({ context }: { context: BundleContext }) {
           {error}
         </p>
       )}
+      {exportWarnings.map((warning) => (
+        <p key={warning} className="settings-bundle-note settings-bundle-note--warn">
+          {warning}
+        </p>
+      ))}
+      {!review &&
+        !outcome &&
+        history.archives.map((archive) => (
+          <p key={archive} className="settings-bundle-note">
+            {t('Backup of the previous settings:')} <code className="settings-bundle-path">{archive}</code>
+          </p>
+        ))}
+      {!review &&
+        !outcome &&
+        history.warnings.map((warning) => (
+          <p key={warning} className="settings-bundle-note settings-bundle-note--warn">
+            {warning}
+          </p>
+        ))}
       {review && (
         <BundleReview
           review={review}
+          history={history}
           busy={blocked}
           onToggle={toggle}
-          onCancel={() => setReview(undefined)}
+          onCancel={() => {
+            setReview(undefined);
+            setHistory(EMPTY_HISTORY);
+          }}
           onApply={() => confirmApply(review)}
         />
       )}
-      {outcome && <BundleOutcome outcome={outcome} onClose={() => setOutcome(undefined)} />}
+      {outcome && (
+        <BundleOutcome
+          outcome={outcome}
+          history={history}
+          onClose={() => {
+            setOutcome(undefined);
+            setHistory(EMPTY_HISTORY);
+          }}
+        />
+      )}
     </Group>
   );
 }
 
 function BundleReview({
   review,
+  history,
   busy,
   onToggle,
   onCancel,
   onApply,
 }: {
   review: Review;
+  history: ImportHistory;
   busy: boolean;
   onToggle(id: string, on: boolean): void;
   onCancel(): void;
@@ -392,14 +474,24 @@ function BundleReview({
         <b>{review.fileName}</b>
         {origin && <span>{origin}</span>}
       </div>
-      {review.alreadyApplied.length > 0 && (
+      {history.alreadyApplied.length > 0 && (
         <p className="settings-bundle-note settings-bundle-note--warn">
           {t('Already imported before the settings changed: {{sections}}', {
-            sections: review.alreadyApplied.map(sectionLabel).join(', '),
+            sections: history.alreadyApplied.map(sectionLabel).join(', '),
           })}
         </p>
       )}
-      {preview.warnings.map((warning) => (
+      {history.archives.map((archive) => (
+        <p key={archive} className="settings-bundle-note">
+          {t('Backup of the previous settings:')} <code className="settings-bundle-path">{archive}</code>
+        </p>
+      ))}
+      {history.warnings.map((warning) => (
+        <p key={warning} className="settings-bundle-note settings-bundle-note--warn">
+          {warning}
+        </p>
+      ))}
+      {[...new Set(preview.warnings)].map((warning) => (
         <p key={warning} className="settings-bundle-note settings-bundle-note--warn">
           {warning}
         </p>
@@ -435,6 +527,12 @@ function BundleReview({
                 <p className="settings-bundle-note">{t('Import this part on the PC.')}</p>
               )}
               {section.status === 'refused' && section.reason && section.reason !== 'desktopOnly' && (
+                <p className="settings-bundle-note">{section.reason}</p>
+              )}
+              {section.status === 'invalid' && section.reason === 'sizeLimit' && (
+                <p className="settings-bundle-note">{t('Display preferences exceed the size limit.')}</p>
+              )}
+              {section.status === 'invalid' && section.reason && section.reason !== 'sizeLimit' && (
                 <p className="settings-bundle-note">{section.reason}</p>
               )}
               {section.changes.length > 0 && (
@@ -479,9 +577,21 @@ function BundleReview({
   );
 }
 
-function BundleOutcome({ outcome, onClose }: { outcome: Outcome; onClose(): void }) {
+function BundleOutcome({
+  outcome,
+  history,
+  onClose,
+}: {
+  outcome: Outcome;
+  history: ImportHistory;
+  onClose(): void;
+}) {
   const { core, client, clientError } = outcome;
-  const applied = [...(core?.applied ?? []), ...(client === 'applied' ? [CLIENT_SECTION] : [])];
+  const applied = [
+    ...new Set([...history.alreadyApplied, ...(core?.applied ?? []), ...(client === 'applied' ? [CLIENT_SECTION] : [])]),
+  ];
+  const archives = [...new Set([...history.archives, ...(core?.archive ? [core.archive] : [])])];
+  const warnings = [...new Set([...history.warnings, ...(core?.warnings ?? [])])];
   return (
     <div className="settings-bundle-review settings-bundle-outcome" role="status">
       <p className="settings-bundle-note">
@@ -512,11 +622,16 @@ function BundleOutcome({ outcome, onClose }: { outcome: Outcome; onClose(): void
           {t('Display preferences take full effect after the app is reopened.')}
         </p>
       )}
-      {core?.archive && (
-        <p className="settings-bundle-note">
-          {t('Backup of the previous settings:')} <code className="settings-bundle-path">{core.archive}</code>
+      {archives.map((archive) => (
+        <p key={archive} className="settings-bundle-note">
+          {t('Backup of the previous settings:')} <code className="settings-bundle-path">{archive}</code>
         </p>
-      )}
+      ))}
+      {warnings.map((warning) => (
+        <p key={warning} className="settings-bundle-note settings-bundle-note--warn">
+          {warning}
+        </p>
+      ))}
       <div className="settings-bundle-actions">
         <ActionButton onClick={onClose}>{t('Close')}</ActionButton>
       </div>

@@ -7,7 +7,9 @@ export const CLIENT_SECTION = 'client';
 export const CORE_SECTIONS = ['routes', 'workflow', 'style', 'harness', 'general'] as const;
 /** Where the device's previous values go before an import overwrites them. */
 export const CLIENT_BACKUP_KEY = 'freedog.settings-bundle.client-backup.v1';
-
+export const BUNDLE_FILE_MAX_BYTES = 8 * 1024 * 1024;
+export const CLIENT_VALUE_MAX_BYTES = 512 * 1024;
+export const CLIENT_TOTAL_MAX_BYTES = 2 * 1024 * 1024;
 export type SectionStatus = 'change' | 'same' | 'refused' | 'invalid' | 'absent';
 
 export interface BundleChange {
@@ -36,7 +38,13 @@ export interface BundleApplyResult {
   applied: string[];
   failed?: { section: string; message: string };
   archive?: string;
+  warnings?: string[];
   revision: string;
+}
+
+export interface BundleExportResult {
+  bundle: SettingsBundle;
+  warnings: string[];
 }
 
 export interface SettingsBundle {
@@ -93,10 +101,17 @@ export function parseBundleText(text: string): BundleParse {
   return validateBundle(value);
 }
 
+/** The bundle and any warnings of a `getInstructionFile('settings', 'bundle')` answer. */
+export function parseExportResult(value: unknown): BundleExportResult | undefined {
+  const raw = object(value);
+  const parsed = validateBundle(raw?.bundle);
+  if (!parsed.ok) return undefined;
+  return { bundle: parsed.bundle, warnings: strings(raw?.warnings) };
+}
+
 /** The bundle of a `getInstructionFile('settings', 'bundle')` answer. */
 export function exportedBundle(value: unknown): SettingsBundle | undefined {
-  const parsed = validateBundle(object(value)?.bundle);
-  return parsed.ok ? parsed.bundle : undefined;
+  return parseExportResult(value)?.bundle;
 }
 
 function parseChange(value: unknown): BundleChange | undefined {
@@ -144,10 +159,12 @@ export function parseApplyResult(value: unknown): BundleApplyResult | undefined 
   const raw = object(value);
   if (!raw || !Array.isArray(raw.applied)) return undefined;
   const failed = object(raw.failed);
+  const warnings = strings(raw.warnings);
   return {
     applied: strings(raw.applied),
     failed: failed ? { section: str(failed.section), message: str(failed.message) } : undefined,
     archive: str(raw.archive) || undefined,
+    ...(warnings.length ? { warnings } : {}),
     revision: str(raw.revision),
   };
 }
@@ -226,8 +243,7 @@ export const isClientPreferenceKey = (key: string): boolean =>
   ALLOWED.has(key) && !DENIED_CLIENT_KEYS.some((pattern) => pattern.test(key));
 
 type ReadStorage = Pick<Storage, 'getItem'>;
-type WriteStorage = Pick<Storage, 'getItem' | 'setItem'>;
-
+type WriteStorage = Pick<Storage, 'getItem' | 'setItem'> & Partial<Pick<Storage, 'removeItem'>>;
 function storedValue(storage: ReadStorage, key: string): string | null {
   try {
     return storage.getItem(key);
@@ -236,40 +252,110 @@ function storedValue(storage: ReadStorage, key: string): string | null {
   }
 }
 
-/** The `client` section of an export: the allowed preferences set on this device. */
-export function readClientSection(storage: ReadStorage | null): { storage: Record<string, string> } {
+const utf8Encoder = new TextEncoder();
+const byteLength = (text: string): number => utf8Encoder.encode(text).byteLength;
+
+/** The `client` section of an export, omitting keys exceeding the per-key or total caps. */
+export function exportClientSection(storage: ReadStorage | null): {
+  section: { storage: Record<string, string> };
+  warnings: string[];
+} {
   const values: Record<string, string> = {};
+  const warnings: string[] = [];
+  let totalBytes = 0;
   if (storage) {
     for (const key of CLIENT_PREFERENCE_KEYS) {
       const value = storedValue(storage, key);
-      if (value !== null && isClientPreferenceKey(key)) values[key] = value;
+      if (value === null || !isClientPreferenceKey(key)) continue;
+      const bytes = byteLength(value);
+      if (bytes > CLIENT_VALUE_MAX_BYTES) {
+        warnings.push(`${CLIENT_SECTION}.${key}: larger than 512 KB, left out`);
+        continue;
+      }
+      if (totalBytes + bytes > CLIENT_TOTAL_MAX_BYTES) {
+        warnings.push(`${CLIENT_SECTION}.${key}: exceeds 2 MB device preference limit, left out`);
+        continue;
+      }
+      totalBytes += bytes;
+      values[key] = value;
     }
   }
-  return { storage: values };
+  return { section: { storage: values }, warnings };
+}
+
+/** The `client` section of an export: the allowed preferences set on this device. */
+export function readClientSection(storage: ReadStorage | null): { storage: Record<string, string> } {
+  return exportClientSection(storage).section;
+}
+
+function parseClientValues(
+  section: unknown
+): { ok: true; values: Record<string, string> } | { ok: false; reason?: 'sizeLimit' } {
+  const values = object(object(section)?.storage);
+  if (!values) return { ok: false };
+  const allowed: Record<string, string> = {};
+  let totalBytes = 0;
+  for (const [key, value] of Object.entries(values)) {
+    if (typeof value !== 'string' || !isClientPreferenceKey(key)) continue;
+    const bytes = byteLength(value);
+    if (bytes > CLIENT_VALUE_MAX_BYTES) return { ok: false, reason: 'sizeLimit' };
+    totalBytes += bytes;
+    if (totalBytes > CLIENT_TOTAL_MAX_BYTES) return { ok: false, reason: 'sizeLimit' };
+    allowed[key] = value;
+  }
+  return { ok: true, values: allowed };
 }
 
 /** The allowed string values of an imported `client` section; undefined when
- *  the section is not shaped as an export writes it. */
+ *  the section is not shaped as an export writes it or exceeds size caps. */
 export function clientValues(section: unknown): Record<string, string> | undefined {
-  const values = object(object(section)?.storage);
-  if (!values) return undefined;
-  const allowed: Record<string, string> = {};
-  for (const [key, value] of Object.entries(values)) {
-    if (typeof value === 'string' && isClientPreferenceKey(key)) allowed[key] = value;
-  }
-  return allowed;
+  const parsed = parseClientValues(section);
+  return parsed.ok ? parsed.values : undefined;
 }
 
 export function previewClientSection(section: unknown, storage: ReadStorage | null): BundleSectionPreview {
   if (section === undefined) return { id: CLIENT_SECTION, status: 'absent', changes: [] };
-  const values = clientValues(section);
-  if (!values) return { id: CLIENT_SECTION, status: 'invalid', changes: [] };
+  const parsed = parseClientValues(section);
+  if (!parsed.ok) {
+    return {
+      id: CLIENT_SECTION,
+      status: 'invalid',
+      ...(parsed.reason ? { reason: parsed.reason } : {}),
+      changes: [],
+    };
+  }
   const changes: BundleChange[] = [];
-  for (const [key, after] of Object.entries(values)) {
+  for (const [key, after] of Object.entries(parsed.values)) {
     const before = storage ? storedValue(storage, key) : null;
     if (before !== after) changes.push(before === null ? { key, after } : { key, before, after });
   }
   return { id: CLIENT_SECTION, status: changes.length ? 'change' : 'same', changes };
+}
+
+export type ClientStorageSnapshot = Record<string, string | null>;
+
+export function snapshotClientStorage(
+  storage: ReadStorage | null,
+  keys: readonly string[] = CLIENT_PREFERENCE_KEYS
+): ClientStorageSnapshot | null {
+  if (!storage) return null;
+  const snapshot: ClientStorageSnapshot = {};
+  for (const key of keys) {
+    if (isClientPreferenceKey(key)) snapshot[key] = storedValue(storage, key);
+  }
+  return snapshot;
+}
+
+export function clientStorageChanged(
+  snapshot: Readonly<ClientStorageSnapshot> | null,
+  storage: ReadStorage | null
+): boolean {
+  if (!snapshot) return storage !== null;
+  if (!storage) return true;
+  for (const [key, before] of Object.entries(snapshot)) {
+    if (storedValue(storage, key) !== before) return true;
+  }
+  return false;
 }
 
 export interface ClientBackup {
@@ -296,9 +382,18 @@ export function readClientBackups(storage: ReadStorage): ClientBackup[] {
   }
 }
 
+function restoreSlot(storage: WriteStorage, key: string, previous: string | null): void {
+  try {
+    if (previous === null) storage.removeItem?.(key);
+    else storage.setItem(key, previous);
+  } catch {
+    // Best-effort rollback so the original write error still surfaces.
+  }
+}
+
 /** Writes `values`, first adding the current value of every key it changes
  *  (null: was unset) to the backups under CLIENT_BACKUP_KEY, which keeps the
- *  newest CLIENT_BACKUP_LIMIT. Returns the keys written. */
+ *  newest CLIENT_BACKUP_LIMIT. Rolls back already-written keys if a write fails. */
 export function applyClientValues(
   values: Readonly<Record<string, string>>,
   storage: WriteStorage,
@@ -312,15 +407,51 @@ export function applyClientValues(
   }
   const keys = Object.keys(previous);
   if (!keys.length) return [];
+  const previousBackup = storedValue(storage, CLIENT_BACKUP_KEY);
   const backups = [...readClientBackups(storage), { savedAt: now.toISOString(), values: previous }];
   storage.setItem(CLIENT_BACKUP_KEY, JSON.stringify({ backups: backups.slice(-CLIENT_BACKUP_LIMIT) }));
-  for (const key of keys) storage.setItem(key, values[key]);
+  const written: string[] = [];
+  try {
+    for (const key of keys) {
+      storage.setItem(key, values[key]);
+      written.push(key);
+    }
+  } catch (error) {
+    for (let index = written.length - 1; index >= 0; index -= 1) {
+      const key = written[index];
+      restoreSlot(storage, key, previous[key]);
+    }
+    restoreSlot(storage, CLIENT_BACKUP_KEY, previousBackup);
+    throw error;
+  }
   return keys;
 }
 
 /** The export file: the core's bundle with this device's `client` section. */
 export function bundleWithClient(bundle: SettingsBundle, storage: ReadStorage | null): SettingsBundle {
   return { ...bundle, sections: { ...bundle.sections, [CLIENT_SECTION]: readClientSection(storage) } };
+}
+
+export type ExportSerializeResult =
+  | { ok: true; text: string; warnings: string[] }
+  | { ok: false; problem: 'sizeLimit'; bytes: number };
+
+/** Serializes the export bundle with size-capped device preferences and checks the 8 MiB file limit. */
+export function serializeExportBundle(
+  exported: BundleExportResult,
+  storage: ReadStorage | null
+): ExportSerializeResult {
+  const { section, warnings: clientWarnings } = exportClientSection(storage);
+  const bundle: SettingsBundle = {
+    ...exported.bundle,
+    sections: { ...exported.bundle.sections, [CLIENT_SECTION]: section },
+  };
+  const text = `${JSON.stringify(bundle, null, 2)}\n`;
+  const bytes = byteLength(text);
+  if (bytes > BUNDLE_FILE_MAX_BYTES) {
+    return { ok: false, problem: 'sizeLimit', bytes };
+  }
+  return { ok: true, text, warnings: [...exported.warnings, ...clientWarnings] };
 }
 
 const pad = (value: number) => String(value).padStart(2, '0');

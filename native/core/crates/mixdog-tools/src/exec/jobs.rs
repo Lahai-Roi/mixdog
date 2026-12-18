@@ -59,6 +59,7 @@ use super::delivery::Omitted;
 use super::delivery::Piece;
 use super::delivery::collapse_line_ending_warnings;
 use super::delivery::delivery_full_chars;
+use super::delivery::delivery_scale_base;
 use super::delivery::edges_piece;
 use super::delivery::fit_pieces;
 use super::delivery::omission_marker;

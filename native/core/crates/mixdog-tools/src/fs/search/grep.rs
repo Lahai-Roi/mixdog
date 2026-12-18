@@ -1631,6 +1631,14 @@ mod shown_row_labels {
         assert_eq!(shown_rows("a.txt:3:x\n9\tm", None, &none), [("a.txt:3:x".to_owned(), vec![(9, "m".to_owned())])]);
         assert_eq!(shown_rows("a.txt:3:x (2 hits)\n9\tm\n12\tm", None, &none), [("a.txt:3:x".to_owned(), vec![(9, "m".to_owned()), (12, "m".to_owned())])]);
     }
+
+    #[test]
+    fn grep_inline_limit_caps_above_batch_message_budget() {
+        assert_eq!(super::grep_inline_limit(None), crate::fs::GREP_INLINE_MAX);
+        assert_eq!(super::grep_inline_limit(Some(0)), crate::fs::GREP_INLINE_MAX);
+        assert_eq!(super::grep_inline_limit(Some(50_000)), 50_000);
+        assert_eq!(super::grep_inline_limit(Some(300_000)), 200_000);
+    }
 }
 
 impl Default for GrepTool {
@@ -1962,6 +1970,14 @@ impl GrepTool {
         })
     }
 }
+fn grep_inline_limit(grep_chars: Option<u64>) -> usize {
+    // Never above `mixdog_agent::offload::MESSAGE_MAX` (200_000), which batch offloading enforces unconditionally.
+    const BATCH_MESSAGE_MAX: usize = 200_000;
+    grep_chars
+        .filter(|n| *n > 0)
+        .map_or(super::super::view::GREP_INLINE_MAX, |n| usize::try_from(n).unwrap_or(usize::MAX).min(BATCH_MESSAGE_MAX))
+}
+
 #[async_trait]
 impl Tool for GrepTool {
     fn spec(&self) -> &ToolSpec {
@@ -1971,10 +1987,9 @@ impl Tool for GrepTool {
     async fn call(&self, ctx: &ToolContext, args: JsonValue) -> ToolOutcome {
         let output = with_broad_times(self.respond(ctx, args.clone())).await?;
         // An answer past the inline limit reaches the model as a preview, which shows none of its rows for sure; a list
-        // of files or of counts shows no row of any file. The limit is the conversation's pinned one, which is also the
-        // threshold its offload applies to a grep, so no row is noted for an answer the offload cuts.
-        let inline_limit =
-            ctx.options.harness.grep_chars.filter(|n| *n > 0).map_or(super::super::view::GREP_INLINE_MAX, |n| usize::try_from(n).unwrap_or(usize::MAX));
+        // of files or of counts shows no row of any file. The limit is the conversation's pinned one (capped at the batch
+        // message budget), and any answer offloaded later in the batch is withheld via `ResultReuse::results_cut`.
+        let inline_limit = grep_inline_limit(ctx.options.harness.grep_chars);
         if let (Some(response), Some(ToolPart::Text(text))) = (ctx.options.response, output.parts.first())
             && text.encode_utf16().count() <= inline_limit
             && let Ok(args) = promote_output_mode(promote_legacy_args(args, true))

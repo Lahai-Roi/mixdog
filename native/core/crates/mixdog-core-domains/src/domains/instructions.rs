@@ -118,6 +118,7 @@ struct Item {
     label: &'static str,
     shipped: PathBuf,
     user: PathBuf,
+    data_dir: PathBuf,
 }
 
 fn mode_label(mode: &str) -> &'static str {
@@ -360,6 +361,7 @@ impl InstructionsService {
                     label: mode_label(id),
                     shipped: self.paths.shipped_orchestration.join(format!("{id}.md")),
                     user: self.paths.data_dir.join("orchestration").join(format!("{id}.md")),
+                    data_dir: self.paths.data_dir.clone(),
                 })
             }
             "outputStyle" => {
@@ -373,6 +375,7 @@ impl InstructionsService {
                     label,
                     shipped: self.paths.shipped_output_styles.join(format!("{id}.md")),
                     user: self.paths.data_dir.join("output-styles").join(format!("{id}.md")),
+                    data_dir: self.paths.data_dir.clone(),
                 })
             }
             _ => Err(bad_argument("instruction group must be one of delegation, outputStyle, harness, rule".into())),
@@ -474,25 +477,27 @@ impl InstructionsService {
     /// Saves `body` as the user's copy, or drops the copy when it equals the shipped text so it follows the shipped version.
     /// The bytes that reach the disk must pass the reader's check, or the saved file would be ignored.
     fn write_override(item: &Item, body: &str, expected: Option<&Value>, lane: &mixdog_rt::InLane<mixdog_rt::DurabilityIo>) -> Result<(), CoreError> {
-        locked(&item.user, || {
-            let before = item.state();
-            Self::assert_current(expected, &before, &item.id)?;
-            let default_body = before["defaultBody"].as_str().unwrap_or_default();
-            if normalize_text(body) == normalize_text(default_body) {
-                return remove_file_forced(&item.user).map_err(|e| io_failure(DOMAIN, &e));
-            }
-            let shipped_text = match read_instruction_file(&item.shipped) {
-                Found::Text(text) => text,
-                _ => String::new(),
-            };
-            let bytes = item.file(body, &shipped_text).into_bytes();
-            if bytes.len() > FILE_MAX_BYTES {
-                return Err(bad_argument("instruction text is larger than 256 KB".into()));
-            }
-            if let Err(problem) = decode_file(&bytes) {
-                return Err(bad_argument(format!("instruction text cannot be saved ({problem})")));
-            }
-            write_atomic(lane, &item.user, &bytes, true).map_err(|e| io_failure(DOMAIN, &e))
+        locked(&item.data_dir, || {
+            locked(&item.user, || {
+                let before = item.state();
+                Self::assert_current(expected, &before, &item.id)?;
+                let default_body = before["defaultBody"].as_str().unwrap_or_default();
+                if normalize_text(body) == normalize_text(default_body) {
+                    return remove_file_forced(&item.user).map_err(|e| io_failure(DOMAIN, &e));
+                }
+                let shipped_text = match read_instruction_file(&item.shipped) {
+                    Found::Text(text) => text,
+                    _ => String::new(),
+                };
+                let bytes = item.file(body, &shipped_text).into_bytes();
+                if bytes.len() > FILE_MAX_BYTES {
+                    return Err(bad_argument("instruction text is larger than 256 KB".into()));
+                }
+                if let Err(problem) = decode_file(&bytes) {
+                    return Err(bad_argument(format!("instruction text cannot be saved ({problem})")));
+                }
+                write_atomic(lane, &item.user, &bytes, true).map_err(|e| io_failure(DOMAIN, &e))
+            })
         })
     }
 
@@ -566,15 +571,17 @@ impl InstructionsService {
 
     #[allow(clippy::disallowed_methods, reason = "body of a durability-io lane job")]
     fn remove_override(item: &Item, expected: Option<&Value>) -> Result<(), CoreError> {
-        locked(&item.user, || {
-            if !item.user.exists() {
-                return Err(bad_argument(format!("\"{}\" has no user override to reset", item.id)));
-            }
-            Self::assert_current(expected, &item.state(), &item.id)?;
-            remove_file_forced(&item.user).map_err(|e| io_failure(DOMAIN, &e))?;
-            let mut backup = item.user.as_os_str().to_owned();
-            backup.push(".bak");
-            remove_file_forced(Path::new(&backup)).map_err(|e| io_failure(DOMAIN, &e))
+        locked(&item.data_dir, || {
+            locked(&item.user, || {
+                if !item.user.exists() {
+                    return Err(bad_argument(format!("\"{}\" has no user override to reset", item.id)));
+                }
+                Self::assert_current(expected, &item.state(), &item.id)?;
+                remove_file_forced(&item.user).map_err(|e| io_failure(DOMAIN, &e))?;
+                let mut backup = item.user.as_os_str().to_owned();
+                backup.push(".bak");
+                remove_file_forced(Path::new(&backup)).map_err(|e| io_failure(DOMAIN, &e))
+            })
         })
     }
 

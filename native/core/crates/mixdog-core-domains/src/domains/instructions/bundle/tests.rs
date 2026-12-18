@@ -384,16 +384,16 @@ async fn an_import_that_stops_midway_reports_what_applied_and_converges_on_a_rer
     std::fs::write(&blocker, "not a folder").unwrap();
 
     let result = target.apply(&exported["bundle"]).await;
-    assert_eq!(result["applied"], json!(["routes"]));
+    assert_eq!(result["applied"], json!([]));
     assert_eq!(result["failed"]["section"], "workflow");
     assert!(result["failed"]["message"].as_str().is_some_and(|message| !message.is_empty()));
     assert!(target.data.path().join(result["archive"].as_str().unwrap()).join("settings-bundle.json").exists());
-    assert_eq!(target.config.get("agent.default"), Some(json!("sonnet-high")));
+    assert_eq!(target.config.get("agent.default"), None, "config does not run when file apply fails");
     assert_eq!(target.config.get("ui.theme"), None, "the later sections were not started");
 
     std::fs::remove_file(&blocker).unwrap();
     let rerun = target.apply(&exported["bundle"]).await;
-    assert_eq!(rerun["applied"], json!(["workflow", "style", "harness", "general"]));
+    assert_eq!(rerun["applied"], json!(["routes", "workflow", "style", "harness", "general"]));
     assert!(rerun.get("failed").is_none(), "{rerun}");
     assert_eq!(sections_of(&target.export().await), sections_of(&exported));
 }
@@ -471,4 +471,363 @@ async fn an_archive_that_moved_a_folder_back_does_not_list_it_as_moved() {
     .unwrap();
     assert!(dir.join("preset.json").exists());
     assert_eq!(serde_json::from_str::<Value>(&meta).unwrap()["entries"], json!([]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mid_file_failure_rolls_back_prior_written_files_and_presets() {
+    let mut source = source().await;
+    let exported = source.export().await;
+    let mut target = rig(json!({ "defaultsVersion": 3 })).await;
+    let old = target.data.path().join("orchestration/balanced.md");
+    std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+    std::fs::write(&old, "Old balanced text\n").unwrap();
+    let presets_blocker = target.data.path().join("harness/presets");
+    std::fs::create_dir_all(presets_blocker.parent().unwrap()).unwrap();
+    std::fs::write(&presets_blocker, "not a folder").unwrap();
+
+    let result = target.apply_as(&exported["bundle"], Some(json!(["style", "harness"])), None, Origin::Local).await.unwrap();
+    assert_eq!(result["applied"], json!([]));
+    assert_eq!(result["failed"]["section"], "harness");
+    assert_eq!(std::fs::read_to_string(&old).unwrap(), "Old balanced text\n", "overwritten file is restored");
+    assert!(!target.data.path().join("output-styles/mine.md").exists(), "newly created file is removed on rollback");
+    assert!(!target.data.path().join("output-styles").exists(), "empty newly created directory is pruned");
+    assert_eq!(target.config.get("ui.theme"), None, "config update does not run after file failure");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_config_conflict_rolls_back_written_files_presets_and_lkg_and_reports_conflicting_section() {
+    let mut source = source().await;
+    let exported = source.export().await;
+    let mut target = rig(json!({ "defaultsVersion": 3, "agent": { "default": "old-default" }, "desktop": { "notificationVolume": 20 } })).await;
+    let old_style = target.data.path().join("orchestration/balanced.md");
+    std::fs::create_dir_all(old_style.parent().unwrap()).unwrap();
+    std::fs::write(&old_style, "Old balanced text\n").unwrap();
+    target.save(json!({ "group": "harness", "id": "my-lite", "cloneFrom": "mixdog", "label": "Old lite" })).await.unwrap();
+    let stale_lkg = target.data.path().join("harness/lkg/my-lite/rules/shared/stale.md");
+    std::fs::create_dir_all(stale_lkg.parent().unwrap()).unwrap();
+    std::fs::write(&stale_lkg, "stale lkg\n").unwrap();
+    let unrelated_staging = target.data.path().join("harness/presets/.staging-other/keep.txt");
+    std::fs::create_dir_all(unrelated_staging.parent().unwrap()).unwrap();
+    std::fs::write(&unrelated_staging, "keep").unwrap();
+
+    let paths = InstructionPaths {
+        shipped_orchestration: std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../src/orchestration"),
+        shipped_output_styles: std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../src/output-styles"),
+        shipped_rules: std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../src/rules"),
+        shipped_harness: harness::shipped_presets_dir(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../src")),
+        data_dir: target.data.path().to_owned(),
+    };
+    let plans = on_lane(mixdog_rt::testing::tokens().interactive_io, &tokio_util::sync::CancellationToken::new(), {
+        let paths = paths.clone();
+        let doc = target.config.full();
+        let bundle = exported["bundle"].clone();
+        move |lane| {
+            let parsed = parse_bundle(&bundle).unwrap();
+            plan_all(lane, &paths, &doc, &parsed, false)
+        }
+    })
+    .await
+    .unwrap();
+    let work: Vec<Plan> = plans.into_iter().filter(|plan| plan.status == cfg::Status::Change).collect();
+    let tokens = mixdog_rt::testing::tokens();
+    let outcome = on_lane(tokens.durability_io, &tokio_util::sync::CancellationToken::new(), {
+        let paths = paths.clone();
+        let work = work.clone();
+        move |lane| exclusive(&paths, || apply_files(lane, &paths, "op", &work, b"{}", Vec::new(), true))
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(outcome.ready_all);
+    assert!(target.data.path().join("output-styles/mine.md").exists());
+    assert!(target.data.path().join("harness/lkg/my-lite/preset.json").exists());
+    assert!(!target.data.path().join(&outcome.archive).join("meta.json").exists(), "meta.json is deferred until commit or rollback");
+
+    target.config.write("desktop.notificationVolume", json!(77), mixdog_protocol::ConfigWriteMode::Replace).await.unwrap();
+    let writing: Vec<cfg::SectionPlan> = work.iter().filter(|plan| plan.config.writes_config()).map(|plan| plan.config.clone()).collect();
+    let (failing_section, _) = target.config.apply_bundle_section(writing).await.unwrap_err();
+    assert_eq!(failing_section, Some("general"), "reports the actual conflicting section instead of writing[0]");
+
+    let pending = outcome.pending.unwrap();
+    let archive_name = outcome.archive.clone();
+    let steps = outcome.journal;
+    let staging_dirs = outcome.staging_dirs;
+    let warnings = on_lane(tokens.durability_io, &tokio_util::sync::CancellationToken::new(), move |lane| {
+        exclusive(&paths, || finalize_rollback(lane, &paths.data_dir, &archive_name, pending, steps, &staging_dirs))
+    })
+    .await
+    .unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(std::fs::read_to_string(&old_style).unwrap(), "Old balanced text\n");
+    assert!(!target.data.path().join("output-styles/mine.md").exists());
+    assert!(!target.data.path().join("workflows/my-flow/WORKFLOW.md").exists());
+    assert!(std::fs::read_to_string(target.data.path().join("harness/presets/my-lite/preset.json")).unwrap().contains("Old lite"));
+    assert!(std::fs::read_to_string(target.data.path().join("harness/lkg/my-lite/preset.json")).unwrap().contains("Old lite"));
+    assert_eq!(std::fs::read_to_string(&stale_lkg).unwrap(), "stale lkg\n");
+    assert_eq!(std::fs::read_to_string(&unrelated_staging).unwrap(), "keep", "unrelated staging dir is untouched");
+    assert!(std::fs::read_dir(harness::lkg_root(target.data.path())).unwrap().all(|entry| !entry.unwrap().file_name().to_string_lossy().starts_with(".lkg-bak-")));
+    let meta: Value = serde_json::from_slice(&std::fs::read(target.data.path().join(&outcome.archive).join("meta.json")).unwrap()).unwrap();
+    let moved_entries: Vec<&Value> = meta["entries"].as_array().unwrap().iter().filter(|e| e["action"] == "moved").collect();
+    assert!(moved_entries.is_empty(), "meta.json must not reference restored paths: {meta}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_imported_user_preset_syncs_its_lkg_copy() {
+    let mut source = source().await;
+    let exported = source.export().await;
+    let mut target = rig(json!({ "defaultsVersion": 3 })).await;
+    let stale_lkg = target.data.path().join("harness/lkg/my-lite/rules/shared/stale.md");
+    std::fs::create_dir_all(stale_lkg.parent().unwrap()).unwrap();
+    std::fs::write(&stale_lkg, "stale rule\n").unwrap();
+
+    let result = target.apply_as(&exported["bundle"], Some(json!(["harness"])), None, Origin::Local).await.unwrap();
+    assert_eq!(result["applied"], json!(["harness"]));
+    let preset_bytes = std::fs::read(target.data.path().join("harness/presets/my-lite/preset.json")).unwrap();
+    let lkg_bytes = std::fs::read(target.data.path().join("harness/lkg/my-lite/preset.json")).unwrap();
+    assert_eq!(preset_bytes, lkg_bytes, "LKG copy matches imported user preset");
+    assert!(!stale_lkg.exists(), "stale LKG rule file was archived on sync");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bundle_exceeding_total_byte_budget_is_invalid_and_refused() {
+    let mut target = rig(json!({ "defaultsVersion": 3 })).await;
+    let mut workflow_files = serde_json::Map::new();
+    let body = format!("---\nid: w\nname: W\n---\n\n{}", "a".repeat(250 * 1024));
+    for i in 0..20 {
+        workflow_files.insert(format!("workflows/wf-{i}/WORKFLOW.md"), json!(body.replace("id: w", &format!("id: wf-{i}"))));
+    }
+    let mut style_files = serde_json::Map::new();
+    for i in 0..16 {
+        let stem = format!("style-{i}");
+        let text = format!("---\nname: {stem}\n---\n{}", "b".repeat(250 * 1024));
+        style_files.insert(format!("output-styles/{stem}.md"), json!(text));
+    }
+    let mut sections = serde_json::Map::new();
+    sections.insert("workflow".into(), json!({ "files": Value::Object(workflow_files) }));
+    sections.insert("style".into(), json!({ "files": Value::Object(style_files) }));
+    let bundle = json!({
+        "format": "freedog-settings-bundle",
+        "schemaVersion": 1,
+        "app": { "defaultsVersion": 3 },
+        "sections": Value::Object(sections)
+    });
+    let preview = target.preview(&bundle).await;
+    assert_eq!(status_of(&preview, "workflow").0, "change");
+    let (style_status, style_reason) = status_of(&preview, "style");
+    assert_eq!(style_status, "invalid");
+    assert!(style_reason.unwrap().contains("8 MB"));
+    let error = target.apply_as(&bundle, Some(json!(["style"])), None, Origin::Local).await.unwrap_err();
+    assert_eq!(refusal(error).0.as_deref(), Some("SETTINGS_BUNDLE_REFUSED"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn windows_reserved_and_unsafe_path_segments_are_refused() {
+    let mut target = rig(json!({ "defaultsVersion": 3 })).await;
+    let long_name = "a".repeat(129);
+    for bad in [
+        long_name.as_str(),
+        "foo.",
+        "foo..bar",
+        "con",
+        "PRN",
+        "aux",
+        "nul",
+        "com1",
+        "COM9",
+        "lpt1",
+        "LPT9",
+        "con.extra",
+        "NUL.1",
+    ] {
+        let mut wf_files = serde_json::Map::new();
+        wf_files.insert(format!("workflows/{bad}/WORKFLOW.md"), json!(WORKFLOW));
+        let wf = json!({
+            "format": "freedog-settings-bundle",
+            "schemaVersion": 1,
+            "app": { "defaultsVersion": 3 },
+            "sections": { "workflow": { "files": Value::Object(wf_files) } }
+        });
+        assert_eq!(status_of(&target.preview(&wf).await, "workflow").0, "invalid", "workflow {bad}");
+
+        let mut st_files = serde_json::Map::new();
+        st_files.insert(format!("output-styles/{bad}.md"), json!(format!("---\nname: {bad}\n---\nBody.\n")));
+        let st = json!({
+            "format": "freedog-settings-bundle",
+            "schemaVersion": 1,
+            "app": { "defaultsVersion": 3 },
+            "sections": { "style": { "files": Value::Object(st_files) } }
+        });
+        assert_eq!(status_of(&target.preview(&st).await, "style").0, "invalid", "style {bad}");
+    }
+    for ok in ["con1", "a.con"] {
+        let mut wf_files = serde_json::Map::new();
+        wf_files.insert(format!("workflows/{ok}/WORKFLOW.md"), json!(WORKFLOW));
+        let wf = json!({
+            "format": "freedog-settings-bundle",
+            "schemaVersion": 1,
+            "app": { "defaultsVersion": 3 },
+            "sections": { "workflow": { "files": Value::Object(wf_files) } }
+        });
+        assert_eq!(status_of(&target.preview(&wf).await, "workflow").0, "change", "workflow {ok}");
+    }
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn instruction_overrides_share_the_data_dir_lock_with_bundle_import() {
+    let rig = rig(json!({ "defaultsVersion": 3 })).await;
+    let data_dir = rig.data.path().to_owned();
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let lock = mixdog_core_base::support::path_lock(&data_dir);
+        let _held = lock.lock().unwrap();
+        held_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+    });
+    held_rx.recv().unwrap();
+    let service = rig.service.clone();
+    let mut save = tokio::spawn(async move {
+        let params = with_op(json!({ "input": { "group": "delegation", "id": "none", "body": "Locked" } }), 11);
+        value(&*service, request("instructions/saveInstructionFile", params, Some(11))).await
+    });
+    assert!(mixdog_rt::time::timeout(std::time::Duration::from_millis(200), &mut save).await.is_err());
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+    assert_eq!(save.await.unwrap().unwrap()["body"], "Locked");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn export_warnings_are_preserved_in_apply_response() {
+    let mut source = source().await;
+    let exported = source.export().await;
+    let mut target = rig(json!({ "defaultsVersion": 3 })).await;
+    let bad = target.data.path().join("orchestration/focused.md");
+    std::fs::create_dir_all(bad.parent().unwrap()).unwrap();
+    std::fs::write(&bad, b"bad\0file").unwrap();
+
+    let result = target.apply_as(&exported["bundle"], Some(json!(["routes"])), None, Origin::Local).await.unwrap();
+    assert_eq!(result["applied"], json!(["routes"]));
+    let warnings = result["warnings"].as_array().expect("warnings preserved");
+    assert!(warnings.iter().any(|warning| warning.as_str().is_some_and(|text| text.contains("orchestration/focused.md"))), "{warnings:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn harness_windows_reserved_ids_and_rule_stems_are_refused() {
+    let mut target = rig(json!({ "defaultsVersion": 3 })).await;
+    for bad_id in ["con", "nul", "prn", "aux", "com1", "lpt9"] {
+        let mut files = serde_json::Map::new();
+        files.insert(format!("harness/presets/{bad_id}/preset.json"), json!("{}"));
+        let bundle = json!({
+            "format": "freedog-settings-bundle",
+            "schemaVersion": 1,
+            "app": { "defaultsVersion": 3 },
+            "sections": { "harness": { "files": Value::Object(files) } }
+        });
+        assert_eq!(status_of(&target.preview(&bundle).await, "harness").0, "invalid", "preset id {bad_id}");
+    }
+    for bad_stem in ["con", "NUL", "con.1", "COM2.extra"] {
+        let mut files = serde_json::Map::new();
+        files.insert("harness/presets/my-lite/preset.json".into(), json!("{}"));
+        files.insert(format!("harness/presets/my-lite/rules/shared/{bad_stem}.md"), json!("rule\n"));
+        let bundle = json!({
+            "format": "freedog-settings-bundle",
+            "schemaVersion": 1,
+            "app": { "defaultsVersion": 3 },
+            "sections": { "harness": { "files": Value::Object(files) } }
+        });
+        assert_eq!(status_of(&target.preview(&bundle).await, "harness").0, "invalid", "rule stem {bad_stem}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn status_same_sections_are_excluded_from_applied_on_rollback() {
+    let mut source = source().await;
+    let exported = source.export().await;
+    let routes = exported["bundle"]["sections"]["routes"].clone();
+    let mut target = rig(json!({
+        "defaultsVersion": 3,
+        "agent": {
+            "default": routes["agent"]["default"],
+            "agents": routes["agent"]["agents"]
+        }
+    }))
+    .await;
+    assert_eq!(status_of(&target.preview(&exported["bundle"]).await, "routes").0, "same");
+    std::fs::write(target.data.path().join("workflows"), "not a folder").unwrap();
+
+    let result = target.apply_as(&exported["bundle"], Some(json!(["routes", "workflow", "style"])), None, Origin::Local).await.unwrap();
+    assert_eq!(result["applied"], json!([]), "Status::Same section is not reported applied on rollback");
+    assert_eq!(result["failed"]["section"], "workflow");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mid_file_rollback_preserves_unrelated_staging_and_updates_meta_json() {
+    let mut source = source().await;
+    let exported = source.export().await;
+    let mut target = rig(json!({ "defaultsVersion": 3 })).await;
+    target.save(json!({ "group": "harness", "id": "my-lite", "cloneFrom": "mixdog", "label": "Old lite" })).await.unwrap();
+    let unrelated_staging = target.data.path().join("harness/presets/.staging-other/keep.txt");
+    std::fs::create_dir_all(unrelated_staging.parent().unwrap()).unwrap();
+    std::fs::write(&unrelated_staging, "keep").unwrap();
+    std::fs::create_dir_all(target.data.path().join("harness/active.json")).unwrap();
+
+    let result = target.apply_as(&exported["bundle"], Some(json!(["style", "harness"])), None, Origin::Local).await.unwrap();
+    assert_eq!(result["applied"], json!([]));
+    assert_eq!(result["failed"]["section"], "harness");
+    assert!(std::fs::read_to_string(target.data.path().join("harness/presets/my-lite/preset.json")).unwrap().contains("Old lite"));
+    assert_eq!(std::fs::read_to_string(&unrelated_staging).unwrap(), "keep");
+    let meta: Value = serde_json::from_slice(&std::fs::read(target.data.path().join(result["archive"].as_str().unwrap()).join("meta.json")).unwrap()).unwrap();
+    let moved_entries: Vec<&Value> = meta["entries"].as_array().unwrap().iter().filter(|e| e["action"] == "moved").collect();
+    assert!(moved_entries.is_empty(), "meta.json must not list restored preset moves: {meta}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_edit_during_rollback_is_preserved() {
+    let mut source = source().await;
+    let exported = source.export().await;
+    let target = rig(json!({ "defaultsVersion": 3 })).await;
+    let balanced = target.data.path().join("orchestration/balanced.md");
+    std::fs::create_dir_all(balanced.parent().unwrap()).unwrap();
+    std::fs::write(&balanced, "Old balanced text\n").unwrap();
+
+    let paths = InstructionPaths {
+        shipped_orchestration: std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../src/orchestration"),
+        shipped_output_styles: std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../src/output-styles"),
+        shipped_rules: std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../src/rules"),
+        shipped_harness: harness::shipped_presets_dir(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../src")),
+        data_dir: target.data.path().to_owned(),
+    };
+    let tokens = mixdog_rt::testing::tokens();
+    let plans = on_lane(tokens.interactive_io, &tokio_util::sync::CancellationToken::new(), {
+        let paths = paths.clone();
+        let doc = target.config.full();
+        let bundle = exported["bundle"].clone();
+        move |lane| {
+            let parsed = parse_bundle(&bundle).unwrap();
+            plan_all(lane, &paths, &doc, &parsed, false)
+        }
+    })
+    .await
+    .unwrap();
+    let work: Vec<Plan> = plans.into_iter().filter(|plan| plan.id == "style" && plan.status == cfg::Status::Change).collect();
+    let outcome = on_lane(tokens.durability_io, &tokio_util::sync::CancellationToken::new(), {
+        let paths = paths.clone();
+        move |lane| exclusive(&paths, || apply_files(lane, &paths, "op", &work, b"{}", Vec::new(), true))
+    })
+    .await
+    .unwrap()
+    .unwrap();
+
+    std::fs::write(&balanced, "Concurrent save\n").unwrap();
+    let pending = outcome.pending.unwrap();
+    let archive_name = outcome.archive;
+    let steps = outcome.journal;
+    let staging_dirs = outcome.staging_dirs;
+    let warnings = on_lane(tokens.durability_io, &tokio_util::sync::CancellationToken::new(), move |lane| {
+        exclusive(&paths, || finalize_rollback(lane, &paths.data_dir, &archive_name, pending, steps, &staging_dirs))
+    })
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read_to_string(&balanced).unwrap(), "Concurrent save\n");
+    assert!(warnings.iter().any(|warning| warning.contains("modified concurrently")), "{warnings:?}");
+    assert!(!target.data.path().join("output-styles/mine.md").exists());
 }

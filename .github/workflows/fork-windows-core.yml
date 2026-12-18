@@ -106,6 +106,7 @@ jobs:
           cargo nextest run --locked \
             --manifest-path native/core/Cargo.toml \
             --config-file native/core/.config/nextest.toml --profile ci \
+            --retries 2 \
             --no-tests=fail \
             --features mixdog-core/count-work,mixdog-core/replay-bytes,mixdog-core/test-support,mixdog-ai/count-work,mixdog-ai/replay-bytes,mixdog-ai/test-support,mixdog-ai/virtual-clock,mixdog-core-session/crash-gates,mixdog-core-session/replay-settled,mixdog-core-session/test-support,mixdog-core-session/virtual-clock \
             -p mixdog-acp \

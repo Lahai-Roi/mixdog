@@ -303,7 +303,7 @@ pub(super) fn after_reset<P: ReadProof>(lane: &P, paths: &InstructionPaths, grou
 /// Runs `job` holding the one lock of the harness folder: every write to presets, rules and the active choice is
 /// serialized under it.
 pub(super) fn exclusive<T>(paths: &InstructionPaths, job: impl FnOnce() -> T) -> T {
-    locked(&harness::harness_root(&paths.data_dir), job)
+    locked(&paths.data_dir, || locked(&harness::harness_root(&paths.data_dir), job))
 }
 
 fn io_error(what: &str, path: &Path, error: &std::io::Error) -> CoreError {
@@ -326,6 +326,36 @@ pub(super) fn reserve(lane: &InLane<DurabilityIo>, parent: &Path, stem: &str) ->
         }
     }
     Err(failed(DOMAIN, format!("no free folder for {stem} in {}", parent.display())))
+}
+
+#[derive(Clone)]
+pub(super) struct PendingArchive {
+    root: PathBuf,
+    folder: Option<PathBuf>,
+    op: String,
+    kind: &'static str,
+    entries: Vec<Value>,
+}
+
+fn forget_moved(root: &Path, entries: &mut Vec<Value>, path: &Path) {
+    if let Ok(rel) = path.strip_prefix(root) {
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        if let Some(pos) = entries.iter().rposition(|entry| {
+            entry.get("path").and_then(Value::as_str) == Some(rel.as_str()) && entry.get("action").and_then(Value::as_str) == Some("moved")
+        }) {
+            entries.remove(pos);
+            return;
+        }
+    }
+    entries.pop();
+}
+
+impl PendingArchive {
+    pub(super) fn untake(&mut self, lane: &InLane<DurabilityIo>, moved: &Path, path: &Path) -> Result<(), CoreError> {
+        mixdog_fsio::rename(lane, moved, path).map_err(|error| io_error("restoring", path, &error))?;
+        forget_moved(&self.root, &mut self.entries, path);
+        Ok(())
+    }
 }
 
 /// One operation's folder `<data>/harness/archive/<UTC time>-<op>[-<n>]/`, reserved for it alone. A file moved or copied
@@ -422,38 +452,53 @@ impl<'l> Archive<'l> {
         Ok(Some(target))
     }
 
-    /// Puts what `take_to` moved (the latest entry) back at `path`, and forgets that it was moved.
+    /// Puts what `take_to` moved back at `path`, and forgets that it was moved.
     pub(super) fn untake(&mut self, moved: &Path, path: &Path) -> Result<(), CoreError> {
         mixdog_fsio::rename(self.lane, moved, path).map_err(|error| io_error("restoring", path, &error))?;
-        self.entries.pop();
+        forget_moved(&self.root, &mut self.entries, path);
         Ok(())
     }
 
     /// Copies the file at `path` here when there is one; the file itself stays until it is replaced.
     pub(super) fn keep(&mut self, path: &Path) -> Result<(), CoreError> {
+        self.keep_to(path).map(|_| ())
+    }
+
+    /// `keep`, and where the copy went when `path` existed.
+    pub(super) fn keep_to(&mut self, path: &Path) -> Result<Option<PathBuf>, CoreError> {
         let bytes = match mixdog_fsio::read(self.lane, path) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(io_error("reading", path, &error)),
         };
         let (target, relative) = self.target(path)?;
         put(self.lane, &target, &bytes)?;
         self.entries.push(json!({ "path": relative, "action": "copied" }));
-        Ok(())
+        Ok(Some(target))
+    }
+
+    pub(super) fn into_pending(self) -> PendingArchive {
+        PendingArchive { root: self.root, folder: self.folder, op: self.op, kind: self.kind, entries: self.entries }
+    }
+
+    pub(super) fn write_meta(lane: &InLane<DurabilityIo>, pending: &PendingArchive) -> Result<(), CoreError> {
+        let Some(folder) = &pending.folder else {
+            return Ok(());
+        };
+        let meta = json!({ "kind": pending.kind, "opId": pending.op, "at": chrono::Utc::now().to_rfc3339(), "entries": pending.entries });
+        put(lane, &folder.join("meta.json"), &harness::preset_bytes(&meta))
     }
 
     pub(super) fn finish(self) -> Result<(), CoreError> {
-        let Some(folder) = self.folder else {
-            return Ok(());
-        };
-        let meta = json!({ "kind": self.kind, "opId": self.op, "at": chrono::Utc::now().to_rfc3339(), "entries": self.entries });
-        put(self.lane, &folder.join("meta.json"), &harness::preset_bytes(&meta))
+        let lane = self.lane;
+        let pending = self.into_pending();
+        Self::write_meta(lane, &pending)
     }
 }
 
 /// Copies a user preset that validates to its last-known-good folder, from the bytes its validation read; a copy the
 /// preset no longer holds is archived.
-fn sync_lkg(lane: &InLane<DurabilityIo>, files: &dyn HarnessFiles, paths: &InstructionPaths, id: &str, archive: &mut Archive) -> Result<(), CoreError> {
+pub(super) fn sync_lkg(lane: &InLane<DurabilityIo>, files: &dyn HarnessFiles, paths: &InstructionPaths, id: &str, archive: &mut Archive) -> Result<(), CoreError> {
     let Ok(loaded) = harness::load(files, &layout(paths), id) else {
         return Ok(());
     };

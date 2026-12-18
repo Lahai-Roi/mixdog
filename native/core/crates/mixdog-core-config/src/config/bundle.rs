@@ -368,28 +368,32 @@ fn walk(shape: Shape, value: &Value, strict: bool, at: &str) -> Result<Option<Va
         }
         Shape::Profile => {
             let Some(map) = value.as_object() else { return refuse("expected an object") };
-            if strict {
-                if let Some(key) = map.keys().find(|key| !matches!(key.as_str(), "title" | "language" | "experienceLevel")) {
-                    return Err(format!("{at}.{key}: not a key a bundle can carry"));
-                }
-                if let Some(title) = profile_text(map, "title", at)?
-                    && !text_ok(title, 64)
-                {
+            if !strict {
+                return Ok(Some(Value::Object(normalize_profile(Some(value)))));
+            }
+            if let Some(key) = map.keys().find(|key| !matches!(key.as_str(), "title" | "language" | "experienceLevel")) {
+                return Err(format!("{at}.{key}: not a key a bundle can carry"));
+            }
+            let mut out = Map::new();
+            if let Some(title) = profile_text(map, "title", at)? {
+                if !text_ok(title, 64) {
                     return Err(format!("{at}.title: expected at most 64 characters that are no path"));
                 }
-                if let Some(language) = profile_text(map, "language", at)?
-                    && !PROFILE_LANGUAGES.iter().any(|(id, ..)| *id == language)
-                {
+                out.insert("title".into(), Value::String(title.to_owned()));
+            }
+            if let Some(language) = profile_text(map, "language", at)? {
+                if !PROFILE_LANGUAGES.iter().any(|(id, ..)| *id == language) {
                     return Err(format!("{at}.language: not a known language"));
                 }
-                if let Some(level) = profile_text(map, "experienceLevel", at)?
-                    && !level.is_empty()
-                    && !PROFILE_EXPERIENCE_LEVELS.iter().any(|(id, _)| *id == level)
-                {
+                out.insert("language".into(), Value::String(language.to_owned()));
+            }
+            if let Some(level) = profile_text(map, "experienceLevel", at)? {
+                if !level.is_empty() && !PROFILE_EXPERIENCE_LEVELS.iter().any(|(id, _)| *id == level) {
                     return Err(format!("{at}.experienceLevel: not a known level"));
                 }
+                out.insert("experienceLevel".into(), Value::String(level.to_owned()));
             }
-            Ok(Some(Value::Object(normalize_profile(Some(value)))))
+            Ok(Some(Value::Object(out)))
         }
         Shape::Pins => match schema::normalize_pins(value) {
             Some(pins) => Ok(Some(Value::from(pins))),
@@ -648,7 +652,7 @@ pub fn plan_section(id: &str, doc: &Doc, incoming: Option<&Value>, relay: bool, 
 
 /// The entries whose members outside the allowlist (an `account`, say) stay with the entry this machine already holds, and
 /// whose entries the bundle does not name stay too.
-const OVERLAID: [&str; 5] = ["agent.agents", "agent.presets", "agent.maintenance", "agent.webSearchRoute", "agent.modelSettings"];
+const OVERLAID: [&str; 6] = ["agent.agents", "agent.presets", "agent.maintenance", "agent.webSearchRoute", "agent.modelSettings", "agent.workflow"];
 
 /// `incoming` laid over `existing`. An object entry keeps the members of the existing one outside the shape and takes the
 /// shape's members from `incoming` alone, unless its provider changes: a pin or extra of the old provider means nothing to
@@ -705,8 +709,21 @@ fn overlay(shape: Shape, existing: Option<&Value>, incoming: &Value, top: bool) 
     }
 }
 
+fn merge_profile(existing: Option<&Value>, incoming: &Value) -> Value {
+    let mut merged = normalize_profile(existing);
+    if let Some(fields) = incoming.as_object() {
+        for (key, value) in fields {
+            merged.insert(key.clone(), value.clone());
+        }
+    }
+    Value::Object(normalize_profile(Some(&Value::Object(merged))))
+}
+
 /// What the entry holds once `incoming` is imported, as an export would show it; `None` when that is more than it may hold.
 fn after_value(doc: &Doc, entry: &Entry, incoming: &Value) -> Option<Value> {
+    if matches!(entry.shape, Shape::Profile) {
+        return Some(merge_profile(get_in(doc, &parts_of(entry.path)), incoming));
+    }
     if !OVERLAID.contains(&entry.path) {
         return Some(incoming.clone());
     }
@@ -736,6 +753,11 @@ fn apply_write(shared: &Shared, doc: &mut Doc, write: &Write) -> Result<(), Conf
     let entry = &ENTRIES[write.entry];
     let parts = parts_of(entry.path);
     let value = &write.incoming;
+    if matches!(entry.shape, Shape::Profile) {
+        let merged = merge_profile(get_in(doc, &parts), value);
+        set_in(doc, &parts, merged);
+        return Ok(());
+    }
     if OVERLAID.contains(&entry.path) {
         let merged = overlay(entry.shape, get_in(doc, &parts), value, true);
         set_in(doc, &parts, merged);
@@ -776,13 +798,19 @@ impl Config {
     /// write is checked against the document the update starts from, and an entry that changed since it was planned is a
     /// conflict. The update announces `desktop` settings as `config/value/write` does.
     pub async fn apply_bundle(&self, plans: Vec<SectionPlan>) -> Result<super::Applied, ConfigError> {
+        self.apply_bundle_section(plans).await.map_err(|(_, error)| error)
+    }
+
+    pub async fn apply_bundle_section(&self, plans: Vec<SectionPlan>) -> Result<super::Applied, (Option<&'static str>, ConfigError)> {
         let shared = self.shared.clone();
         let applying = self.shared.clone();
         let origin = self.origin;
         let touches = |prefix: &str| plans.iter().flat_map(|plan| plan.writes.iter()).any(|write| ENTRIES[write.entry].path.starts_with(prefix));
         let announced: Vec<&'static str> = if touches("desktop.") { vec!["desktop"] } else { Vec::new() };
         let agent_write = touches("agent.");
-        let (applied, ()) = on_lane(self.lanes.write, move |lane| {
+        let failed_section = std::sync::Arc::new(std::sync::Mutex::new(None::<&'static str>));
+        let failed_in_lane = failed_section.clone();
+        let outcome = on_lane(self.lanes.write, move |lane| {
             shared.update_viewed(
                 lane,
                 &announced,
@@ -791,12 +819,16 @@ impl Config {
                     let fresh = super::canonical::canonicalize(doc.clone());
                     for write in plans.iter().flat_map(|plan| plan.writes.iter()) {
                         if effective(&fresh, &ENTRIES[write.entry]) != write.before {
+                            *failed_in_lane.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ENTRIES[write.entry].section);
                             return Err(conflict(ENTRIES[write.entry].path));
                         }
                     }
                     let seed = if agent_write { builtins_seed(doc, origin) } else { None };
                     for write in plans.iter().flat_map(|plan| plan.writes.iter()) {
-                        apply_write(&applying, doc, write)?;
+                        if let Err(error) = apply_write(&applying, doc, write) {
+                            *failed_in_lane.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ENTRIES[write.entry].section);
+                            return Err(error);
+                        }
                     }
                     if let Some(seed) = seed {
                         set_in(doc, &["agent", "builtins"], seed);
@@ -806,8 +838,16 @@ impl Config {
                 |_| (),
             )
         })
-        .await??;
-        Ok(applied)
+        .await;
+        let inner = match outcome {
+            Ok(Ok((applied, ()))) => Ok(applied),
+            Ok(Err(error)) => Err(error),
+            Err(error) => Err(error),
+        };
+        inner.map_err(|error| {
+            let section = *failed_section.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            (section, error)
+        })
     }
 }
 

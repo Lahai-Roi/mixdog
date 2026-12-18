@@ -3,14 +3,14 @@
 //!
 //! The config keys a bundle carries are `mixdog_core_config::config::bundle`'s allowlist; this module adds the files a
 //! section also holds (instruction overrides, workflow packs, harness presets) under a path allowlist of its own, the
-//! archive that precedes every import and the order of the writes: archive, inert files, one atomic config update, the
-//! active harness preset last. Nothing is deleted: a replaced file or preset folder moves (or is copied) into
+//! archive that precedes every import and the order of the writes: archive, inert files and active harness preset, then
+//! one atomic config update (rolling files back on config failure). Nothing is deleted: a replaced file or preset folder moves (or is copied) into
 //! `<data>/harness/archive/<UTC>-import-<op>/files/`, beside `settings-bundle.json`, the secret-free export of the state
 //! the import replaced.
 
 use std::collections::BTreeMap;
 use std::path::Path;
-
+use std::path::PathBuf;
 use mixdog_core_api::CoreError;
 use mixdog_core_api::CoreRequest;
 use mixdog_core_base::support::coded;
@@ -47,10 +47,12 @@ use super::decode_file;
 use super::op_tag;
 use super::presets::Archive;
 use super::presets::Disk;
+use super::presets::PendingArchive;
 use super::presets::exclusive;
 use super::presets::layout;
 use super::presets::put;
 use super::presets::reserve;
+use super::presets::sync_lkg;
 use super::style_id_of;
 use super::style_slug;
 
@@ -61,8 +63,8 @@ const APP_NAME: &str = "Freedog";
 /// The renderer's own section, which the core never looks at.
 const CLIENT_SECTION: &str = "client";
 const MAX_FILES: usize = 2_000;
+const BUNDLE_MAX_BYTES: usize = 8 * 1024 * 1024;
 const STATE_ID: &str = "settings/bundle";
-
 /// The groups this module answers.
 pub(super) fn owns(group: &str) -> bool {
     group == "settings"
@@ -113,14 +115,45 @@ fn take<P: ReadProof>(lane: &P, data: &Path, rel: &str, files: &mut Files, warni
     }
 }
 
+fn safe_segment(name: &str) -> bool {
+    if name.is_empty() || name.len() > 128 || name.ends_with('.') || name.contains("..") {
+        return false;
+    }
+    let head = name.split('.').next().unwrap_or(name).to_ascii_lowercase();
+    !matches!(
+        head.as_str(),
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    )
+}
+
 fn style_stem(stem: &str) -> bool {
-    stem.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric) && style_slug(stem) == stem
+    safe_segment(stem) && stem.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric) && style_slug(stem) == stem
 }
 
 fn workflow_name(id: &str) -> bool {
-    id != "solo" && workflow_id(id).as_deref() == Some(id)
+    safe_segment(id) && id != "solo" && workflow_id(id).as_deref() == Some(id)
 }
-
 /// The files of `section` this install holds, by path below the data folder.
 fn local_files<P: ReadProof>(lane: &P, paths: &InstructionPaths, section: &str, warnings: &mut Vec<String>) -> Files {
     let data = &paths.data_dir;
@@ -148,7 +181,7 @@ fn local_files<P: ReadProof>(lane: &P, paths: &InstructionPaths, section: &str, 
             {
                 files.insert("harness/active.json".into(), text.to_owned());
             }
-            for id in harness::user_preset_ids(&disk, data) {
+            for id in harness::user_preset_ids(&disk, data).into_iter().filter(|id| safe_segment(id)) {
                 let base = format!("harness/presets/{id}");
                 let mut found = Files::new();
                 let preset_file = format!("{base}/{PRESET_FILE}");
@@ -156,7 +189,7 @@ fn local_files<P: ReadProof>(lane: &P, paths: &InstructionPaths, section: &str, 
                 complete &= found.contains_key(&preset_file);
                 for rule_dir in RULE_DIRS {
                     for name in listed(lane, &data.join(&base).join(RULES_DIR).join(rule_dir)) {
-                        let Some(stem) = harness::block_stem(&name) else { continue };
+                        let Some(stem) = harness::block_stem(&name).filter(|stem| safe_segment(stem)) else { continue };
                         let block = format!("{rule_dir}/{stem}");
                         complete &= take(lane, data, &format!("{base}/{RULES_DIR}/{rule_dir}/{name}"), &mut found, warnings, |text| {
                             harness::rule_body_problems(&block, text).is_empty()
@@ -264,13 +297,13 @@ fn classify(section: &str, rel: &str) -> Result<File, String> {
         ("workflow", ["workflows", id, "WORKFLOW.md"]) if workflow_name(id) => Ok(File::Workflow),
         ("harness", ["harness", "active.json"]) => Ok(File::Active),
         ("harness", ["harness", "presets", id, rest @ ..]) => {
-            if !harness::user_preset_id(id) {
+            if !harness::user_preset_id(id) || !safe_segment(id) {
                 return Err(format!("files.{rel}: \"{id}\" is a shipped or reserved preset id"));
             }
             match rest {
                 [name] if *name == PRESET_FILE => Ok(File::Preset((*id).to_owned())),
                 [dir, rule_dir, name] if *dir == RULES_DIR && RULE_DIRS.contains(rule_dir) => {
-                    let stem = harness::block_stem(name).ok_or_else(refuse)?;
+                    let stem = harness::block_stem(name).filter(|stem| safe_segment(stem)).ok_or_else(refuse)?;
                     Ok(File::Rule((*id).to_owned(), format!("{rule_dir}/{stem}")))
                 }
                 _ => Err(refuse()),
@@ -288,9 +321,12 @@ fn active_target(text: &str) -> Result<String, String> {
         .and_then(|object| object.get("presetId"))
         .and_then(Value::as_str)
         .ok_or_else(|| "active.json must hold only presetId".to_owned())?;
-    if harness::is_shipped(id) || harness::user_preset_id(id) { Ok(id.to_owned()) } else { Err(format!("\"{id}\" is not a preset id")) }
+    if harness::is_shipped(id) || (harness::user_preset_id(id) && safe_segment(id)) {
+        Ok(id.to_owned())
+    } else {
+        Err(format!("\"{id}\" is not a preset id"))
+    }
 }
-
 fn validate(rel: &str, text: &str, file: &File) -> Result<(), String> {
     let at = |why: String| format!("files.{rel}: {why}");
     if text.len() > FILE_MAX_BYTES {
@@ -332,7 +368,7 @@ struct Item {
 }
 
 /// The files a section object carries, each of an allowed path and valid; the first that is not is the reason.
-fn file_items(id: &str, section: &Map<String, Value>) -> Result<Vec<Item>, String> {
+fn file_items(id: &str, section: &Map<String, Value>, total_bytes: &mut usize) -> Result<Vec<Item>, String> {
     let Some(files) = section.get(cfg::FILES_KEY).filter(|value| !value.is_null()) else { return Ok(Vec::new()) };
     let Some(files) = files.as_object() else { return Err("files must be an object".into()) };
     if files.len() > MAX_FILES {
@@ -343,6 +379,13 @@ fn file_items(id: &str, section: &Map<String, Value>) -> Result<Vec<Item>, Strin
     let mut items = Vec::new();
     for rel in rels {
         let Some(text) = files[rel.as_str()].as_str() else { return Err(format!("files.{rel}: must be a text")) };
+        if text.len() > FILE_MAX_BYTES {
+            return Err(format!("files.{rel}: larger than 256 KB"));
+        }
+        *total_bytes = total_bytes.saturating_add(text.len());
+        if *total_bytes > BUNDLE_MAX_BYTES {
+            return Err(format!("files.{rel}: bundle files exceed 8 MB total"));
+        }
         let file = classify(id, rel)?;
         validate(rel, text, &file)?;
         items.push(Item { rel: rel.clone(), text: text.to_owned(), file });
@@ -482,7 +525,7 @@ fn plan_harness<P: ReadProof>(lane: &P, paths: &InstructionPaths, plan: &mut Pla
     Ok(())
 }
 
-fn plan_one<P: ReadProof>(lane: &P, paths: &InstructionPaths, doc: &Doc, parsed: &Parsed, id: &'static str, relay: bool) -> Plan {
+fn plan_one<P: ReadProof>(lane: &P, paths: &InstructionPaths, doc: &Doc, parsed: &Parsed, id: &'static str, relay: bool, total_bytes: &mut usize) -> Plan {
     let incoming = parsed.sections.get(id);
     let config = cfg::plan_section(id, doc, incoming, relay, parsed.defaults);
     let mut plan = Plan {
@@ -500,7 +543,7 @@ fn plan_one<P: ReadProof>(lane: &P, paths: &InstructionPaths, doc: &Doc, parsed:
         return plan;
     }
     let Some(section) = incoming.and_then(Value::as_object) else { return plan };
-    let mut items = match file_items(id, section) {
+    let mut items = match file_items(id, section, total_bytes) {
         Ok(items) => items,
         Err(reason) => return plan.invalid(reason),
     };
@@ -534,9 +577,9 @@ fn plan_one<P: ReadProof>(lane: &P, paths: &InstructionPaths, doc: &Doc, parsed:
 }
 
 fn plan_all<P: ReadProof>(lane: &P, paths: &InstructionPaths, doc: &Doc, parsed: &Parsed, relay: bool) -> Vec<Plan> {
-    cfg::SECTION_IDS.iter().map(|id| plan_one(lane, paths, doc, parsed, *id, relay)).collect()
+    let mut total_bytes = 0usize;
+    cfg::SECTION_IDS.iter().map(|id| plan_one(lane, paths, doc, parsed, *id, relay, &mut total_bytes)).collect()
 }
-
 fn change_json(change: &cfg::Change) -> Value {
     let mut out = Map::new();
     out.insert("key".into(), json!(change.key));
@@ -578,16 +621,100 @@ fn text_of(error: &CoreError) -> String {
     }
 }
 
+#[derive(Clone)]
+enum UndoStep {
+    RestoreFile { target: PathBuf, archived: PathBuf, expected: [u8; 32] },
+    RemoveFile { target: PathBuf, stop_dir: PathBuf, expected: [u8; 32] },
+    RestorePreset { dir: PathBuf, archived: PathBuf, expected: BTreeMap<String, [u8; 32]>, lkg_dir: PathBuf, lkg_backup: Option<PathBuf> },
+    RemovePreset { preset_id: String, dir: PathBuf, expected: BTreeMap<String, [u8; 32]>, lkg_dir: PathBuf, lkg_backup: Option<PathBuf> },
+}
+
+#[derive(Default)]
+struct WriteState {
+    journal: Vec<UndoStep>,
+    staging_dirs: Vec<PathBuf>,
+    lkg_backups: Vec<PathBuf>,
+}
+
+fn bytes_digest(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+fn free_path(lane: &InLane<DurabilityIo>, parent: &Path, stem: &str) -> Result<PathBuf, CoreError> {
+    for attempt in 0..1000_u32 {
+        let candidate = parent.join(if attempt == 0 { stem.to_owned() } else { format!("{stem}-{attempt}") });
+        match mixdog_fsio::exists(lane, &candidate) {
+            Ok(false) => return Ok(candidate),
+            Ok(true) => {}
+            Err(error) => return Err(failed(DOMAIN, format!("checking {}: {error}", candidate.display()))),
+        }
+    }
+    Err(failed(DOMAIN, format!("no free path for {stem} in {}", parent.display())))
+}
+
+fn dir_digests_inner(lane: &InLane<DurabilityIo>, root: &Path, dir: &Path, out: &mut BTreeMap<String, [u8; 32]>) -> Result<(), CoreError> {
+    let entries = match mixdog_fsio::read_dir(lane, dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(failed(DOMAIN, format!("reading {}: {error}", dir.display()))),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|error| failed(DOMAIN, format!("reading {}: {error}", dir.display())))?;
+        let path = entry.path();
+        let file_type = entry.file_type(lane).map_err(|error| failed(DOMAIN, format!("reading {}: {error}", path.display())))?;
+        if file_type.is_dir() {
+            dir_digests_inner(lane, root, &path, out)?;
+        } else if file_type.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|_| failed(DOMAIN, format!("{} is outside {}", path.display(), root.display())))?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let bytes = mixdog_fsio::read(lane, &path).map_err(|error| failed(DOMAIN, format!("reading {}: {error}", path.display())))?;
+            out.insert(rel, bytes_digest(&bytes));
+        }
+    }
+    Ok(())
+}
+
+fn preset_matches(lane: &InLane<DurabilityIo>, dir: &Path, expected: &BTreeMap<String, [u8; 32]>) -> Result<bool, CoreError> {
+    match mixdog_fsio::exists(lane, dir) {
+        Ok(false) => return Ok(false),
+        Ok(true) => {}
+        Err(error) => return Err(failed(DOMAIN, format!("checking {}: {error}", dir.display()))),
+    }
+    let mut actual = BTreeMap::new();
+    dir_digests_inner(lane, dir, dir, &mut actual)?;
+    Ok(&actual == expected)
+}
+
 /// A preset written whole to a staging folder and published by renaming it over the preset's folder, which moves to the
 /// archive first; a failed publish puts the old folder back, and the archive no longer lists it as moved.
-fn publish_preset(lane: &InLane<DurabilityIo>, paths: &InstructionPaths, archive: &mut Archive, preset: &PresetWrite, op: &str) -> Result<(), CoreError> {
+fn publish_preset(
+    lane: &InLane<DurabilityIo>,
+    paths: &InstructionPaths,
+    archive: &mut Archive,
+    preset: &PresetWrite,
+    op: &str,
+    staging_dirs: &mut Vec<PathBuf>,
+) -> Result<Option<PathBuf>, CoreError> {
     let presets_dir = harness::user_presets_dir(&paths.data_dir);
     let dir = presets_dir.join(&preset.id);
     let staging = reserve(lane, &presets_dir, &format!(".staging-{}-{op}", preset.id))?;
+    staging_dirs.push(staging.clone());
     for (sub, bytes) in &preset.files {
-        put(lane, &staging.join(sub), bytes)?;
+        if let Err(error) = put(lane, &staging.join(sub), bytes) {
+            let _ = mixdog_fsio::remove_dir_all(lane, &staging);
+            return Err(error);
+        }
     }
-    let moved = archive.take_to(&dir)?;
+    let moved = match archive.take_to(&dir) {
+        Ok(moved) => moved,
+        Err(error) => {
+            let _ = mixdog_fsio::remove_dir_all(lane, &staging);
+            return Err(error);
+        }
+    };
     if let Err(error) = mixdog_fsio::rename(lane, &staging, &dir) {
         let mut message = format!("publishing {}: {error}", dir.display());
         if let Some(old) = moved
@@ -595,64 +722,340 @@ fn publish_preset(lane: &InLane<DurabilityIo>, paths: &InstructionPaths, archive
         {
             message.push_str(&format!("; {}", text_of(&restore)));
         }
+        let _ = mixdog_fsio::remove_dir_all(lane, &staging);
         return Err(failed(DOMAIN, message));
     }
-    Ok(())
+    staging_dirs.retain(|path| path != &staging);
+    Ok(moved)
 }
 
-fn write_files(lane: &InLane<DurabilityIo>, paths: &InstructionPaths, archive: &mut Archive, plan: &Plan, op: &str) -> Result<(), CoreError> {
+fn write_files(
+    lane: &InLane<DurabilityIo>,
+    paths: &InstructionPaths,
+    archive: &mut Archive,
+    plan: &Plan,
+    op: &str,
+    state: &mut WriteState,
+) -> Result<(), CoreError> {
     let data = &paths.data_dir;
     for file in &plan.files {
         let target = data.join(&file.rel);
-        archive.keep(&target)?;
+        let archived = archive.keep_to(&target)?;
         put(lane, &target, &file.bytes)?;
+        let expected = bytes_digest(&file.bytes);
+        let step = match archived {
+            Some(archived) => UndoStep::RestoreFile { target, archived, expected },
+            None => UndoStep::RemoveFile { target, stop_dir: data.clone(), expected },
+        };
+        state.journal.push(step);
     }
-    if plan.active.is_some() {
-        archive.keep(&harness::active_file(data))?;
-        archive.keep(&harness::lkg_root(data).join(harness::ACTIVE_FILE))?;
-    }
+    let presets_dir = harness::user_presets_dir(data);
+    let lkg_root = harness::lkg_root(data);
     for preset in &plan.presets {
-        publish_preset(lane, paths, archive, preset, op)?;
+        let dir = presets_dir.join(&preset.id);
+        let lkg_dir = lkg_root.join(&preset.id);
+        let lkg_backup = match mixdog_fsio::exists(lane, &lkg_dir) {
+            Ok(true) => {
+                let backup = free_path(lane, &lkg_root, &format!(".lkg-bak-{}-{op}", preset.id))?;
+                mixdog_fsio::rename(lane, &lkg_dir, &backup).map_err(|error| failed(DOMAIN, format!("backing up {}: {error}", lkg_dir.display())))?;
+                state.lkg_backups.push(backup.clone());
+                Some(backup)
+            }
+            Ok(false) => None,
+            Err(error) => return Err(failed(DOMAIN, format!("checking {}: {error}", lkg_dir.display()))),
+        };
+        let moved = match publish_preset(lane, paths, archive, preset, op, &mut state.staging_dirs) {
+            Ok(moved) => moved,
+            Err(error) => {
+                if let Some(backup) = lkg_backup {
+                    match mixdog_fsio::rename(lane, &backup, &lkg_dir) {
+                        Ok(()) => state.lkg_backups.retain(|path| path != &backup),
+                        Err(restore_error) => {
+                            return Err(failed(
+                                DOMAIN,
+                                format!("{}; failed to restore LKG backup {}: {restore_error}", text_of(&error), backup.display()),
+                            ));
+                        }
+                    }
+                }
+                return Err(error);
+            }
+        };
+        let expected: BTreeMap<String, [u8; 32]> = preset.files.iter().map(|(sub, bytes)| (sub.clone(), bytes_digest(bytes))).collect();
+        let step = match moved {
+            Some(archived) => UndoStep::RestorePreset { dir, archived, expected, lkg_dir, lkg_backup },
+            None => UndoStep::RemovePreset { preset_id: preset.id.clone(), dir, expected, lkg_dir, lkg_backup },
+        };
+        state.journal.push(step);
+        sync_lkg(lane, &Disk(lane), paths, &preset.id, archive)?;
+    }
+    if let Some(target) = &plan.active {
+        let bytes = harness::active_bytes(target);
+        let expected = bytes_digest(&bytes);
+        for active_path in [harness::active_file(data), lkg_root.join(harness::ACTIVE_FILE)] {
+            let archived = archive.keep_to(&active_path)?;
+            put(lane, &active_path, &bytes)?;
+            let step = match archived {
+                Some(archived) => UndoStep::RestoreFile { target: active_path, archived, expected },
+                None => UndoStep::RemoveFile { target: active_path, stop_dir: data.clone(), expected },
+            };
+            state.journal.push(step);
+        }
     }
     Ok(())
 }
 
-fn write_active(lane: &InLane<DurabilityIo>, paths: &InstructionPaths, target: &str) -> Result<(), CoreError> {
-    let bytes = harness::active_bytes(target);
-    put(lane, &harness::active_file(&paths.data_dir), &bytes)?;
-    put(lane, &harness::lkg_root(&paths.data_dir).join(harness::ACTIVE_FILE), &bytes)
+fn prune_empty_parents(lane: &InLane<DurabilityIo>, start: Option<&Path>, stop_dir: &Path) {
+    let mut current = start;
+    while let Some(dir) = current {
+        if dir == stop_dir || !dir.starts_with(stop_dir) {
+            break;
+        }
+        if mixdog_fsio::remove_dir(lane, dir).is_err() {
+            break;
+        }
+        current = dir.parent();
+    }
+}
+
+fn restore_lkg(lane: &InLane<DurabilityIo>, lkg_dir: &Path, lkg_backup: Option<&Path>, warnings: &mut Vec<String>) {
+    if mixdog_fsio::exists(lane, lkg_dir).unwrap_or(false)
+        && let Err(error) = mixdog_fsio::remove_dir_all(lane, lkg_dir)
+    {
+        warnings.push(format!("rollback {}: {error}", lkg_dir.display()));
+        return;
+    }
+    if let Some(backup) = lkg_backup
+        && mixdog_fsio::exists(lane, backup).unwrap_or(false)
+        && let Err(error) = mixdog_fsio::rename(lane, backup, lkg_dir)
+    {
+        warnings.push(format!("rollback {}: {error}", lkg_dir.display()));
+    }
+}
+
+fn cleanup_paths(lane: &InLane<DurabilityIo>, paths: &[PathBuf], label: &str, warnings: &mut Vec<String>) {
+    for path in paths {
+        if mixdog_fsio::exists(lane, path).unwrap_or(false)
+            && let Err(error) = mixdog_fsio::remove_dir_all(lane, path)
+        {
+            warnings.push(format!("{label} {}: {error}", path.display()));
+        }
+    }
+}
+
+fn preset_is_active(lane: &InLane<DurabilityIo>, data_dir: &Path, preset_id: &str) -> Result<bool, String> {
+    match mixdog_fsio::read(lane, &harness::active_file(data_dir)) {
+        Ok(bytes) => {
+            let text = std::str::from_utf8(&bytes).map_err(|error| error.to_string())?;
+            Ok(active_target(text).is_ok_and(|active| active == preset_id))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn rollback_steps(
+    lane: &InLane<DurabilityIo>,
+    data_dir: &Path,
+    check_concurrent_activation: bool,
+    pending: &mut PendingArchive,
+    steps: Vec<UndoStep>,
+    staging_dirs: &[PathBuf],
+    warnings: &mut Vec<String>,
+) {
+    for step in steps.into_iter().rev() {
+        match step {
+            UndoStep::RestoreFile { target, archived, expected } => match mixdog_fsio::read(lane, &target) {
+                Ok(current) if bytes_digest(&current) != expected => {
+                    warnings.push(format!("rollback {}: modified concurrently, kept newer file", target.display()));
+                }
+                Ok(_) => match mixdog_fsio::read(lane, &archived) {
+                    Ok(bytes) => {
+                        if let Err(error) = put(lane, &target, &bytes) {
+                            warnings.push(format!("rollback {}: {}", target.display(), text_of(&error)));
+                        }
+                    }
+                    Err(error) => warnings.push(format!("rollback {}: {error}", target.display())),
+                },
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    warnings.push(format!("rollback {}: removed concurrently, kept", target.display()));
+                }
+                Err(error) => warnings.push(format!("rollback {}: {error}", target.display())),
+            },
+            UndoStep::RemoveFile { target, stop_dir, expected } => match mixdog_fsio::read(lane, &target) {
+                Ok(current) if bytes_digest(&current) != expected => {
+                    warnings.push(format!("rollback {}: modified concurrently, kept newer file", target.display()));
+                }
+                Ok(_) => {
+                    match mixdog_fsio::remove_file(lane, &target) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => warnings.push(format!("rollback {}: {error}", target.display())),
+                    }
+                    prune_empty_parents(lane, target.parent(), &stop_dir);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    prune_empty_parents(lane, target.parent(), &stop_dir);
+                }
+                Err(error) => warnings.push(format!("rollback {}: {error}", target.display())),
+            },
+            UndoStep::RestorePreset { dir, archived, expected, lkg_dir, lkg_backup } => match preset_matches(lane, &dir, &expected) {
+                Ok(true) => {
+                    if let Err(error) = mixdog_fsio::remove_dir_all(lane, &dir) {
+                        warnings.push(format!("rollback {}: {error}", dir.display()));
+                        continue;
+                    }
+                    if let Err(error) = pending.untake(lane, &archived, &dir) {
+                        warnings.push(format!("rollback {}: {}", dir.display(), text_of(&error)));
+                    } else {
+                        restore_lkg(lane, &lkg_dir, lkg_backup.as_deref(), warnings);
+                    }
+                }
+                Ok(false) => {
+                    warnings.push(format!("rollback {}: modified concurrently, kept newer preset", dir.display()));
+                    if let Some(backup) = lkg_backup {
+                        cleanup_paths(lane, &[backup], "cleanup", warnings);
+                    }
+                }
+                Err(error) => warnings.push(format!("rollback {}: {}", dir.display(), text_of(&error))),
+            },
+            UndoStep::RemovePreset { preset_id, dir, expected, lkg_dir, lkg_backup } => match if check_concurrent_activation {
+                preset_is_active(lane, data_dir, &preset_id)
+            } else {
+                Ok(false)
+            } {
+                Ok(true) => {
+                    warnings.push(format!("rollback {}: activated concurrently, kept active preset", dir.display()));
+                    if let Some(backup) = lkg_backup {
+                        cleanup_paths(lane, &[backup], "cleanup", warnings);
+                    }
+                }
+                Err(error) => {
+                    warnings.push(format!("rollback {}: could not verify active preset ({error}), kept preset", dir.display()));
+                    if let Some(backup) = lkg_backup {
+                        cleanup_paths(lane, &[backup], "cleanup", warnings);
+                    }
+                }
+                Ok(false) => match preset_matches(lane, &dir, &expected) {
+                    Ok(true) => {
+                        if let Err(error) = mixdog_fsio::remove_dir_all(lane, &dir) {
+                            warnings.push(format!("rollback {}: {error}", dir.display()));
+                        } else {
+                            restore_lkg(lane, &lkg_dir, lkg_backup.as_deref(), warnings);
+                        }
+                    }
+                    Ok(false) => {
+                        warnings.push(format!("rollback {}: modified concurrently, kept newer preset", dir.display()));
+                        if let Some(backup) = lkg_backup {
+                            cleanup_paths(lane, &[backup], "cleanup", warnings);
+                        }
+                    }
+                    Err(error) => warnings.push(format!("rollback {}: {}", dir.display(), text_of(&error))),
+                },
+            },
+        }
+    }
+    cleanup_paths(lane, staging_dirs, "cleanup", warnings);
+}
+
+fn finalize_commit(lane: &InLane<DurabilityIo>, archive_name: &str, pending: &PendingArchive, lkg_backups: &[PathBuf]) -> Vec<String> {
+    let mut warnings = Vec::new();
+    cleanup_paths(lane, lkg_backups, "cleanup", &mut warnings);
+    if let Err(error) = Archive::write_meta(lane, pending) {
+        warnings.push(format!("{archive_name}/meta.json: not written ({})", text_of(&error)));
+    }
+    warnings
+}
+
+fn finalize_rollback(
+    lane: &InLane<DurabilityIo>,
+    data_dir: &Path,
+    archive_name: &str,
+    mut pending: PendingArchive,
+    steps: Vec<UndoStep>,
+    staging_dirs: &[PathBuf],
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    rollback_steps(lane, data_dir, true, &mut pending, steps, staging_dirs, &mut warnings);
+    if let Err(error) = Archive::write_meta(lane, &pending) {
+        warnings.push(format!("{archive_name}/meta.json: not written ({})", text_of(&error)));
+    }
+    warnings
 }
 
 #[derive(Clone)]
 struct FilesOutcome {
     archive: String,
-    /// The sections whose files are all written, in order.
-    ready: Vec<&'static str>,
+    ready_all: bool,
     stopped: Option<(String, String)>,
     warnings: Vec<String>,
+    journal: Vec<UndoStep>,
+    pending: Option<PendingArchive>,
+    staging_dirs: Vec<PathBuf>,
+    lkg_backups: Vec<PathBuf>,
 }
 
-/// The archive, then each section's inert files until one fails.
-fn apply_files(lane: &InLane<DurabilityIo>, paths: &InstructionPaths, op: &str, work: &[Plan], undo: &[u8]) -> Result<FilesOutcome, CoreError> {
+/// The archive, then each section's inert files until one fails; on any failure, rolls back all files and presets written so far.
+fn apply_files(
+    lane: &InLane<DurabilityIo>,
+    paths: &InstructionPaths,
+    op: &str,
+    work: &[Plan],
+    undo: &[u8],
+    mut warnings: Vec<String>,
+    defer_commit: bool,
+) -> Result<FilesOutcome, CoreError> {
     let mut archive = Archive::for_import(lane, &paths.data_dir, op);
     archive.record("settings-bundle.json", undo)?;
-    let mut ready = Vec::new();
+    let mut state = WriteState::default();
     let mut stopped = None;
     for plan in work {
-        match write_files(lane, paths, &mut archive, plan, op) {
-            Ok(()) => ready.push(plan.id),
-            Err(error) => {
-                stopped = Some((plan.id.to_owned(), text_of(&error)));
-                break;
-            }
+        if let Err(error) = write_files(lane, paths, &mut archive, plan, op, &mut state) {
+            stopped = Some((plan.id.to_owned(), text_of(&error)));
+            break;
         }
     }
     let name = archive.reported();
-    let mut warnings = Vec::new();
-    if let Err(error) = archive.finish() {
-        warnings.push(format!("{name}/meta.json: not written ({})", text_of(&error)));
+    let mut pending = archive.into_pending();
+    if stopped.is_some() {
+        rollback_steps(lane, &paths.data_dir, false, &mut pending, state.journal, &state.staging_dirs, &mut warnings);
+        if let Err(error) = Archive::write_meta(lane, &pending) {
+            warnings.push(format!("{name}/meta.json: not written ({})", text_of(&error)));
+        }
+        return Ok(FilesOutcome {
+            archive: name,
+            ready_all: false,
+            stopped,
+            warnings,
+            journal: Vec::new(),
+            pending: None,
+            staging_dirs: Vec::new(),
+            lkg_backups: Vec::new(),
+        });
     }
-    Ok(FilesOutcome { archive: name, ready, stopped, warnings })
+    if !defer_commit {
+        warnings.extend(finalize_commit(lane, &name, &pending, &state.lkg_backups));
+        return Ok(FilesOutcome {
+            archive: name,
+            ready_all: true,
+            stopped: None,
+            warnings,
+            journal: Vec::new(),
+            pending: None,
+            staging_dirs: Vec::new(),
+            lkg_backups: Vec::new(),
+        });
+    }
+    Ok(FilesOutcome {
+        archive: name,
+        ready_all: true,
+        stopped: None,
+        warnings,
+        journal: state.journal,
+        pending: Some(pending),
+        staging_dirs: state.staging_dirs,
+        lkg_backups: state.lkg_backups,
+    })
 }
 
 // the service
@@ -689,14 +1092,14 @@ impl Job {
 
     async fn run(self) -> Result<Value, CoreError> {
         let (paths, doc, version, bundle, relay) = (self.paths.clone(), self.config.full(), self.version.clone(), self.bundle.clone(), self.relay);
-        let (plans, revision, undo) = on_lane(self.interactive, &self.cancel, move |lane| -> Result<(Vec<Plan>, String, Vec<u8>), CoreError> {
+        let (plans, planned_revision, export_warnings) = on_lane(self.interactive, &self.cancel, move |lane| -> Result<(Vec<Plan>, String, Vec<String>), CoreError> {
             let parsed = parse_bundle(&bundle)?;
             let plans = plan_all(lane, &paths, &doc, &parsed, relay);
-            let (before, revision, _) = build_bundle(lane, &paths, &doc, &version);
-            Ok((plans, revision, serde_json::to_vec_pretty(&before).unwrap_or_default()))
+            let (_, revision, warnings) = build_bundle(lane, &paths, &doc, &version);
+            Ok((plans, revision, warnings))
         })
         .await??;
-        InstructionsService::assert_current(self.expected.as_ref(), &json!({ "revision": revision }), STATE_ID)?;
+        InstructionsService::assert_current(self.expected.as_ref(), &json!({ "revision": planned_revision }), STATE_ID)?;
 
         let mut wanted: Vec<&'static str> = Vec::new();
         match &self.selected {
@@ -722,57 +1125,89 @@ impl Job {
         }
         let work: Vec<Plan> = plans.iter().filter(|plan| wanted.contains(&plan.id) && plan.status == cfg::Status::Change).cloned().collect();
         if work.is_empty() {
-            return Ok(json!({ "group": "settings", "id": BUNDLE_ID, "applied": wanted, "archive": "", "revision": revision }));
+            let mut result = json!({ "group": "settings", "id": BUNDLE_ID, "applied": wanted, "archive": "", "revision": planned_revision });
+            if !export_warnings.is_empty() {
+                result["warnings"] = json!(export_warnings);
+            }
+            return Ok(result);
         }
 
+        let writing: Vec<&Plan> = work.iter().filter(|plan| plan.config.writes_config()).collect();
+        let defer_commit = !writing.is_empty();
         let outcome = {
-            let (paths, op, work) = (self.paths.clone(), self.op.clone(), work.clone());
-            on_lane(self.durability, &self.cancel, move |lane| exclusive(&paths, || apply_files(lane, &paths, &op, &work, &undo))).await??
+            let (paths, config_for_files, version, expected, expected_plan, op, work) = (
+                self.paths.clone(),
+                self.config.clone(),
+                self.version.clone(),
+                self.expected.clone(),
+                planned_revision,
+                self.op.clone(),
+                work.clone(),
+            );
+            on_lane(self.durability, &self.cancel, move |lane| {
+                exclusive(&paths, || {
+                    let doc = config_for_files.full();
+                    let (before, fresh_revision, export_warnings) = build_bundle(lane, &paths, &doc, &version);
+                    InstructionsService::assert_current(expected.as_ref(), &json!({ "revision": fresh_revision }), STATE_ID)?;
+                    if fresh_revision != expected_plan {
+                        return Err(coded(DOMAIN, super::CONFLICT, format!("{}: \"{STATE_ID}\" changed since it was loaded", super::CONFLICT)));
+                    }
+                    let undo = serde_json::to_vec_pretty(&before).unwrap_or_default();
+                    apply_files(lane, &paths, &op, &work, &undo, export_warnings, defer_commit)
+                })
+            })
+            .await??
         };
-        let mut stopped = outcome.stopped.clone();
-        let ready: Vec<&Plan> = work.iter().filter(|plan| outcome.ready.contains(&plan.id)).collect();
-        let writing: Vec<&Plan> = ready.iter().copied().filter(|plan| plan.config.writes_config()).collect();
+        let mut stopped = outcome.stopped;
+        let mut warnings = outcome.warnings;
         let mut config_failed = false;
-        if !writing.is_empty() {
-            match self.config.apply_bundle(writing.iter().map(|plan| plan.config.clone()).collect()).await {
+        if outcome.ready_all
+            && let Some(pending) = outcome.pending
+        {
+            let archive_name = outcome.archive.clone();
+            match self.config.apply_bundle_section(writing.iter().map(|plan| plan.config.clone()).collect()).await {
                 Ok(_) => {
                     if writing.iter().any(|plan| plan.config.touches_published()) {
                         self.mode.settings_imported().await;
                     }
+                    let paths = self.paths.clone();
+                    let lkg_backups = outcome.lkg_backups;
+                    match on_lane(self.durability, &tokio_util::sync::CancellationToken::new(), move |lane| {
+                        exclusive(&paths, || finalize_commit(lane, &archive_name, &pending, &lkg_backups))
+                    })
+                    .await
+                    {
+                        Ok(extra) => warnings.extend(extra),
+                        Err(error) => warnings.push(format!("{}: commit cleanup skipped ({})", outcome.archive, text_of(&error))),
+                    }
                 }
-                Err(error) => {
+                Err((failing_section, error)) => {
                     config_failed = true;
-                    if stopped.is_none() {
-                        let message = match &error {
-                            ConfigError::Rejected(core) => text_of(core),
-                            other => other.node_message(),
-                        };
-                        stopped = Some((writing[0].id.to_owned(), message));
+                    let section = failing_section.unwrap_or(writing[0].id).to_owned();
+                    let message = match &error {
+                        ConfigError::Rejected(core) => text_of(core),
+                        other => other.node_message(),
+                    };
+                    stopped = Some((section, message));
+                    let paths = self.paths.clone();
+                    let steps = outcome.journal;
+                    let staging_dirs = outcome.staging_dirs;
+                    match on_lane(self.durability, &tokio_util::sync::CancellationToken::new(), move |lane| {
+                        exclusive(&paths, || finalize_rollback(lane, &paths.data_dir, &archive_name, pending, steps, &staging_dirs))
+                    })
+                    .await
+                    {
+                        Ok(extra) => warnings.extend(extra),
+                        Err(error) => warnings.push(format!("rollback failed to run: {}", text_of(&error))),
                     }
                 }
             }
         }
-        let mut active_pending = false;
-        if let Some(target) = ready.iter().find(|plan| plan.id == "harness").and_then(|plan| plan.active.clone()) {
-            active_pending = true;
-            if stopped.is_none() {
-                let paths = self.paths.clone();
-                match on_lane(self.durability, &self.cancel, move |lane| exclusive(&paths, || write_active(lane, &paths, &target))).await? {
-                    Ok(()) => active_pending = false,
-                    Err(error) => stopped = Some(("harness".to_owned(), text_of(&error))),
-                }
-            }
-        }
+        let rolled_back = !outcome.ready_all || config_failed;
         // A section is applied once everything its plan holds has landed: its files, its config keys, its active preset.
-        let applied: Vec<&'static str> = wanted
-            .iter()
-            .copied()
-            .filter(|id| match work.iter().find(|plan| plan.id == *id) {
-                None => true,
-                Some(plan) => outcome.ready.contains(id) && !(config_failed && plan.config.writes_config()) && !(plan.active.is_some() && active_pending),
-            })
-            .collect();
-        if !outcome.ready.is_empty() {
+        let applied: Vec<&'static str> = if rolled_back { Vec::new() } else { wanted };
+        let files_committed = !rolled_back && work.iter().any(|plan| !plan.files.is_empty() || !plan.presets.is_empty() || plan.active.is_some());
+        if files_committed {
             self.changed.changed().await;
         }
         let mut result = json!({
@@ -782,8 +1217,8 @@ impl Job {
             "archive": outcome.archive,
             "revision": self.revision().await?,
         });
-        if !outcome.warnings.is_empty() {
-            result["warnings"] = json!(outcome.warnings);
+        if !warnings.is_empty() {
+            result["warnings"] = json!(warnings);
         }
         if let Some((section, message)) = stopped {
             result["failed"] = json!({ "section": section, "message": message });

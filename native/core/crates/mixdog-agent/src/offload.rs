@@ -161,31 +161,43 @@ fn build_head_preview(text: &str, max: usize) -> (String, bool) {
     preview_around(text, max, max.saturating_sub(mixdog_tools::fs::PREVIEW_TAIL))
 }
 
+fn prefix_utf16_bytes(text: &str, mut left: usize) -> usize {
+    let mut bytes = 0;
+    for ch in text.chars() {
+        if ch.len_utf16() > left {
+            break;
+        }
+        left -= ch.len_utf16();
+        bytes += ch.len_utf8();
+    }
+    bytes
+}
+
+fn suffix_utf16_bytes(text: &str, mut left: usize) -> usize {
+    let mut bytes = 0;
+    for ch in text.chars().rev() {
+        if ch.len_utf16() > left {
+            break;
+        }
+        left -= ch.len_utf16();
+        bytes += ch.len_utf8();
+    }
+    bytes
+}
+
 fn preview_around(text: &str, max: usize, head_budget: usize) -> (String, bool) {
     let len = u16_len(text);
     if len <= max {
         return (text.to_owned(), false);
     }
     let tail_budget = max - head_budget;
-    let edge_bytes = |chars: &mut dyn Iterator<Item = char>, mut left: usize| {
-        chars
-            .take_while(|c| {
-                if c.len_utf16() > left {
-                    return false;
-                }
-                left -= c.len_utf16();
-                true
-            })
-            .map(char::len_utf8)
-            .sum::<usize>()
-    };
-    let mut head = &text[..edge_bytes(&mut text.chars(), head_budget)];
+    let mut head = &text[..prefix_utf16_bytes(text, head_budget)];
     if let Some(cut) = head.rfind('\n')
         && u16_len(&head[..cut]) > (head_budget as f64 * 0.6).floor() as usize
     {
         head = &head[..cut];
     }
-    let mut tail = &text[text.len() - edge_bytes(&mut text.chars().rev(), tail_budget)..];
+    let mut tail = &text[text.len() - suffix_utf16_bytes(text, tail_budget)..];
     if let Some(cut) = tail.find('\n')
         && u16_len(&tail[..cut]) < (tail_budget as f64 * 0.4).floor() as usize
     {
@@ -194,6 +206,10 @@ fn preview_around(text: &str, max: usize, head_budget: usize) -> (String, bool) 
     let omitted_kb = js_round((len - u16_len(head) - u16_len(tail)) as f64 / 1024.0).max(1);
     (format!("{head}\n... [preview middle omitted — {omitted_kb} KB] ...\n{tail}"), true)
 }
+
+const TRUNCATED_SUFFIX: &str = "\n[preview truncated; full output preserved at the artifact path above]";
+const OMITTED_START: &str = "\n... [preview middle omitted — ";
+const OMITTED_END: &str = "] ...\n";
 
 /// What a text's pointer is made of: its preview, then the note for a cut one.
 fn pointer_text(tool: &str, artifact: &Artifact, text: &str, git: bool, (preview, truncated): (String, bool)) -> String {
@@ -207,7 +223,7 @@ fn pointer_text(tool: &str, artifact: &Artifact, text: &str, git: bool, (preview
         // instruction here contradicted it and sent agents to re-read the stored file piecemeal.
         format!("\n[preview of {GIT_PREVIEW} chars; full output: {path}]")
     } else {
-        "\n[preview truncated; full output preserved at the artifact path above]".to_owned()
+        TRUNCATED_SUFFIX.to_owned()
     };
     format!("{header}\n\n{preview}{suffix}")
 }
@@ -220,10 +236,15 @@ fn carries_view(tool: &str) -> bool {
 /// One text body replaced by its pointer and preview; unchanged when it did
 /// not persist (persistence is the reduction's commit point).
 pub async fn offload_text(store: &dyn ArtifactStore, tool: &str, text: &str, limits: &OffloadLimits) -> Option<String> {
+    Some(offload_text_pair(store, tool, text, limits).await?.0)
+}
+
+async fn offload_text_pair(store: &dyn ArtifactStore, tool: &str, text: &str, limits: &OffloadLimits) -> Option<(String, Option<String>)> {
     let artifact = store.persist(text).await?;
     // git offloads were fetched from the preview most of the time, so git
     // keeps a head and tail large enough to answer from directly.
     let git = tool.eq_ignore_ascii_case("git");
+    let compact = || pointer_text(tool, &artifact, text, git, build_preview(text, if git { GIT_PREVIEW } else { PREVIEW }));
     // A wider preview (`offload.previewChars`) is for results with no view tag, and only while the pointer it makes is
     // smaller than the text it replaces.
     if !git
@@ -232,11 +253,39 @@ pub async fn offload_text(store: &dyn ArtifactStore, tool: &str, text: &str, lim
     {
         let wide = pointer_text(tool, &artifact, text, git, build_head_preview(text, width));
         if u16_len(&wide) < u16_len(text) {
-            return Some(wide);
+            return Some((wide, Some(compact())));
         }
     }
-    let preview = build_preview(text, if git { GIT_PREVIEW } else { PREVIEW });
-    Some(pointer_text(tool, &artifact, text, git, preview))
+    Some((compact(), None))
+}
+
+fn narrow_wide_pointer(tool: &str, text: &str) -> Option<String> {
+    if tool.eq_ignore_ascii_case("git") || carries_view(tool) || !is_offloaded(text) {
+        return None;
+    }
+    let body = text.strip_suffix(TRUNCATED_SUFFIX)?;
+    let (header, preview) = body.split_once("\n\n")?;
+    let head_budget = (PREVIEW as f64 * 0.6).floor() as usize;
+    let (old_head, old_kb, tail) = preview.match_indices(OMITTED_START).find_map(|(pos, _)| {
+        let old_head = &preview[..pos];
+        let rest = &preview[pos + OMITTED_START.len()..];
+        let (omitted_label, tail) = rest.split_once(OMITTED_END)?;
+        let old_kb = omitted_label.strip_suffix(" KB").and_then(|s| s.parse::<usize>().ok()).filter(|kb| *kb > 0)?;
+        (u16_len(tail) <= mixdog_tools::fs::PREVIEW_TAIL).then_some((old_head, old_kb, tail))
+    })?;
+    if u16_len(old_head) <= head_budget {
+        return None;
+    }
+    let mut head = &old_head[..prefix_utf16_bytes(old_head, head_budget)];
+    if let Some(cut) = head.rfind('\n')
+        && u16_len(&head[..cut]) > (head_budget as f64 * 0.6).floor() as usize
+    {
+        head = &head[..cut];
+    }
+    let extra_kb = js_round((u16_len(old_head) - u16_len(head)) as f64 / 1024.0);
+    let omitted_kb = old_kb.saturating_add(extra_kb).max(1);
+    let narrowed = format!("{header}\n\n{head}{OMITTED_START}{omitted_kb} KB{OMITTED_END}{tail}{TRUNCATED_SUFFIX}");
+    (u16_len(&narrowed) < u16_len(text)).then_some(narrowed)
 }
 
 fn text_len(part: &ContentPart) -> usize {
@@ -568,8 +617,118 @@ mod tests {
         assert_eq!(a, b);
         assert!(matches!(&b, Content::Text(t) if is_offloaded(t) && u16_len(t) < 1_000));
     }
-}
 
+    #[tokio::test]
+    async fn expanded_previews_in_a_batch_are_narrowed_to_satisfy_message_max() {
+        let store = Store(Mutex::new(Vec::new()));
+        let limits = OffloadLimits::from_knobs(&HarnessKnobs {
+            offload_default_chars: Some(40_000),
+            offload_grep_chars: Some(50_000),
+            offload_preview_chars: Some(45_000),
+            ..HarnessKnobs::default()
+        });
+        let text: String = (0..10_000).map(|i| format!("item {i:04}\n")).collect();
+        assert!(u16_len(&text) > 50_000);
+        let mut entries: Vec<BatchEntry> = (0..5).map(|_| BatchEntry { tool: "list".into(), content: Content::Text(text.clone().into()) }).collect();
+        offload_batch(&store, &mut entries, &limits).await;
+
+        let total: usize = entries.iter().map(|e| inline_len(&e.content)).sum();
+        assert!(total <= MESSAGE_MAX, "total {total} exceeded MESSAGE_MAX");
+        let lengths: Vec<usize> = entries.iter().map(|e| inline_len(&e.content)).collect();
+        // Latest entry narrowed to compact preview; the earlier four keep their wide previews.
+        assert!(lengths[4] < 1_000, "latest entry should be compact: {:?}", lengths);
+        assert!(lengths[..4].iter().all(|&len| len > 40_000), "{lengths:?}");
+        // Single persist per entry (no duplicate store writes during narrowing).
+        assert_eq!(store.0.lock().unwrap().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn pre_offloaded_wide_previews_and_batch_forced_greps_still_shrink_within_budget() {
+        let store = Store(Mutex::new(Vec::new()));
+        let limits = OffloadLimits::from_knobs(&HarnessKnobs {
+            offload_default_chars: Some(40_000),
+            offload_grep_chars: Some(50_000),
+            offload_preview_chars: Some(45_000),
+            ..HarnessKnobs::default()
+        });
+        let wide_text: String = (0..10_000).map(|i| format!("row {i:04}\n")).collect();
+        let pre_wide = offload_result(&store, "list", &Content::Text(wide_text.into()), false, &limits).await;
+        assert!(inline_len(&pre_wide) > 40_000);
+
+        let mut pre_only: Vec<BatchEntry> = (0..5).map(|_| BatchEntry { tool: "list".into(), content: pre_wide.clone() }).collect();
+        offload_batch(&store, &mut pre_only, &limits).await;
+        let pre_total: usize = pre_only.iter().map(|e| inline_len(&e.content)).sum();
+        assert!(pre_total <= MESSAGE_MAX, "pre_total {pre_total} exceeded MESSAGE_MAX");
+        assert!(inline_len(&pre_only[4].content) < 1_000);
+
+        let grep_body = "g".repeat(48_000);
+        let mut entries: Vec<BatchEntry> = (0..4).map(|_| BatchEntry { tool: "list".into(), content: pre_wide.clone() }).collect();
+        entries.push(BatchEntry { tool: "grep".into(), content: Content::Text(grep_body.into()) });
+        let grep_before = inline_len(&entries[4].content);
+
+        offload_batch(&store, &mut entries, &limits).await;
+        let total: usize = entries.iter().map(|e| inline_len(&e.content)).sum();
+        assert!(total <= MESSAGE_MAX, "total {total} exceeded MESSAGE_MAX");
+        assert_ne!(inline_len(&entries[4].content), grep_before, "batch-forced grep must change inline_len so results_cut fires");
+        assert!(matches!(&entries[4].content, Content::Text(t) if is_offloaded(t) && u16_len(t) < 1_000));
+    }
+
+    #[test]
+    fn narrow_wide_pointer_ignores_embedded_omitted_marker_in_head() {
+        let wide_head = format!("{}{}{}", "a".repeat(200), "\n... [preview middle omitted — 9 KB] ...\n", "b".repeat(5_000));
+        let wide = format!("[tool output offloaded: list → /art/x.txt (60 KB, 200 lines)]\n\n{wide_head}{OMITTED_START}54 KB{OMITTED_END}END_TAIL\n{TRUNCATED_SUFFIX}");
+        let narrowed = narrow_wide_pointer("list", &wide).expect("embedded head marker must not block narrowing");
+        assert!(u16_len(&narrowed) < 1_000, "narrowed too large: {}", u16_len(&narrowed));
+        assert!(narrowed.contains("END_TAIL\n"), "lost generated tail: {narrowed}");
+
+        let bad_tail = format!("[tool output offloaded: list → /art/x.txt (60 KB, 200 lines)]\n\n{wide_head}{OMITTED_START}54 KB{OMITTED_END}{}{TRUNCATED_SUFFIX}", "z".repeat(mixdog_tools::fs::PREVIEW_TAIL + 1));
+        assert_eq!(narrow_wide_pointer("list", &bad_tail), None);
+
+        let tail_with_invalid_marker = format!("PRE_TAIL{OMITTED_START}unknown\nEND_TAIL");
+        let wide_invalid_tail = format!("[tool output offloaded: list → /art/x.txt (60 KB, 200 lines)]\n\n{wide_head}{OMITTED_START}54 KB{OMITTED_END}{tail_with_invalid_marker}{TRUNCATED_SUFFIX}");
+        let narrowed_invalid = narrow_wide_pointer("list", &wide_invalid_tail).expect("invalid tail marker must not block narrowing");
+        assert!(narrowed_invalid.contains(&tail_with_invalid_marker), "lost tail with invalid marker: {narrowed_invalid}");
+
+        let tail_with_valid_marker = format!("PRE_TAIL{OMITTED_START}3 KB{OMITTED_END}END_TAIL");
+        let wide_valid_tail = format!("[tool output offloaded: list → /art/x.txt (60 KB, 200 lines)]\n\n{wide_head}{OMITTED_START}54 KB{OMITTED_END}{tail_with_valid_marker}{TRUNCATED_SUFFIX}");
+        let narrowed_valid = narrow_wide_pointer("list", &wide_valid_tail).expect("valid tail marker must keep real tail intact");
+        assert!(narrowed_valid.contains(&tail_with_valid_marker), "truncated real tail: {narrowed_valid}");
+    }
+
+    #[tokio::test]
+    async fn multipart_persistence_stall_still_narrows_available_wide_part() {
+        struct FailSmall;
+        #[async_trait]
+        impl ArtifactStore for FailSmall {
+            async fn persist(&self, content: &str) -> Option<Artifact> {
+                if u16_len(content) < 10_000 {
+                    return None;
+                }
+                Some(Artifact { display_path: "/art/x.txt".into(), path: "/art/x.txt".into(), lines: content.lines().count(), sha256: "ab".repeat(32) })
+            }
+            async fn preview(&self, _: &str) -> Option<Artifact> {
+                None
+            }
+        }
+
+        let limits = OffloadLimits::from_knobs(&HarnessKnobs {
+            offload_default_chars: Some(40_000),
+            offload_preview_chars: Some(45_000),
+            ..HarnessKnobs::default()
+        });
+        let wide_text: String = (0..10_000).map(|i| format!("row {i:04}\n")).collect();
+        let mut entries: Vec<BatchEntry> = (0..4).map(|_| BatchEntry { tool: "list".into(), content: Content::Text(wide_text.clone().into()) }).collect();
+        entries.push(BatchEntry {
+            tool: "list".into(),
+            content: Content::Parts(vec![ContentPart::Text(wide_text, None), ContentPart::Text("m".repeat(5_000), None)]),
+        });
+
+        offload_batch(&FailSmall, &mut entries, &limits).await;
+        let total: usize = entries.iter().map(|e| inline_len(&e.content)).sum();
+        assert!(total <= MESSAGE_MAX, "total {total} exceeded MESSAGE_MAX");
+        assert!(inline_len(&entries[4].content) < 6_000, "wide part should have narrowed despite stalled small part: {}", inline_len(&entries[4].content));
+    }
+}
 /// Characters a tool's result may keep inline (`usize::MAX`: never offloaded).
 pub fn threshold(tool: &str, limits: &OffloadLimits) -> usize {
     let tool = tool.to_lowercase();
@@ -595,7 +754,7 @@ fn setup_threshold() -> usize {
 /// An error is the text that reads as one (the first text part of a structured
 /// result), whatever kind the call was recorded with.
 pub async fn offload_result(store: &dyn ArtifactStore, tool: &str, content: &Content, force: bool, limits: &OffloadLimits) -> Content {
-    match planned_offload(store, tool, content, force, limits).await {
+    match planned_offload(store, tool, content, force, limits).await.0 {
         None => content.clone(),
         Some(Replacement::Text(text)) => Content::Text(text.into()),
         Some(Replacement::Parts(mut edits)) => {
@@ -605,8 +764,28 @@ pub async fn offload_result(store: &dyn ArtifactStore, tool: &str, content: &Con
     }
 }
 
-async fn offload_in_place(store: &dyn ArtifactStore, tool: &str, content: &mut Content, force: bool, limits: &OffloadLimits) {
-    match planned_offload(store, tool, content, force, limits).await {
+#[derive(Default)]
+enum CompactFallback {
+    #[default]
+    None,
+    Text(String),
+    Parts(std::collections::HashMap<usize, String>),
+}
+
+impl CompactFallback {
+    fn merge(&mut self, incoming: Self) {
+        match (self, incoming) {
+            (_, Self::None) => {}
+            (slot @ Self::None, next) => *slot = next,
+            (Self::Parts(existing), Self::Parts(more)) => existing.extend(more),
+            (slot, next) => *slot = next,
+        }
+    }
+}
+
+async fn offload_in_place(store: &dyn ArtifactStore, tool: &str, content: &mut Content, force: bool, limits: &OffloadLimits) -> CompactFallback {
+    let (replacement, fallback) = planned_offload(store, tool, content, force, limits).await;
+    match replacement {
         None => {}
         Some(Replacement::Text(text)) => *content = Content::Text(text.into()),
         Some(Replacement::Parts(edits)) => {
@@ -616,6 +795,7 @@ async fn offload_in_place(store: &dyn ArtifactStore, tool: &str, content: &mut C
             }
         }
     }
+    fallback
 }
 
 enum Replacement {
@@ -624,57 +804,123 @@ enum Replacement {
 }
 
 // A cancelled persist must leave the caller's entry untouched, including for a multipart result.
-async fn planned_offload(store: &dyn ArtifactStore, tool: &str, content: &Content, force: bool, limits: &OffloadLimits) -> Option<Replacement> {
+async fn planned_offload(store: &dyn ArtifactStore, tool: &str, content: &Content, force: bool, limits: &OffloadLimits) -> (Option<Replacement>, CompactFallback) {
     match content {
         Content::Text(text) => {
             if is_offloaded(text) || (!force && u16_len(text) <= threshold(tool, limits)) {
-                return None;
+                return (None, CompactFallback::None);
             }
             if !force && reads_as_error(text) && u16_len(text) <= limits.default_chars {
-                return None;
+                return (None, CompactFallback::None);
             }
-            offload_text(store, tool, text, limits).await.map(Replacement::Text)
+            match offload_text_pair(store, tool, text, limits).await {
+                Some((chosen, compact)) => (Some(Replacement::Text(chosen)), compact.map_or(CompactFallback::None, CompactFallback::Text)),
+                None => (None, CompactFallback::None),
+            }
         }
         Content::Parts(parts) => {
             if !parts.iter().any(|p| matches!(p, ContentPart::Text(_, _))) {
-                return None;
+                return (None, CompactFallback::None);
             }
             let limit = if force { 0 } else { threshold(tool, limits) };
             let mut inline = parts.iter().map(text_len).sum::<usize>();
             if inline <= limit {
-                return None;
+                return (None, CompactFallback::None);
             }
             let first_text = parts.iter().find_map(|p| match p {
                 ContentPart::Text(text, _) => Some(text.as_str()),
                 _ => None,
             });
             if !force && first_text.is_some_and(reads_as_error) && inline <= limits.default_chars {
-                return None;
+                return (None, CompactFallback::None);
             }
             let mut order: Vec<usize> = (0..parts.len()).filter(|i| is_offloadable_part(&parts[*i])).collect();
             order.sort_by_key(|i| std::cmp::Reverse(text_len(&parts[*i])));
             let mut edits = std::collections::HashMap::new();
+            let mut compacts = std::collections::HashMap::new();
             for index in order {
                 let ContentPart::Text(text, _) = &parts[index] else {
                     continue;
                 };
-                let Some(replaced) = offload_text(store, tool, text, limits).await else {
+                let Some((replaced, compact)) = offload_text_pair(store, tool, text, limits).await else {
                     continue;
                 };
                 inline = inline + u16_len(&replaced) - u16_len(text);
                 edits.insert(index, ContentPart::Text(replaced, None));
+                if let Some(compact) = compact {
+                    compacts.insert(index, compact);
+                }
                 if inline <= limit {
                     break;
                 }
             }
-            (!edits.is_empty()).then_some(Replacement::Parts(edits))
+            let fallback = if compacts.is_empty() { CompactFallback::None } else { CompactFallback::Parts(compacts) };
+            ((!edits.is_empty()).then_some(Replacement::Parts(edits)), fallback)
         }
     }
 }
+
+fn narrowable_len(tool: &str, content: &Content, fallback: &CompactFallback) -> usize {
+    match content {
+        Content::Text(t) => {
+            if matches!(fallback, CompactFallback::Text(_)) || narrow_wide_pointer(tool, t).is_some() {
+                u16_len(t)
+            } else {
+                0
+            }
+        }
+        Content::Parts(parts) => parts
+            .iter()
+            .enumerate()
+            .filter_map(|(i, part)| match part {
+                ContentPart::Text(t, _) if matches!(fallback, CompactFallback::Parts(map) if map.contains_key(&i)) || narrow_wide_pointer(tool, t).is_some() => {
+                    Some(u16_len(t))
+                }
+                _ => None,
+            })
+            .sum(),
+    }
+}
+
+fn reducible_len(tool: &str, content: &Content, fallback: &CompactFallback) -> usize {
+    offloadable_len(content) + narrowable_len(tool, content, fallback)
+}
+
+fn narrow_entry_in_place(tool: &str, content: &mut Content, fallback: &mut CompactFallback) {
+    let taken = std::mem::take(fallback);
+    match (content, taken) {
+        (Content::Text(text), CompactFallback::Text(compact)) => {
+            *text = compact.into();
+        }
+        (Content::Text(text), _) => {
+            if let Some(narrowed) = narrow_wide_pointer(tool, text) {
+                *text = narrowed.into();
+            }
+        }
+        (Content::Parts(parts), taken) => {
+            let mut map = match taken {
+                CompactFallback::Parts(map) => map,
+                _ => std::collections::HashMap::new(),
+            };
+            for (i, part) in parts.iter_mut().enumerate() {
+                if let Some(compact) = map.remove(&i) {
+                    *part = ContentPart::Text(compact, None);
+                } else if let ContentPart::Text(text, _) = part
+                    && let Some(narrowed) = narrow_wide_pointer(tool, text)
+                {
+                    *part = ContentPart::Text(narrowed, None);
+                }
+            }
+        }
+    }
+}
+
 /// Per-tool limits first, then the message-level budget across the batch's
-/// remaining text results: largest first, ties preferring the latest result.
+/// remaining text results (narrowing expanded previews down to compact pointers
+/// when needed): largest first, ties preferring the latest result.
 pub async fn offload_batch(store: &dyn ArtifactStore, entries: &mut [BatchEntry], limits: &OffloadLimits) {
-    futures::future::join_all(entries.iter_mut().map(|entry| offload_in_place(store, &entry.tool, &mut entry.content, false, limits))).await;
+    let mut fallbacks: Vec<CompactFallback> =
+        futures::future::join_all(entries.iter_mut().map(|entry| offload_in_place(store, &entry.tool, &mut entry.content, false, limits))).await;
     let eligible = |e: &BatchEntry| !aggregate_excluded(&e.tool);
     let mut total: usize = entries.iter().filter(|e| eligible(e)).map(|e| inline_len(&e.content)).sum();
     let mut attempted = vec![false; entries.len()];
@@ -683,18 +929,32 @@ pub async fn offload_batch(store: &dyn ArtifactStore, entries: &mut [BatchEntry]
             .iter()
             .enumerate()
             .filter(|(i, e)| !attempted[*i] && eligible(e))
-            .map(|(i, e)| (i, offloadable_len(&e.content)))
+            .map(|(i, e)| (i, reducible_len(&e.tool, &e.content, &fallbacks[i])))
             .filter(|(_, len)| *len > 0)
             .collect();
         ranked.sort_by(|a, b| b.1.cmp(&a.1).then(b.0.cmp(&a.0)));
         let Some(&(index, _)) = ranked.first() else {
             break;
         };
-        attempted[index] = true;
         let before = inline_len(&entries[index].content);
         let entry = &mut entries[index];
-        offload_in_place(store, &entry.tool, &mut entry.content, true, limits).await;
-        let after = inline_len(&entry.content);
+        if offloadable_len(&entry.content) > 0 {
+            let incoming = offload_in_place(store, &entry.tool, &mut entry.content, true, limits).await;
+            fallbacks[index].merge(incoming);
+            let after = inline_len(&entry.content);
+            if after >= before {
+                if narrowable_len(&entry.tool, &entry.content, &fallbacks[index]) > 0 {
+                    narrow_entry_in_place(&entry.tool, &mut entry.content, &mut fallbacks[index]);
+                }
+                attempted[index] = true;
+            } else if reducible_len(&entry.tool, &entry.content, &fallbacks[index]) == 0 {
+                attempted[index] = true;
+            }
+        } else {
+            narrow_entry_in_place(&entry.tool, &mut entry.content, &mut fallbacks[index]);
+            attempted[index] = true;
+        }
+        let after = inline_len(&entries[index].content);
         total = (total as i64 + after as i64 - before as i64).max(0) as usize;
     }
 }
