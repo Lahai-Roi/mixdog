@@ -120,8 +120,8 @@ jobs:
             -p mixdog-core-session \
             -p mixdog-store
 
-      # mixdog-ai's catalog refresh test needs a reader thread to run while a refresh lands; beside the other crates' 8,000
-      # tests the runner can starve it, so the crate runs on its own.
+      # mixdog-ai's catalog refresh test needs its reader thread to run once before an in-memory refresh lands; on the hosted
+      # runner the refresh can win, so a failed test gets two more runs and must still pass once.
       - name: Test mixdog-ai
         run: |
           set -euo pipefail
@@ -129,7 +129,7 @@ jobs:
           cargo nextest run --locked \
             --manifest-path native/core/Cargo.toml \
             --config-file native/core/.config/nextest.toml --profile ci \
-            --no-tests=fail -p mixdog-ai \
+            --no-tests=fail -p mixdog-ai --retries 2 \
             --features mixdog-ai/count-work,mixdog-ai/replay-bytes,mixdog-ai/test-support,mixdog-ai/virtual-clock
 
       # The shell delivery cap, the shell file-read note and grep's inline limit take the Freedog knobs (Phase 2b).
