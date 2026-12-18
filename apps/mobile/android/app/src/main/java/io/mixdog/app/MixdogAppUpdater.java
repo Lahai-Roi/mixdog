@@ -62,8 +62,8 @@ final class MixdogAppUpdater {
   private static final String AUTO = "auto_download";
   private static final String AUTO_BLOCKED = "auto_blocked_version";
 
-  private static final String RELEASES_API = "https://api.github.com/repos/tribgames/mixdog/releases?per_page=20";
-  private static final String DOWNLOAD_PREFIX = "https://github.com/tribgames/mixdog/releases/download/";
+  private static final String RELEASES_API = "https://api.github.com/repos/Lahai-Roi/mixdog/releases?per_page=20";
+  private static final String DOWNLOAD_PREFIX = "https://github.com/Lahai-Roi/mixdog/releases/download/";
   private static final String TAG_PREFIX = "mobile-v";
   private static final String UPDATES_DIR = "updates";
   // The relay (same default origin as the desktop) names the newest published

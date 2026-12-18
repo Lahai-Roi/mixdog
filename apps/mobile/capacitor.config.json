@@ -1,6 +1,6 @@
 {
   "appId": "io.mixdog.app",
-  "appName": "Mixdog",
+  "appName": "Freedog",
   "webDir": "www",
   "appendUserAgent": "MixdogApp/1",
   "server": {

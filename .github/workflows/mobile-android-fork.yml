@@ -109,18 +109,18 @@ jobs:
           ./gradlew --no-daemon assembleRelease \
             -PmobileVersionName="${{ steps.version.outputs.version }}" \
             -PmobileVersionCode="${{ steps.version.outputs.code }}"
-          cp app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/Mixdog-fork-${{ steps.version.outputs.version }}.apk"
+          cp app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/Freedog-${{ steps.version.outputs.version }}.apk"
 
       - name: Verify the APK is signed
         run: |
           set -euo pipefail
           apksigner="$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n 1)"
-          "$apksigner" verify --verbose "$RUNNER_TEMP/Mixdog-fork-${{ steps.version.outputs.version }}.apk"
+          "$apksigner" verify --verbose "$RUNNER_TEMP/Freedog-${{ steps.version.outputs.version }}.apk"
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: Mixdog-fork-${{ steps.version.outputs.version }}-apk
-          path: ${{ runner.temp }}/Mixdog-fork-${{ steps.version.outputs.version }}.apk
+          name: Freedog-${{ steps.version.outputs.version }}-apk
+          path: ${{ runner.temp }}/Freedog-${{ steps.version.outputs.version }}.apk
           if-no-files-found: error
           overwrite: true
           retention-days: 3

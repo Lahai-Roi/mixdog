@@ -33,13 +33,13 @@ export function createDesktopTray(options: DesktopTrayOptions): DesktopTray {
   const tray = new Tray(image);
   tray.on('click', () => options.open());
   const relabel = () => {
-    tray.setToolTip('Mixdog');
+    tray.setToolTip('Freedog');
     tray.setContextMenu(
       Menu.buildFromTemplate([
-        { label: nativeT('Open Mixdog'), click: () => options.open() },
+        { label: nativeT('Open Mixdog').replace(/Mixdog/g, 'Freedog'), click: () => options.open() },
         { label: nativeT('Reload interface'), click: () => options.reload() },
         { type: 'separator' },
-        { label: nativeT('Quit Mixdog'), click: () => options.quit() },
+        { label: nativeT('Quit Mixdog').replace(/Mixdog/g, 'Freedog'), click: () => options.quit() },
       ])
     );
   };

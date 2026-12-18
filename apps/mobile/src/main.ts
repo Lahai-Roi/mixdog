@@ -59,7 +59,7 @@ type UpdateCall = (method: string, args?: unknown) => Promise<unknown>;
 /** Statuses the pairing screen offers an update for. */
 const OFFERABLE_STATUSES = new Set(['available', 'downloading', 'ready', 'needs-permission', 'installing', 'failed']);
 /** Fallback when the in-app update cannot run and the native side has no URL. */
-const RELEASES_URL = 'https://github.com/tribgames/mixdog/releases';
+const RELEASES_URL = 'https://github.com/Lahai-Roi/mixdog/releases';
 
 async function updateBridge(method: string, args?: unknown): Promise<unknown> {
   const info = nativeAppInfo() as unknown as { call?: UpdateCall } | null;

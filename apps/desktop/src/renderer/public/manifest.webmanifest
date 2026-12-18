@@ -1,8 +1,8 @@
 {
   "id": "/",
-  "name": "Mixdog",
-  "short_name": "Mixdog",
-  "description": "Mixdog coding-agent web app",
+  "name": "Freedog",
+  "short_name": "Freedog",
+  "description": "Freedog coding-agent web app",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
