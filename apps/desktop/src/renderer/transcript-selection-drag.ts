@@ -248,6 +248,26 @@ export function attachTranscriptSelectionDrag(options: TranscriptSelectionDragOp
     resolvePress();
     requestFinish();
   };
+  const cancelForNativeDrag = (event: DragEvent) => {
+    if (event.defaultPrevented) return;
+    pressed = null;
+    pressKeepsHold = false;
+    finishSelection();
+  };
+  const pointInSelection = (x: number, y: number): boolean => {
+    const selection = window.getSelection();
+    if (!selection || selection.isCollapsed || selection.rangeCount === 0) return false;
+    for (let index = 0; index < selection.rangeCount; index += 1) {
+      const range = selection.getRangeAt(index);
+      if (!range.intersectsNode(root) || typeof range.getClientRects !== 'function') continue;
+      for (const rect of range.getClientRects()) {
+        if (rect.width > 0 && rect.height > 0 && x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
   const handlePointerDown = (event: PointerEvent) => {
     if (event.button !== 0 || touchLikePointer(event)) return;
     // A fresh press supersedes any deferred finish without rewriting its range.
@@ -257,6 +277,8 @@ export function attachTranscriptSelectionDrag(options: TranscriptSelectionDragOp
     const target = event.target as Node | null;
     if (isTextFieldElement(target instanceof Element ? target : null)) return;
     pressKeepsHold = holding;
+    // Pressing inside the live selection (without Shift) begins a native text drag rather than a new selection drag.
+    if (!event.shiftKey && holding && pointInSelection(event.clientX, event.clientY)) return;
     pressed = endpointForNode(target);
     lastPointer = { x: event.clientX, y: event.clientY };
   };
@@ -317,6 +339,7 @@ export function attachTranscriptSelectionDrag(options: TranscriptSelectionDragOp
   document.addEventListener('pointermove', handlePointerMove, true);
   document.addEventListener('pointerup', handlePointerUp, true);
   document.addEventListener('pointercancel', cancelGesture, true);
+  document.addEventListener('dragstart', cancelForNativeDrag);
   document.addEventListener('selectionchange', syncPin);
   window.addEventListener('blur', cancelGesture);
   // A transcript coming back on screen may find its text still selected.
@@ -328,9 +351,9 @@ export function attachTranscriptSelectionDrag(options: TranscriptSelectionDragOp
     document.removeEventListener('pointermove', handlePointerMove, true);
     document.removeEventListener('pointerup', handlePointerUp, true);
     document.removeEventListener('pointercancel', cancelGesture, true);
+    document.removeEventListener('dragstart', cancelForNativeDrag);
     document.removeEventListener('selectionchange', syncPin);
     window.removeEventListener('blur', cancelGesture);
-    selecting = false;
     finishing = false;
     seed = null;
     pressed = null;

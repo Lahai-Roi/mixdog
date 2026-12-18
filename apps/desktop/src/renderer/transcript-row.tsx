@@ -711,8 +711,7 @@ export const TranscriptRow = memo(
             )}
           {menuElement}
           {(!user || tweaksFold.text || tweaksFold.lines.length > 0) && (
-            // biome-ignore lint/a11y/noStaticElementInteractions: only suppresses native drag; the body is not an interactive control.
-            <div className="message-body" onDragStart={(event) => event.preventDefault()}>
+            <div className="message-body">
               {sent.quotes.map((quote, index) => (
                 // biome-ignore lint/suspicious/noArrayIndexKey: quotes are parsed from a sent message and never reorder.
                 <blockquote key={`quote-${index}`} className="message-quote">

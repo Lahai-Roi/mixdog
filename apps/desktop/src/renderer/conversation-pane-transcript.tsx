@@ -3,7 +3,7 @@ import { undoCutOf, useMessageUndo } from './message-undo';
 import { roomIdOfSession } from '../shared/core-src/runtime/agent/orchestrator/session/agent-room.mjs';
 import { useAgentRoom } from './agent-room-store';
 import { MarkdownMentionNamesContext } from './markdown-mentions';
-import { collapseSelectionOnPress, JumpToLatestButton } from './conversation-support';
+import { allowSelectedTextDragStart, JumpToLatestButton } from './conversation-support';
 import { t } from './i18n';
 import { ImageCheckStatus } from './ImageRefusalActions';
 import { MessageUndoMarker } from './MessageUndoBand';
@@ -284,8 +284,7 @@ export function ConversationTranscript({
         aria-busy={busy}
         // biome-ignore lint/a11y/noNoninteractiveTabindex: the scrollable log must take focus for keyboard paging.
         tabIndex={0}
-        onDragStartCapture={(event) => event.preventDefault()}
-        onMouseDownCapture={collapseSelectionOnPress}
+        onDragStartCapture={allowSelectedTextDragStart}
         onScroll={(event) => {
           follow.handleScroll();
           if (timeline.reportTranscriptReader) {

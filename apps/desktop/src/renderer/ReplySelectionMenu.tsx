@@ -67,10 +67,12 @@ export function ReplySelectionMenu({
   useEffect(() => {
     // A mouse drag is still choosing its range until the button comes up.
     let dragging = false;
+    // A native text drag carries the selection out without firing pointerup.
+    let nativeDrag = false;
     // A press on the menu itself: the selection it collapses must not take the menu away before the click lands.
     let onMenu = false;
     const read = () => {
-      if (askingRef.current || dragging || onMenu) return;
+      if (askingRef.current || dragging || nativeDrag || onMenu) return;
       const node = viewport.current;
       setPicked(node ? pickedPassage(node) : null);
     };
@@ -78,6 +80,7 @@ export function ReplySelectionMenu({
       onMenu = Boolean(menu.current?.contains(event.target as Node));
       if (onMenu) return;
       if (askingRef.current) return close();
+      nativeDrag = false;
       dragging = event.pointerType === 'mouse';
       if (dragging) setPicked(null);
     };
@@ -86,20 +89,37 @@ export function ReplySelectionMenu({
       dragging = false;
       read();
     };
+    const cancel = () => {
+      dragging = false;
+    };
+    const onDragStart = (event: DragEvent) => {
+      if (event.defaultPrevented || askingRef.current) return;
+      if (menu.current?.contains(event.target as Node)) return;
+      nativeDrag = true;
+      dragging = false;
+      setPicked(null);
+    };
+    const onDragEnd = () => {
+      nativeDrag = false;
+    };
     const clicked = () => {
       onMenu = false;
     };
     document.addEventListener('selectionchange', read);
     document.addEventListener('pointerdown', down, true);
     document.addEventListener('pointerup', up, true);
-    document.addEventListener('pointercancel', up, true);
+    document.addEventListener('pointercancel', cancel, true);
+    document.addEventListener('dragstart', onDragStart);
+    document.addEventListener('dragend', onDragEnd, true);
     document.addEventListener('click', clicked, true);
     return () => {
       document.removeEventListener('click', clicked, true);
+      document.removeEventListener('dragend', onDragEnd, true);
+      document.removeEventListener('dragstart', onDragStart);
       document.removeEventListener('selectionchange', read);
       document.removeEventListener('pointerdown', down, true);
       document.removeEventListener('pointerup', up, true);
-      document.removeEventListener('pointercancel', up, true);
+      document.removeEventListener('pointercancel', cancel, true);
     };
   }, [viewport, close]);
 

@@ -4,7 +4,7 @@ import {
   useMemo,
   type Dispatch,
   type KeyboardEvent as ReactKeyboardEvent,
-  type MouseEvent as ReactMouseEvent,
+  type DragEvent as ReactDragEvent,
   type ReactNode,
   type SetStateAction,
 } from 'react';
@@ -117,16 +117,25 @@ export function toolActivityParts(
   return parts;
 }
 
-/** Chromium defers a press that lands INSIDE the live selection: it waits for
- *  a drag it is no longer allowed to start, so the next drag-select is
- *  swallowed. Collapsing the selection first makes every press begin a fresh
- *  range; shift-extend, the right-click menu and text fields keep theirs. */
-export function collapseSelectionOnPress(event: ReactMouseEvent<HTMLElement>) {
-  if (event.button !== 0 || event.shiftKey) return;
-  const target = event.target as HTMLElement | null;
-  if (target?.closest?.('input, textarea, [contenteditable="true"]')) return;
+/** Lets selected transcript text drag out natively while still blocking accidental drags of unselected links,
+ *  images, or chrome. Editable fields inside the transcript keep their own native drag behavior. */
+export function allowSelectedTextDragStart(event: ReactDragEvent<HTMLElement>): void {
+  const target = event.target as Node | null;
+  const element = target instanceof Element ? target : (target?.parentElement ?? null);
+  if (element?.closest('input, textarea, [contenteditable="true"]')) return;
+  if (target instanceof Element && target.tagName === 'IMG') {
+    event.preventDefault();
+    return;
+  }
   const selection = window.getSelection();
-  if (selection && !selection.isCollapsed) selection.removeAllRanges();
+  if (selection && !selection.isCollapsed && selection.toString().length > 0) {
+    const root = event.currentTarget;
+    for (let i = 0; i < selection.rangeCount; i += 1) {
+      const range = selection.getRangeAt(i);
+      if (root.contains(range.commonAncestorContainer) && (!target || range.intersectsNode(target))) return;
+    }
+  }
+  event.preventDefault();
 }
 
 export function JumpToLatestButton({ visible, onJump }: { visible: boolean; onJump: () => void }) {
