@@ -203,6 +203,16 @@ const VALUES: &[(&str, &str, Verdict)] = &[
         Survives("concurrent installers share a directory-specific claim until the install finishes; clearing it would let a second writer in"),
     ),
     (
+        "providers/antigravity_cli/host.rs",
+        "BINARY_USERS",
+        Survives("weak references to the pooled Antigravity hosts alive now; a dropped host no longer upgrades, so a replay's hosts leave it with the replay"),
+    ),
+    (
+        "providers/antigravity_cli/host.rs",
+        "BINARY_SWITCH_GATE",
+        NotState("a lock that orders host starts against a managed-binary switch; it holds no value"),
+    ),
+    (
         "providers/antigravity_cli/credentials.rs",
         "STAGE_LOCKS",
         Survives("mutex identity must be stable for concurrent users of the same directory; the locks contain no grant or replay data"),
