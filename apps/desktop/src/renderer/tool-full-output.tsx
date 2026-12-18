@@ -50,6 +50,7 @@ const listeners = new Map<string, Set<() => void>>();
 /** Prefetches waiting for a slot, oldest first, by the element that asked. */
 const holders = new Map<string, Set<object>>();
 const queued: { key: string; sessionId: string; id: string; owner: object; replayToken: string | undefined }[] = [];
+const queuedKeys = new Set<string>();
 const PREFETCH_SLOTS = 2;
 let prefetching = 0;
 let historyPagesPending = 0;
@@ -237,6 +238,7 @@ export function resetFullToolOutputs(): void {
   requests.clear();
   holders.clear();
   queued.length = 0;
+  queuedKeys.clear();
   prefetching = 0;
   historyPagesPending = 0;
   for (const key of [...listeners.keys()]) publish(key);
@@ -265,7 +267,11 @@ export function releaseFullToolOutputs(sessionId: string): void {
   for (const key of requests.keys()) if (key.startsWith(prefix)) requests.delete(key);
   for (const key of holders.keys()) if (key.startsWith(prefix)) holders.delete(key);
   for (let index = queued.length - 1; index >= 0; index -= 1) {
-    if (queued[index]?.sessionId === sessionId) queued.splice(index, 1);
+    const entry = queued[index];
+    if (entry?.sessionId === sessionId) {
+      queuedKeys.delete(entry.key);
+      queued.splice(index, 1);
+    }
   }
   for (const key of gone) publish(key);
 }
@@ -389,7 +395,9 @@ function pumpPrefetches(): void {
   if (!linkUp()) return;
   while (prefetching < PREFETCH_SLOTS && historyPagesPending === 0 && queued.length) {
     const next = queued.shift();
-    if (next && prefetchDue(next.key)) startRead(next.key, next.sessionId, next.id, true, next.replayToken);
+    if (!next) continue;
+    queuedKeys.delete(next.key);
+    if (prefetchDue(next.key)) startRead(next.key, next.sessionId, next.id, true, next.replayToken);
   }
 }
 
@@ -404,7 +412,8 @@ export function prefetchToolOutputs(sessionId: string, items: readonly Transcrip
     const asked = holders.get(key) ?? new Set<object>();
     asked.add(owner);
     holders.set(key, asked);
-    if (!prefetchDue(key) || queued.some((entry) => entry.key === key)) continue;
+    if (!prefetchDue(key) || queuedKeys.has(key)) continue;
+    queuedKeys.add(key);
     queued.push({ key, sessionId, id: fullReadId(item), owner, replayToken: projectedReplayToken(item) });
   }
   pumpPrefetches();
@@ -422,8 +431,17 @@ export function releaseToolOutputPrefetch(owner: object): void {
 /** Drops the queued (not yet started) reads `owner` asked for, or every queued
  *  read without one: its rows left, or the reader scrolled on. */
 export function cancelToolOutputPrefetch(owner?: object): void {
+  if (owner === undefined) {
+    queued.length = 0;
+    queuedKeys.clear();
+    return;
+  }
   for (let index = queued.length - 1; index >= 0; index -= 1) {
-    if (owner === undefined || queued[index]?.owner === owner) queued.splice(index, 1);
+    const entry = queued[index];
+    if (entry?.owner === owner) {
+      queuedKeys.delete(entry.key);
+      queued.splice(index, 1);
+    }
   }
 }
 

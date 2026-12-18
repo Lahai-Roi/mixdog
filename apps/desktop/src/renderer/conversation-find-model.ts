@@ -70,6 +70,15 @@ interface PromptText {
   readonly waiting: readonly string[];
 }
 
+function splitPreviewLines(text: string, maxLines: number): readonly [string, string] {
+  let pos = -1;
+  for (let count = 0; count < maxLines; count += 1) {
+    pos = text.indexOf('\n', pos + 1);
+    if (pos < 0) return [text, ''];
+  }
+  return [text.slice(0, pos), text.slice(pos + 1)];
+}
+
 function userText(item: TranscriptItem, session: string): PromptText {
   const pastes = sentPastes(item, session);
   const { text, chips } = extractPastedTextMarkers(userTranscriptDisplayText(item));
@@ -78,9 +87,9 @@ function userText(item: TranscriptItem, session: string): PromptText {
   for (const index of chips.keys()) {
     const pasted = pastes[index]?.text ?? '';
     if (!pasted) continue;
-    const lines = pasted.split('\n');
-    shown.push(lines.slice(0, SENT_PASTE_PREVIEW_LINES).join('\n'));
-    folded.push(lines.slice(SENT_PASTE_PREVIEW_LINES).join('\n'));
+    const [head, tail] = splitPreviewLines(pasted, SENT_PASTE_PREVIEW_LINES);
+    shown.push(head);
+    folded.push(tail);
   }
   const waiting = pastes.filter((paste) => paste.text === undefined && paste.id).map((paste) => paste.id);
   return { text: { shown: foldCase(shown.join('\n')), folded: foldCase(folded.join('\n')) }, waiting };
