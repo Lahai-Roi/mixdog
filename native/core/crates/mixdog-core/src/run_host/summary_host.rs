@@ -90,6 +90,7 @@ impl SummaryDeps {
             deadline_of: None,
             notify: None,
             review: None,
+            harness: Default::default(),
         };
         OneShot::standalone(self.clock.clone(), Arc::new(RandomJitter), Arc::new(TimerWait), Arc::new(StandardRetryDecider), tool_env, provider, cancel)
     }

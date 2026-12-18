@@ -459,6 +459,8 @@ pub struct CallOptions {
     /// Passive tool waits (`shell` foreground hold, `task wait`) ignore queued `UserInput` wakes because the active
     /// caller cannot receive mid-turn user steering (for example, an ACP agent without `_meta.steering.supported`).
     pub ignore_user_input_wake: bool,
+    /// The calling conversation's pinned harness knobs (Freedog); `Default` is upstream behaviour.
+    pub harness: super::harness_knobs::ToolKnobs,
 }
 
 /// Post-edit syntax check payload handed from a deferred `edit` call to its enclosing batch.

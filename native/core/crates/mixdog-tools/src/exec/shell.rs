@@ -53,7 +53,6 @@ use super::compact::recovery_hint;
 use super::compact::still_worthwhile;
 use super::delivery::Piece;
 use super::delivery::ansi_stripped;
-use super::delivery::delivery_full_chars;
 use super::delivery::fit_pieces;
 use super::delivery::parse_int_prefix;
 use super::delivery::render_shell_output_body;
@@ -552,7 +551,7 @@ fn compacted_payload(job: &Job, compaction: &Compaction) -> String {
             if stream == "stderr" { stripped_shell_piece(ansi_stripped(compacted), &path, true) } else { shell_text_piece(compacted, &path) }
         },
     );
-    let bodies = fit_pieces(&pieces, delivery_full_chars() - 1.0);
+    let bodies = fit_pieces(&pieces, job.delivery_full() - 1.0, job.delivery_full());
     body_with_hint(&bodies[0], &bodies[1], &recovery_hint(compaction.plan.kind, &compaction.recovery))
 }
 
@@ -640,7 +639,7 @@ fn foreground_payload(
             out_edge.unwrap_or_else(|| stripped_shell_piece(out_text, &shown_path(out.log), false)),
             err_edge.unwrap_or_else(|| stripped_shell_piece(err_text, &shown_path(err.log), true)),
         ];
-        let bodies = fit_pieces(&pieces, delivery_full_chars() - 1.0);
+        let bodies = fit_pieces(&pieces, job.delivery_full() - 1.0, job.delivery_full());
         ForegroundOutput {
             payload: render_shell_output_body(&bodies[0], &bodies[1]),
             exit,
@@ -1466,6 +1465,7 @@ async fn queue_saturated(
         plan.time_limit.max(plan.background_limit),
         ctx.review.clone(),
         ctx.options.notify.clone(),
+        ctx.options.harness.delivery_shell_chars,
     );
     if let Some((queued_prov, lease)) = queued_prov {
         job.set_provenance(queued_prov);
@@ -1882,6 +1882,7 @@ impl ShellTool {
                 time_limit.max(background_limit),
                 ctx.review.clone(),
                 ctx.options.notify.clone(),
+                ctx.options.harness.delivery_shell_chars,
                 &ctx.cancel,
                 start_limit,
             )

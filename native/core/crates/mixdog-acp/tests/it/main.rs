@@ -1145,6 +1145,7 @@ impl World {
             defer_final: None,
             defer_cut_short_notice: false,
             tail_reminder: None,
+            relaxed_continuation: false,
             fit: mixdog_acp::mcp::in_process_fit(),
         }
     }
@@ -4005,6 +4006,7 @@ impl Tools {
                 deadline_of: None,
                 notify: None,
                 review: None,
+                harness: Default::default(),
             },
             gate,
             hooks: Some(Arc::new(Witness(self.seen.clone()))),
@@ -4304,6 +4306,7 @@ async fn a_file_backed_tool_image_reaches_an_image_capable_agent_and_omits_for_a
                 deadline_of: None,
                 notify: None,
                 review: None,
+                harness: Default::default(),
             },
             gate: Arc::new(Witness(tools.seen.clone())),
             hooks: Some(Arc::new(Witness(tools.seen.clone()))),

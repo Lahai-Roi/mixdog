@@ -265,6 +265,8 @@ pub struct TurnContext {
     pub defer_cut_short_notice: bool,
     /// Optional per-model/language tail reminder appended to post-rollover and recovery prompts.
     pub tail_reminder: Option<String>,
+    /// The conversation is pinned to a harness preset: a rollover's active-turn continuation takes the relaxed tool rule.
+    pub relaxed_continuation: bool,
     /// The lane the images of the turn's tool results are fitted on.
     pub fit: Arc<dyn mixdog_core_api::domain::ext::ToolImageFitter>,
 }
@@ -415,7 +417,9 @@ impl ModelTime {
     }
 }
 
-/// `TURN_CHECKPOINT_THROTTLE_MS`: streamed text is recorded at most this often, as the loop's run records its own.
+/// `TURN_CHECKPOINT_THROTTLE_MS`: streamed text is recorded at most this often, as the loop's run records its own. Not the
+/// loop's 1 s (#573): an assistant row here drops the text held since the last record instead of writing it first, so this
+/// bounds what a kill before that row lands takes from the recovered reply.
 const DRAFT_THROTTLE: std::time::Duration = std::time::Duration::from_millis(150);
 
 /// The turn's progress record as it streams: what no record and no row holds yet, and when the last record was written.
@@ -3552,6 +3556,26 @@ async fn finish_turn(
 mod tests {
     use super::*;
 
+    /// The record holds what streamed since the last one until a row takes it: a commit drops it unwritten, so the throttle
+    /// is the most streamed text a kill before that row lands can take from the recovered reply. It stays Node's 150 ms
+    /// until a commit writes the held text first, as the loop's run does.
+    #[test]
+    fn a_commit_drops_the_held_text_unwritten_so_the_throttle_bounds_what_a_kill_loses() {
+        assert_eq!(DRAFT_THROTTLE, std::time::Duration::from_millis(150));
+        let mut draft = Draft::default();
+        draft.text.push_str("first ");
+        assert!(draft.due().is_some_and(|due| due <= tokio::time::Instant::now()), "the turn's first record is due at once");
+        let first = draft.take().expect("a record");
+        assert_eq!(first, serde_json::json!({ "text": "first " }));
+        let written = draft.written_at.expect("written");
+        draft.text.push_str("held ");
+        draft.reasoning.push_str("thought ");
+        assert_eq!(draft.due(), Some(written + DRAFT_THROTTLE));
+        draft.message_committed();
+        assert_eq!(draft.due(), None, "nothing held is written once a row holds it");
+        assert_eq!(draft.take(), None);
+    }
+
     /// The turn's output speed as the session's readout shows it: its output tokens over the model time `request_ms` the
     /// turn reports, `None` where the readout folds no speed.
     fn speed(request_ms: u64, output_tokens: u64) -> Option<f64> {
@@ -4004,6 +4028,7 @@ mod tests {
             defer_final: None,
             defer_cut_short_notice: false,
             tail_reminder: None,
+            relaxed_continuation: false,
             fit: crate::mcp::in_process_fit(),
         }
     }
@@ -7579,6 +7604,7 @@ mod tests {
                 deadline_of: None,
                 notify: None,
                 review: None,
+                harness: Default::default(),
             },
             gate: Arc::new(mixdog_agent::env::AllowAll),
             hooks: None,
@@ -7826,6 +7852,7 @@ mod tests {
                 deadline_of: None,
                 notify: None,
                 review: None,
+                harness: Default::default(),
             },
             gate: Arc::new(mixdog_agent::env::AllowAll),
             hooks: None,

@@ -138,6 +138,9 @@ pub struct TodoGuards {
     hidden_agent: bool,
     /// A delegated agent: its owner receives its last answer as the report.
     delegated: bool,
+    /// The mid-turn no-list and stale-list texts are sent (a pinned preset's `guards.todoNudges`); their state is kept
+    /// either way.
+    nudges: bool,
     check: Mutex<Check>,
 }
 
@@ -147,11 +150,17 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 impl TodoGuards {
     pub fn new(view: Arc<dyn TodoView>, hidden_agent: bool) -> Self {
-        Self { view, hidden_agent, delegated: false, check: Mutex::new(Check::default()) }
+        Self { view, hidden_agent, delegated: false, nudges: true, check: Mutex::new(Check::default()) }
     }
 
     pub fn delegated(mut self, delegated: bool) -> Self {
         self.delegated = delegated;
+        self
+    }
+
+    /// Whether the mid-turn nudges of [`TurnGuards::stale_reminder`] are sent.
+    pub fn nudges(mut self, nudges: bool) -> Self {
+        self.nudges = nudges;
         self
     }
 
@@ -266,9 +275,15 @@ impl TurnGuards for TodoGuards {
         check.stale_mutations = Some(0);
         if phases.is_empty() {
             check.create_nudged = true;
+            if !self.nudges {
+                return None;
+            }
             return Some(reminder([
                 "No todo list exists for this work yet. If more than one step is left, set one now with the steps left and advance it as you go; if it is a single step, ignore this. Keep working; do not mention this reminder.".to_owned(),
             ]));
+        }
+        if !self.nudges {
+            return None;
         }
         let mut lines = vec![
             "The todo list has not moved for a while. Advance past the steps that are finished, or set the list again if the plan changed, so the step in progress is the one you are on. Keep working; do not mention this reminder.".to_owned(),
@@ -453,6 +468,25 @@ mod tests {
         ];
         assert!(guards.stale_reminder(&calls, &results).await.is_none());
         assert_eq!(guards.saved(), Some(with(2)), "c2 has a normal result and c3 has none: both count; c0 and c1 do not");
+    }
+
+    /// A pinned preset that turns the nudges off sends neither mid-turn text, while their state (the creation flag, the
+    /// stale counter's reset) is kept as with them; the completion reminder still stands.
+    #[tokio::test]
+    async fn nudges_off_keep_the_state_and_send_no_mid_turn_text() {
+        let (calls, results) = batch(&["edit"; 10]);
+        let empty = TodoGuards::new(Arc::new(View { phases: Vec::new(), goal: false }), false).nudges(false);
+        empty.start_turn(true).await;
+        assert!(empty.stale_reminder(&calls, &results).await.is_none());
+        assert_eq!((empty.saved().unwrap()["createNudged"].clone(), empty.saved().unwrap()["staleMutations"].clone()), (serde_json::json!(true), serde_json::json!(0)));
+        let open = TodoGuards::new(Arc::new(View { phases: open_list(), goal: false }), false).nudges(false);
+        open.start_turn(true).await;
+        assert!(open.stale_reminder(&calls, &results).await.is_none());
+        assert_eq!(open.saved().unwrap()["staleMutations"], 0);
+        assert!(open.completion_reminder(false).await.is_some(), "the completion reminder is not a nudge");
+        let on = TodoGuards::new(Arc::new(View { phases: open_list(), goal: false }), false).nudges(true);
+        on.start_turn(true).await;
+        assert!(on.stale_reminder(&calls, &results).await.is_some());
     }
 
     fn open_list() -> Vec<TodoPhase> {

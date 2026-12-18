@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 
+use mixdog_core_api::domain::harness_knobs::HarnessKnobs;
 use mixdog_core_api::domain::provider::ToolCall;
 use mixdog_protocol::JsonValue;
 
@@ -73,8 +74,8 @@ fn pattern_would_continue(history: &[String], signature: &str, limit: u32) -> us
 
 /// Cross-iteration repeat-failure guards. Distinct from the intra-turn dedup:
 /// when the model re-issues an identical normalized call that already failed
-/// [`REPEAT_FAIL_LIMIT`] times in a row, stop re-executing — the result will
-/// not change and each retry burns a full model round trip. Any success clears
+/// [`REPEAT_FAIL_LIMIT`] times in a row (a pinned preset's `loopGuard.repeatFailLimit` where it sets one), stop
+/// re-executing — the result will not change and each retry burns a full model round trip. Any success clears
 /// the chain.
 #[derive(Clone, Default, Debug, PartialEq, Eq, Hash)]
 pub struct RepeatGuards {
@@ -84,6 +85,8 @@ pub struct RepeatGuards {
     /// A tool batch has recorded an outcome (or the session record carried the keys): Node's
     /// `session._repeat*` fields exist from then on.
     kept: bool,
+    /// The pinned preset's limit, read from the record's frozen knobs and never saved; `None` is [`REPEAT_FAIL_LIMIT`].
+    limit: Option<u32>,
 }
 
 /// Which guard answers a call ([`RepeatGuards::skip`]).
@@ -104,7 +107,8 @@ pub(crate) enum Earlier {
 }
 
 impl RepeatGuards {
-    /// The guards a session record carries (`_repeatFailGuard`, `_repeatFailHistory`, `_repeatArgShapeFailGuard`).
+    /// The guards a session record carries (`_repeatFailGuard`, `_repeatFailHistory`, `_repeatArgShapeFailGuard`), and
+    /// the limit its pinned preset's knobs set.
     pub fn from_saved(saved: &serde_json::Map<String, serde_json::Value>) -> Self {
         let guard = |key: &str| {
             let value = saved.get(key)?;
@@ -116,7 +120,13 @@ impl RepeatGuards {
             .map(|items| items.iter().filter_map(|item| item.as_str().map(str::to_owned)).collect())
             .unwrap_or_default();
         let kept = ["_repeatFailGuard", "_repeatFailHistory", "_repeatArgShapeFailGuard"].iter().any(|key| saved.contains_key(*key));
-        Self { last: guard("_repeatFailGuard"), history, shape: guard("_repeatArgShapeFailGuard"), kept }
+        let limit = HarnessKnobs::from_header(saved).and_then(|knobs| knobs.repeat_fail_limit).filter(|limit| *limit > 0);
+        Self { last: guard("_repeatFailGuard"), history, shape: guard("_repeatArgShapeFailGuard"), kept, limit }
+    }
+
+    /// Failures in a row (or repeats of a failure pattern) a guard lets run before it answers.
+    pub fn limit(&self) -> u32 {
+        self.limit.unwrap_or(REPEAT_FAIL_LIMIT)
     }
 
     /// The session record's `_repeat*` fields; empty until a tool batch recorded an outcome.
@@ -167,21 +177,23 @@ impl RepeatGuards {
 
     /// The guard that answers the call keyed `(sig, shape_sig)` in this state, if one does.
     fn answer(&self, sig: &str, shape_sig: &str) -> Option<Answer> {
-        let cycle = pattern_would_continue(&self.history, sig, REPEAT_FAIL_LIMIT);
-        let same = self.last.as_ref().is_some_and(|(last, count)| last == sig && *count >= REPEAT_FAIL_LIMIT);
+        let limit = self.limit();
+        let cycle = pattern_would_continue(&self.history, sig, limit);
+        let same = self.last.as_ref().is_some_and(|(last, count)| last == sig && *count >= limit);
         if same || cycle > 0 {
             return Some(Answer::Repeat { cycle });
         }
-        self.shape.as_ref().filter(|(s, count)| s == shape_sig && *count >= REPEAT_FAIL_LIMIT).map(|(_, count)| Answer::Shape { count: *count })
+        self.shape.as_ref().filter(|(s, count)| s == shape_sig && *count >= limit).map(|(_, count)| Answer::Shape { count: *count })
     }
 
     pub(crate) fn skip(&self, name: &str, sig: &str, shape_sig: &str) -> Option<String> {
+        let limit = self.limit();
         Some(match self.answer(sig, shape_sig)? {
             Answer::Repeat { cycle } => {
                 let detail = if cycle > 1 {
-                    format!("A {cycle}-call normalized failure pattern repeated {REPEAT_FAIL_LIMIT} times")
+                    format!("A {cycle}-call normalized failure pattern repeated {limit} times")
                 } else {
-                    format!("Identical normalized `{name}` call failed {} times", self.last.as_ref().map_or(REPEAT_FAIL_LIMIT, |(_, c)| *c))
+                    format!("Identical normalized `{name}` call failed {} times", self.last.as_ref().map_or(limit, |(_, c)| *c))
                 };
                 format!("[repeat-failure-guard] {detail}; not re-executed. Retry only after its inputs or subject change; otherwise leave it unresolved.")
             }
@@ -322,6 +334,27 @@ mod tests {
         assert!(guards.skip("read", "read:{}", "read:{}").is_none());
     }
 
+    /// A record pinned with `loopGuard.repeatFailLimit` answers after that many failures; the limit is never saved, and an
+    /// unpinned record (or stray knobs beside no pin) keeps [`REPEAT_FAIL_LIMIT`].
+    #[test]
+    fn the_pinned_limit_comes_from_the_records_knobs_and_is_not_saved() {
+        let record = |extra: serde_json::Value| extra.as_object().cloned().unwrap_or_default();
+        let pinned = record(serde_json::json!({ "harnessPresetId": "freedog", "harnessKnobs": { "repeatFailLimit": 5 } }));
+        let mut guards = RepeatGuards::from_saved(&pinned);
+        assert_eq!(guards.limit(), 5);
+        for _ in 0..4 {
+            guards.record(true, "read:{}".into(), "read:{}".into(), false);
+        }
+        assert!(guards.skip("read", "read:{}", "read:{}").is_none(), "four failures are under five");
+        guards.record(true, "read:{}".into(), "read:{}".into(), false);
+        assert!(guards.skip("read", "read:{}", "read:{}").is_some());
+        let saved = guards.to_saved();
+        assert!(saved.keys().all(|key| key.starts_with("_repeat")), "{saved:?}");
+        assert_eq!(RepeatGuards::from_saved(&saved).limit(), REPEAT_FAIL_LIMIT);
+        let stray = record(serde_json::json!({ "harnessKnobs": { "repeatFailLimit": 5 } }));
+        assert_eq!(RepeatGuards::from_saved(&stray), RepeatGuards::default());
+        assert_eq!(RepeatGuards::from_saved(&serde_json::Map::new()), RepeatGuards::default());
+    }
     #[test]
     fn signatures_ignore_top_level_key_order() {
         let a = serde_json::json!({"b": 1, "a": [1, {"y": 2, "x": 3}]});

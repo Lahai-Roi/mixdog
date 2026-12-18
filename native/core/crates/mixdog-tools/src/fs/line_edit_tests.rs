@@ -989,6 +989,44 @@ async fn a_search_answer_too_long_to_reach_the_model_whole_shows_no_row() {
     assert_eq!(s.disk("a.txt"), text, "nothing was applied");
 }
 
+/// The inline limit of a search is the conversation's pinned one: an answer past the shipped limit shows its rows under a
+/// larger one, and one within the shipped limit shows none under a smaller one (as the offload cuts it by the same number).
+#[tokio::test]
+async fn a_pinned_grep_limit_decides_which_answers_show_their_rows() {
+    let row = "m".repeat(100);
+    let text: String = (1..=300).map(|i| format!("{i}{row}\n")).collect();
+    let pin = |s: &Session, grep_chars: Option<u64>| {
+        let mut ctx = s.ctx.take().expect("the session's context");
+        ctx.options.harness.grep_chars = grep_chars;
+        s.ctx.set(Some(ctx));
+    };
+    let search = json!({ "pattern": "m{100}", "path": "a.txt", "context": 0 });
+    let edit = json!({ "file_path": "a.txt", "edits": [{ "lines": [150, 150], "text": "x" }] });
+
+    let s = session(&[("a.txt", text.as_str())], true);
+    pin(&s, Some(50_000));
+    let (failed, found) = s.grep(search.clone()).await;
+    let units = found.encode_utf16().count();
+    assert!(!failed && units > super::super::view::GREP_INLINE_MAX && units <= 50_000, "{units}");
+    let (failed, out) = s.edit(edit.clone()).await;
+    assert!(!failed, "the answer reaches the model whole under the pinned limit: {out}");
+
+    let s = session(&[("a.txt", text.as_str())], true);
+    pin(&s, Some(units as u64 - 1));
+    s.grep(search.clone()).await;
+    let (failed, refused) = s.edit(edit.clone()).await;
+    assert!(failed, "an answer past the pinned limit shows no row: {refused}");
+
+    // An unset or zero knob is the shipped limit, as the offload reads it.
+    for unset in [None, Some(0)] {
+        let s = session(&[("a.txt", text.as_str())], true);
+        pin(&s, unset);
+        s.grep(search.clone()).await;
+        let (failed, refused) = s.edit(edit.clone()).await;
+        assert!(failed, "{unset:?}: {refused}");
+    }
+}
+
 #[tokio::test]
 async fn an_edits_result_shows_the_rows_it_prints_and_not_the_refusals_it_was_taken_from() {
     let s = session(&[("a.txt", numbered(30).as_str())], true);

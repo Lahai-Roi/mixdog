@@ -55,6 +55,49 @@ pub fn log_name(file_no: u32) -> String {
     format!("{LOG_FILE_PREFIX}{file_no:06}")
 }
 
+/// Bytes handed to the disk and fsyncs asked of it since the process started, counted always (two relaxed atomic adds per
+/// write) for a test or a probe to compare the write load of two builds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WriteCounts {
+    pub bytes: u64,
+    pub fsyncs: u64,
+}
+
+impl WriteCounts {
+    /// What was counted after `earlier`.
+    pub fn since(self, earlier: WriteCounts) -> WriteCounts {
+        WriteCounts { bytes: self.bytes.saturating_sub(earlier.bytes), fsyncs: self.fsyncs.saturating_sub(earlier.fsyncs) }
+    }
+}
+
+pub(crate) struct WriteCounter {
+    bytes: std::sync::atomic::AtomicU64,
+    fsyncs: std::sync::atomic::AtomicU64,
+}
+
+impl WriteCounter {
+    pub(crate) const fn new() -> Self {
+        Self { bytes: std::sync::atomic::AtomicU64::new(0), fsyncs: std::sync::atomic::AtomicU64::new(0) }
+    }
+
+    pub(crate) fn add(&self, bytes: usize, fsyncs: u64) {
+        self.bytes.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+        self.fsyncs.fetch_add(fsyncs, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn read(&self) -> WriteCounts {
+        WriteCounts { bytes: self.bytes.load(std::sync::atomic::Ordering::Relaxed), fsyncs: self.fsyncs.load(std::sync::atomic::Ordering::Relaxed) }
+    }
+}
+
+static LOG_WRITES: WriteCounter = WriteCounter::new();
+
+/// What the session logs' barriers wrote: each batch's frames and the blobs it published. A batch appended in place is one
+/// fsync; a published file (a rotated batch, a blob) is two, the file's and its directory's.
+pub fn write_counts() -> WriteCounts {
+    LOG_WRITES.read()
+}
+
 fn parse_log_name(name: &str) -> Option<u32> {
     let digits = name.strip_prefix(LOG_FILE_PREFIX)?;
     (digits.len() == LOG_FILE_DIGITS && digits.bytes().all(|b| b.is_ascii_digit())).then(|| digits.parse().ok()).flatten()
@@ -1314,7 +1357,7 @@ impl LogWriter {
         let (buf, positions, lens) = frame_batch(&batch, checkpoint.as_ref(), group_file, self.fold.next_ordinal, file_no, base, batch_len);
         let _blob_pin = crate::blob_gc::pin_digests(checkpoint.iter().chain(&batch).flat_map(|e| e.blobs.iter().map(|b| &b.digest)));
         for blob in checkpoint.iter().chain(&batch).flat_map(|e| &e.blobs) {
-            deps.blobs.put_unlaned(&blob.bytes, |p, b| deps.io.publish(p, b))?;
+            deps.blobs.put_unlaned(&blob.bytes, |p, b| deps.io.publish(p, b).inspect(|_| LOG_WRITES.add(b.len(), 2)))?;
         }
         self.write_batch(&batch, &buf, rotate, file_no, end)?;
         drop(_blob_pin);
@@ -1378,6 +1421,7 @@ impl LogWriter {
             }
             self.state = WriterState::Clean { end: written };
         }
+        LOG_WRITES.add(buf.len(), if rotate { 2 } else { 1 });
         #[cfg(feature = "crash-hook")]
         let _ = fsio::append_step(fsio::AppendStep::Synced, &records);
         Ok(())

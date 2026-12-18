@@ -2177,6 +2177,7 @@ mod retry_escalation_tests {
             deadline_of: None,
             notify: None,
             review: None,
+            harness: Default::default(),
         };
         let config = RunConfig::new(ThreadId::from("t-retry"), TurnId::from("r-retry"), "test-model");
         let run = Run::new(
@@ -2570,6 +2571,7 @@ mod retry_escalation_tests {
                 deadline_of: None,
                 notify: None,
                 review: None,
+                harness: Default::default(),
             };
             let config = RunConfig::new(ThreadId::from("t-space"), TurnId::from("r-space"), requested_model);
             let run = Run::new(
@@ -2767,6 +2769,7 @@ mod retry_escalation_tests {
                 deadline_of: None,
                 notify: None,
                 review: None,
+                harness: Default::default(),
             };
             let config = RunConfig::new(ThreadId::from("t-prefix"), TurnId::from("r-prefix"), "claude-sonnet-4-6");
             Run::new(env, CancellationToken::new(), provider, ToolSet::with_builtins(Vec::new(), Vec::new()), tool_env, config, messages, carry)

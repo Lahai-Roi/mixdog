@@ -223,19 +223,16 @@ fn share_budget(lengths: &[f64], budget: f64) -> Vec<f64> {
     shares
 }
 
-/// Delivers streams within one shared budget, each escaped.
-pub fn fit_pieces(pieces: &[Piece<'_>], budget: f64) -> Vec<String> {
-    fit_pieces_at(pieces, budget, delivery_full_chars())
-}
-
-fn fit_pieces_at(pieces: &[Piece<'_>], budget: f64, full_budget: f64) -> Vec<String> {
+/// Delivers streams within one shared budget, each escaped. `full` is the whole-delivery cap the budget is a share of and
+/// the base the head and tail sizes scale by ([`delivery_full_chars`]).
+pub fn fit_pieces(pieces: &[Piece<'_>], budget: f64, full: f64) -> Vec<String> {
     let lengths: Vec<f64> = pieces.iter().map(|p| p.natural).collect();
     let shares = share_budget(&lengths, budget);
     pieces
         .iter()
         .zip(shares)
         .map(|(piece, share)| {
-            let text = (piece.render)(share, full_budget);
+            let text = (piece.render)(share, full);
             if text.contains('<') { escape_harness_tags(&text) } else { text }
         })
         .collect()
@@ -275,10 +272,10 @@ mod tests {
     #[test]
     fn short_text_is_delivered_whole_and_long_text_keeps_both_ends() {
         let piece = shell_text_piece("hello\n", "/log");
-        assert_eq!(fit_pieces(&[piece], 6000.0), vec!["hello\n".to_owned()]);
+        assert_eq!(fit_pieces(&[piece], 6000.0, 6000.0), vec!["hello\n".to_owned()]);
 
         let body: String = (0..3000).map(|i| format!("line {i}\n")).collect();
-        let delivered = fit_pieces(&[shell_text_piece(&body, "/log/out")], 6000.0).remove(0);
+        let delivered = fit_pieces(&[shell_text_piece(&body, "/log/out")], 6000.0, 6000.0).remove(0);
         assert!(delivered.starts_with("line 0\nline 1\n"));
         assert!(delivered.ends_with("line 2999\n"));
         assert!(delivered.contains("lines, "));
@@ -288,7 +285,7 @@ mod tests {
     #[test]
     fn an_over_long_line_is_cut_with_a_marker() {
         let line = "x".repeat(2_500);
-        let delivered = fit_pieces(&[shell_text_piece(&line, "/l")], 6000.0).remove(0);
+        let delivered = fit_pieces(&[shell_text_piece(&line, "/l")], 6000.0, 6000.0).remove(0);
         assert!(delivered.starts_with(&"x".repeat(2_000)));
         assert!(delivered.contains(" … [500 chars cut]\n[… 0 lines, 0.5 KB omitted — read with offset/limit or grep, full log: /l]\n"));
     }
@@ -298,19 +295,56 @@ mod tests {
         let head = "a".repeat(999);
         let tail = format!("{}\n{}", "c".repeat(999), "d".repeat(999));
         let body = format!("{head}😀{}\n{}\n{}😀{tail}", "b".repeat(999), "m".repeat(1040), ("m".repeat(999) + "\n").repeat(2));
-        let delivered = fit_pieces_at(&[shell_text_piece(&body, "/l")], 6000.0, 6000.0).remove(0);
+        let delivered = fit_pieces(&[shell_text_piece(&body, "/l")], 6000.0, 6000.0).remove(0);
         // Each cut leaves half an emoji in the omitted middle. Each half weighs three
         // UTF-8 bytes there and is a replacement character on the visible side as well.
         assert_eq!(delivered, format!("{head}�\n[… 4 lines, 4.0 KB omitted — read with offset/limit or grep, full log: /l]\n�{tail}"),);
     }
+
+    #[test]
+    fn the_cap_is_the_knob_then_the_environment_then_6000() {
+        assert_eq!(delivery_full_chars(Some(24_000)), 24_000.0);
+        assert_eq!(delivery_full_chars(Some(0)), delivery_full_chars(None));
+        if std::env::var_os("MIXDOG_SHELL_DELIVERY_MAX_CHARS").is_none() {
+            assert_eq!(delivery_full_chars(None), 6_000.0);
+        }
+    }
+
+    #[test]
+    fn a_larger_cap_delivers_a_body_whole_that_the_default_cuts() {
+        let body: String = (0..1500).map(|i| format!("line {i}\n")).collect();
+        let at = |full: f64| fit_pieces(&[shell_text_piece(&body, "/log")], full - 1.0, full).remove(0);
+        assert_eq!(at(24_000.0), body);
+        let default = at(6_000.0);
+        assert_ne!(default, body);
+        assert!(utf16_len(&default) < 3_500 && default.contains("lines, "));
+        // A share of the cap scales the ends: half the base keeps half of each end.
+        let half = fit_pieces(&[shell_text_piece(&body, "/log")], 3_000.0, 6_000.0).remove(0);
+        assert!(utf16_len(&half) < utf16_len(&default));
+    }
+
+    #[test]
+    fn the_default_cap_delivers_what_the_unparameterised_function_did() {
+        // `fit_pieces(pieces, budget)` was `fit_pieces_at(pieces, budget, delivery_full_chars())`, which is
+        // this call with the default `full` of 6000: an unpinned conversation passes `delivery_full_chars(None)`.
+        if std::env::var_os("MIXDOG_SHELL_DELIVERY_MAX_CHARS").is_some() {
+            return;
+        }
+        let body: String = (0..3000).map(|i| format!("line {i}\n")).collect();
+        let by_knob = fit_pieces(&[shell_text_piece(&body, "/log")], delivery_full_chars(None) - 1.0, delivery_full_chars(None));
+        let by_literal = fit_pieces(&[shell_text_piece(&body, "/log")], 5_999.0, 6_000.0);
+        assert_eq!(by_knob, by_literal);
+        assert!(by_literal[0].starts_with(&(0..10).map(|i| format!("line {i}\n")).collect::<String>()));
+    }
 }
 
-/// `MIXDOG_SHELL_DELIVERY_MAX_CHARS`: the whole-delivery cap (a positive integer, else 6000).
-pub fn delivery_full_chars() -> f64 {
-    static FULL: LazyLock<f64> = LazyLock::new(|| {
+/// The whole-delivery cap: the calling conversation's `delivery.shellChars` knob (a positive count), else
+/// `MIXDOG_SHELL_DELIVERY_MAX_CHARS` (a positive integer), else 6000.
+pub fn delivery_full_chars(knob: Option<u64>) -> f64 {
+    static ENV: LazyLock<f64> = LazyLock::new(|| {
         std::env::var("MIXDOG_SHELL_DELIVERY_MAX_CHARS").ok().and_then(|raw| parse_int_prefix(&raw)).filter(|n| *n > 0).map_or(6_000.0, |n| n as f64)
     });
-    *FULL
+    knob.filter(|n| *n > 0).map_or(*ENV, |n| n as f64)
 }
 /// Step 3 when only the two ends of a long range were read: `total_*` describe the whole range.
 /// `stderr` folds each end's line-ending warnings after the cut, so the marker still counts the middle.

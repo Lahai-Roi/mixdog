@@ -136,8 +136,10 @@ fn the_shipped_freedog_preset_parses_cleanly() {
     assert_eq!(preset.base, MIXDOG);
     assert_eq!(preset.rules.as_ref().and_then(|rules| rules.mode), Some(RulesMode::Replace));
     assert_eq!(inert_keys(&raw), INERT_KEYS.to_vec());
+    assert_eq!(inert_keys(&raw), ["skills", "compaction.auto", "compaction.autoCompactTokenLimit", "compaction.timeoutMs"]);
+    // The user's saved idle auto-clear and summary mode stand: the shipped preset leaves both out.
     let compaction = preset.compaction.as_ref().expect("compaction");
-    assert_eq!((compaction.summary_mode, compaction.idle_auto_clear), (Some(SummaryMode::OwnModel), Some(false)));
+    assert_eq!((compaction.summary_mode, compaction.idle_auto_clear), (None, None));
     assert_eq!(preset.offload.as_ref().and_then(|offload| offload.preview_chars), Some(8000));
     assert_eq!(preset.delivery.as_ref().and_then(|delivery| delivery.shell_chars), Some(24000));
     assert_eq!(preset.guards.as_ref().map(|guards| (guards.todo_nudges, guards.shell_file_read_note)), Some((Some(false), Some(false))));
@@ -150,6 +152,77 @@ fn the_shipped_freedog_preset_parses_cleanly() {
     let loaded = load(&Disk, &Layout { upstream_rules: &rules, shipped_presets: &shipped, data_dir: Path::new("/no-data") }, FREEDOG).expect("freedog resolves");
     assert_eq!(enabled_ids(&loaded), ["shared/00-core", "shared/10-boundaries", "lead/LEAD"]);
     assert!(loaded.fallback.is_none());
+    let knobs = loaded.knobs();
+    assert_eq!(knobs.eager_native.as_ref().map(Vec::len), Some(16));
+    assert_eq!((knobs.offload_grep_chars, knobs.offload_preview_chars, knobs.delivery_shell_chars), (Some(50_000), Some(8000), Some(24_000)));
+    assert_eq!((knobs.idle_auto_clear, knobs.summary_mode.as_deref(), knobs.repeat_fail_limit), (None, None, Some(3)));
+    assert_eq!((knobs.todo_nudges, knobs.shell_file_read_note, knobs.meter_enabled), (Some(false), Some(false), Some(false)));
+    assert!(knobs.neutral_wording(), "the shipped freedog takes the Freedog wording");
+}
+
+#[test]
+fn inert_keys_are_dotted_and_only_the_ones_a_document_sets() {
+    assert!(inert_keys(&json!({ "tools": {}, "offload": { "grepChars": 1 }, "compaction": { "summaryMode": "self" } })).is_empty());
+    assert_eq!(inert_keys(&json!({ "compaction": { "autoCompactTokenLimit": null } })), ["compaction.autoCompactTokenLimit"]);
+    assert_eq!(inert_keys(&json!({ "skills": { "listing": "trigger" }, "compaction": { "timeoutMs": 1 } })), ["skills", "compaction.timeoutMs"]);
+    // A `null` counts only where it is a value (no limit); elsewhere it sets nothing.
+    assert!(inert_keys(&json!({ "skills": null, "compaction": { "auto": null, "timeoutMs": null } })).is_empty());
+}
+
+/// `loopGuard.repeatFailLimit` stays where a repeated 5-call failure cycle still fits the guard's 25-failure history.
+#[test]
+fn the_repeat_fail_limit_is_bounded_by_the_guards_history() {
+    let with = |limit: u32| json!({ "schemaVersion": 1, "id": "x", "label": "X", "base": "mixdog", "loopGuard": { "repeatFailLimit": limit } });
+    for limit in 1..=REPEAT_FAIL_LIMIT_MAX {
+        assert!(preset_from_value(&with(limit), "x").is_ok(), "{limit}");
+    }
+    for limit in [0, REPEAT_FAIL_LIMIT_MAX + 1, 25, 1000] {
+        let refused = preset_from_value(&with(limit), "x").unwrap_err().join("\n");
+        assert!(refused.contains("loopGuard.repeatFailLimit must be a whole number from 1 to 5"), "{limit}: {refused}");
+    }
+}
+
+/// Each knob comes from the nearest layer that sets it: a user preset's own field over its `freedog` base's, the base's
+/// where the user preset leaves the field (or its whole section) out; `mixdog` has none.
+#[test]
+fn knobs_inherit_field_by_field_down_the_chain() {
+    let mut mem = world();
+    let roots = roots();
+    mem.put(
+        roots.1.join("freedog/preset.json"),
+        &json!({
+            "schemaVersion": 1, "id": "freedog", "label": "Freedog", "base": "mixdog",
+            "rules": { "mode": "replace" },
+            "tools": { "eager": { "native": ["shell", "read"], "bridge": ["shell"] } },
+            "offload": { "grepChars": 50000, "previewChars": 8000 },
+            "compaction": { "idleAutoClear": false, "summaryMode": "self" },
+            "guards": { "todoNudges": false, "shellFileReadNote": false }
+        })
+        .to_string(),
+    );
+    user(
+        &mut mem,
+        "lite",
+        json!({
+            "schemaVersion": 1, "id": "lite", "label": "Lite", "base": "freedog",
+            "tools": { "eager": { "native": ["read"] } },
+            "offload": { "grepChars": 20000 },
+            "compaction": { "summaryMode": "smart" },
+            "loopGuard": { "repeatFailLimit": 5 }
+        }),
+    );
+    let knobs = load(&mem, &layout(&roots), "lite").expect("lite").knobs();
+    assert_eq!((knobs.eager_native, knobs.eager_bridge), (Some(vec!["read".to_owned()]), Some(vec!["shell".to_owned()])));
+    assert_eq!((knobs.offload_grep_chars, knobs.offload_preview_chars, knobs.offload_default_chars), (Some(20_000), Some(8000), None));
+    assert_eq!((knobs.idle_auto_clear, knobs.summary_mode.as_deref(), knobs.repeat_fail_limit), (Some(false), Some("smart"), Some(5)));
+    assert_eq!((knobs.todo_nudges, knobs.shell_file_read_note, knobs.meter_enabled), (Some(false), Some(false), None));
+    assert_eq!(knobs.freedog_wording, Some(true), "a preset on freedog keeps its base's wording");
+    assert_eq!(load(&mem, &layout(&roots), MIXDOG).expect("mixdog").knobs(), HarnessKnobs::default());
+    // A preset on `mixdog` that only turns the meter on takes upstream wording.
+    user(&mut mem, "meter", json!({ "schemaVersion": 1, "id": "meter", "label": "Meter", "base": "mixdog", "meter": { "enabled": true } }));
+    let knobs = load(&mem, &layout(&roots), "meter").expect("meter").knobs();
+    assert_eq!(knobs, HarnessKnobs { meter_enabled: Some(true), ..HarnessKnobs::default() });
+    assert!(!knobs.neutral_wording());
 }
 
 #[test]

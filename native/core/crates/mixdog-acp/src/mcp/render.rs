@@ -555,7 +555,7 @@ async fn offload_blocks_to_u16_limit(blocks: &mut Vec<Value>, tool_name: &str, l
         }
         let Some(store) = store else { continue };
         let Some(text) = block_inline_text(&blocks[index]).map(str::to_owned) else { continue };
-        if let Some(pointer) = mixdog_agent::offload::offload_text(store, tool_name, &text).await
+        if let Some(pointer) = mixdog_agent::offload::offload_text(store, tool_name, &text, &mixdog_agent::offload::OffloadLimits::default()).await
             && mixdog_agent::offload::u16_len(&pointer) < old_chars
         {
             blocks[index] = json!({ "type": "text", "text": pointer });
@@ -586,7 +586,7 @@ async fn offload_blocks_to_u16_limit(blocks: &mut Vec<Value>, tool_name: &str, l
             && (has_non_offloaded || text_block_count > 1)
         {
             let combined = parts.join("\n");
-            if let Some(pointer) = mixdog_agent::offload::offload_text(store, tool_name, &combined).await
+            if let Some(pointer) = mixdog_agent::offload::offload_text(store, tool_name, &combined, &mixdog_agent::offload::OffloadLimits::default()).await
                 && mixdog_agent::offload::u16_len(&pointer) < old_chars
             {
                 *blocks = replace_text_blocks(blocks, first_slot, &pointer);
@@ -600,9 +600,10 @@ async fn enforce_native_char_budget(blocks: &mut Vec<Value>, tool_name: &str, ba
     if inline_chars == 0 {
         return;
     }
-    let tool_limit = mixdog_agent::offload::threshold(tool_name);
+    let limits = mixdog_agent::offload::OffloadLimits::default();
+    let tool_limit = mixdog_agent::offload::threshold(tool_name, &limits);
     let first_text = blocks.iter().find_map(block_inline_text);
-    let error_exempt = first_text.is_some_and(mixdog_agent::offload::reads_as_error) && inline_chars <= mixdog_agent::offload::DEFAULT_THRESHOLD;
+    let error_exempt = first_text.is_some_and(mixdog_agent::offload::reads_as_error) && inline_chars <= limits.default_chars;
     if !error_exempt && inline_chars > tool_limit {
         offload_blocks_to_u16_limit(blocks, tool_name, tool_limit, store).await;
     }

@@ -116,15 +116,17 @@ pub(crate) fn rebind_thinking(original: &[AgentMessage], messages: &mut Vec<Agen
     let from = messages.iter().zip(original).position(|(kept, was)| visible(kept) != visible(was)).unwrap_or(messages.len().min(original.len()));
     // Up to `from` the result is the original message for message; a signed step from there on is gone or changed.
     let round_lost = open_round(original).is_some_and(|(start, latest)| (start.max(from)..=latest).any(|i| has_signed_thinking(&original[i])));
-    drop_stale_thinking(messages, from, round_lost, false)
+    drop_stale_thinking(messages, from, round_lost, false, false)
 }
 
-pub(crate) fn repair_rejected_thinking(messages: &mut Vec<AgentMessage>) -> bool {
+/// `relaxed`: the conversation is pinned to a Freedog-based preset, whose active-turn continuation takes the relaxed tool
+/// rule.
+pub(crate) fn repair_rejected_thinking(messages: &mut Vec<AgentMessage>, relaxed: bool) -> bool {
     let from = messages.iter().rposition(|m| matches!(m.source, Some(Source::CompactExecutionRecovery | Source::CompactSummary))).unwrap_or(0);
-    drop_stale_thinking(messages, from, true, true)
+    drop_stale_thinking(messages, from, true, true, relaxed)
 }
 
-pub(crate) fn drop_stale_thinking(messages: &mut Vec<AgentMessage>, from: usize, end_round: bool, repair: bool) -> bool {
+pub(crate) fn drop_stale_thinking(messages: &mut Vec<AgentMessage>, from: usize, end_round: bool, repair: bool, relaxed: bool) -> bool {
     let mut stripped = Vec::new();
     let mut changed = false;
     for (index, message) in messages.iter_mut().enumerate().skip(from) {
@@ -140,11 +142,11 @@ pub(crate) fn drop_stale_thinking(messages: &mut Vec<AgentMessage>, from: usize,
             }
         }
     }
-    let ended = end_open_round(messages, end_round, &stripped, repair);
+    let ended = end_open_round(messages, end_round, &stripped, repair, relaxed);
     changed || ended
 }
 
-pub(crate) fn end_open_round(messages: &mut Vec<AgentMessage>, force: bool, stripped: &[usize], continue_round: bool) -> bool {
+pub(crate) fn end_open_round(messages: &mut Vec<AgentMessage>, force: bool, stripped: &[usize], continue_round: bool, relaxed: bool) -> bool {
     let Some((start, latest)) = open_round(messages) else {
         return false;
     };
@@ -158,7 +160,7 @@ pub(crate) fn end_open_round(messages: &mut Vec<AgentMessage>, force: bool, stri
     let ends_here = end == messages.len();
     messages.insert(end, crate::compact::messages::context_ack_message());
     if continue_round && ends_here {
-        messages.push(crate::compact::fresh::active_turn_continuation_message());
+        messages.push(crate::compact::fresh::active_turn_continuation_message(relaxed));
     }
     true
 }
@@ -235,7 +237,7 @@ mod tests {
         let model = "claude-sonnet-5-5";
         assert_eq!(roles(&wire_for(model, &messages)), ["user", "system", "assistant", "user"]);
         assert_eq!(roles(&wire_for(model, &messages))[2], "assistant", "the reminder shifts the signed turn to messages.2");
-        assert!(repair_rejected_thinking(&mut messages));
+        assert!(repair_rejected_thinking(&mut messages, false));
         assert!(messages.iter().all(|m| !has_signed_thinking(m)));
         let body = wire_for(model, &messages);
         assert!(!body.to_string().contains("\"thinking\""), "{body}");
@@ -249,10 +251,24 @@ mod tests {
     #[test]
     fn a_repair_ends_the_open_round_even_without_signed_thinking() {
         let mut messages = vec![AgentMessage::user("go"), AgentMessage::assistant("", signed_call("c1").message.tool_calls.clone()), result("c1")];
-        assert!(repair_rejected_thinking(&mut messages));
+        assert!(repair_rejected_thinking(&mut messages, false));
         let body = wire(&messages);
         assert_eq!(roles(&body), ["user", "assistant", "user", "assistant", "user"], "{body}");
         assert_eq!(body["messages"][3]["content"][0]["text"], ".", "{body}");
+    }
+
+    /// A repair in a Freedog-pinned conversation resumes with the relaxed continuation every other path sends there; any
+    /// other conversation keeps the shipped one.
+    #[test]
+    fn a_repairs_continuation_follows_the_conversations_wording() {
+        let round = || vec![AgentMessage::user("go"), AgentMessage::assistant("", signed_call("c1").message.tool_calls.clone()), result("c1")];
+        for relaxed in [false, true] {
+            let mut messages = round();
+            assert!(repair_rejected_thinking(&mut messages, relaxed));
+            let last = messages.last().expect("the continuation");
+            assert_eq!(last.source, Some(Source::ActiveTurnContinuation));
+            assert_eq!(last.text(), crate::compact::fresh::active_turn_continuation_text_with(true, relaxed), "relaxed: {relaxed}");
+        }
     }
 
     /// A stuck session whose open tool round holds signed thinking bound to the rewritten prefix: the
@@ -260,7 +276,7 @@ mod tests {
     #[test]
     fn a_stuck_open_round_is_rebuilt_as_a_request_anthropic_accepts() {
         let mut messages = vec![recovery_marker(), AgentMessage::user("go"), signed_call("c1"), result("c1")];
-        assert!(drop_stale_thinking(&mut messages, 0, false, true));
+        assert!(drop_stale_thinking(&mut messages, 0, false, true, false));
         let body = wire(&messages);
         assert!(!body.to_string().contains("\"thinking\""), "{body}");
         assert_eq!(roles(&body), ["user", "user", "assistant", "user", "assistant", "user"], "{body}");
@@ -284,7 +300,7 @@ mod tests {
             AgentMessage::assistant("", vec![signed_call("c2").message.tool_calls[0].clone()]),
             result("c2"),
         ];
-        assert!(drop_stale_thinking(&mut messages, 3, false, true));
+        assert!(drop_stale_thinking(&mut messages, 3, false, true, false));
         assert!(messages[1].message.thinking_blocks.is_some(), "the unchanged prefix is intact");
         assert!(messages[5].message.thinking_blocks.is_none());
         let body = wire(&messages);
@@ -325,7 +341,7 @@ impl Run {
     /// [`repair_rejected_thinking`]), in place, so the fix is persisted and no
     /// turn can poison later requests. `true` when a turn was repaired.
     pub(crate) fn repair_thinking_replay(&mut self) -> bool {
-        let repaired_any = repair_rejected_thinking(&mut self.messages);
+        let repaired_any = repair_rejected_thinking(&mut self.messages, self.tool_env.harness.neutral_wording());
         if repaired_any {
             self.rewrote_transcript();
             self.env.sink.replace(&self.messages, &crate::env::Rewrite::default());

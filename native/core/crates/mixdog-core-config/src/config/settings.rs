@@ -482,7 +482,7 @@ const THEMES: [(&str, &str, &str); 14] = [
 ];
 
 /// `resolveThemeId`: `String(id || '').trim()`, the alias `basicIndigo`, else the default.
-fn resolve_theme(id: Option<&Value>) -> (&'static str, &'static str, &'static str) {
+pub(super) fn resolve_theme(id: Option<&Value>) -> (&'static str, &'static str, &'static str) {
     let falsy = match id {
         None | Some(Value::Null | Value::Bool(false)) => true,
         Some(Value::String(s)) => s.is_empty(),

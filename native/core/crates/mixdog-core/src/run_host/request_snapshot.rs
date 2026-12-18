@@ -215,4 +215,22 @@ mod tests {
             assert_eq!(got, unpinned, "{header}");
         }
     }
+
+    /// Knobs count only beside a non-`mixdog` pin: a stray `harnessKnobs` on an unpinned or `mixdog` header snapshots as
+    /// the unpinned thread does.
+    #[test]
+    fn stray_knobs_beside_no_pin_or_a_mixdog_pin_snapshot_as_unpinned() {
+        let request = ModelRequest {
+            model: "m".into(),
+            messages: vec![Message::new(Role::System, Content::Text("rules".into()))],
+            tools: Vec::new(),
+            options: RequestOptions::default(),
+        };
+        let unpinned = serde_json::to_vec(&snapshot(&Header::new(), &adapter(), &request).unwrap()).unwrap();
+        let knobs = json!({ "deliveryShellChars": 24000, "eagerNative": ["read"], "meterEnabled": true });
+        for header in [json!({ "harnessPresetId": "mixdog", "harnessKnobs": knobs }), json!({ "harnessKnobs": knobs })] {
+            let got = serde_json::to_vec(&snapshot(header.as_object().unwrap(), &adapter(), &request).unwrap()).unwrap();
+            assert_eq!(got, unpinned, "{header}");
+        }
+    }
 }

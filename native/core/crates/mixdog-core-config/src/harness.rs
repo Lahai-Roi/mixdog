@@ -11,6 +11,8 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
+use mixdog_core_api::domain::harness_knobs;
+use mixdog_core_api::domain::harness_knobs::HarnessKnobs;
 use mixdog_js::JsRegex;
 use mixdog_js::js_trim;
 use serde::Deserialize;
@@ -19,7 +21,7 @@ use serde_json::Value;
 use sha2::Digest as _;
 use sha2::Sha256;
 
-pub const MIXDOG: &str = "mixdog";
+pub const MIXDOG: &str = harness_knobs::MIXDOG_PRESET;
 pub const FREEDOG: &str = "freedog";
 pub const SHIPPED_PRESETS: [&str; 2] = [MIXDOG, FREEDOG];
 /// Ids a user preset cannot take.
@@ -32,8 +34,15 @@ pub const RULE_DIRS: [&str; 3] = ["shared", "routes", "lead"];
 pub const LEAD_BLOCK: &str = "lead/LEAD";
 /// Blocks `rules.disabled` may not name: the security contract and the Lead identity.
 pub const PROTECTED_BLOCKS: [&str; 2] = ["shared/10-boundaries", LEAD_BLOCK];
-/// The v1 keys that are validated but take no effect yet.
-pub const INERT_KEYS: [&str; 8] = ["tools", "skills", "offload", "delivery", "compaction", "loopGuard", "guards", "meter"];
+/// The v1 keys, dotted, that are validated but take no effect yet. Every other key is live: `tools.eager`, `offload.*`,
+/// `delivery.shellChars`, `compaction.idleAutoClear`, `compaction.summaryMode`, `loopGuard.repeatFailLimit`, `guards.*`
+/// and `meter.*`, frozen into a pinned conversation as [`HarnessKnobs`].
+pub const INERT_KEYS: [&str; 4] = ["skills", "compaction.auto", NULLABLE_INERT_KEY, "compaction.timeoutMs"];
+/// The one inert key whose `null` is a value (no limit) rather than absence.
+pub const NULLABLE_INERT_KEY: &str = "compaction.autoCompactTokenLimit";
+/// The largest `loopGuard.repeatFailLimit`: the loop guard remembers 25 failures and a cycle of up to 5 calls must repeat
+/// `limit` times within them to be caught.
+pub const REPEAT_FAIL_LIMIT_MAX: u32 = 5;
 /// The logical tool names an eager list may hold: the Lead's default tools less `load_tool`, which the core manages.
 pub const EAGER_TOOL_NAMES: [&str; 17] = [
     "explore",
@@ -59,7 +68,9 @@ pub const SKILL_LISTINGS: [&str; 2] = ["trigger", "description"];
 pub const METER_FIELDS: [&str; 4] = ["context", "tokens", "cache", "elapsed"];
 
 /// The thread header key naming the preset a conversation was created with; absent means `mixdog`.
-pub const HEADER_PRESET: &str = "harnessPresetId";
+pub const HEADER_PRESET: &str = harness_knobs::HEADER_PRESET;
+/// The preset's knobs frozen when the conversation was created ([`HarnessKnobs`]); never rewritten.
+pub const HEADER_KNOBS: &str = harness_knobs::HEADER_KNOBS;
 /// The preset's content revision when the conversation was created; never rewritten.
 pub const HEADER_REVISION: &str = "harnessRevision";
 /// The preset's content revision the conversation's prompt was last composed from.
@@ -275,6 +286,17 @@ pub enum SummaryMode {
     OwnModel,
 }
 
+impl SummaryMode {
+    /// The name as the preset writes it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Smart => "smart",
+            Self::Maintainer => "maintainer",
+            Self::OwnModel => "self",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CompactionSection {
@@ -466,8 +488,10 @@ pub fn validate_preset(preset: &Preset, dir_id: &str) -> Vec<String> {
             diagnostics.push("compaction.timeoutMs must be a positive whole number".to_owned());
         }
     }
-    if preset.loop_guard.as_ref().and_then(|guard| guard.repeat_fail_limit) == Some(0) {
-        diagnostics.push("loopGuard.repeatFailLimit must be a positive whole number".to_owned());
+    if preset.loop_guard.as_ref().and_then(|guard| guard.repeat_fail_limit).is_some_and(|limit| !(1..=REPEAT_FAIL_LIMIT_MAX).contains(&limit)) {
+        diagnostics.push(format!(
+            "loopGuard.repeatFailLimit must be a whole number from 1 to {REPEAT_FAIL_LIMIT_MAX}: a larger one lets a repeated 5-call failure cycle outgrow the 25 failures the loop guard remembers"
+        ));
     }
     if let Some(fields) = preset.meter.as_ref().and_then(|meter| meter.fields.as_ref()) {
         if fields.is_empty() {
@@ -505,9 +529,13 @@ pub fn preset_bytes(value: &Value) -> Vec<u8> {
     bytes
 }
 
-/// The keys of [`INERT_KEYS`] the document sets.
+/// The keys of [`INERT_KEYS`] the document sets. A `null` counts only for [`NULLABLE_INERT_KEY`], where it means no limit.
 pub fn inert_keys(value: &Value) -> Vec<&'static str> {
-    INERT_KEYS.iter().copied().filter(|key| value.get(*key).is_some_and(|v| !v.is_null())).collect()
+    INERT_KEYS
+        .iter()
+        .copied()
+        .filter(|key| key.split('.').try_fold(value, |node, part| node.get(part)).is_some_and(|set| !set.is_null() || *key == NULLABLE_INERT_KEY))
+        .collect()
 }
 
 /// The tools a `<!-- tools: … -->` line names, as written; `None` for any other line.
@@ -687,6 +715,33 @@ impl Loaded {
     /// The `appliesTo` of the nearest layer that sets one.
     pub fn applies_to(&self) -> AppliesTo {
         self.chain.iter().rev().find_map(|layer| layer.preset.applies_to.clone()).unwrap_or_default()
+    }
+
+    /// The runtime knobs: each field from the nearest layer that sets it (a user preset over its `freedog` base),
+    /// `None` where no layer does. `mixdog` has no layers and so no knobs.
+    pub fn knobs(&self) -> HarnessKnobs {
+        let eager = |preset: &Preset| preset.tools.as_ref().and_then(|tools| tools.eager.as_ref()).cloned();
+        HarnessKnobs {
+            eager_native: self.nearest(|preset| eager(preset).and_then(|eager| eager.native)),
+            eager_bridge: self.nearest(|preset| eager(preset).and_then(|eager| eager.bridge)),
+            offload_default_chars: self.nearest(|preset| preset.offload.as_ref().and_then(|offload| offload.default_chars)),
+            offload_grep_chars: self.nearest(|preset| preset.offload.as_ref().and_then(|offload| offload.grep_chars)),
+            offload_shell_chars: self.nearest(|preset| preset.offload.as_ref().and_then(|offload| offload.shell_chars)),
+            offload_preview_chars: self.nearest(|preset| preset.offload.as_ref().and_then(|offload| offload.preview_chars)),
+            delivery_shell_chars: self.nearest(|preset| preset.delivery.as_ref().and_then(|delivery| delivery.shell_chars)),
+            idle_auto_clear: self.nearest(|preset| preset.compaction.as_ref().and_then(|compaction| compaction.idle_auto_clear)),
+            summary_mode: self.nearest(|preset| preset.compaction.as_ref().and_then(|compaction| compaction.summary_mode)).map(|mode| mode.as_str().to_owned()),
+            repeat_fail_limit: self.nearest(|preset| preset.loop_guard.as_ref().and_then(|guard| guard.repeat_fail_limit)),
+            todo_nudges: self.nearest(|preset| preset.guards.as_ref().and_then(|guards| guards.todo_nudges)),
+            shell_file_read_note: self.nearest(|preset| preset.guards.as_ref().and_then(|guards| guards.shell_file_read_note)),
+            meter_enabled: self.nearest(|preset| preset.meter.as_ref().and_then(|meter| meter.enabled)),
+            meter_fields: self.nearest(|preset| preset.meter.as_ref().and_then(|meter| meter.fields.clone())),
+            freedog_wording: self.chain.iter().any(|layer| layer.shipped && layer.id == FREEDOG).then_some(true),
+        }
+    }
+
+    fn nearest<T>(&self, pick: impl Fn(&Preset) -> Option<T>) -> Option<T> {
+        self.chain.iter().rev().find_map(|layer| pick(&layer.preset))
     }
 
     pub fn block(&self, id: &str) -> Option<&Block> {

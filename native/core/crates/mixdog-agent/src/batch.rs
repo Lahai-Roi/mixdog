@@ -1459,7 +1459,8 @@ impl Run {
                 }
             }
             let before: Vec<usize> = entries.iter().map(|entry| crate::offload::inline_len(&entry.content)).collect();
-            crate::offload::offload_batch(store.as_ref(), &mut entries).await;
+            let limits = crate::offload::OffloadLimits::from_knobs(&self.tool_env.harness);
+            crate::offload::offload_batch(store.as_ref(), &mut entries, &limits).await;
             let cut: Vec<String> = slots
                 .iter()
                 .zip(entries.iter().zip(&before))

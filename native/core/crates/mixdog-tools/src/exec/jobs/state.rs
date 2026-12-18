@@ -211,6 +211,9 @@ pub struct Job {
     /// The launching call's completion hook (a worker turn's own queue), tried before the owner's
     /// default delivery.
     pub notify: Option<ToolNotify>,
+    /// The launching conversation's `delivery.shellChars` (`None`: the default cap), fixed when the job starts because a
+    /// completion is read where no call context exists.
+    pub(in crate::exec) delivery_chars: Option<u64>,
     /// A job a runtime that is gone ran, read back from its ownership record (`recovered: true`): how the record says
     /// it ended.
     pub(super) recovered: Option<ExitFacts>,
@@ -231,6 +234,11 @@ fn escape_field(value: &str) -> String {
 }
 
 impl Job {
+    /// The whole-delivery cap this job's output is shaped to ([`delivery_full_chars`]).
+    pub(in crate::exec) fn delivery_full(&self) -> f64 {
+        delivery_full_chars(self.delivery_chars)
+    }
+
     /// What the logs lack: a log whose write failed or stalled holds the output only up to the
     /// byte named, though the result points at it for the rest. `None` while both are whole.
     pub fn log_note(&self) -> Option<String> {
@@ -481,6 +489,7 @@ impl Job {
             wait_hits: AtomicU32::new(0),
             survivors: false,
             notify: None,
+            delivery_chars: None,
             recovered: None,
             incarnation: None,
             state: Mutex::new(state),
@@ -644,7 +653,7 @@ impl Job {
         }
         let fixed: usize = sections.iter().map(|(p, _)| mixdog_js::utf16_len(p)).sum::<usize>() + 2 * sections.len().saturating_sub(1);
         let (prefixes, pieces): (Vec<String>, Vec<Piece>) = sections.into_iter().unzip();
-        let bodies = fit_pieces(&pieces, delivery_full_chars() - fixed as f64);
+        let bodies = fit_pieces(&pieces, self.delivery_full() - fixed as f64, self.delivery_full());
         let empty = prefixes.is_empty();
         if options.initial && empty {
             return (String::new(), true, TailDigest::default());

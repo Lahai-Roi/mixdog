@@ -7,6 +7,7 @@
 //! previews match the earlier runtime character for character.
 
 use async_trait::async_trait;
+use mixdog_core_api::domain::harness_knobs::HarnessKnobs;
 use mixdog_core_api::domain::provider::BinarySource;
 use mixdog_core_api::domain::provider::Content;
 use mixdog_core_api::domain::provider::ContentPart;
@@ -23,6 +24,40 @@ pub const MESSAGE_MAX: usize = 200_000;
 pub const MIN_PART: usize = 2_000;
 const PREVIEW: usize = 512;
 const GIT_PREVIEW: usize = 8_000;
+
+/// The offload thresholds a conversation runs with; `Default` is the shipped ones. A pinned harness preset's
+/// `offload.*` knobs ([`Self::from_knobs`]) replace them for that conversation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct OffloadLimits {
+    /// Characters a result of a tool with no limit of its own may keep inline.
+    pub default_chars: usize,
+    /// The same for `grep`; the inline limit of `grep` itself is this number ([`mixdog_core_api::domain::harness_knobs::ToolKnobs::grep_chars`]).
+    pub grep_chars: usize,
+    /// The same for `bash_session` and `terminal`.
+    pub shell_chars: usize,
+    /// The width of the head-only preview of an offload that carries no line view (`None`: the 512-unit one).
+    pub preview_chars: Option<usize>,
+}
+
+impl Default for OffloadLimits {
+    fn default() -> Self {
+        Self { default_chars: DEFAULT_THRESHOLD, grep_chars: GREP_THRESHOLD, shell_chars: SHELL_SESSION_THRESHOLD, preview_chars: None }
+    }
+}
+
+impl OffloadLimits {
+    /// The limits a conversation's frozen knobs give; a knob that is absent or zero keeps the shipped one.
+    pub fn from_knobs(knobs: &HarnessKnobs) -> Self {
+        let positive = |knob: Option<u64>| knob.filter(|n| *n > 0).map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+        let shipped = Self::default();
+        Self {
+            default_chars: positive(knobs.offload_default_chars).unwrap_or(shipped.default_chars),
+            grep_chars: positive(knobs.offload_grep_chars).unwrap_or(shipped.grep_chars),
+            shell_chars: positive(knobs.offload_shell_chars).unwrap_or(shipped.shell_chars),
+            preview_chars: positive(knobs.offload_preview_chars),
+        }
+    }
+}
 
 /// A stored artifact: content-addressed, verified, owner-only.
 pub struct Artifact {
@@ -117,11 +152,20 @@ fn js_round(x: f64) -> usize {
 /// Head and tail of `text` within `max` units, cut on line boundaries when one
 /// is near; `(preview, truncated)`.
 fn build_preview(text: &str, max: usize) -> (String, bool) {
+    preview_around(text, max, (max as f64 * 0.6).floor() as usize)
+}
+
+/// Like [`build_preview`] for a `max` wider than [`PREVIEW`], but nearly all of it head: the tail stays within the
+/// bound the line view tags rely on (`PREVIEW_TAIL`).
+fn build_head_preview(text: &str, max: usize) -> (String, bool) {
+    preview_around(text, max, max.saturating_sub(mixdog_tools::fs::PREVIEW_TAIL))
+}
+
+fn preview_around(text: &str, max: usize, head_budget: usize) -> (String, bool) {
     let len = u16_len(text);
     if len <= max {
         return (text.to_owned(), false);
     }
-    let head_budget = (max as f64 * 0.6).floor() as usize;
     let tail_budget = max - head_budget;
     let edge_bytes = |chars: &mut dyn Iterator<Item = char>, mut left: usize| {
         chars
@@ -151,14 +195,8 @@ fn build_preview(text: &str, max: usize) -> (String, bool) {
     (format!("{head}\n... [preview middle omitted — {omitted_kb} KB] ...\n{tail}"), true)
 }
 
-/// One text body replaced by its pointer and preview; unchanged when it did
-/// not persist (persistence is the reduction's commit point).
-pub async fn offload_text(store: &dyn ArtifactStore, tool: &str, text: &str) -> Option<String> {
-    let artifact = store.persist(text).await?;
-    // git offloads were fetched from the preview most of the time, so git
-    // keeps a head and tail large enough to answer from directly.
-    let git = tool.eq_ignore_ascii_case("git");
-    let (preview, truncated) = build_preview(text, if git { GIT_PREVIEW } else { PREVIEW });
+/// What a text's pointer is made of: its preview, then the note for a cut one.
+fn pointer_text(tool: &str, artifact: &Artifact, text: &str, git: bool, (preview, truncated): (String, bool)) -> String {
     let size_kb = js_round(u16_len(text) as f64 / 1024.0).max(1);
     let path = &artifact.display_path;
     let header = format!("{OFFLOAD_PREFIX} {tool} → {path} ({size_kb} KB, {} lines)]", artifact.lines);
@@ -171,7 +209,34 @@ pub async fn offload_text(store: &dyn ArtifactStore, tool: &str, text: &str) -> 
     } else {
         "\n[preview truncated; full output preserved at the artifact path above]".to_owned()
     };
-    Some(format!("{header}\n\n{preview}{suffix}"))
+    format!("{header}\n\n{preview}{suffix}")
+}
+
+/// Results that carry a line view tag (`[path#TAG]`), which the 512-unit preview's head and tail bounds protect.
+fn carries_view(tool: &str) -> bool {
+    matches!(tool.to_lowercase().as_str(), "read" | "edit" | "grep" | "code_graph")
+}
+
+/// One text body replaced by its pointer and preview; unchanged when it did
+/// not persist (persistence is the reduction's commit point).
+pub async fn offload_text(store: &dyn ArtifactStore, tool: &str, text: &str, limits: &OffloadLimits) -> Option<String> {
+    let artifact = store.persist(text).await?;
+    // git offloads were fetched from the preview most of the time, so git
+    // keeps a head and tail large enough to answer from directly.
+    let git = tool.eq_ignore_ascii_case("git");
+    // A wider preview (`offload.previewChars`) is for results with no view tag, and only while the pointer it makes is
+    // smaller than the text it replaces.
+    if !git
+        && !carries_view(tool)
+        && let Some(width) = limits.preview_chars.filter(|width| *width > PREVIEW)
+    {
+        let wide = pointer_text(tool, &artifact, text, git, build_head_preview(text, width));
+        if u16_len(&wide) < u16_len(text) {
+            return Some(wide);
+        }
+    }
+    let preview = build_preview(text, if git { GIT_PREVIEW } else { PREVIEW });
+    Some(pointer_text(tool, &artifact, text, git, preview))
 }
 
 fn text_len(part: &ContentPart) -> usize {
@@ -293,17 +358,29 @@ mod tests {
     }
 
     /// An edit's line view tag stands where no preview holds it apart from the rows above it, by these two bounds
-    /// (`tag_below` in `mixdog-tools`).
+    /// (`tag_below` in `mixdog-tools`); the preview a view-bearing result gets is always the 512-unit one.
     #[test]
     fn a_preview_keeps_at_least_the_head_and_at_most_the_tail_the_line_view_tags_rely_on() {
+        preview_keeps_the_bounds(|text| build_preview(text, PREVIEW));
+    }
+
+    /// The wider head-only preview of a non-view offload keeps the same tail bound (and head floor), at any width.
+    #[test]
+    fn a_head_only_preview_keeps_the_same_bounds() {
+        for width in [PREVIEW + 1, 1_024, 8_000] {
+            preview_keeps_the_bounds(|text| build_head_preview(text, width));
+        }
+    }
+
+    fn preview_keeps_the_bounds(preview_of: impl Fn(&str) -> (String, bool)) {
         let (head_min, tail_max) = (mixdog_tools::fs::PREVIEW_HEAD, mixdog_tools::fs::PREVIEW_TAIL);
         for at in 0..600 {
-            let text = format!("{}\n{}", "a".repeat(at), "b".repeat(2_000));
-            let (preview, truncated) = build_preview(&text, PREVIEW);
+            let text = format!("{}\n{}", "a".repeat(at), "b".repeat(20_000));
+            let (preview, truncated) = preview_of(&text);
             let head = &preview[..preview.find("\n... [preview middle omitted").expect("a cut preview")];
             assert!(truncated && u16_len(head) >= head_min, "a break at {at} cut the head to {}", u16_len(head));
-            let text = format!("{}\n{}", "b".repeat(2_000), "c".repeat(at));
-            let (preview, _) = build_preview(&text, PREVIEW);
+            let text = format!("{}\n{}", "b".repeat(20_000), "c".repeat(at));
+            let (preview, _) = preview_of(&text);
             let tail = &preview[preview.find("] ...\n").expect("a cut preview") + "] ...\n".len()..];
             assert!(u16_len(tail) <= tail_max, "a break {at} from the end kept a tail of {}", u16_len(tail));
         }
@@ -313,7 +390,7 @@ mod tests {
     async fn a_large_result_becomes_a_pointer_and_a_head_tail_preview() {
         let store = Store(Mutex::new(Vec::new()));
         let text = format!("{}\n{}", "a".repeat(30_000), "z".repeat(30_000));
-        let out = offload_result(&store, "grep", &Content::Text(text.clone().into()), false).await;
+        let out = offload_result(&store, "grep", &Content::Text(text.clone().into()), false, &OffloadLimits::default()).await;
         let Content::Text(out) = out else { panic!() };
         assert!(out.starts_with("[tool output offloaded: grep → /art/x.txt (59 KB, 2 lines)]\n\n"));
         assert!(out.contains("\n... [preview middle omitted — 58 KB] ...\n"));
@@ -325,15 +402,15 @@ mod tests {
         assert_eq!(store.0.lock().unwrap().len(), 1);
         // read-like tools and small errors stay inline
         let big = Content::Text("x".repeat(60_000).into());
-        assert_eq!(offload_result(&store, "read", &big, false).await, big);
+        assert_eq!(offload_result(&store, "read", &big, false, &OffloadLimits::default()).await, big);
         let error = Content::Text(format!("Error: {}", "e".repeat(30_000)).into());
-        assert_eq!(offload_result(&store, "grep", &error, false).await, error);
+        assert_eq!(offload_result(&store, "grep", &error, false, &OffloadLimits::default()).await, error);
     }
     #[tokio::test]
     async fn an_offloaded_git_output_gives_no_second_narrowing_instruction() {
         let store = Store(Mutex::new(Vec::new()));
         let text = format!("{}\n{}", "a".repeat(30_000), "z".repeat(30_000));
-        let Content::Text(out) = offload_result(&store, "git", &Content::Text(text.into()), false).await else { panic!() };
+        let Content::Text(out) = offload_result(&store, "git", &Content::Text(text.into()), false, &OffloadLimits::default()).await else { panic!() };
         assert!(out.ends_with("full output: /art/x.txt]"), "{out}");
         assert!(!out.contains("narrow:") && !out.contains("offset/limit"), "{out}");
     }
@@ -343,9 +420,9 @@ mod tests {
     async fn an_error_stays_inline_by_its_text() {
         let store = Store(Mutex::new(Vec::new()));
         let error = Content::Text(format!("Error: {}", "e".repeat(25_000)).into());
-        assert_eq!(offload_result(&store, "grep", &error, false).await, error);
+        assert_eq!(offload_result(&store, "grep", &error, false, &OffloadLimits::default()).await, error);
         let dump = Content::Text("e".repeat(25_000).into());
-        let out = offload_result(&store, "grep", &dump, false).await;
+        let out = offload_result(&store, "grep", &dump, false, &OffloadLimits::default()).await;
         assert!(matches!(&out, Content::Text(t) if t.starts_with(OFFLOAD_PREFIX)));
     }
     #[tokio::test]
@@ -362,9 +439,10 @@ mod tests {
         }
         let body = "result".repeat(10_000);
         let mut entries = [BatchEntry { tool: "grep".into(), content: Content::Text(body.clone().into()) }];
+        let limits = OffloadLimits::default();
         tokio::select! {
             biased;
-            _ = offload_batch(&Pending, &mut entries) => panic!("persistence is still pending"),
+            _ = offload_batch(&Pending, &mut entries, &limits) => panic!("persistence is still pending"),
             _ = std::future::ready(()) => {}
         }
         assert_eq!(entries[0].content, Content::Text(body.into()));
@@ -381,25 +459,129 @@ mod tests {
             BatchEntry { tool: "code_graph".into(), content: part(49_000) },
             BatchEntry { tool: "tree".into(), content: part(49_000) },
         ];
-        offload_batch(&store, &mut entries).await;
+        offload_batch(&store, &mut entries, &OffloadLimits::default()).await;
         // 245k > 200k: one forced offload, the latest of the equal results
         let offloaded: Vec<bool> = entries.iter().map(|e| matches!(&e.content, Content::Text(t) if is_offloaded(t))).collect();
         assert_eq!(offloaded, [false, false, false, false, true]);
     }
+
+    fn freedog() -> OffloadLimits {
+        OffloadLimits::from_knobs(&HarnessKnobs {
+            offload_default_chars: Some(50_000),
+            offload_grep_chars: Some(50_000),
+            offload_shell_chars: Some(30_000),
+            offload_preview_chars: Some(8_000),
+            ..HarnessKnobs::default()
+        })
+    }
+
+    #[test]
+    fn absent_knobs_keep_every_shipped_threshold() {
+        let shipped = OffloadLimits::default();
+        assert_eq!((shipped.default_chars, shipped.grep_chars, shipped.shell_chars, shipped.preview_chars), (50_000, 20_000, 30_000, None));
+        assert_eq!(OffloadLimits::from_knobs(&HarnessKnobs::default()), shipped);
+        assert_eq!(OffloadLimits::from_knobs(&HarnessKnobs { offload_grep_chars: Some(0), ..HarnessKnobs::default() }), shipped);
+        for (tool, limit) in [
+            ("grep", 20_000),
+            ("Grep", 20_000),
+            ("glob", 50_000),
+            ("list", 50_000),
+            ("tree", 50_000),
+            ("find_files", 50_000),
+            ("code_graph", 50_000),
+            ("bash_session", 30_000),
+            ("terminal", 30_000),
+            ("edit", 50_000),
+            ("anything_else", 50_000),
+            ("read", usize::MAX),
+            ("shell", usize::MAX),
+            ("task", usize::MAX),
+        ] {
+            assert_eq!(threshold(tool, &shipped), limit, "{tool}");
+        }
+    }
+
+    #[test]
+    fn each_threshold_knob_moves_only_its_tools() {
+        let limits = OffloadLimits::from_knobs(&HarnessKnobs {
+            offload_default_chars: Some(60_000),
+            offload_grep_chars: Some(50_000),
+            offload_shell_chars: Some(40_000),
+            ..HarnessKnobs::default()
+        });
+        assert_eq!(
+            ["grep", "glob", "code_graph", "edit", "bash_session", "terminal", "read"].map(|tool| threshold(tool, &limits)),
+            [50_000, 60_000, 60_000, 60_000, 40_000, 40_000, usize::MAX]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_grep_result_between_the_old_and_new_limit_stays_inline_only_under_the_knob() {
+        let store = Store(Mutex::new(Vec::new()));
+        let body = Content::Text("g".repeat(35_000).into());
+        let shipped = offload_result(&store, "grep", &body, false, &OffloadLimits::default()).await;
+        assert!(matches!(&shipped, Content::Text(t) if is_offloaded(t)));
+        assert_eq!(offload_result(&store, "grep", &body, false, &freedog()).await, body);
+        let shell = Content::Text("s".repeat(35_000).into());
+        assert!(matches!(&offload_result(&store, "terminal", &shell, false, &OffloadLimits::default()).await, Content::Text(t) if is_offloaded(t)));
+        let wide = OffloadLimits { shell_chars: 40_000, ..OffloadLimits::default() };
+        assert_eq!(offload_result(&store, "terminal", &shell, false, &wide).await, shell);
+        let other = Content::Text("o".repeat(55_000).into());
+        assert!(matches!(&offload_result(&store, "list", &other, false, &OffloadLimits::default()).await, Content::Text(t) if is_offloaded(t)));
+        let wide = OffloadLimits { default_chars: 60_000, ..OffloadLimits::default() };
+        assert_eq!(offload_result(&store, "list", &other, false, &wide).await, other);
+    }
+
+    #[tokio::test]
+    async fn the_preview_knob_widens_only_an_offload_without_a_view() {
+        let store = Store(Mutex::new(Vec::new()));
+        let text: String = (0..6_000).map(|i| format!("row {i}\n")).collect();
+        let content = Content::Text(text.clone().into());
+        let shipped = OffloadLimits::default();
+        let Content::Text(narrow) = offload_result(&store, "list", &content, false, &shipped).await else { panic!() };
+        let Content::Text(wide) = offload_result(&store, "list", &content, false, &freedog()).await else { panic!() };
+        assert!(u16_len(&narrow) < 1_000, "{}", u16_len(&narrow));
+        assert!((7_000..9_000).contains(&u16_len(&wide)), "{}", u16_len(&wide));
+        assert!(wide.starts_with("[tool output offloaded: list → /art/x.txt"));
+        let tail = wide.split("] ...\n").nth(1).and_then(|t| t.strip_suffix("\n[preview truncated; full output preserved at the artifact path above]"));
+        assert!(tail.is_some_and(|tail| u16_len(tail) <= mixdog_tools::fs::PREVIEW_TAIL), "{wide}");
+        // The tools whose results carry a view tag, and git, keep the preview they had.
+        for tool in ["grep", "code_graph", "edit"] {
+            let (a, b) = (
+                offload_result(&store, tool, &Content::Text(text.clone().into()), true, &shipped).await,
+                offload_result(&store, tool, &Content::Text(text.clone().into()), true, &freedog()).await,
+            );
+            assert_eq!(a, b, "{tool}");
+        }
+        let (a, b) = (offload_result(&store, "git", &content, false, &shipped).await, offload_result(&store, "git", &content, false, &freedog()).await);
+        assert_eq!(a, b);
+    }
+
+    #[tokio::test]
+    async fn a_wide_preview_that_would_not_shrink_the_result_is_not_used() {
+        let store = Store(Mutex::new(Vec::new()));
+        let short = Content::Text("a".repeat(8_100).into());
+        let (a, b) = (
+            offload_result(&store, "list", &short, true, &OffloadLimits::default()).await,
+            offload_result(&store, "list", &short, true, &freedog()).await,
+        );
+        assert_eq!(a, b);
+        assert!(matches!(&b, Content::Text(t) if is_offloaded(t) && u16_len(t) < 1_000));
+    }
 }
 
 /// Characters a tool's result may keep inline (`usize::MAX`: never offloaded).
-pub fn threshold(tool: &str) -> usize {
+pub fn threshold(tool: &str, limits: &OffloadLimits) -> usize {
     let tool = tool.to_lowercase();
     if self_bounded(&tool) {
         return usize::MAX;
     }
     match tool.as_str() {
-        "grep" => GREP_THRESHOLD,
-        "glob" | "list" | "tree" | "find_files" | "code_graph" => DEFAULT_THRESHOLD,
-        "bash_session" | "terminal" => SHELL_SESSION_THRESHOLD,
+        "grep" => limits.grep_chars,
+        "glob" | "list" | "tree" | "find_files" | "code_graph" => limits.default_chars,
+        "bash_session" | "terminal" => limits.shell_chars,
         "setup" => setup_threshold(),
-        _ => DEFAULT_THRESHOLD,
+        _ => limits.default_chars,
     }
 }
 /// `SETUP_OUTPUT_MAX_BYTES` (`MIXDOG_SETUP_OUTPUT_MAX_BYTES`, 20 KiB): the setup result's cap and its inline-offload threshold.
@@ -412,8 +594,8 @@ fn setup_threshold() -> usize {
 /// up to the global default so the model can self-correct without a read turn.
 /// An error is the text that reads as one (the first text part of a structured
 /// result), whatever kind the call was recorded with.
-pub async fn offload_result(store: &dyn ArtifactStore, tool: &str, content: &Content, force: bool) -> Content {
-    match planned_offload(store, tool, content, force).await {
+pub async fn offload_result(store: &dyn ArtifactStore, tool: &str, content: &Content, force: bool, limits: &OffloadLimits) -> Content {
+    match planned_offload(store, tool, content, force, limits).await {
         None => content.clone(),
         Some(Replacement::Text(text)) => Content::Text(text.into()),
         Some(Replacement::Parts(mut edits)) => {
@@ -423,8 +605,8 @@ pub async fn offload_result(store: &dyn ArtifactStore, tool: &str, content: &Con
     }
 }
 
-async fn offload_in_place(store: &dyn ArtifactStore, tool: &str, content: &mut Content, force: bool) {
-    match planned_offload(store, tool, content, force).await {
+async fn offload_in_place(store: &dyn ArtifactStore, tool: &str, content: &mut Content, force: bool, limits: &OffloadLimits) {
+    match planned_offload(store, tool, content, force, limits).await {
         None => {}
         Some(Replacement::Text(text)) => *content = Content::Text(text.into()),
         Some(Replacement::Parts(edits)) => {
@@ -442,22 +624,22 @@ enum Replacement {
 }
 
 // A cancelled persist must leave the caller's entry untouched, including for a multipart result.
-async fn planned_offload(store: &dyn ArtifactStore, tool: &str, content: &Content, force: bool) -> Option<Replacement> {
+async fn planned_offload(store: &dyn ArtifactStore, tool: &str, content: &Content, force: bool, limits: &OffloadLimits) -> Option<Replacement> {
     match content {
         Content::Text(text) => {
-            if is_offloaded(text) || (!force && u16_len(text) <= threshold(tool)) {
+            if is_offloaded(text) || (!force && u16_len(text) <= threshold(tool, limits)) {
                 return None;
             }
-            if !force && reads_as_error(text) && u16_len(text) <= DEFAULT_THRESHOLD {
+            if !force && reads_as_error(text) && u16_len(text) <= limits.default_chars {
                 return None;
             }
-            offload_text(store, tool, text).await.map(Replacement::Text)
+            offload_text(store, tool, text, limits).await.map(Replacement::Text)
         }
         Content::Parts(parts) => {
             if !parts.iter().any(|p| matches!(p, ContentPart::Text(_, _))) {
                 return None;
             }
-            let limit = if force { 0 } else { threshold(tool) };
+            let limit = if force { 0 } else { threshold(tool, limits) };
             let mut inline = parts.iter().map(text_len).sum::<usize>();
             if inline <= limit {
                 return None;
@@ -466,7 +648,7 @@ async fn planned_offload(store: &dyn ArtifactStore, tool: &str, content: &Conten
                 ContentPart::Text(text, _) => Some(text.as_str()),
                 _ => None,
             });
-            if !force && first_text.is_some_and(reads_as_error) && inline <= DEFAULT_THRESHOLD {
+            if !force && first_text.is_some_and(reads_as_error) && inline <= limits.default_chars {
                 return None;
             }
             let mut order: Vec<usize> = (0..parts.len()).filter(|i| is_offloadable_part(&parts[*i])).collect();
@@ -476,7 +658,7 @@ async fn planned_offload(store: &dyn ArtifactStore, tool: &str, content: &Conten
                 let ContentPart::Text(text, _) = &parts[index] else {
                     continue;
                 };
-                let Some(replaced) = offload_text(store, tool, text).await else {
+                let Some(replaced) = offload_text(store, tool, text, limits).await else {
                     continue;
                 };
                 inline = inline + u16_len(&replaced) - u16_len(text);
@@ -491,8 +673,8 @@ async fn planned_offload(store: &dyn ArtifactStore, tool: &str, content: &Conten
 }
 /// Per-tool limits first, then the message-level budget across the batch's
 /// remaining text results: largest first, ties preferring the latest result.
-pub async fn offload_batch(store: &dyn ArtifactStore, entries: &mut [BatchEntry]) {
-    futures::future::join_all(entries.iter_mut().map(|entry| offload_in_place(store, &entry.tool, &mut entry.content, false))).await;
+pub async fn offload_batch(store: &dyn ArtifactStore, entries: &mut [BatchEntry], limits: &OffloadLimits) {
+    futures::future::join_all(entries.iter_mut().map(|entry| offload_in_place(store, &entry.tool, &mut entry.content, false, limits))).await;
     let eligible = |e: &BatchEntry| !aggregate_excluded(&e.tool);
     let mut total: usize = entries.iter().filter(|e| eligible(e)).map(|e| inline_len(&e.content)).sum();
     let mut attempted = vec![false; entries.len()];
@@ -511,7 +693,7 @@ pub async fn offload_batch(store: &dyn ArtifactStore, entries: &mut [BatchEntry]
         attempted[index] = true;
         let before = inline_len(&entries[index].content);
         let entry = &mut entries[index];
-        offload_in_place(store, &entry.tool, &mut entry.content, true).await;
+        offload_in_place(store, &entry.tool, &mut entry.content, true, limits).await;
         let after = inline_len(&entry.content);
         total = (total as i64 + after as i64 - before as i64).max(0) as usize;
     }
