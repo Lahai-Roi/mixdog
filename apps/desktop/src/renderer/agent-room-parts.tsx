@@ -58,15 +58,17 @@ export function RoomMemberFace({
   member,
   className = '',
   state,
+  independent,
 }: {
   member: RoomMemberLabel;
   className?: string;
   /** A motion to ask for (agent-avatar.tsx); still by default. */
   state?: AvatarMotionState;
+  independent?: boolean;
 }) {
   return (
     <span className={`agent-room-face ${className}`.trim()}>
-      <AgentAvatar agentId={member.id} avatar={member.avatar} state={state} />
+      <AgentAvatar agentId={member.id} avatar={member.avatar} state={state} independent={independent} />
     </span>
   );
 }

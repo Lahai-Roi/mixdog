@@ -68,6 +68,7 @@ import { ConnectorChatCard } from './connector-card';
 import { HeightSeat } from './transcript-height-motion';
 import { connectorCardIds } from './connectors-model';
 import { useRoomContacts } from './agent-room-parts';
+import { type AvatarMotionState, useArrivalPulse } from './avatar-motion';
 import type { DesktopPromptContent, DesktopSubmitOptions } from '../shared/contract';
 import type { ConversationProps } from './conversation-pane-props';
 import { type TurnCardsSeat, transcriptRowNode } from './conversation-support';
@@ -140,6 +141,132 @@ function LiveThinkingRow({
   return transcriptRowNode(row, { ...options, snapshot });
 }
 
+type LatestAgentFaceTarget = { index: number; state: 'idle' | 'typing' } | null;
+
+const latestAgentFaceCache = new WeakMap<
+  readonly TranscriptRowModel[],
+  { sig: string; target: LatestAgentFaceTarget }
+>();
+
+/** Finds the single bottom-most agent message run in `rows` whose face should
+ *  animate: null when a leading typing row already owns the animated face, or
+ *  the opening row of the latest agent run (`typing` if a non-leading typing
+ *  row continues that run, otherwise `idle`). Cached per `rows` snapshot. */
+export function latestAgentFaceTarget(
+  rows: readonly TranscriptRowModel[],
+  {
+    cardKey,
+    inRoom,
+    roomTyping,
+    hasQuestionCard,
+    waiting,
+    roomTypingKey = '',
+  }: {
+    cardKey: string | undefined;
+    inRoom: boolean;
+    roomTyping: ReturnType<typeof roomTypingOf>;
+    hasQuestionCard: boolean;
+    waiting: ReadonlySet<string>;
+    roomTypingKey?: string;
+  }
+): LatestAgentFaceTarget {
+  const sig = `${cardKey ?? ''}\0${inRoom ? 1 : 0}\0${roomTypingKey}\0${hasQuestionCard ? 1 : 0}\0${[...waiting].join(',')}`;
+  const cached = latestAgentFaceCache.get(rows);
+  if (cached && cached.sig === sig) return cached.target;
+
+  let inheritedTyping = false;
+  let target: LatestAgentFaceTarget = null;
+  for (let i = rows.length - 1; i >= 0; i -= 1) {
+    const row = rows[i];
+    if (row._tag === 'Thinking') {
+      if (inRoom) {
+        if (roomTyping && !hasQuestionCard) {
+          target = null;
+          break;
+        }
+      } else if (!hasQuestionCard && agentTypingShown(rows, i)) {
+        if (agentTypingLead(rows, i, '')) {
+          target = null;
+          break;
+        }
+        inheritedTyping = true;
+      }
+      continue;
+    }
+    const item = row._tag === 'AssistantPart' ? row.item : undefined;
+    if (row._tag === 'AssistantPart' && agentReplyUnfinished(row.live, row.item)) {
+      if (handoffLinesAt(rows, i).length) {
+        if (agentTypingLead(rows, i, '')) {
+          target = null;
+          break;
+        }
+        inheritedTyping = true;
+      }
+      continue;
+    }
+    if (item?.kind === 'notice' && item.room?.kind === 'typing') {
+      const speaker = item.room.speaker || '';
+      if (agentTypingLead(rows, i, speaker, cardKey)) {
+        target = null;
+        break;
+      }
+      inheritedTyping = true;
+      continue;
+    }
+    if (
+      row._tag === 'ToolActivity' ||
+      (row._tag === 'UserMessage' && chatRoutineTriggerOf(row.item)) ||
+      roomPassIsQuiet(item) ||
+      taskReportHidden(rows, i, waiting) ||
+      routineReplyIsQuiet(item)
+    ) {
+      continue;
+    }
+    const place = agentChatPlace(rows, i, cardKey);
+    if (place?.side !== 'agent') continue;
+    const routine = chatRoutineOf(item);
+    const group = routine ? routineGroupOf(rows, i, cardKey) : null;
+    const renderedIndex = group ? (group.at(-1) ?? i) : i;
+    const firstRowIndex = group ? group[0] : i;
+    const firstPlace = firstRowIndex === i ? place : agentChatPlace(rows, firstRowIndex, cardKey);
+    if (firstPlace?.first) {
+      target = { index: renderedIndex, state: inheritedTyping ? 'typing' : 'idle' };
+      break;
+    }
+    // Walk back within this run to locate the opening row that renders the face.
+    for (let back = firstRowIndex - 1; back >= 0; back -= 1) {
+      const backRow = rows[back];
+      const backItem = backRow._tag === 'AssistantPart' ? backRow.item : undefined;
+      if (
+        backRow._tag === 'Thinking' ||
+        backRow._tag === 'ToolActivity' ||
+        (backRow._tag === 'AssistantPart' && agentReplyUnfinished(backRow.live, backRow.item)) ||
+        (backRow._tag === 'UserMessage' && chatRoutineTriggerOf(backRow.item)) ||
+        roomPassIsQuiet(backItem) ||
+        taskReportHidden(rows, back, waiting) ||
+        routineReplyIsQuiet(backItem)
+      ) {
+        continue;
+      }
+      const backPlace = agentChatPlace(rows, back, cardKey);
+      if (!backPlace || backPlace.side === 'hidden') continue;
+      if (backPlace.side !== 'agent') break;
+      const backRoutine = chatRoutineOf(backItem);
+      const backGroup = backRoutine ? routineGroupOf(rows, back, cardKey) : null;
+      const backRendered = backGroup ? (backGroup.at(-1) ?? back) : back;
+      const backFirstIdx = backGroup ? backGroup[0] : back;
+      const backFirstPlace = backFirstIdx === back ? backPlace : agentChatPlace(rows, backFirstIdx, cardKey);
+      if (backFirstPlace?.first) {
+        target = { index: backRendered, state: inheritedTyping ? 'typing' : 'idle' };
+        break;
+      }
+    }
+    break;
+  }
+
+  latestAgentFaceCache.set(rows, { sig, target });
+  return target;
+}
 // A line outside any run, in the bubble column (tool-round records, cards).
 function asideRow(children: ReactNode): ReactNode {
   return createElement(AgentChatRow, { place: null, member: null }, children);
@@ -513,6 +640,24 @@ export function useConversationRowRenderer({
   const askingKey = asking.length ? asking.join('\0') : '';
   const roomLabel = agentMode ? label : null;
 
+  const latestAgentReplyKey = useMemo(() => {
+    if (!agentMode) return '';
+    for (let i = settledItems.length - 1; i >= 0; i -= 1) {
+      const entry = settledItems[i];
+      if (entry.kind === 'assistant' && String(entry.text || '').trim()) {
+        return entry.id != null ? String(entry.id) : `${entry.turnKey ?? ''}:${i}`;
+      }
+    }
+    return '';
+  }, [agentMode, settledItems]);
+  const sawBusyRef = useRef({ sessionId: snapshotSessionId, seen: false });
+  if (sawBusyRef.current.sessionId !== snapshotSessionId) {
+    sawBusyRef.current = { sessionId: snapshotSessionId, seen: false };
+  }
+  if (snapshotBusy) sawBusyRef.current.seen = true;
+  const replyPulse = useArrivalPulse(latestAgentReplyKey, snapshotSessionId, !agentMode || snapshotBusy, {
+    pulseOnFirst: sawBusyRef.current.seen,
+  });
   // The loops of the rows shown; the live rows' own where both hold an end. Kept while unchanged: a streamed frame
   // gives new rows, and every footer hears this.
   const running = snapshotBusy || optimisticActivityStartedAt > 0;
@@ -654,6 +799,8 @@ export function useConversationRowRenderer({
           homeAgent,
           inRoom,
           roomTyping: currentRoomTyping,
+          roomTypingKey,
+          replyPulse,
           questionCard,
           cardKey,
           disclosureScope,
@@ -735,6 +882,7 @@ export function useConversationRowRenderer({
       retryDisabled,
       roomLabel,
       roomTypingKey,
+      replyPulse,
       snapshotBusy,
       snapshotSessionId,
       spinnerFeed,
@@ -760,6 +908,8 @@ function agentChatRow(
     homeAgent,
     inRoom,
     roomTyping,
+    roomTypingKey,
+    replyPulse,
     questionCard,
     cardKey,
     disclosureScope,
@@ -771,6 +921,8 @@ function agentChatRow(
     homeAgent: string;
     inRoom: boolean;
     roomTyping: ReturnType<typeof roomTypingOf>;
+    roomTypingKey: string;
+    replyPulse: boolean;
     questionCard: ReactNode;
     cardKey: string | undefined;
     disclosureScope: string;
@@ -851,9 +1003,23 @@ function agentChatRow(
   // The turn's last reply carries its hand-off lines, under the bubble and its time.
   const after = row._tag === 'ToolActivity' ? undefined : block;
   const copyText = chatCopyText(rows, index, Boolean(routine));
+  const latestFace = latestAgentFaceTarget(rows, {
+    cardKey,
+    inRoom,
+    roomTyping,
+    hasQuestionCard: Boolean(questionCard),
+    waiting,
+    roomTypingKey,
+  });
+  let faceState: AvatarMotionState | undefined;
+  let faceIndependent = false;
+  if (latestFace && latestFace.index === index) {
+    faceState = latestFace.state === 'typing' ? 'typing' : replyPulse ? 'message' : 'idle';
+    faceIndependent = true;
+  }
   const bubble = createElement(
     AgentChatRow,
-    { place: cardPlace, member: named, card: Boolean(routine), after, copyText },
+    { place: cardPlace, member: named, card: Boolean(routine), faceState, faceIndependent, after, copyText },
     body
   );
   // The turn's end seats its visualize cards under its reply (or the error

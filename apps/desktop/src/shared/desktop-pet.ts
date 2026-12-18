@@ -97,6 +97,9 @@ export interface DesktopPetFace {
   members: DesktopPetMember[];
 }
 
+/** Avatar animation state for the pet's face (matches agent-avatar states). */
+export type DesktopPetMotion = 'idle' | 'typing' | 'message';
+
 /** Published by the app window for the followed session. */
 export interface DesktopPetState {
   sessionId: string;
@@ -105,6 +108,8 @@ export interface DesktopPetState {
   /** Mixy's chat is the app window's focused view: the pet stays quiet (no
    *  bubble; the chat shows the same) and a click focuses its composer. */
   quiet: boolean;
+  /** Live avatar motion state (persists even while `quiet` hides the bubble). */
+  motion?: DesktopPetMotion;
 }
 
 /** The app's chat look, read off its composer: light/dark and the resolved

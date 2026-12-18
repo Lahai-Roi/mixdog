@@ -2249,7 +2249,11 @@ export function requiredDesktopPetState(value: unknown): DesktopPetState {
   if (!Array.isArray(face.members) || face.members.length > PET_MEMBERS_MAX) {
     throw new TypeError('pet face members are invalid.');
   }
-  return {
+  const motion = state.motion;
+  if (motion !== undefined && motion !== 'idle' && motion !== 'typing' && motion !== 'message') {
+    throw new TypeError('pet motion is invalid.');
+  }
+  const out: DesktopPetState = {
     sessionId,
     bubble: requiredDesktopPetBubble(state.bubble),
     face: {
@@ -2265,6 +2269,8 @@ export function requiredDesktopPetState(value: unknown): DesktopPetState {
     },
     quiet: state.quiet === true,
   };
+  if (motion !== undefined) out.motion = motion;
+  return out;
 }
 
 /** A quick message: plain text, trimmed, within the send limit. */

@@ -2005,6 +2005,9 @@ test('pet IPC validation keeps only the narrow state and bounded inputs', () => 
   assert.throws(() => requiredDesktopPetState({ ...STATE, sessionId: 'a/b' }), /session id/);
   assert.equal(requiredDesktopPetState({ ...STATE, quiet: 'yes' }).quiet, false, 'quiet only when exactly true');
   assert.equal(requiredDesktopPetState({ ...STATE, quiet: true }).quiet, true);
+  assert.equal(requiredDesktopPetState({ ...STATE, motion: 'typing' }).motion, 'typing');
+  assert.equal(requiredDesktopPetState({ ...STATE, motion: 'message' }).motion, 'message');
+  assert.throws(() => requiredDesktopPetState({ ...STATE, motion: 'running' }), /motion/);
   assert.throws(() => requiredDesktopPetState({ ...STATE, bubble: { kind: 'reply', key: 'k', text: 'a\u0007' } }));
   assert.throws(() =>
     requiredDesktopPetState({ ...STATE, face: { room: true, members: Array(5).fill(STATE.face.members[0]) } })

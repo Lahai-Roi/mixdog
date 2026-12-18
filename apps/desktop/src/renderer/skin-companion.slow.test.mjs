@@ -997,11 +997,71 @@ test('a picture face (#178): an empty box while it loads, the picture once read,
   for (let wait = 0; wait < 100 && !face()?.querySelector('img'); wait += 1) await turn();
   assert.equal(face().querySelector('img')?.getAttribute('src'), 'data:image/png;base64,AAAA', 'the picture');
   assert.equal(face().querySelector('svg'), null);
+  // Multi-state animated webp: switches across idle / working(typing) / reply(message) / quiet motion and pauses when hidden.
+  const realImgForWebp = globalThis.Image;
+  const hiddenDesc = Object.getOwnPropertyDescriptor(dom.document, 'hidden');
+  Object.defineProperty(dom.document, 'hidden', { configurable: true, get: () => false });
+  dom.document.dispatchEvent(new dom.window.Event('visibilitychange'));
+  globalThis.Image = class {
+    naturalWidth = 64;
+    naturalHeight = 64;
+    set src(_value) {
+      queueMicrotask(() => this.onload?.());
+    }
+  };
+  try {
+    const multiView = (overrides = {}) => ({
+      ...view('idle-aaaaaaaaaaaa.webp'),
+      face: {
+        room: false,
+        members: [
+          {
+            id: lead,
+            name: '하치와레',
+            avatar: {
+              kind: 'custom',
+              states: {
+                idle: 'idle-aaaaaaaaaaaa.webp',
+                typing: 'typing-bbbbbbbbbbbb.webp',
+                message: 'message-cccccccccccc.webp',
+              },
+            },
+          },
+        ],
+      },
+      ...overrides,
+    });
+    flushSync(() => showView(multiView()));
+    for (let wait = 0; wait < 100 && asked.length < 2; wait += 1) await turn();
+    asked[1].resolve({
+      states: {
+        idle: { file: 'idle-aaaaaaaaaaaa.webp', url: 'data:image/webp;base64,IDLE', poster: 'data:image/png;base64,IDLE0' },
+        typing: { file: 'typing-bbbbbbbbbbbb.webp', url: 'data:image/webp;base64,TYPE', poster: 'data:image/png;base64,TYPE0' },
+        message: { file: 'message-cccccccccccc.webp', url: 'data:image/webp;base64,MSG', poster: 'data:image/png;base64,MSG0' },
+      },
+    });
+    for (let wait = 0; wait < 100 && face()?.querySelector('img')?.getAttribute('src') !== 'data:image/webp;base64,IDLE'; wait += 1)
+      await turn();
+    assert.equal(face().querySelector('img')?.getAttribute('src'), 'data:image/webp;base64,IDLE', 'idle animated webp');
+    flushSync(() => showView(multiView({ bubble: { kind: 'working' }, motion: 'typing' })));
+    assert.equal(face().querySelector('img')?.getAttribute('src'), 'data:image/webp;base64,TYPE', 'working shows typing webp');
+    flushSync(() => showView(multiView({ bubble: { kind: 'reply', key: 'r1', text: 'done' }, motion: 'message' })));
+    assert.equal(face().querySelector('img')?.getAttribute('src'), 'data:image/webp;base64,MSG', 'reply shows message webp');
+    flushSync(() => showView(multiView({ quiet: true, bubble: { kind: 'idle' }, motion: 'typing' })));
+    assert.equal(face().querySelector('img')?.getAttribute('src'), 'data:image/webp;base64,TYPE', 'quiet working still shows typing webp');
+    flushSync(() => showView(multiView({ visible: false, bubble: { kind: 'working' }, motion: 'typing' })));
+    assert.equal(face().querySelector('img')?.getAttribute('src'), 'data:image/png;base64,TYPE0', 'hidden pet drops to still poster');
+  } finally {
+    globalThis.Image = realImgForWebp;
+    if (hiddenDesc) Object.defineProperty(dom.document, 'hidden', hiddenDesc);
+    else delete dom.document.hidden;
+    dom.document.dispatchEvent(new dom.window.Event('visibilitychange'));
+  }
   // A new picture that cannot be read: empty while asked, then the mascot.
   flushSync(() => showView(view('idle-ffffffffffff.png')));
-  for (let wait = 0; wait < 100 && asked.length < 2; wait += 1) await turn();
+  for (let wait = 0; wait < 100 && asked.length < 3; wait += 1) await turn();
   assert.equal(face().children.length, 0, 'the new picture loading: nothing drawn');
-  asked[1].reject(new Error('gone'));
+  asked[2].reject(new Error('gone'));
   for (let wait = 0; wait < 100 && !face()?.querySelector('svg'); wait += 1) await turn();
   assert.ok(face().querySelector('svg'), 'unreadable: the mascot in its place');
   assert.equal(face().querySelector('img'), null);
@@ -1025,8 +1085,8 @@ test('a picture face (#178): an empty box while it loads, the picture once read,
     globalThis.Image = realImage;
   });
   flushSync(() => showView(view('idle-eeeeeeeeeeee.gif')));
-  for (let wait = 0; wait < 100 && asked.length < 3; wait += 1) await turn();
-  asked[2].resolve({
+  for (let wait = 0; wait < 100 && asked.length < 4; wait += 1) await turn();
+  asked[3].resolve({
     states: { idle: { file: 'idle-eeeeeeeeeeee.gif', url: 'data:image/gif;base64,R0lGODlh', poster: '' } },
   });
   for (let wait = 0; wait < 100 && !face()?.querySelector('svg'); wait += 1) await turn();
@@ -2525,8 +2585,26 @@ test("on Mixy's own view the pet goes quiet: no symbols or reply, the reply coun
   await lane([prompt('u1')], true);
   assert.deepEqual(last().bubble, { kind: 'idle' }, 'working: no "…" on Mixy\'s view');
   assert.equal(last().quiet, true);
+  assert.equal(last().motion, 'typing', 'quiet working still publishes typing motion');
+  // Approval outranks working even while quiet.
+  await act(async () => {
+    revision += 1;
+    defaultSessionLaneStore.apply({
+      sessionId,
+      frameSource: 'live',
+      snapshot: {
+        sessionId,
+        contentRevision: revision,
+        busy: true,
+        items: [prompt('u1')],
+        toolApproval: { id: 'req1', kind: 'command', command: 'echo ok' },
+      },
+    });
+  });
+  assert.equal(last().motion, 'message', 'quiet approval outranks working');
   await lane([prompt('u1'), reply('a1', 'Fixed it'), done('d1', later)]);
   assert.deepEqual(last().bubble, { kind: 'idle' }, 'the reply is in the chat: no bubble');
+  assert.equal(last().motion, 'message', 'quiet completion triggers message motion');
   // A click on the quiet pet: main opens Mixy's chat; its message field takes the keyboard.
   await act(async () => opened('other-session'));
   await act(async () => new Promise((resolve) => setTimeout(resolve, 30)));

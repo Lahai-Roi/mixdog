@@ -434,6 +434,7 @@ export function AgentTypingRow({
       place={{ side: 'agent', speaker: member.id, first: lead, last: false, at: 0, newDay: false }}
       member={member}
       faceState="typing"
+      faceIndependent
       band
       after={after}
     >
@@ -459,6 +460,7 @@ export function AgentChatRow({
   member,
   card = false,
   faceState,
+  faceIndependent = false,
   band = false,
   after,
   copyText = '',
@@ -474,8 +476,9 @@ export function AgentChatRow({
   member: RoomMemberLabel | null;
   /** A routine card: it carries its own time. */
   card?: boolean;
-  /** The face's motion (the typing bubble's head-bob). */
+  /** The face's motion (the typing bubble's head-bob or latest message animation). */
   faceState?: AvatarMotionState;
+  faceIndependent?: boolean;
   /** What the reply's Copy response writes (the coding transcript's response footer copy). */
   copyText?: string;
   children?: ReactNode;
@@ -507,7 +510,14 @@ export function AgentChatRow({
         data-last={place?.last ? 'true' : undefined}
         data-card={card ? 'routine' : undefined}
       >
-        {lead && <RoomMemberFace member={member} className="mx-chat-face" state={faceState} />}
+        {lead && (
+          <RoomMemberFace
+            member={member}
+            className="mx-chat-face"
+            state={faceState}
+            independent={faceIndependent}
+          />
+        )}
         <div className="mx-chat-column">
           {lead && (
             <div

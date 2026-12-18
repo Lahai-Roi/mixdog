@@ -10,12 +10,14 @@ import {
   type DesktopPetComposer,
   type DesktopPetConfig,
   type DesktopPetLayers,
+  type DesktopPetMotion,
   type DesktopPetOption,
   type DesktopPetRect,
   type DesktopPetState,
   type DesktopPetTheme,
 } from '../shared/desktop-pet';
 import { useAgentChatSession } from './agent-chat-mode';
+import { useArrivalPulse } from './avatar-motion';
 import { useRequester } from './ApprovalCard';
 import { petApproval } from './desktop-pet-approval';
 import type { Approval } from './desktop-types';
@@ -228,12 +230,22 @@ function PetPublish({ quiet }: { quiet: boolean }) {
     ? { kind: 'idle' }
     : companionBubble({ working, approval, completion, dismissedKey: seenKey, firstSeenAt, sawWorking });
   if (bubble.kind === 'approval' && approvals.length) bubble = { kind: 'approval', approvals, total: waiting };
+  const freshCompletionKey = completion && (sawWorking || completion.at >= firstSeenAt) ? completion.key : '';
+  const quietReplyPulse = useArrivalPulse(freshCompletionKey, sessionId, working || approval, { pulseOnFirst: true });
+  const motion: DesktopPetMotion = approval
+    ? 'message'
+    : working
+      ? 'typing'
+      : bubble.kind === 'reply' || quietReplyPulse
+        ? 'message'
+        : 'idle';
   const { id, name, avatar } = label(MIXY_AGENT_ID);
   const state: DesktopPetState = {
     sessionId,
     bubble,
     face: { room: false, members: [{ id, name, avatar }] },
     quiet,
+    motion,
   };
   const key = JSON.stringify(state);
   // biome-ignore lint/correctness/useExhaustiveDependencies: key is the content signature of state

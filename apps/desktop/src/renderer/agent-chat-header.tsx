@@ -35,7 +35,7 @@ export function AgentChatIntro({ sessionId }: { sessionId: string }) {
       {room ? (
         <RoomAvatar members={room.members.map(label)} className="mx-chat-intro-face" />
       ) : (
-        <RoomMemberFace member={member} className="mx-chat-intro-face" />
+        <RoomMemberFace member={member} className="mx-chat-intro-face" state="idle" independent />
       )}
       <b>{room?.name || member.name}</b>
       {role && <span>{role}</span>}

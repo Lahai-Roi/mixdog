@@ -177,3 +177,30 @@ test('a streaming spinner sample reaches the working band without drawing the tr
   assert.match(tokens(), /42 tokens/, 'the band follows the sample');
   assert.equal(renderers.length, 1, 'the rows are not drawn again');
 });
+
+test('latestAgentFaceTarget picks only the bottom-most agent run and defers to leading typing rows', async () => {
+  const { latestAgentFaceTarget } = await import('./use-conversation-row-renderer.ts');
+  const opts = { cardKey: undefined, inRoom: false, roomTyping: null, hasQuestionCard: false, waiting: new Set() };
+  const rows = [
+    { _tag: 'UserMessage', key: 'u1', turnKey: 't1', item: { kind: 'user', text: 'hi', at: 1000 } },
+    { _tag: 'AssistantPart', key: 'a1', turnKey: 't1', live: false, item: { kind: 'assistant', text: 'first', at: 2000 } },
+    { _tag: 'UserMessage', key: 'u2', turnKey: 't2', item: { kind: 'user', text: 'next', at: 3000 } },
+    { _tag: 'AssistantPart', key: 'a2', turnKey: 't2', live: false, item: { kind: 'assistant', text: 'part 1', at: 4000 } },
+    { _tag: 'AssistantPart', key: 'a3', turnKey: 't2', live: false, item: { kind: 'assistant', text: 'part 2', at: 4100 } },
+  ];
+  assert.deepEqual(latestAgentFaceTarget(rows, opts), { index: 3, state: 'idle' }, 'opening row of bottom-most agent run');
+
+  const withSameRunTyping = [...rows, { _tag: 'Thinking', key: 'th1', turnKey: 't2' }];
+  assert.deepEqual(
+    latestAgentFaceTarget(withSameRunTyping, opts),
+    { index: 3, state: 'typing' },
+    'non-leading typing row animates the opening row of its run as typing'
+  );
+
+  const withLeadingTyping = [
+    ...rows,
+    { _tag: 'UserMessage', key: 'u3', turnKey: 't3', item: { kind: 'user', text: 'again', at: 5000 } },
+    { _tag: 'Thinking', key: 'th2', turnKey: 't3' },
+  ];
+  assert.equal(latestAgentFaceTarget(withLeadingTyping, opts), null, 'leading typing row owns the animated face');
+});

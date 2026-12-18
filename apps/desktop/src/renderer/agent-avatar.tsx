@@ -132,25 +132,56 @@ function agentAvatarImages(agentId: string, avatar: CustomAvatar): Promise<Avata
   ).catch(() => NO_IMAGES);
 }
 
+function toPosterOnlyImages(found: AvatarImages): AvatarImages {
+  const compact: Record<string, AvatarImage> = {};
+  for (const [file, image] of Object.entries(found)) {
+    // Drop animated WebP/GIF data URLs when a still PNG poster exists so still
+    // avatars (older messages, tabs, sidebar) do not pin multi-MB frames across cache trims.
+    compact[file] = image.poster ? { url: '', poster: image.poster } : image;
+  }
+  return compact;
+}
+
 /** The saved images of `avatar` (none for a mascot), once read. */
-export function useAgentAvatarImages(agentId: string, avatar: AgentAvatarValue | null): AvatarImages {
+export function useAgentAvatarImages(
+  agentId: string,
+  avatar: AgentAvatarValue | null,
+  posterOnly = false
+): AvatarImages {
   const [images, setImages] = useState<AvatarImages>(NO_IMAGES);
   const custom = avatar?.kind === 'custom' ? avatar : null;
   const key = custom ? Object.values(custom.states).join('/') : '';
+  const sourceKey = `${agentId}\0${avatar?.kind ?? ''}\0${key}`;
+  const stateRef = useRef({ sourceKey, loaded: false });
   // biome-ignore lint/correctness/useExhaustiveDependencies: `key` stands for the avatar's file names
   useEffect(() => {
-    setImages(NO_IMAGES);
+    const sameSource = stateRef.current.sourceKey === sourceKey;
+    if (!sameSource) {
+      stateRef.current = { sourceKey, loaded: false };
+      setImages(NO_IMAGES);
+    }
     // A face that is a mascot holds no custom images.
     if (avatar?.kind === 'mascot') forgetAgentAvatarImages(agentId);
-    if (!custom) return undefined;
+    if (!custom) {
+      stateRef.current = { sourceKey, loaded: false };
+      setImages(NO_IMAGES);
+      return undefined;
+    }
+    // Moving -> still on the same already-loaded avatar: compact in place with zero IPC.
+    if (posterOnly && sameSource && stateRef.current.loaded) {
+      setImages((current) => toPosterOnlyImages(current));
+      return undefined;
+    }
     let live = true;
     void agentAvatarImages(agentId, custom).then((found) => {
-      if (live) setImages(found);
+      if (!live) return;
+      stateRef.current = { sourceKey, loaded: true };
+      setImages(posterOnly ? toPosterOnlyImages(found) : found);
     });
     return () => {
       live = false;
     };
-  }, [agentId, key, avatar?.kind]);
+  }, [agentId, key, avatar?.kind, posterOnly, sourceKey]);
   return images;
 }
 
@@ -189,7 +220,7 @@ export function customAvatarSource(
 ): string {
   if (shown !== 'still') {
     const moving = image(shown);
-    return moving?.url ?? '';
+    return moving?.url || moving?.poster || '';
   }
   const still = image(reduced && requested !== 'still' ? requested : 'idle');
   return still ? still.poster || still.url : '';
@@ -203,6 +234,7 @@ export function AgentAvatar({
   className,
   state = 'still',
   priority,
+  independent = false,
 }: {
   agentId: string;
   avatar: AgentAvatarValue;
@@ -210,31 +242,22 @@ export function AgentAvatar({
   state?: AvatarMotionState;
   /** Below the state's own rank: a list row yields to the open chat. */
   priority?: number;
+  /** Animates independently of the shared single-avatar stage (still respects visibility and reduced motion). */
+  independent?: boolean;
 }) {
-  const element = useRef<Element | null>(null);
-  const shown = useAvatarMotion(state, element, priority);
-  const reduced = useReducedMotion();
-  const images = useAgentAvatarImages(agentId, avatar);
+  const [element, setElement] = useState<Element | null>(null);
+  const shown = useAvatarMotion(state, element, priority, independent);
+  const reduced = useReducedMotion(state !== 'still');
+  const images = useAgentAvatarImages(agentId, avatar, state === 'still');
   if (avatar.kind === 'custom') {
     const src = customAvatarSource((motion) => images[customAvatarStateFile(avatar, motion)], state, shown, reduced);
     if (src) {
-      return (
-        <AgentImageAvatar
-          ref={(node) => {
-            element.current = node;
-          }}
-          src={src}
-          className={className}
-          state={shown}
-        />
-      );
+      return <AgentImageAvatar ref={setElement} src={src} className={className} state={shown} />;
     }
   }
   return (
     <MascotAvatar
-      ref={(node) => {
-        element.current = node;
-      }}
+      ref={setElement}
       avatar={avatar.kind === 'mascot' ? avatar : defaultAgentAvatar(agentId)}
       className={className}
       state={shown}

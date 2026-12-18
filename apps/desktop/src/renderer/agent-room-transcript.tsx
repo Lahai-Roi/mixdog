@@ -124,7 +124,7 @@ export function RoomTranscriptRow({ item }: { item: TranscriptItem }) {
   if (room.kind === 'typing') {
     return (
       <div className="agent-room-who agent-room-typing" role="status">
-        <RoomMemberFace member={member} />
+        <RoomMemberFace member={member} state="typing" independent />
         <span>{member.name}</span>
         <span className="agent-room-dots" aria-hidden="true">
           <i />

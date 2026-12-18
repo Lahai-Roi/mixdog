@@ -7,16 +7,25 @@ import './desktop/16-overlays.css';
 import './desktop-pet.css';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { petFallbackAvatar, petMascotCells, petMemberAvatar, petPictureSource } from '../shared/desktop-pet-art';
+import {
+  petFallbackAvatar,
+  petMascotCells,
+  petMemberAvatar,
+  petPictureForState,
+  petPictureStates,
+  type PetPictureImages,
+} from '../shared/desktop-pet-art';
 import type { DesktopPetBridge } from '../shared/desktop-pet-bridge';
 import {
   type DesktopPetMember,
+  type DesktopPetMotion,
   type DesktopPetRect,
   type DesktopPetView,
   desktopPetGeometry,
 } from '../shared/desktop-pet';
 import { AgentImageAvatar } from './agent-avatar';
 import { RoomAvatar, RoomMemberFace, type RoomMemberLabel } from './agent-room-parts';
+import { useDocumentHidden, useReducedMotion } from './avatar-motion';
 import { applyPetTheme, PetMenu, petArea, petMenuSide } from './desktop-pet-menu';
 import { initUiLanguage, t } from './i18n';
 import { CompanionPet, focusPet, setPetKeyboardUse, trackPetKeyboardUse } from './skin-companion-pet';
@@ -30,38 +39,40 @@ function memberLabel(member: DesktopPetMember): RoomMemberLabel {
   return { id: member.id, name: member.name, avatar: petFallbackAvatar(member) };
 }
 
-/** The one bot's custom picture: none (a mascot or a room), loading,
- *  ready (its still idle frame), or failed (it cannot be read). */
-type PetPicture = { state: 'none' } | { state: 'loading' } | { state: 'ready'; src: string } | { state: 'failed' };
+/** The one bot's custom picture states: none (a mascot or a room), loading,
+ *  ready (all readable state images), or failed (idle cannot be read). */
+type PetPicture =
+  | { state: 'none' }
+  | { state: 'loading' }
+  | {
+      state: 'ready';
+      avatar: { states: { idle: string; typing?: string; message?: string } };
+      images: PetPictureImages;
+    }
+  | { state: 'failed' };
 const NO_PICTURE: PetPicture = { state: 'none' };
 const LOADING_PICTURE: PetPicture = { state: 'loading' };
 
-function petStillFrame(src: string): Promise<string> {
-  if (!/^data:image\/(gif|webp)[;,]/.test(src)) return Promise.resolve(src);
+function petImageReadable(src: string): Promise<boolean> {
+  if (!src) return Promise.resolve(false);
+  if (!/^data:image\/(gif|webp)[;,]/.test(src)) return Promise.resolve(true);
   return new Promise((resolve) => {
     const image = new Image();
-    image.onload = () => {
-      if (!image.naturalWidth || !image.naturalHeight) {
-        resolve('');
-        return;
-      }
-      try {
-        const canvas = document.createElement('canvas');
-        canvas.width = image.naturalWidth;
-        canvas.height = image.naturalHeight;
-        canvas.getContext('2d')?.drawImage(image, 0, 0);
-        resolve(canvas.toDataURL('image/png'));
-      } catch {
-        resolve('');
-      }
+    const finish = (ok: boolean) => {
+      image.onload = null;
+      image.onerror = null;
+      image.src = '';
+      resolve(ok);
     };
-    image.onerror = () => resolve('');
+    image.onload = () => finish(Boolean(image.naturalWidth && image.naturalHeight));
+    image.onerror = () => finish(false);
     image.src = src;
   });
 }
 
-/** The one bot's custom picture, read through main once per picture (its
- *  file names are content hashes). */
+/** The one bot's custom state images, read through main once per picture set
+ *  (file names are content hashes). Animated WebP/GIF stay intact rather than
+ *  being rasterized to a still canvas frame. */
 function usePetPicture(view: DesktopPetView | null): PetPicture {
   const member = view && !view.face.room ? view.face.members[0] : undefined;
   const avatar = member ? petMemberAvatar(member) : null;
@@ -70,15 +81,31 @@ function usePetPicture(view: DesktopPetView | null): PetPicture {
   const [read, setRead] = useState<{ key: string; picture: PetPicture }>({ key: '', picture: NO_PICTURE });
   // biome-ignore lint/correctness/useExhaustiveDependencies: `key` stands for the member and its picture's files
   useEffect(() => {
-    if (!member || !custom) return undefined;
+    if (!member || !custom) {
+      setRead((prev) => (prev.key === '' && prev.picture === NO_PICTURE ? prev : { key: '', picture: NO_PICTURE }));
+      return undefined;
+    }
     let current = true;
-    const settle = (src: string) => {
-      if (current) setRead({ key, picture: src ? { state: 'ready', src } : { state: 'failed' } });
+    const settle = (picture: PetPicture) => {
+      if (current) setRead({ key, picture });
     };
     pet
       .avatarImage(member.id)
-      .then((answer) => petStillFrame(petPictureSource(custom, answer)))
-      .then(settle, () => settle(''));
+      .then(async (answer): Promise<PetPicture> => {
+        const states = petPictureStates(custom, answer);
+        if (!states) return { state: 'failed' };
+        const entries = await Promise.all(
+          Object.entries(states).map(async ([file, image]) => [file, image, await petImageReadable(image.url)] as const)
+        );
+        const readable: Record<string, { url: string; poster: string }> = {};
+        for (const [file, image, ok] of entries) {
+          if (ok) readable[file] = image;
+        }
+        return readable[custom.states.idle]
+          ? { state: 'ready', avatar: custom, images: readable }
+          : { state: 'failed' };
+      })
+      .then(settle, () => settle({ state: 'failed' }));
     return () => {
       current = false;
     };
@@ -93,6 +120,17 @@ function shownBubble(view: DesktopPetView | null, dismissedKey: string): Compani
   return 'key' in bubble && bubble.key === dismissedKey ? { kind: 'idle' } : bubble;
 }
 
+function petAvatarMotion(
+  view: DesktopPetView | null,
+  bubble: CompanionBubble,
+  dismissedKey: string
+): DesktopPetMotion {
+  if (bubble.kind === 'working') return 'typing';
+  if (bubble.kind === 'reply' || bubble.kind === 'approval') return 'message';
+  if (view?.bubble.kind === 'reply' && view.bubble.key === dismissedKey) return 'idle';
+  return view?.motion ?? 'idle';
+}
+
 function petFeetGap(view: DesktopPetView | null, picture: PetPicture = NO_PICTURE): number {
   if (picture.state === 'ready' || picture.state === 'loading') return 0;
   const rows = petMascotCells(view?.face, true).map((cell) => cell.y);
@@ -100,18 +138,26 @@ function petFeetGap(view: DesktopPetView | null, picture: PetPicture = NO_PICTUR
 }
 
 /** The pet's face: the room's avatar stack, or its one member's face: its
- *  custom picture once read, an empty box while it loads (never a mascot
+ *  custom state picture once read, an empty box while it loads (never a mascot
  *  flashing first), its mascot look when the picture cannot be read. */
-function petFace(view: DesktopPetView | null, picture: PetPicture) {
+function petFace(
+  view: DesktopPetView | null,
+  picture: PetPicture,
+  motion: DesktopPetMotion,
+  stillOnly: boolean
+) {
   const members = (view?.face.members ?? []).map(memberLabel);
   if (view?.face.room) return <RoomAvatar members={members} className="skin-companion-face" />;
   if (picture.state === 'loading') return <span className="agent-room-face skin-companion-face" />;
   if (picture.state === 'ready') {
-    return (
-      <span className="agent-room-face skin-companion-face">
-        <AgentImageAvatar src={picture.src} />
-      </span>
-    );
+    const src = petPictureForState(picture.avatar, picture.images, motion, stillOnly);
+    if (src) {
+      return (
+        <span className="agent-room-face skin-companion-face">
+          <AgentImageAvatar src={src} state={stillOnly ? 'still' : motion} />
+        </span>
+      );
+    }
   }
   if (members[0]) return <RoomMemberFace member={members[0]} className="skin-companion-face" />;
   return null;
@@ -281,8 +327,12 @@ function PetApp() {
     else document.documentElement.style.removeProperty('--pet-clip');
   }, [clip]);
   usePointerPassThrough(cutouts);
-  const face = petFace(view, picture);
+  const reduced = useReducedMotion();
+  const hidden = useDocumentHidden();
   const bubble = shownBubble(view, dismissedKey);
+  const motion = petAvatarMotion(view, bubble, dismissedKey);
+  const stillOnly = view?.visible !== true || hidden || reduced;
+  const face = petFace(view, picture, motion, stillOnly);
   const pinned = view?.pinned !== false;
   const pinnedHere = !pinned && view?.pinnedHere === true;
   return (
