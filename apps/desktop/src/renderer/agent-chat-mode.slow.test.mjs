@@ -1261,16 +1261,16 @@ test('the coding composer: model controls in the card, the readout on the line u
   const line = form.nextElementSibling;
   assert.equal(line?.className, 'composer-model-line');
   assert.deepEqual(
-    [...line.children].map((node) => node.id),
-    ['readout'],
-    'the line holds the readout alone'
+    [...line.children].map((node) => node.id || node.className),
+    ['readout', 'composer-model-aside'],
+    'the line holds the readout followed by the context gauge'
   );
+  assert.ok(line.querySelector('#gauge'));
   const controls = form.querySelector('.composer-footer > .composer-model-line-controls');
   assert.deepEqual(
     [...controls.children].map((node) => node.className),
-    ['route-controls', 'composer-model-aside']
+    ['route-controls']
   );
-  assert.ok(controls.querySelector('#gauge'));
   assert.equal(controls.querySelector('.model-trigger')?.disabled, false, 'the coding picker stays editable');
   await type('/');
   assert.ok(document.getElementById('composer-slash-palette'), '/ lists commands');

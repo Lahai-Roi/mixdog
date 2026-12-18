@@ -155,11 +155,13 @@ export const ComposerModelLine = memo(function ComposerModelLine({
   }
   if (card) {
     const context = pickers ?? (simple ? null : sessionContext);
+    const gauge = simple ? null : controlProps.modelAside;
     if (simple && !context) return null;
     return (
       <div className="composer-model-line" data-card={style}>
         {context}
         {fitted}
+        {gauge && <span className="composer-model-aside">{gauge}</span>}
       </div>
     );
   }

@@ -2687,9 +2687,13 @@ html:not([data-mixdog-mobile-tabs])
   background: var(--mx-border);
 }
 /* Under the card: the session's project and branch at the left, the readout
-   at the right end. */
-.composer-model-line[data-card] > .composer-usage-readout {
+   and context gauge at the right end. */
+.composer-model-line[data-card] > .composer-usage-readout,
+.composer-model-line[data-card] > .composer-model-aside {
   margin-left: auto;
+}
+.composer-model-line[data-card] > .composer-usage-readout:not([hidden]) + .composer-model-aside {
+  margin-left: 2px;
 }
 .composer-session-context {
   display: flex;

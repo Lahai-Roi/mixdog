@@ -85,7 +85,7 @@ import {
   ComposerModelControls,
   ComposerModelLine,
 } from './ComposerFooter';
-import { useRouteLabelParts } from './composer-route-label';
+import { useComposerStyle, useRouteLabelParts } from './composer-route-label';
 import { useMobileRemoteSurface } from './mobile-surface';
 import { useOneLineOverflow } from './composer-card-layout';
 import { ComposerTray } from './ComposerTray';
@@ -1011,6 +1011,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
     surfaceActive
   );
   const card = !roomMembers && (phone || !agentMode || oneLineOverflows);
+  const composerStyle = useComposerStyle();
   const routeLabel = useRouteLabelParts(sessionChoices);
   const dockChromeKey = `${attachments.length}:${heldItems?.length ?? 0}:${btw.card ? 1 : 0}:${card ? 1 : 0}:${feedbackPending ? 1 : 0}`;
   const lastDockChromeKey = useRef(dockChromeKey);
@@ -1252,6 +1253,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
               // The pre-chat pickers already carry the workflow and delegation.
               <ComposerModelControls
                 {...modelControlProps}
+                modelAside={composerStyle === 'simple' ? modelAside : undefined}
                 routeLabel={contextBar ? null : routeLabel}
                 sheetAlign={phone ? undefined : 'end'}
               />
