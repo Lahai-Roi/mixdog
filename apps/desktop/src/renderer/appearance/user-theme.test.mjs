@@ -162,7 +162,7 @@ test('a preset applies at once, follows light/dark, exports, is never stored and
   assert.equal(window.localStorage.getItem('mixdog.desktop.user-theme.v1'), almanac.id);
   assert.equal(window.localStorage.getItem('mixdog.desktop.user-themes.v1'), null, 'nothing stored in the import list');
   assert.equal(root.dataset.mixdogUserTheme, almanac.id);
-  assert.match(sheet(), /--mx-bg-deep: #1a1612;/);
+  assert.match(sheet(), /--mx-bg-deep: #0f0f0f;/);
   assert.match(sheet(), /--mx-reply-bold: #f3c98b;/);
   const report = theme.userThemeReport();
   assert.deepEqual(
@@ -170,7 +170,7 @@ test('a preset applies at once, follows light/dark, exports, is never stored and
     {
       name: 'Almanac',
       warnings: [],
-      adjustments: ['skill-mention #e3a25a → #e9b67d', 'danger #f08a76 → #f1927f', 'danger-bg #3c2922 → #34241e'],
+      adjustments: ['skill-mention #e3a25a → #e7ae70', 'danger-bg #33231f → #2e201d'],
       error: null,
     }
   );

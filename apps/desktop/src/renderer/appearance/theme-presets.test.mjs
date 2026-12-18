@@ -70,7 +70,7 @@ const EXPECTED_ADJUSTMENTS = {
     'success #0f7a3d → #0d6834',
     'diff-added-fill #c7dfd5 → #cee3db',
   ],
-  'preset:almanac dark': ['skill-mention #e3a25a → #e9b67d', 'danger #f08a76 → #f1927f', 'danger-bg #3c2922 → #34241e'],
+  'preset:almanac dark': ['skill-mention #e3a25a → #e7ae70', 'danger-bg #33231f → #2e201d'],
   'preset:almanac light': [
     'skill-mention #94490f → #74390c',
     'danger #aa241c → #9d211a',
