@@ -72,12 +72,11 @@ const EXPECTED_ADJUSTMENTS = {
   ],
   'preset:almanac dark': ['skill-mention #e3a25a → #e7ae70', 'danger-bg #33231f → #2e201d'],
   'preset:almanac light': [
-    'skill-mention #94490f → #74390c',
-    'danger #aa241c → #9d211a',
-    'danger-bg #eacfc4 → #ecd6ca',
-    'diff-removed-fill #e7c7bc → #eacfc4',
+    'skill-mention #94490f → #7d3e0d',
+    'danger #aa241c → #a6231b',
+    'danger-bg #edd7d2 → #eedad6',
+    'diff-removed-fill #eaceca → #ecd3ce',
     'success #3b6420 → #39601f',
-    'diff-added-fill #d1d4bd → #d6d8c3',
   ],
   'preset:mossgrove dark': [
     'skill-mention #6fd39a → #73d49d',
