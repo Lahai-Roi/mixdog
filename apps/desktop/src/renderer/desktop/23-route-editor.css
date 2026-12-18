@@ -1301,7 +1301,7 @@
 }
 .session-context-indicator circle {
   fill: none;
-  stroke-width: 2;
+  stroke-width: 3.6;
 }
 .session-context-indicator .context-usage-track {
   stroke: var(--mx-text-faint);

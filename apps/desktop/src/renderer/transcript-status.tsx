@@ -520,6 +520,11 @@ export function ContextUsageIndicator({
   useEffectiveSessionCompactEpoch(indicatorSessionId);
   useRememberedContextRevision(indicatorSessionId);
   const context = contextMetrics(snapshot);
+  const label = context
+    ? context.percent == null
+      ? t('Context usage')
+      : `${t('Context usage')} · ${context.percent}%`
+    : t('Context unavailable');
   const descriptionId = useId();
   const tone = contextTone(context?.percent);
   const { busy: actionBusy, applies: compactApplies, compact } = useCompactAction(snapshot);
@@ -535,18 +540,18 @@ export function ContextUsageIndicator({
       <button
         type="button"
         {...popover.triggerProps}
-        aria-label={context ? t('Context usage') : t('Context unavailable')}
+        aria-label={label}
         aria-expanded={popoverOpen}
         aria-describedby={context ? descriptionId : undefined}
         disabled={!context}
       >
         <svg viewBox="0 0 20 20" aria-hidden="true">
-          <circle className="context-usage-track" cx="10" cy="10" r="8" />
+          <circle className="context-usage-track" cx="10" cy="10" r="7.2" />
           <circle
             className="context-usage-value"
             cx="10"
             cy="10"
-            r="8"
+            r="7.2"
             pathLength="100"
             strokeDasharray={`${context?.percent ?? 0} 100`}
           />

@@ -4104,6 +4104,11 @@ test('Context isolates prefetched replies per generation, keeps compaction fence
     '20 100',
     'stats-less indicator bridges 40k/200k (20%) before compaction'
   );
+  assert.equal(
+    document.querySelector('.session-context-indicator > button')?.getAttribute('aria-label'),
+    'Context usage · 20%',
+    'hover tooltip aria-label includes percentage when available'
+  );
   await act(async () => {
     publishSessionGlances([{ id: indicatorSid, title: 'I', preview: '', working: false, compactCount: 1 }]);
   });
@@ -4111,6 +4116,11 @@ test('Context isolates prefetched replies per generation, keeps compaction fence
     document.querySelector('.session-context-indicator .context-usage-value')?.getAttribute('stroke-dasharray'),
     '0 100',
     'mounted stats-less ContextUsageIndicator reactively clears stale percentage on epoch advance'
+  );
+  assert.equal(
+    document.querySelector('.session-context-indicator > button')?.getAttribute('aria-label'),
+    'Context usage',
+    'hover tooltip aria-label omits percentage when percentage is cleared'
   );
   // Replaying an older timestamp (30k@10 < invalidated 40k@20) must not re-arm remembered header usage,
   // even after an intervening undated pending frame.
