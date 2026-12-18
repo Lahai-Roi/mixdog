@@ -351,14 +351,10 @@ test('the streaming call shows its own live rate, past the floors, in place of t
         onOpenUsage() {},
       })
     );
-  const sep = '<span class="composer-readout-sep" aria-hidden="true">·</span>';
-  assert.match(
-    render(live(300, 14_000)),
-    new RegExp(`42\\.1k tokens${sep}</span>.*>75 tok/s${sep}</span>.*Cache hit 92\\.0%</span>`)
-  );
-  assert.match(render(live(500, 15_000)), new RegExp(`>100 tok/s${sep}</span>`));
+  assert.match(render(live(300, 14_000)), /<svg[\s\S]*42\.1k<\/span>.*<svg[\s\S]*75\/s<\/span>.*<svg[\s\S]*92\.0%<\/span>/);
+  assert.match(render(live(500, 15_000)), /<svg[\s\S]*100\/s<\/span>/);
   // When the call ends the spinner drops its live call and the session figure returns.
-  assert.match(render({ active: true, liveCall: null }), new RegExp(`>48 tok/s${sep}</span>`));
+  assert.match(render({ active: true, liveCall: null }), /<svg[\s\S]*48\/s<\/span>/);
 });
 
 test('the readout hides until the session reported usage, then is one button with no hover card', () => {
@@ -450,9 +446,8 @@ test('each coding item carries its full words as tooltip and accessible name', (
     })
   );
   assert.match(html, /title="Total tokens 42\.1k" aria-label="Total tokens 42\.1k"/);
-  // Room to spare: the worded form, no icons; the icon form is the next variant.
-  assert.doesNotMatch(html, /<svg/);
-  assert.match(html, /42\.1k tokens<span class="composer-readout-sep" aria-hidden="true">·<\/span>/);
+  assert.match(html, /<svg/);
+  assert.match(html, /42\.1k<\/span>/);
   assert.ok(readoutVariants(parts)[1].every((item) => item.icon));
 });
 

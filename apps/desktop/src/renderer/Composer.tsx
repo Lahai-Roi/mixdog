@@ -1250,7 +1250,11 @@ export const Composer = memo(function Composer(props: ComposerProps) {
           modelControls={
             card ? (
               // The pre-chat pickers already carry the workflow and delegation.
-              <ComposerModelControls {...modelControlProps} routeLabel={contextBar ? null : routeLabel} />
+              <ComposerModelControls
+                {...modelControlProps}
+                routeLabel={contextBar ? null : routeLabel}
+                sheetAlign={phone ? undefined : 'end'}
+              />
             ) : null
           }
         />

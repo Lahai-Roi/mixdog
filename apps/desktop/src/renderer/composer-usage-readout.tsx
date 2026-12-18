@@ -262,13 +262,14 @@ export function usageReadoutText(
 export function readoutVariants(
   parts: object,
   keepOrder: readonly string[] = KEEP_ORDER,
-  displayOrder: readonly string[] = DISPLAY_ORDER
+  displayOrder: readonly string[] = DISPLAY_ORDER,
+  options?: { iconOnly?: boolean }
 ): ReadoutItem[][] {
   const record = parts as Record<string, ReadoutItem | null>;
   const present = keepOrder.filter((name) => record[name]).length;
   const variants: ReadoutItem[][] = [];
   for (let keep = present; keep >= 1; keep -= 1) variants.push(pickItems(record, keep, keepOrder, displayOrder));
-  if (!variants.length) return variants;
+  if (!variants.length || options?.iconOnly) return variants;
   const full = variants[0];
   const worded = full.map((item, index) => ({
     ...item,
@@ -509,7 +510,10 @@ export function FittedReadout({
 /** Muted icon + value items; a click opens the Usage view. */
 export function ComposerUsageReadout({ snapshot, onOpenUsage }: { snapshot: Snapshot; onOpenUsage(): void }) {
   const variants = readoutVariants(
-    usageReadoutParts(sessionUsageTotals(snapshot.stats), liveTokensPerSecond(snapshot.spinner))
+    usageReadoutParts(sessionUsageTotals(snapshot.stats), liveTokensPerSecond(snapshot.spinner)),
+    KEEP_ORDER,
+    DISPLAY_ORDER,
+    { iconOnly: true }
   );
   return <FittedReadout variants={variants} onClick={onOpenUsage} title={t('Open usage')} />;
 }

@@ -2774,11 +2774,31 @@ html form.composer.composer[data-card] .composer-primary-actions {
   margin-block: 0;
   margin-left: auto;
 }
+/* Desktop card composer places workflow/model controls at the bottom-right,
+   just left of the send button, leaving only the + button on the left. */
+html:not([data-mixdog-mobile-tabs]) form.composer.composer[data-card] .composer-footer > .composer-model-line-controls {
+  margin-left: auto;
+  margin-right: var(--mx-space-2);
+}
+html:not([data-mixdog-mobile-tabs])
+  form.composer.composer[data-card]
+  .composer-footer
+  > .composer-model-line-controls
+  ~ .composer-primary-actions {
+  margin-left: 0;
+}
 /* A take's discard (DictationDiscard) sits beside the mic in the card's row,
    out of the row's free run between the model controls and the discs. */
 html form.composer.composer[data-card] > .composer-footer > .composer-dictation-discard {
   margin-left: auto;
   margin-right: var(--mx-space-2);
+}
+html:not([data-mixdog-mobile-tabs])
+  form.composer.composer[data-card]
+  > .composer-footer
+  > .composer-model-line-controls
+  ~ .composer-dictation-discard {
+  margin-left: 0;
 }
 html form.composer.composer[data-card] > .composer-footer > .composer-dictation-discard + .composer-primary-actions {
   margin-left: 0;
@@ -2811,12 +2831,11 @@ html form.composer.composer[data-card] .composer-footer .session-context-popover
   bottom: calc(-1 * (var(--mx-popup-bridge-reach) + 8px));
   height: calc(var(--mx-popup-bridge-reach) + 8px);
 }
-/* A PC's row is wide: the card opens from the row's left end, by the gauge,
-   not from the far right end the aside's rule gives it (a phone's row is as
-   narrow as the card). */
+/* On desktop the controls sit at the right end of the card row, so the context
+   popover aligns with the right edge beside the gauge. */
 html:not([data-mixdog-mobile-tabs]) form.composer.composer[data-card] .composer-footer .session-context-popover {
-  right: auto;
-  left: 0;
+  right: 0;
+  left: auto;
 }
 /* Context gauge right after the model trigger. The gauge keeps its island slot; only its card flips UPWARD here, since
    the line is the last thing above the window's bottom edge. */

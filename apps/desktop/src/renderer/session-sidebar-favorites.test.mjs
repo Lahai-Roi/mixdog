@@ -175,19 +175,25 @@ async function renderHiddenSections(t, stored) {
   return document.getElementById('probe').textContent;
 }
 
-test('Working is hidden until the sections are configured', async (t) => {
-  assert.equal(await renderHiddenSections(t), 'working');
+test('Working and Needs you are hidden until the sections are configured', async (t) => {
+  assert.equal(await renderHiddenSections(t), 'working,needs');
 });
 
-test('an explicit empty hidden-sections list keeps Working shown', async (t) => {
+test('an explicit empty hidden-sections list keeps Working and Needs you shown', async (t) => {
   assert.equal(await renderHiddenSections(t, '[]'), '');
 });
 
-test('by default a running session stays in its list with its running mark instead of a Working group', async (t) => {
-  const document = await mount(t, [row('run'), row('quiet')], { workingSessionIds: new Set(['run']) });
+test('by default a running or unread session stays in its list instead of Working or Needs you groups', async (t) => {
+  const document = await mount(t, [row('run'), row('unread'), row('quiet')], {
+    workingSessionIds: new Set(['run']),
+    unreadSessionIds: new Set(['unread']),
+  });
   assert.equal(document.querySelector('[data-status-group="working"]'), null);
+  assert.equal(document.querySelector('[data-status-group="needs"]'), null);
   const running = document.querySelector('section[aria-label="Recent sessions"] .session-row[data-session-id="run"]');
   assert.ok(running?.classList.contains('working'));
+  const unread = document.querySelector('section[aria-label="Recent sessions"] .session-row[data-session-id="unread"]');
+  assert.ok(unread?.querySelector('.session-row-unread-dot'));
 });
 
 test('Favorites render first, are excluded from Recent, and never include archived sessions', async (t) => {

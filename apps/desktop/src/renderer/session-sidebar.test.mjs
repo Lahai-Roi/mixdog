@@ -326,6 +326,7 @@ test('a legacy schedule run session lists in Recent, and saved prefs naming auto
 
 async function renderRecentActionsSidebar() {
   const { restore } = installDom();
+  window.localStorage.setItem('mixdog:session-sidebar-hidden-sections', '[]');
   const { SessionSidebar } = await import('./session-sidebar.tsx');
   const root = createRoot(document.getElementById('root'));
   const session = (id, archived = false, extra = {}) => ({
@@ -694,7 +695,10 @@ test('the open session shows when it comes to rest in a folded folder, past its 
   const list = await renderPlacementSidebar(
     sessions,
     { selection: { kind: 'session', id: 'p-6' }, unreadSessionIds: new Set(['p-6']) },
-    { 'mixdog:session-sidebar-project-open': { 'c:/work/alpha': false } }
+    {
+      'mixdog:session-sidebar-hidden-sections': [],
+      'mixdog:session-sidebar-project-open': { 'c:/work/alpha': false },
+    }
   );
   try {
     assert.deepEqual(list.sections(), [
