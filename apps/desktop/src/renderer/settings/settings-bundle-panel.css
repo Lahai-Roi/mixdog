@@ -1,0 +1,142 @@
+/* Settings → System → Settings backup: export / import of the settings bundle. */
+/* The row text states what is left out and that a backup comes first: shown whole. */
+.mixdog-settings-v2 .settings-bundle-row .settings-resource-meta,
+html[data-mixdog-mobile-tabs] .mixdog-settings-v2 .settings-bundle-row .settings-resource-meta {
+  display: block;
+  overflow: visible;
+  white-space: normal;
+  -webkit-line-clamp: unset;
+}
+.settings-bundle-note {
+  margin: 0;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  line-height: var(--mx-line-meta);
+  overflow-wrap: anywhere;
+}
+.settings-bundle-note--warn {
+  color: var(--mx-warning);
+}
+.settings-bundle-note--error {
+  color: var(--mx-danger);
+}
+.settings-bundle-review {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  margin-top: 8px;
+  padding: 12px;
+  border-radius: var(--mx-radius-lg);
+  background: var(--mx-bg-layer-1);
+  box-shadow: var(--mx-card-outline);
+}
+.settings-bundle-file {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.settings-bundle-file span {
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+}
+.settings-bundle-sections {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.settings-bundle-section {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  padding: 8px 10px;
+  border-radius: var(--mx-radius-md);
+  background: var(--mx-hover);
+}
+.settings-bundle-section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  min-width: 0;
+  cursor: pointer;
+}
+.settings-bundle-section[data-status="refused"] .settings-bundle-section-head,
+.settings-bundle-section[data-status="invalid"] .settings-bundle-section-head,
+.settings-bundle-section[data-status="absent"] .settings-bundle-section-head {
+  cursor: default;
+  opacity: 0.7;
+}
+.settings-bundle-section-name {
+  flex: 1 1 140px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.settings-bundle-tag {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: var(--mx-radius-sm, 4px);
+  color: var(--mx-text-muted);
+  background: var(--mx-bg-layer-1);
+  font-size: var(--mx-font-meta);
+  white-space: nowrap;
+}
+.settings-bundle-tag--change {
+  color: var(--mx-text);
+}
+.settings-bundle-tag--invalid {
+  color: var(--mx-danger);
+}
+.settings-bundle-changes summary {
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  cursor: pointer;
+}
+.settings-bundle-changes ul {
+  display: grid;
+  gap: 6px;
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.settings-bundle-changes li {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  font-size: var(--mx-font-meta);
+  line-height: var(--mx-line-meta);
+}
+.settings-bundle-changes code,
+.settings-bundle-path {
+  font: 12px var(--mx-font-mono, Consolas, monospace);
+  overflow-wrap: anywhere;
+}
+.settings-bundle-change {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 6px;
+  min-width: 0;
+  color: var(--mx-text-muted);
+}
+.settings-bundle-before,
+.settings-bundle-after {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.settings-bundle-before {
+  text-decoration: line-through;
+}
+.settings-bundle-after {
+  color: var(--mx-text);
+}
+.settings-bundle-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}

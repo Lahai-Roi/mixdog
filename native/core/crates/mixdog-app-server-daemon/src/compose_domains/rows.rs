@@ -104,7 +104,7 @@ pub(super) async fn build(
     );
     services.push(host.clone());
 
-    services.push(InstructionsService::new(
+    let instructions = InstructionsService::new(
         InstructionPaths {
             shipped_orchestration: inputs.paths.package_root.join("src").join("orchestration"),
             shipped_output_styles: inputs.paths.package_root.join("src").join("output-styles"),
@@ -116,7 +116,9 @@ pub(super) async fn build(
         seams.instructions_changed.clone(),
         inputs.scopes.scopes("instructions")?,
         tokens,
-    ));
+    );
+    instructions.bind_settings_bundle(config.clone(), inputs.package_version.clone());
+    services.push(instructions);
     services.push(FeedbackService::new(relay_url(&inputs.env), inputs.scopes.scopes("feedback")?));
 
     let blobs = BlobStore::new(&inputs.paths.data_dir);

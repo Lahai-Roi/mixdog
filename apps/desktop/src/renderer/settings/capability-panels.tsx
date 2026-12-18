@@ -49,6 +49,7 @@ import { PhoneUpdatePanel } from './phone-app-update-group';
 import { ProvidersPanel } from './provider-panel';
 import { ModelManagementPanel } from './model-management-panel';
 import { desktopBridge } from './desktop-bridge';
+import { SettingsBundleGroup } from './settings-bundle-panel';
 
 export { OAuthControl } from './provider-panel';
 
@@ -619,6 +620,7 @@ function SystemPanel(context: PanelContext) {
       {!isSshConnectionWindow() && <UpdatePanel {...context} />}
       <DesktopPowerGroup />
       <NetworkProxyGroup active={context.active} />
+      <SettingsBundleGroup context={context} />
       <Group title={t('Diagnostics')}>
         <ResourceRow
           title={t('Runtime, providers and installation')}

@@ -250,7 +250,7 @@ const RELAY_SETTING_PATHS: &[&str] = super::schema::SETTING_UPDATE_PATHS;
 /// Retention flags in `SETTING_UPDATE_PATHS` stay desktop-only and are refused over relay.
 const RELAY_DENIED_SETTING_PATHS: &[&str] = &[mixdog_protocol::config::keys::DESKTOP_SESSION_AUTO_DELETE_CHECKPOINTS];
 
-fn relay_setting_allowed(path: &str) -> bool {
+pub(super) fn relay_setting_allowed(path: &str) -> bool {
     RELAY_SETTING_PATHS.contains(&path) && !RELAY_DENIED_SETTING_PATHS.contains(&path)
 }
 

@@ -327,6 +327,7 @@ pub struct InstructionsService {
     ops: OpScopes,
     interactive: InteractiveIo,
     durability: DurabilityIo,
+    bundle: OnceLock<bundle::Host>,
 }
 
 impl InstructionsService {
@@ -337,7 +338,7 @@ impl InstructionsService {
         ops: OpScopes,
         tokens: &LaneTokens,
     ) -> Arc<Self> {
-        Arc::new(Self { paths, mode, changed, ops, interactive: tokens.interactive_io, durability: tokens.durability_io })
+        Arc::new(Self { paths, mode, changed, ops, interactive: tokens.interactive_io, durability: tokens.durability_io, bundle: OnceLock::new() })
     }
 
     /// `itemFor`.
@@ -407,6 +408,9 @@ impl InstructionsService {
 
     async fn get(&self, req: &CoreRequest) -> Result<Value, CoreError> {
         let params: InstructionsGetInstructionFileParams = decode(req)?;
+        if bundle::owns(&params.group) {
+            return self.bundle_get(req, &params.id).await;
+        }
         if presets::owns(&params.group) {
             let paths = self.paths.clone();
             return on_lane(self.interactive, &req.ctx.cancel, move |lane| presets::get(lane, &paths, &params.group, &params.id)).await?;
@@ -429,6 +433,9 @@ impl InstructionsService {
         let input = &params.input;
         let group = js_string(&input["group"]);
         let id = js_string(&input["id"]);
+        if bundle::owns(&group) {
+            return self.bundle_save(req, &id).await;
+        }
         if presets::owns(&group) {
             let (paths, op, state) = (self.paths.clone(), op_tag(req), self.preset_state(&group, &id, false));
             if group == "harness" {
@@ -626,6 +633,7 @@ impl DomainService for InstructionsService {
     }
 }
 
+mod bundle;
 mod presets;
 #[cfg(test)]
 mod tests;
