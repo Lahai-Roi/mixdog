@@ -2141,21 +2141,13 @@ test("a New Task's pane draws the session panel as a session's does, and its fir
 });
 
 /** A pane as the app draws it: its tab strip's trailing buttons and its dock with the session panel; with
- *  `composer`, its conversation's composer, whose island goes where the composer dock sends it
- *  (sessionRailPlace: the panel takes it while it draws in this conversation's pane). */
+ *  `composer`, its conversation's composer, whose island stays drawn beside the panel. */
 async function stripAndPanel(selection, { entry = closed(), closePaneRightRegion = () => {}, composer = false } = {}) {
   const { renderPaneSideDockView, renderPaneDockStripTrailing } = await import('./app-shell-side-dock.tsx');
   const { ComposerDock } = await import('./ComposerDock.tsx');
-  const { sessionRailPlace, useSessionRailSlot } = await import('./session-rail-layout.ts');
   const Icon = () => React.createElement('span');
   const leaf = { id: 'pane-strip', activeKey: navigationKey(selection), tabs: [selection] };
   function Conversation() {
-    const place = sessionRailPlace(useSessionRailSlot(leaf.id), {
-      sessionId: selection.id ?? '',
-      draftId: selection.draftId ?? '',
-      onScreen: true,
-      handOver: null,
-    });
     return React.createElement(
       ComposerDock,
       {
@@ -2168,7 +2160,6 @@ async function stripAndPanel(selection, { entry = closed(), closePaneRightRegion
         reviewBusy: false,
         reviewSessionId: selection.id ?? '',
         reviewCwd: 'C:/work/app',
-        islandHidden: place.taken,
       },
       React.createElement('form', { className: 'composer' })
     );
@@ -2203,7 +2194,7 @@ async function stripAndPanel(selection, { entry = closed(), closePaneRightRegion
   );
 }
 
-test('a dock at the side covering the session panel: the toggle reads Show, and pressing it folds the dock and puts the panel in the island’s place; off, the island is back', async () => {
+test('a dock at the side covering the session panel: the toggle reads Show, and pressing it folds the dock and shows the panel; the island stays throughout', async () => {
   const { setSessionPanelShown, getSessionPanelShown } = await import('./side-panel-preferences.ts');
   const { resetSessionRailWidth } = await import('./session-rail-layout.ts');
   const selection = { kind: 'session', id: 's-cover' };
@@ -2216,7 +2207,7 @@ test('a dock at the side covering the session panel: the toggle reads Show, and 
     panel: panel(),
     island: island(),
   });
-  const SHOWN = { label: 'Hide session panel', pressed: 'true', panel: true, island: false };
+  const SHOWN = { label: 'Hide session panel', pressed: 'true', panel: true, island: true };
   const COVERED = { label: 'Show session panel', pressed: 'false', panel: false, island: true };
   for (const stored of [true, false]) {
     const dock = mountResizableDock({ cellWidth: 1400 });

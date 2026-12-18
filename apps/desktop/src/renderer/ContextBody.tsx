@@ -95,8 +95,8 @@ export function ContextReading({ status, snapshot }: { status: unknown; snapshot
 
 /** What this session has spent from its first request, compactions included,
  *  in the statistics surface's terms. One quiet line: spacing and text tone
- *  separate the figures, no rules or dots. */
-function SessionUsageFooter({ usage, compactions }: { usage: unknown; compactions: number }) {
+ *  separate the figures, no rules or dots. A figure nothing reported is `—`. */
+function SessionUsageFooter({ usage, compactions }: { usage: unknown; compactions: unknown }) {
   const totals = record(usage);
   if (!(statsNumber(totals.turns) > 0)) return null;
   const floor = usageFloor(totals);
@@ -117,9 +117,8 @@ function SessionUsageFooter({ usage, compactions }: { usage: unknown; compaction
     marked(t('Cache read'), statsTokens(totals.cacheRead, floor)),
     marked(t('Cache write'), statsTokens(totals.cacheWrite, floor)),
   ];
-  // Only once a timed request produced output: an unknown speed is no figure.
-  if (totals.outputTokensPerSecond != null)
-    figures.push([t('Speed'), `${statsSpeed(totals.outputTokensPerSecond)} tok/s`, undefined]);
+  const speed = statsSpeed(totals.outputTokensPerSecond);
+  figures.push([t('Speed'), speed === '—' ? speed : `${speed} tok/s`, undefined]);
   return (
     // biome-ignore lint/a11y/useAriaPropsSupportedByRole: the footer keeps its tag; the label names the session usage summary
     <footer className="context-session-usage" aria-label={t('Session usage')}>
@@ -132,11 +131,9 @@ function SessionUsageFooter({ usage, compactions }: { usage: unknown; compaction
         <span>
           {t('Turns')} <strong>{statsCount(totals.turns)}</strong>
         </span>
-        {compactions > 0 && (
-          <span>
-            {t('Compactions')} <strong>{statsCount(compactions)}</strong>
-          </span>
-        )}
+        <span>
+          {t('Compactions')} <strong>{statsCount(compactions)}</strong>
+        </span>
       </span>
     </footer>
   );
@@ -518,12 +515,14 @@ export function ContextBody({
                 ))}
             </span>
           </div>
+          {used != null && measuredCategoryTotal > 0 && (
+            <p className="context-usage-note" aria-hidden="true">
+              {measuredBarDescription}
+            </p>
+          )}
         </section>
         {breakdown}
-        <SessionUsageFooter
-          usage={sessionUsage}
-          compactions={nonNegativeNumber(record(context.compaction).compactCount)}
-        />
+        <SessionUsageFooter usage={sessionUsage} compactions={record(context.compaction).compactCount} />
       </div>
     </div>
   );

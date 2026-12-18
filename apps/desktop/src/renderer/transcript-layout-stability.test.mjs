@@ -371,6 +371,48 @@ test('the island slot belongs to one session: a switch starts a fresh slot inste
   await act(async () => root.render(null));
 });
 
+test('with the Git group off (the Display → Composer default) the island draws no files segment and reads no diff', async (t) => {
+  const { root, document, window } = mount(t);
+  await import('./TurnReview');
+  const reads = [];
+  window.mixdogDesktop.invokeCapability = (request) => {
+    reads.push(request.capability);
+    return new Promise(() => {});
+  };
+  const items = [
+    { kind: 'user', id: 'prompt', text: 'Change a file' },
+    { kind: 'tool', id: 'edit', name: 'apply_patch', args: {}, result: 'Updated demo.ts' },
+  ];
+  await act(async () =>
+    root.render(
+      React.createElement(
+        ComposerDock,
+        {
+          sessionId: 'review-off',
+          goalSubmissionId: '',
+          showProjectSelector: false,
+          reviewActive: true,
+          reviewBusy: false,
+          reviewSessionId: 'review-off',
+          reviewCwd: 'C:/work',
+          reviewItems: items,
+          gitSegments: false,
+          pinnedWork: true,
+        },
+        React.createElement('textarea')
+      )
+    )
+  );
+  assert.equal(document.querySelector('.turn-review-segment, .turn-review-bar, [data-island-pending]'), null);
+  assert.deepEqual(
+    reads.filter((name) => name === 'getTurnReviewDiff' || name === 'getSessionReviewDiff'),
+    [],
+    'no diff is read for a segment that is not drawn'
+  );
+  assert.ok(document.querySelector('.composer-island-seg-agents'), 'the work segments still stand');
+  await act(async () => root.render(null));
+});
+
 test('a transcript tail without its prompt row keeps the turn review of that turn', async (t) => {
   const { root, window } = mount(t);
   await import('./TurnReview');

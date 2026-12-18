@@ -3,7 +3,6 @@
 // and new rows arriving; follow lets go only when the reader scrolls away or a selection collapses above the end.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { ISLAND_COLLAPSE_GRACE_MS } from './composer-island-layout.ts';
 import { easedAt } from './test-support/height-motion.mjs';
 import { launchSwitchBrowser, openSwitchPage } from './test-support/session-switch-rig.mjs';
 
@@ -1025,10 +1024,7 @@ async function paintUntil(p, label, until, source) {
   return frames;
 }
 
-/** A slot closed and still: no motion running or held at its start. */
-const closed = (slot) => slot.dataset.presence === 'closed' && slot.getAnimations().length === 0;
-
-test('the session panel taking the island’s place and giving it back lands the slot at once, and the tail only rides on the dock', async (t) => {
+test('the session panel opening and closing beside the island keeps its pill: the dock lands at once, and the tail only rides on it', async (t) => {
   const { p } = await streamingPane(t);
   const problems = [];
   const pill = (slot) =>
@@ -1038,7 +1034,7 @@ test('the session panel taking the island’s place and giving it back lands the
   await paintUntil(p, 'a shell runs', pill, (rig) => rig.core.shells('A', 1));
   const rest = await p.run(() => window.__jitter.sample());
   const steps = [
-    ['the panel opens', closed, (rig) => rig.panel('A')],
+    ['the panel opens', pill, (rig) => rig.panel('A')],
     ['the panel closes', pill, (rig) => rig.panel('')],
   ];
   for (const [label, until, source] of steps) {
@@ -1047,7 +1043,6 @@ test('the session panel taking the island’s place and giving it back lands the
     const motion = dockMotion(frames, start.dock);
     t.diagnostic(`${label}: ${JSON.stringify({ ...motion, frames: frames.length })}`);
     judgeDockChange(t, label, frames, rest, problems);
-    if (Math.abs(motion.distance) < 8) problems.push(`${label}: the dock did not change height`);
     const late = frames.findIndex((frame) => Math.abs(frame.dock - frames.at(-1).dock) <= 0.5);
     if (late !== 0)
       problems.push(`${label}: the dock reached its height ${late} frames late, through ${motion.between}`);
@@ -1127,67 +1122,38 @@ test('answering an approval by its own button never moves the dock in a step, wh
   assert.deepEqual(problems, []);
 });
 
-test('an approval card taking the composer’s place, answered, and its slot closing move the dock once and continuously, and the tail only rides on it', async (t) => {
+test('an approval card taking the composer’s place, then answered, moves the dock once and continuously each way, and the tail only rides on it', async (t) => {
   const { p, rest } = await streamingPane(t);
   const problems = [];
-  // The island's collapse grace runs on a clock the test holds: a timer of its length waits until released.
-  await p.run((grace) => {
-    const set = window.setTimeout.bind(window);
-    const clear = window.clearTimeout.bind(window);
-    const held = new Map();
-    let next = -1;
-    window.__grace = {
-      hold: false,
-      release() {
-        const due = [...held.values()];
-        held.clear();
-        for (const fire of due) fire();
-      },
-    };
-    window.setTimeout = (fire, ms, ...args) => {
-      if (!window.__grace.hold || ms !== grace) return set(fire, ms, ...args);
-      held.set(next, () => fire(...args));
-      return next--;
-    };
-    window.clearTimeout = (id) => {
-      if (!held.delete(id)) clear(id);
-    };
-  }, ISLAND_COLLAPSE_GRACE_MS);
   const paint = (label, until, source) => paintUntil(p, label, until, source);
   const carded = (slot) =>
     slot.dataset.presence === 'open' &&
     Boolean(slot.querySelector('.approval-prompt, .approval-card')) &&
     slot.getAnimations().length === 0;
-  const graced = (slot) => slot.dataset.presence === 'grace';
-  const judge = (label, frames, start, { moves }) => {
+  // The island's pinned work segments take the card's place again: the slot stays open.
+  const pilled = (slot) =>
+    slot.dataset.presence === 'open' &&
+    !slot.querySelector('.approval-prompt, .approval-card') &&
+    Boolean(slot.querySelector('.composer-island-seg')) &&
+    slot.getAnimations().length === 0;
+  const judge = (label, frames, start) => {
     const motion = dockMotion(frames, start);
     t.diagnostic(`${label}: ${JSON.stringify(motion)}`);
     judgeDockChange(t, label, frames, rest, problems);
     if (!motion.oneWay) problems.push(`${label}: the dock moved one way and back`);
-    if (moves && Math.abs(motion.distance) < 8) problems.push(`${label}: the dock did not change height`);
-    if (moves && motion.between < 1) problems.push(`${label}: the dock jumped ${motion.distance}px in one step`);
-    if (!moves && Math.abs(motion.distance) > 0.5) problems.push(`${label}: the dock moved ${motion.distance}px`);
+    if (Math.abs(motion.distance) < 8) problems.push(`${label}: the dock did not change height`);
+    if (motion.between < 1) problems.push(`${label}: the dock jumped ${motion.distance}px in one step`);
     return frames.at(-1).dock;
   };
-  const ask = (rig) => rig.core.ask('A', 'approval');
-  const answer = (rig) => rig.core.answer('A');
-  const release = () => window.__grace.release();
   // The card arrives in the composer's place: the dock grows to the card.
-  let dock = judge('the card arrives', await paint('the card', carded, ask), rest.dock, { moves: true });
+  let dock = judge(
+    'the card arrives',
+    await paint('the card', carded, (rig) => rig.core.ask('A', 'approval')),
+    rest.dock
+  );
   const asked = await p.run(() => window.__jitter.sample());
-  // Answered, the next card arrives within the grace (a Browser Use run, action after action): the dock keeps its height.
-  await p.run(() => {
-    window.__grace.hold = true;
-  });
-  const between = [...(await paint('answered', graced, answer)), ...(await paint('the next card', carded, ask))];
-  dock = judge('answered, then the next card', between, dock, { moves: false });
-  // Answered for good: the composer comes back and the slot closes once its grace is over, the dock changing once.
-  const closing = [...(await paint('answered', graced, answer)), ...(await paint('closed', closed, release))];
-  await p.run(() => {
-    window.__grace.hold = false;
-    window.__grace.release();
-  });
-  dock = judge('answered, and the slot closes', closing, dock, { moves: true });
+  // Answered: the composer comes back under the island's pill, the dock changing once.
+  dock = judge('answered', await paint('answered', pilled, (rig) => rig.core.answer('A')), dock);
   if (Math.abs(dock - rest.dock) > 0.5) problems.push(`the dock came back at ${dock}, not ${rest.dock}`);
   if (Math.abs(asked.dock - rest.dock) < 8) problems.push('the card took no more room than the composer');
   assert.deepEqual(problems, []);

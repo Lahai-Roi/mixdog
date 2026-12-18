@@ -85,6 +85,7 @@ import {
   ComposerModelControls,
   ComposerModelLine,
 } from './ComposerFooter';
+import { useRouteLabelParts } from './composer-route-label';
 import { useMobileRemoteSurface } from './mobile-surface';
 import { useOneLineOverflow } from './composer-card-layout';
 import { ComposerTray } from './ComposerTray';
@@ -174,12 +175,14 @@ export type ComposerProps = {
   /** Session readout seated right after the model trigger — the context
    *  gauge. */
   modelAside?: ReactNode;
-  /** The line under the card's left end: the last turn's speed and cache hit. */
+  /** The line under the card's right end: the session's tokens, speed and cache hit. */
   usageReadout?: ReactNode;
   /** Before the first message: the Project / Workflow / Delegation / Branch
    *  pickers. On a desktop they take the line under the card; a phone shows
    *  them in a line of their own above it. */
   contextBar?: ReactNode;
+  /** A session's project name and branch chip: the left of the line under the card. */
+  sessionContext?: ReactNode;
   /** Messages sent while the turn runs that the model has not read yet. */
   steerItems?: PendingPromptItem[];
   /** Messages held for the running turn's end, in the order they run: the queue tray rides on the card. */
@@ -213,9 +216,9 @@ export type ComposerProps = {
   paneActive?: boolean;
   /** Replaces the rotating placeholder (a pending question: sending answers it). */
   placeholderOverride?: string;
-  /** The session panel is a column beside the pane and carries the model,
-   *  route, usage and context: the composer is input, attachments and send. */
-  bare?: boolean;
+  /** The session panel beside the pane answers model picker requests (requestOpenModelPicker), so this composer's
+   *  picker does not open for them too. */
+  modelPickerElsewhere?: boolean;
   /** Agent mode: a one-line messenger bar with the agent's route shown
    *  read-only under it; `/` and `$` are plain text, and `@` tags the room
    *  member who answers. */
@@ -255,6 +258,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
     modelAside,
     usageReadout,
     contextBar,
+    sessionContext,
     steerItems,
     heldItems,
     pendingSubmissionIds,
@@ -271,7 +275,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
     paneActive = true,
     placeholderOverride,
     agentMode = false,
-    bare = false,
+    modelPickerElsewhere = false,
   } = props;
   // A page reloaded or relaunched while a prompt was half-typed opens with it.
   const [draft, setDraft] = useState(() => stashedComposerDraft(identityScope));
@@ -998,9 +1002,16 @@ export const Composer = memo(function Composer(props: ComposerProps) {
     attachments,
   ]);
   const phone = useMobileRemoteSurface() && !roomMembers;
-  const layoutKey = `${surfaceActive ? 1 : 0}:${bare ? 1 : 0}:${usageReadout ? 1 : 0}:${contextBar ? 1 : 0}:${identityScope}`;
-  const oneLineOverflows = useOneLineOverflow(paletteAnchor, !phone && !roomMembers && !bare, layoutKey, surfaceActive);
-  const card = !roomMembers && (phone || oneLineOverflows);
+  const layoutKey = `${surfaceActive ? 1 : 0}:${usageReadout ? 1 : 0}:${contextBar ? 1 : 0}:${identityScope}`;
+  // A coding composer is always the card; a bot's one-line bar becomes it only when its line overflows.
+  const oneLineOverflows = useOneLineOverflow(
+    paletteAnchor,
+    !phone && !roomMembers && agentMode,
+    layoutKey,
+    surfaceActive
+  );
+  const card = !roomMembers && (phone || !agentMode || oneLineOverflows);
+  const routeLabel = useRouteLabelParts(sessionChoices);
   const dockChromeKey = `${attachments.length}:${heldItems?.length ?? 0}:${btw.card ? 1 : 0}:${card ? 1 : 0}:${feedbackPending ? 1 : 0}`;
   const lastDockChromeKey = useRef(dockChromeKey);
   // In-flow composer trays (attachments, queued prompts, cards) change dock height inside React's commit;
@@ -1015,7 +1026,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
     agentMode,
     transitioning,
     commandBusy,
-    paneActive,
+    paneActive: paneActive && !modelPickerElsewhere,
     provider,
     model,
     effort,
@@ -1236,18 +1247,22 @@ export const Composer = memo(function Composer(props: ComposerProps) {
           onStop={() => void stop()}
           sessionId={sessionId}
           onOpenSettings={onOpenSettings}
-          modelControls={card && !bare ? <ComposerModelControls {...modelControlProps} /> : null}
+          modelControls={
+            card ? (
+              // The pre-chat pickers already carry the workflow and delegation.
+              <ComposerModelControls {...modelControlProps} routeLabel={contextBar ? null : routeLabel} />
+            ) : null
+          }
         />
       </form>
-      {!bare && (
-        <ComposerModelLine
-          {...modelControlProps}
-          usageReadout={usageReadout}
-          pickers={phone ? undefined : contextBar}
-          room={Boolean(roomMembers)}
-          card={card}
-        />
-      )}
+      <ComposerModelLine
+        {...modelControlProps}
+        usageReadout={usageReadout}
+        pickers={phone ? undefined : contextBar}
+        sessionContext={sessionContext}
+        room={Boolean(roomMembers)}
+        card={card}
+      />
       {!agentMode && (
         <ComposerTray scope={identityScope}>
           {offSkills.length > 0 && (

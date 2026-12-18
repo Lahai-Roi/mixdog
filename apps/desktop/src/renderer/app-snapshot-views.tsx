@@ -740,30 +740,14 @@ function usePaneIslandSnapshot(sessionId: string, hidden: boolean): Snapshot {
   return hidden || !sessionId ? EMPTY_SNAPSHOT : snapshot;
 }
 
-let sessionGoalModuleLoaded = false;
 let sessionGoalModulePromise: Promise<typeof import('./SessionGoalIsland')> | null = null;
-const sessionGoalModuleListeners = new Set<() => void>();
 export function preloadSessionGoalIsland(): Promise<typeof import('./SessionGoalIsland')> {
-  sessionGoalModulePromise ||= import('./SessionGoalIsland').then(
-    (module) => {
-      sessionGoalModuleLoaded = true;
-      for (const listener of sessionGoalModuleListeners) listener();
-      return module;
-    },
-    (error) => {
-      sessionGoalModulePromise = null;
-      throw error;
-    }
-  );
+  sessionGoalModulePromise ||= import('./SessionGoalIsland').catch((error) => {
+    sessionGoalModulePromise = null;
+    throw error;
+  });
   return sessionGoalModulePromise;
 }
-function subscribeSessionGoalModule(listener: () => void): () => void {
-  sessionGoalModuleListeners.add(listener);
-  return () => {
-    sessionGoalModuleListeners.delete(listener);
-  };
-}
-const readSessionGoalModuleLoaded = () => sessionGoalModuleLoaded;
 const SessionGoalIsland = React.lazy(() =>
   preloadSessionGoalIsland().then((module) => ({ default: module.SessionGoalIsland }))
 );
@@ -777,19 +761,15 @@ function GoalIslandBootReady({ bootKey }: { bootKey: string }) {
   return null;
 }
 
-/** Goal capsule snapshot owner for the composer. */
+/** Goal capsule snapshot owner for the composer: a shown session's To-do
+ *  segment stays at 0/0 with no Goal or step list. */
 export function PaneGoalIsland({ sessionId, hidden }: { sessionId: string; hidden: boolean }) {
   const snapshot = usePaneIslandSnapshot(sessionId, hidden);
   const goalPresent = Boolean(snapshot.goal) || todoPresent(snapshot.todo);
-  const moduleLoaded = useSyncExternalStore(
-    subscribeSessionGoalModule,
-    readSessionGoalModuleLoaded,
-    readSessionGoalModuleLoaded
-  );
-  if (!goalPresent && !moduleLoaded) return null;
+  if (!sessionId || hidden) return null;
   if (goalPresent) beginBootSurface('goal-island', sessionId);
   return (
-    <React.Suspense fallback={goalPresent ? <span hidden data-entry-pending /> : null}>
+    <React.Suspense fallback={<span hidden data-entry-pending />}>
       <SessionGoalIsland snapshot={snapshot} />
       {goalPresent ? <GoalIslandBootReady bootKey={sessionId} /> : null}
     </React.Suspense>

@@ -489,9 +489,10 @@ test('card layout: switching Standard to Simple inside the card removes the line
   await bar.unmount();
 });
 
-// The line under the card follows the style: nothing for "simple" under the card
-// (no reserved line; the model alone on the one-line layout's), the readout alone for "basic", readout and route label for "detail".
-test('card line: simple shows nothing, basic the readout alone, detail the readout and the route label', async (t) => {
+// The line under the card follows the style: nothing for "simple" under the card (no reserved line; the model alone on
+// the one-line layout's), the readout alone at its right end for "basic" and "detail" (the route label sits in the card's
+// row), and a session's project and branch at its left.
+test('card line: simple shows nothing, basic and detail the readout, the session context leading it', async (t) => {
   t.after(() => setComposerStyle('basic'));
   const props = {
     card: true,
@@ -515,15 +516,22 @@ test('card line: simple shows nothing, basic the readout alone, detail the reado
   assert.equal(oneLine.line, true);
   assert.ok(!oneLine.shown.includes('composer-usage-readout'));
   assert.deepEqual(await render('basic'), { line: true, shown: ['composer-usage-readout'] });
-  assert.deepEqual(await render('detail'), {
+  assert.deepEqual(await render('detail'), { line: true, shown: ['composer-usage-readout'] });
+  const sessionContext = React.createElement('span', { className: 'composer-session-context' });
+  assert.deepEqual(await render('detail', { sessionContext }), {
     line: true,
-    shown: ['composer-usage-readout', 'composer-route-label'],
+    shown: ['composer-session-context', 'composer-usage-readout'],
   });
+  assert.deepEqual(await render('simple', { sessionContext }), { line: false, shown: null });
   const pickers = React.createElement('div', { className: 'composer-model-line-context' });
   assert.deepEqual(await render('simple', { pickers }), { line: true, shown: ['composer-model-line-context'] });
+  assert.deepEqual(await render('detail', { pickers, sessionContext }), {
+    line: true,
+    shown: ['composer-model-line-context'],
+  });
 });
 
-test('card layout: re-evaluates synchronously when bare flips off and the model line mounts', async (t) => {
+test('card layout: re-evaluates synchronously when measuring turns on and the model line mounts', async (t) => {
   const savedMutationObserver = globalThis.MutationObserver;
   // No-op MutationObserver proves overflow and observer rebinding happen
   // synchronously in useLayoutEffect rather than via async DOM mutation callbacks.
@@ -559,8 +567,8 @@ test('card layout: re-evaluates synchronously when bare flips off and the model 
       },
     });
   }
-  // Mirror Composer.tsx (`active = !phone && !roomMembers && !bare`): while
-  // bare, overflow measurement is inactive and no sibling model line exists.
+  // Mirror Composer.tsx (`active = !phone && !roomMembers && agentMode`): while
+  // inactive, overflow measurement is off and no sibling model line exists.
   await act(async () =>
     root.render(
       React.createElement(HandoffHarness, {
@@ -573,7 +581,7 @@ test('card layout: re-evaluates synchronously when bare flips off and the model 
     )
   );
   assert.equal(host.querySelector('form').dataset.overflow, 'false');
-  // Rail hands back to the composer (`bare: true -> false`, `active: false -> true`):
+  // Measuring turns on (`active: false -> true`):
   // the model line mounts and both observer rebinding and overflow must settle
   // during useLayoutEffect before passive effects flush.
   passiveFlushed = false;

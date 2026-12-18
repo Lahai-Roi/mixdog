@@ -409,8 +409,8 @@ function noticeBody(item: TranscriptItem): ReactNode {
   const rawDetail =
     coded?.detail ?? (typeof item.detail === 'string' && item.detail.trim() ? item.detail.trim() : undefined);
   const detail = rawDetail && rawDetail !== body ? rawDetail : undefined;
-  if (coded && (coded.code === 'route-switched' || coded.code === 'route-recovered')) {
-    return <ModelSwitchDivider label={coded.text} detail={detail} />;
+  if (coded?.switchLabel) {
+    return <ModelSwitchDivider label={coded.switchLabel} note={coded.text} detail={detail} />;
   }
   return (
     <div className={`notice ${tone}`} role={item.tone === 'error' ? 'alert' : 'status'}>

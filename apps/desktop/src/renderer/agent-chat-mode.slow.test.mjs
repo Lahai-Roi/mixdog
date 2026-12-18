@@ -1240,7 +1240,7 @@ test('recognisedAgentRoomSlash names only the room commands, by their literal na
   assert.equal(recognisedAgentRoomSlash('say /compact'), false);
 });
 
-test('the coding composer: model controls on the line under the card, `/` commands and `@` files', async (t) => {
+test('the coding composer: model controls in the card, the readout on the line under it, `/` commands and `@` files', async (t) => {
   const calls = [];
   const { host, type, render } = await mountComposer(t);
   await render(
@@ -1253,15 +1253,19 @@ test('the coding composer: model controls on the line under the card, `/` comman
   );
   const form = host.querySelector('form.composer');
   assert.equal(form.dataset.chatMode, undefined);
-  // The card keeps the add menu and send; the picker and gauge left it.
+  // The card's row carries the add menu, the picker and its gauge, and send; the readout is the line's.
+  assert.equal(form.dataset.card, '', 'a coding composer is always the card');
   assert.ok(form.querySelector('.composer-footer .composer-tool'), 'the add menu stays in the card');
   assert.ok(form.querySelector('.composer-footer .send-button'), 'send stays in the card');
-  assert.equal(form.querySelector('.route-controls, #gauge, #readout'), null);
+  assert.equal(form.querySelector('#readout'), null);
   const line = form.nextElementSibling;
   assert.equal(line?.className, 'composer-model-line');
-  // Readout at the left end; picker, then gauge, at the right end.
-  assert.equal(line.firstElementChild.id, 'readout');
-  const controls = line.querySelector('.composer-model-line-controls');
+  assert.deepEqual(
+    [...line.children].map((node) => node.id),
+    ['readout'],
+    'the line holds the readout alone'
+  );
+  const controls = form.querySelector('.composer-footer > .composer-model-line-controls');
   assert.deepEqual(
     [...controls.children].map((node) => node.className),
     ['route-controls', 'composer-model-aside']

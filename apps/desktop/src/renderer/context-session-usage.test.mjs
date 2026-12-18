@@ -49,6 +49,7 @@ test('the context dialog closes on the session spend, in the statistics terms', 
     [t('Output'), statsTokens(58_300)],
     [t('Cache read'), statsTokens(3_420_000)],
     [t('Cache write'), statsTokens(241_000)],
+    [t('Speed'), '—'],
   ]);
   const end = node.querySelector('.context-session-usage-end').textContent;
   assert.ok(end.includes(t('Turns')) && end.includes('42'));
@@ -66,6 +67,7 @@ test('a session with a call that reported no usage shows the measured figures as
     [`≥ ${statsTokens(58_300)}`, note],
     [`≥ ${statsTokens(3_420_000)}`, note],
     [`≥ ${statsTokens(241_000)}`, note],
+    ['—', null],
   ]);
 });
 
@@ -87,6 +89,7 @@ test('a lower bound of zero tokens is no figure; an answer that does not say wha
     [`≥ ${statsTokens(58_300)}`, note],
     ['—', null],
     ['—', null],
+    ['—', null],
   ]);
   const { unmeasuredTurns: _, ...unsaid } = sessionUsage;
   const [, , input] = figureCells(footer({ sessionUsage: unsaid }));
@@ -104,6 +107,27 @@ test('a timed session also reports its output speed', () => {
 test('no session spend yet, or none readable, leaves the footer out', () => {
   assert.equal(footer({ sessionUsage: null }), null);
   assert.equal(footer({ sessionUsage: { ...sessionUsage, turns: 0 } }), null);
-  const uncompacted = footer({ sessionUsage });
-  assert.ok(!uncompacted.textContent.includes(t('Compactions')));
+});
+
+test('a footer figure nothing reported reads as unknown, never as a made-up zero', () => {
+  const end = (node) =>
+    [...node.querySelectorAll('.context-session-usage-end > span')].map((span) => [
+      span.firstChild.textContent.trim(),
+      span.querySelector('strong').textContent,
+    ]);
+  const unreported = footer({ sessionUsage: { turns: 3 } });
+  assert.deepEqual(
+    figureCells(unreported).map(([value]) => value),
+    ['—', '—', '—', '—', '—', '—', '—'],
+    'cost, hit rate, tokens and speed the ledger did not report are unknown'
+  );
+  assert.deepEqual(end(unreported), [
+    [t('Turns'), '3'],
+    [t('Compactions'), '—'],
+  ]);
+  const uncompacted = footer({
+    sessionUsage,
+    status: { sessionId: 'context', contextWindow: 1000, compaction: { compactCount: 0 } },
+  });
+  assert.deepEqual(end(uncompacted).at(-1), [t('Compactions'), '0'], 'a reported zero is shown as zero');
 });

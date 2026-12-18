@@ -68,6 +68,8 @@ const GROUP_LABELS: Record<string, string> = {
 const GROUP_ORDER = ['native', 'active', 'loaded', 'overhead', 'deferred'];
 // Tool names shown on a turn's sub-line before the tail becomes "+N".
 const TOOL_SUMMARY_LIMIT = 3;
+// A 10 × 10 grid: one block is one percent of what the map scales to.
+const CONTEXT_MAP_CELLS = 100;
 
 // A group is either one of the known kinds above or a tool name. Tool names are
 // identifiers, so an unknown key is printed as it came — never run through the
@@ -310,6 +312,31 @@ export function rankContextCategories<T extends { tokens: number }>(categories: 
   return categories.filter((category) => category.tokens > 0).sort((a, b) => b.tokens - a.tokens);
 }
 
+const MESSAGE_PARTS = new Set(['toolResults', 'assistant', 'user']);
+
+export type ContextCategoryGroup<T> = { key: 'messages'; label: string; tokens: number; count: number; children: T[] };
+
+/** Ranked categories as the inspector's tree: the conversation's parts (tool results, assistant and user messages)
+ *  nest under one Messages row that sums them; every other category stays a top-level row. */
+export function contextCategoryTree<T extends { key: string; tokens: number; count: number }>(
+  ranked: readonly T[]
+): (T | ContextCategoryGroup<T>)[] {
+  const children = ranked.filter((row) => MESSAGE_PARTS.has(row.key));
+  if (!children.length) return [...ranked];
+  const group: ContextCategoryGroup<T> = {
+    key: 'messages',
+    label: 'Messages',
+    tokens: sumTokens(children),
+    count: children.reduce((sum, row) => sum + row.count, 0),
+    children,
+  };
+  return [...ranked.filter((row) => !MESSAGE_PARTS.has(row.key)), group].sort((a, b) => b.tokens - a.tokens);
+}
+
+function isCategoryGroup<T>(node: T | ContextCategoryGroup<T>): node is ContextCategoryGroup<T> {
+  return Array.isArray((node as ContextCategoryGroup<T>).children);
+}
+
 export function ContextInspector({
   inspection,
   windowTokens,
@@ -324,18 +351,21 @@ export function ContextInspector({
 }) {
   const [category, setCategory] = useState('');
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const [messagesOpen, setMessagesOpen] = useState(true);
   const [hovered, setHovered] = useState('');
   const [bubble, setBubble] = useState<{ x: number; y: number; flip: boolean; text: string } | null>(null);
   const { preview, openPreview, closePreview } = useEntryPreview(inspection, request);
   const rankedCategories = rankContextCategories(inspection.categories.filter((row) => row.key !== 'host'));
   if (category && !rankedCategories.some((row) => row.key === category)) setCategory('');
+  const tree = contextCategoryTree(rankedCategories);
+  const treeOrder = tree.flatMap((node) => (isCategoryGroup(node) ? node.children : [node]));
   const categorizedTokens = sumTokens(rankedCategories);
   const unattributed = measuredUsage != null && measuredUsage > categorizedTokens;
   const measuredTokens = unattributed ? measuredUsage : Math.max(categorizedTokens, inspection.estimatedTokens);
   const uncategorizedTokens = Math.max(0, measuredTokens - categorizedTokens);
   const mapCategories =
-    uncategorizedTokens > 0 ? [...rankedCategories, { key: 'used', tokens: uncategorizedTokens }] : rankedCategories;
-  const map = buildContextMap(mapCategories, { windowTokens });
+    uncategorizedTokens > 0 ? [...treeOrder, { key: 'used', tokens: uncategorizedTokens }] : treeOrder;
+  const map = buildContextMap(mapCategories, { windowTokens, cells: CONTEXT_MAP_CELLS });
   const selectCategory = (key: string) => {
     closePreview();
     setExpanded({});
@@ -410,6 +440,26 @@ export function ContextInspector({
   ]
     .filter(Boolean)
     .join(' ');
+  const categoryRow = (row: Category) => (
+    <button
+      type="button"
+      className="context-mix-row"
+      key={row.key}
+      data-context-key={row.key}
+      data-hot={hovered === row.key ? 'true' : undefined}
+      aria-pressed={category === row.key}
+      onClick={() => selectCategory(row.key)}
+      aria-label={`${t(row.label)} · ${t('{{count}} items', { count: row.count })} · ${shownTokens(row)}`}
+    >
+      <i aria-hidden="true" />
+      <span>
+        {t(row.label)}
+        <small>{t('{{count}} items', { count: row.count })}</small>
+      </span>
+      <em>{percentLabel(row.tokens)}</em>
+      <strong title={tokenTitle(row)}>{shownTokens(row)}</strong>
+    </button>
+  );
   const selected = rankedCategories.find((row) => row.key === category);
   const previewEntry = preview ? entries.find((item) => item.id === preview.id) : undefined;
   let detail: ReactNode;
@@ -478,26 +528,34 @@ export function ContextInspector({
           )}
         </div>
         <div className="context-mix-list">
-          {rankedCategories.map((row) => (
-            <button
-              type="button"
-              className="context-mix-row"
-              key={row.key}
-              data-context-key={row.key}
-              data-hot={hovered === row.key ? 'true' : undefined}
-              aria-pressed={category === row.key}
-              onClick={() => selectCategory(row.key)}
-              aria-label={`${t(row.label)} · ${t('{{count}} items', { count: row.count })} · ${shownTokens(row)}`}
-            >
-              <i aria-hidden="true" />
-              <span>
-                {t(row.label)}
-                <small>{t('{{count}} items', { count: row.count })}</small>
-              </span>
-              <em>{percentLabel(row.tokens)}</em>
-              <strong title={tokenTitle(row)}>{shownTokens(row)}</strong>
-            </button>
-          ))}
+          {tree.map((node) => {
+            if (!isCategoryGroup(node)) return categoryRow(node);
+            const count = t('{{count}} items', { count: node.count });
+            const label = `${t(node.label)} · ${count} · ${shownTotal(node.children)}`;
+            return (
+              <div className="context-tree-group" key="messages-group" data-open={messagesOpen ? 'true' : undefined}>
+                <button
+                  type="button"
+                  className="context-mix-row context-tree-head"
+                  data-context-group={node.key}
+                  aria-expanded={messagesOpen}
+                  aria-label={label}
+                  onClick={() => setMessagesOpen((open) => !open)}
+                >
+                  <i aria-hidden="true" data-context-key={node.key} />
+                  <span>
+                    {t(node.label)}
+                    <small>{count}</small>
+                  </span>
+                  <em>{percentLabel(node.tokens)}</em>
+                  <strong>{shownTotal(node.children)}</strong>
+                </button>
+                {messagesOpen && (
+                  <div className="context-tree-children">{node.children.map(categoryRow)}</div>
+                )}
+              </div>
+            );
+          })}
           {unattributed && uncategorizedTokens > 0 && (
             <div className="context-mix-row" data-context-key="used" data-hot={hovered === 'used' ? 'true' : undefined}>
               <i aria-hidden="true" />

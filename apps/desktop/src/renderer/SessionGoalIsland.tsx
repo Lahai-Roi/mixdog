@@ -491,7 +491,9 @@ export function useSessionGoal(snapshot: Snapshot) {
   };
   const progress = todoProgress(todo);
   const kind = goal ? goalStateKind(goal, displayStatus) : todoStateKind(progress);
-  const stateLabel = goal ? goalStateLabel(goal, kind) : t(kind === 'complete' ? 'Complete' : 'In progress');
+  let stateLabel = t('No to-dos yet.');
+  if (goal) stateLabel = goalStateLabel(goal, kind);
+  else if (todo) stateLabel = t(kind === 'complete' ? 'Complete' : 'In progress');
   const objective = String(goal?.objective || '');
   const shortTitle = String(goal?.title || '');
   return {
@@ -605,10 +607,11 @@ export function SessionGoalIsland({ snapshot }: { snapshot: Snapshot }) {
     if (!ok && !pending && sessionId && goal?.id) setOpen(true);
     return ok;
   };
-  if (!goal && !todo) return null;
+  // No Goal and no step list: the segment still reads 0/0 and opens an empty tab.
+  const empty = !goal && !todo;
   // A Goal without a step list has no count to show; the ring stays empty.
   // A list whose steps were all dropped still shows its 0/0.
-  const progressLabel = todo ? `${progress.completed}/${progress.total}` : '';
+  const progressLabel = todo || empty ? `${progress.completed}/${progress.total}` : '';
   const segmentTime = goal ? goalSegmentTimeLabel(goal, clock) : '';
   // Without a distinct short title the objective is the title itself.
   const showObjective = Boolean(objective) && Boolean(goal?.title) && title !== objective && !cutObjective;
@@ -625,6 +628,7 @@ export function SessionGoalIsland({ snapshot }: { snapshot: Snapshot }) {
       data-state={kind}
       data-waiting={waiting ? 'true' : 'false'}
       data-open={open ? 'true' : 'false'}
+      data-empty={empty ? 'true' : undefined}
     >
       {/* The island segment: numbers only — the progress ring (state glyph
           inside), n/m and elapsed time (dropped when the island is narrow). */}
@@ -759,6 +763,7 @@ export function SessionGoalIsland({ snapshot }: { snapshot: Snapshot }) {
                   finishedOpenByDefault={Boolean(goal) && kind === 'complete'}
                 />
               )}
+              {empty && <p className="session-goal-empty">{t('No to-dos yet.')}</p>}
             </div>
             {/* One row under the hairline: the stop confirmation takes the
                 controls' place, so nothing below the list moves or hides. */}

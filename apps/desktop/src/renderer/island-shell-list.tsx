@@ -174,21 +174,25 @@ export function ShellsPanel({
         extra={<ClearShellsButton sessionId={sessionId} shells={shells} shellKeys={shellKeys} />}
         onClose={onClose}
       />
-      <ul ref={list} className="composer-island-pbody composer-island-jobs">
-        {shells.map((row) => (
-          <ShellJobItem
-            key={row.key}
-            row={row}
-            clock={clock}
-            stop={stopOf(row)}
-            releasing={releasingOf(row)}
-            onStop={stop}
-            onDismiss={onDismiss}
-            onSelect={onSelectJob}
-          />
-        ))}
-        <IslandColumnSizer element="li" labels={shellStateLabels()} />
-      </ul>
+      {shells.length === 0 ? (
+        <p className="composer-island-pbody composer-island-empty">{t('No shells are running.')}</p>
+      ) : (
+        <ul ref={list} className="composer-island-pbody composer-island-jobs">
+          {shells.map((row) => (
+            <ShellJobItem
+              key={row.key}
+              row={row}
+              clock={clock}
+              stop={stopOf(row)}
+              releasing={releasingOf(row)}
+              onStop={stop}
+              onDismiss={onDismiss}
+              onSelect={onSelectJob}
+            />
+          ))}
+          <IslandColumnSizer element="li" labels={shellStateLabels()} />
+        </ul>
+      )}
     </section>
   );
 }

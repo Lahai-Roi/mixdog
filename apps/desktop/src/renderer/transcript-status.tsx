@@ -21,6 +21,7 @@ import { cachedAutoEffortCapable, useAutoEffortShown } from './auto-effort-store
 import { cachedModelCatalogRevision, cachedModelRow, subscribeCachedModelCatalog } from './model-catalog-cache';
 import { useAgentRoute } from './acp-agent-status';
 import { subscribeUiLanguage, t, uiFormatLocale } from './i18n';
+import { modelSwitchLabel } from './session-notice';
 import { isPersistentEffort, PersistentGlyph } from './persistent-effort';
 import { modelDisplayName, modelRouteDisplayParts } from './provider-display';
 import { uiCurrency } from './ui-format';
@@ -1239,11 +1240,12 @@ function backgroundWaitingLabel({ shell, agent }: BackgroundWorkCounts): string 
   return t('Waiting on {{agent}} agents', { agent });
 }
 
-export function ModelSwitchDivider({ label, detail }: { label: string; detail?: string }) {
+export function ModelSwitchDivider({ label, note, detail }: { label: string; note?: string; detail?: string }) {
   const divider = (
-    <div className="compaction-divider" role="status">
+    <div className="compaction-divider model-switch-divider" role="status">
       <ArrowLeftRight className="compaction-icon" size={16} aria-hidden="true" />
       <span>{label}</span>
+      {note ? <small>{note}</small> : null}
     </div>
   );
   if (!detail) return divider;
@@ -1270,9 +1272,7 @@ function sessionChangeDivider(item: TranscriptItem): ReactNode {
   if (item.status === 'model-switched') {
     return (
       <ModelSwitchDivider
-        label={t('Switched to {{model}}', {
-          model: modelDisplayName(String(item.modelId || ''), String(item.provider || '')),
-        })}
+        label={modelSwitchLabel(modelDisplayName(String(item.modelId || ''), String(item.provider || '')))}
       />
     );
   }

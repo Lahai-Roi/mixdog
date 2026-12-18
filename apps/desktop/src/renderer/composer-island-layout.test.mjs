@@ -414,3 +414,53 @@ test('useIslandSlotPresence synchronously collapses the slot when routeSessionId
     'parent layout effect must observe the collapsed slot in the same commit that hides the island'
   );
 });
+
+test('a pill built without its Git group fits through tiers that never name the Git steps', async (t) => {
+  const { islandFitSteps, useIslandFit } = await import('./composer-island-layout.ts');
+  const gitSteps = ['git-word', 'files-word', 'files-lines', 'branch-cap', 'branch-glyph'];
+  assert.deepEqual(
+    [...islandFitSteps(false)],
+    ['shell-word', 'agents-word', 'resume-time', 'goal-time', 'resume-glyph', 'tight']
+  );
+  assert.deepEqual(
+    islandFitSteps(true).filter((step) => !islandFitSteps(false).includes(step)),
+    gitSteps
+  );
+  for (const gitSegments of [false, true]) {
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    t.after(() => host.remove());
+    function Island() {
+      const island = useRef(null);
+      const pill = useRef(null);
+      useIslandFit(island, pill, gitSegments);
+      const stage = (element) => {
+        if (element) Object.defineProperty(element, 'clientWidth', { configurable: true, get: () => 120 });
+      };
+      // A pill wider than its room in every form: the fit takes every step it has.
+      const wide = (element) => {
+        pill.current = element;
+        if (element) element.getBoundingClientRect = () => ({ width: 1000, height: 32 });
+      };
+      return React.createElement(
+        'div',
+        { className: 'composer-island-stage', ref: stage },
+        React.createElement(
+          'div',
+          { ref: island, className: 'composer-island', 'data-mode': 'pill' },
+          React.createElement('div', { ref: wide, className: 'composer-island-pill' })
+        )
+      );
+    }
+    await act(async () => root.render(React.createElement(Island)));
+    const fit = host.querySelector('.composer-island').getAttribute('data-fit');
+    assert.equal(fit, islandFitSteps(gitSegments).join(' '));
+    assert.equal(
+      gitSteps.some((step) => fit.split(' ').includes(step)),
+      gitSegments,
+      gitSegments ? 'with its Git group the fit names its steps' : 'without it the fit names none of them'
+    );
+    await act(async () => root.unmount());
+  }
+});

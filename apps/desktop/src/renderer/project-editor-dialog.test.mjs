@@ -817,3 +817,80 @@ test('failed Undo snapshot clear preserves the clear error even when the follow-
   assert.ok(details.includes('primary clear failed: snapshot locked'));
   assert.ok(!details.includes('secondary usage refresh failed'));
 });
+
+test('a project with no connectors says so on one line with a link to connect them, and has no blocked-folders section', async (t) => {
+  const root = mountRoot(t);
+  const { calls, connectorApi } = connectorFixture([]);
+  const ref = React.createRef();
+  await act(async () =>
+    root.render(React.createElement(ProjectEditorDialog, { ref, projects, connectorApi, onRename() {}, onRemove() {} }))
+  );
+  await act(async () => ref.current.open('/work/alpha'));
+  await flush();
+  assert.deepEqual(calls, [['getProjectConnectors', '/work/alpha']]);
+  const list = document.querySelector('[data-connector-switches="project"]');
+  assert.equal(list.querySelectorAll('.connector-switch-row').length, 0);
+  const line = list.querySelector('.connector-switches-empty');
+  assert.equal(line.tagName, 'P');
+  assert.equal(line.getAttribute('role'), 'status');
+  assert.equal(line.classList.contains('mx-empty-state'), false, 'a status line, not a centred empty pane');
+  assert.deepEqual(
+    [...line.children].map((child) => [child.tagName, child.textContent]),
+    [
+      ['SPAN', 'No connectors connected.'],
+      ['BUTTON', 'Connect connectors'],
+    ]
+  );
+  assert.equal(line.querySelector('button').className, 'connector-switches-link');
+  const dialog = document.querySelector('.projects-edit-dialog');
+  const titles = [...dialog.querySelectorAll('.extensions-section h3')].map((h3) => h3.textContent);
+  assert.deepEqual(titles, ['Connectors', 'Checkpoints']);
+  assert.doesNotMatch(dialog.textContent, /blocked folder|차단 폴더/i);
+  assert.deepEqual(
+    [...dialog.querySelectorAll('input:not([type="checkbox"])')].map((input) => input.name),
+    ['project-alias'],
+    'no folder-path field to block'
+  );
+});
+
+test('project settings sit in a column beside the Instructions pane; Common Memory keeps one column', async (t) => {
+  const root = mountRoot(t);
+  const { connectorApi } = connectorFixture(['notion']);
+  const ref = React.createRef();
+  const onMemoryControl = async () => EMPTY_CATALOG;
+  await act(async () =>
+    root.render(
+      React.createElement(ProjectEditorDialog, { ref, projects, connectorApi, onMemoryControl, onRename() {}, onRemove() {} })
+    )
+  );
+  await act(async () => ref.current.open('/work/alpha'));
+  await flush();
+  const dialog = document.querySelector('.projects-edit-dialog');
+  assert.ok(dialog.classList.contains('projects-edit-dialog-split'));
+  const layout = dialog.querySelector('.projects-edit-layout');
+  assert.equal(layout.dataset.split, 'true');
+  assert.deepEqual(
+    [...layout.children].map((child) => child.className),
+    ['projects-edit-side', 'projects-edit-main']
+  );
+  const [side, main] = layout.children;
+  assert.ok(side.querySelector('input[name="project-alias"]'));
+  assert.ok(side.querySelector('[data-connector-switches="project"] .connector-switch-row'));
+  assert.deepEqual(
+    [...side.querySelectorAll('.extensions-section h3')].map((h3) => h3.textContent),
+    ['Connectors', 'Checkpoints']
+  );
+  assert.deepEqual(
+    [...main.querySelectorAll('.extensions-section h3')].map((h3) => h3.textContent),
+    ['Instructions']
+  );
+  assert.ok(main.querySelector('.projects-memory-editor'));
+
+  await act(async () => ref.current.open(null));
+  await flush();
+  const common = document.querySelector('.projects-edit-dialog');
+  assert.equal(common.classList.contains('projects-edit-dialog-split'), false);
+  assert.equal(common.querySelector('.projects-edit-layout').dataset.split, undefined);
+  assert.equal(common.querySelector('.projects-edit-side'), null);
+  assert.ok(common.querySelector('.projects-edit-main .projects-memory-editor'));
+});

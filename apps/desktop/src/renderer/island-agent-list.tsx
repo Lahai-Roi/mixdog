@@ -255,16 +255,20 @@ export function AgentsPanel({
         extra={<ClearAgentsButton sessionId={sessionId} agents={agents} shellKeys={shellKeys} />}
         onClose={onClose}
       />
-      <AgentGroupList
-        sessionId={sessionId}
-        agents={agents}
-        usage={usage}
-        clock={clock}
-        listRef={list}
-        className="composer-island-pbody composer-island-jobs composer-island-agents schedules-list agent-pool-list"
-        sizer={<IslandColumnSizer labels={agentStateLabels()} />}
-        onOpenSession={onOpenSession}
-      />
+      {agents.length === 0 ? (
+        <p className="composer-island-pbody composer-island-empty">{t('No agents or tasks')}</p>
+      ) : (
+        <AgentGroupList
+          sessionId={sessionId}
+          agents={agents}
+          usage={usage}
+          clock={clock}
+          listRef={list}
+          className="composer-island-pbody composer-island-jobs composer-island-agents schedules-list agent-pool-list"
+          sizer={<IslandColumnSizer labels={agentStateLabels()} />}
+          onOpenSession={onOpenSession}
+        />
+      )}
       <IslandPanelFoot>
         <AgentsSummary usage={usage} />
       </IslandPanelFoot>

@@ -114,15 +114,16 @@ export const ComposerModelControls = memo(function ComposerModelControls({
   );
 });
 
-/** The slim line UNDER the composer: the usage readout on the left, the model
- *  picker and the context gauge on the right. Under the card (`card`: the
- *  model controls sit in the card's row) the line holds the readout alone,
- *  centred, or in the "detail" style the readout at the left and the route
- *  label at the right end; the "simple" style shows no readout, so its line
- *  holds the model alone, and under the card only the pre-chat `pickers`. */
+/** The slim line UNDER the composer. Under the card (`card`: the model
+ *  controls and the route label sit in the card's row) it holds the session's
+ *  project and branch (`sessionContext`) at the left and the usage readout at
+ *  the right; the "simple" style shows neither, so its line holds only the
+ *  pre-chat `pickers`. Beside a one-line bar it holds the readout at the left
+ *  and the model picker and the context gauge at the right. */
 export const ComposerModelLine = memo(function ComposerModelLine({
   usageReadout,
   pickers,
+  sessionContext,
   room = false,
   card = false,
   ...controlProps
@@ -131,6 +132,8 @@ export const ComposerModelLine = memo(function ComposerModelLine({
   /** Before the first message: the Project / Workflow / Delegation / Branch
    *  pickers, in the readout's place. */
   pickers?: ReactNode;
+  /** A session's project name and branch chip, at the left of the line under the card. */
+  sessionContext?: ReactNode;
   /** A group room: its members each use their own model, so the line shows
    *  neither the model picker nor the context gauge. */
   room?: boolean;
@@ -138,22 +141,34 @@ export const ComposerModelLine = memo(function ComposerModelLine({
 }) {
   const style = useComposerStyle();
   const route = useRouteLabelParts(controlProps.sessionChoices);
-  const lead = pickers ?? (style === 'simple' ? null : usageReadout);
-  const readoutLayoutKey = `${card ? style : 'line'}:${route ? 1 : 0}:${room ? 1 : 0}`;
+  const simple = style === 'simple';
+  const readout = pickers || simple ? null : usageReadout;
+  const readoutLayoutKey = `${card ? style : 'line'}:${route ? 1 : 0}:${room ? 1 : 0}:${sessionContext ? 1 : 0}`;
+  const fitted = <ReadoutLayoutContext.Provider value={readoutLayoutKey}>{readout}</ReadoutLayoutContext.Provider>;
   if (room) {
-    return lead ? (
+    return pickers || readout ? (
       <div className="composer-model-line">
-        <ReadoutLayoutContext.Provider value={readoutLayoutKey}>{lead}</ReadoutLayoutContext.Provider>
+        {pickers}
+        {fitted}
       </div>
     ) : null;
   }
-  if (card && !lead && style === 'simple') return null;
+  if (card) {
+    const context = pickers ?? (simple ? null : sessionContext);
+    if (simple && !context) return null;
+    return (
+      <div className="composer-model-line" data-card={style}>
+        {context}
+        {fitted}
+      </div>
+    );
+  }
   return (
-    <div className="composer-model-line" data-card={card ? style : undefined}>
-      <ReadoutLayoutContext.Provider value={readoutLayoutKey}>{lead}</ReadoutLayoutContext.Provider>
-      {card && route && <ComposerRouteLabel parts={route} choices={controlProps.sessionChoices} />}
+    <div className="composer-model-line">
+      {pickers}
+      {fitted}
       {/* At the line's right end the pill grows leftwards: its sheet shares its right edge. */}
-      {!card && <ComposerModelControls {...controlProps} routeLabel={route} sheetAlign="end" />}
+      <ComposerModelControls {...controlProps} routeLabel={route} sheetAlign="end" />
     </div>
   );
 });

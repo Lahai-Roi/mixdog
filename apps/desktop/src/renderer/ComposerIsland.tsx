@@ -35,6 +35,22 @@ export { ISLAND_COLLAPSE_GRACE_MS, rememberedSegmentAdvances, rememberedSlotHeig
 
 const FLASH_MS = 2_500;
 
+/** No branch or worktree switch while anything of the session still works: a
+ *  turn or queued input (`workBusy`), a running shell or an unfinished agent. */
+export function branchSwitchLocked(
+  workBusy: boolean,
+  shellCount: number,
+  agentRows: readonly IslandAgentRow[]
+): boolean {
+  return workBusy || shellCount > 0 || agentRows.some((row) => !row.finished);
+}
+
+/** The island's branch lock for a branch control drawn outside it (the line under the composer). */
+export function useBranchSwitchLocked(sessionId: string, workBusy: boolean): boolean {
+  const { shellCount, agentRows } = useSessionJobs(sessionId);
+  return branchSwitchLocked(workBusy, shellCount, agentRows);
+}
+
 /** Shows `flash` once per key for FLASH_MS. */
 function useIslandFlash(flash: ComposerIslandFlash | null): ComposerIslandFlash | null {
   const [visible, setVisible] = useState<ComposerIslandFlash | null>(null);
@@ -92,7 +108,7 @@ function AgentsSegment({
   const active = agentsInProgress(agents);
   const title = [
     t('Agent {{agent}}', { agent: total }),
-    active === 0 ? t('Done') : '',
+    active === 0 && total > 0 ? t('Done') : '',
     working > 0 ? `${t('Island: Running')} ${working}` : '',
   ]
     .filter(Boolean)
@@ -101,12 +117,13 @@ function AgentsSegment({
     <button
       type="button"
       className="composer-island-seg composer-island-seg-agents"
-      data-finished={active === 0 ? 'true' : undefined}
+      data-finished={active === 0 && total > 0 ? 'true' : undefined}
+      data-empty={total === 0 ? 'true' : undefined}
       aria-expanded={expanded}
       title={title}
       onClick={onClick}
     >
-      {active > 0 ? (
+      {active > 0 || total === 0 ? (
         <IslandSegLabel text={t('Island: {{count}} agents', { count: active })} count={active} icon="agent" />
       ) : (
         <>
@@ -115,14 +132,14 @@ function AgentsSegment({
         </>
       )}
       {/* The panel's own mark, so one state reads the same in the pill and the panel. */}
-      {jobsTabMark('agent', agents, 0)}
+      {total > 0 && jobsTabMark('agent', agents, 0)}
     </button>
   );
 }
 
 /** The pill's shell segment counts running shells only. With only finished
  *  shells left (not yet dismissed) it reads "Shell", muted and without a
- *  number; with none it is gone. */
+ *  number; with none it reads 0 where the island pins it, and is gone elsewhere. */
 function ShellsSegment({
   runningCount,
   finishedCount,
@@ -135,17 +152,18 @@ function ShellsSegment({
   onClick(): void;
 }) {
   const live = runningCount > 0;
-  if (!live && finishedCount === 0) return null;
+  const empty = !live && finishedCount === 0;
   return (
     <button
       type="button"
       className="composer-island-seg composer-island-seg-shell"
-      data-finished={live ? undefined : 'true'}
+      data-finished={live || empty ? undefined : 'true'}
+      data-empty={empty ? 'true' : undefined}
       aria-expanded={expanded}
-      title={live ? t('Shell {{shell}}', { shell: runningCount }) : t('Shell')}
+      title={live || empty ? t('Shell {{shell}}', { shell: runningCount }) : t('Shell')}
       onClick={onClick}
     >
-      {live ? (
+      {live || empty ? (
         <IslandSegLabel
           text={t('Island: {{count}} shells', { count: runningCount })}
           count={runningCount}
@@ -157,7 +175,7 @@ function ShellsSegment({
           <span className="composer-island-seg-word">{t('Shell')}</span>
         </>
       )}
-      <StateMark working={live} />
+      {!empty && <StateMark working={live} />}
     </button>
   );
 }
@@ -165,6 +183,9 @@ function ShellsSegment({
 interface ComposerIslandProps {
   /** The pane's session ('' while hidden): background jobs read its lane. */
   sessionId: string;
+  /** The session's work segments (Agents, Shell) stay in the pill at zero and
+   *  open an empty panel; otherwise each shows only while it has rows. */
+  pinnedWork?: boolean;
   /** The route address the island is mounted (keyed) for; its resting slot
    *  height is remembered per address. Defaults to `sessionId`. */
   routeSessionId?: string;
@@ -207,6 +228,7 @@ interface ComposerIslandProps {
 /** The single island above a session's composer; memoised by sameIslandProps. */
 export const ComposerIsland = memo(function ComposerIsland({
   sessionId,
+  pinnedWork = false,
   routeSessionId = sessionId,
   goal,
   files,
@@ -225,8 +247,8 @@ export const ComposerIsland = memo(function ComposerIsland({
     useSessionJobs(sessionId);
   // Finished shells keep the shells panel open-able until dismissed.
   const shellTotal = shellCount + finishedShellCount;
-  // No branch or worktree switch while anything of the session still works.
-  const locked = workBusy || shellCount > 0 || agentRows.some((row) => !row.finished);
+  const pinned = pinnedWork && Boolean(sessionId);
+  const locked = branchSwitchLocked(workBusy, shellCount, agentRows);
   const [expanded, setExpanded] = useState<ComposerIslandTab>('');
   const [selectedShellJob, setSelectedShellJob] = useState<JobRow | null>(null);
   const toggle = (tab: 'agents' | 'shells' | 'resume') => setExpanded(expanded === tab ? '' : tab);
@@ -240,7 +262,7 @@ export const ComposerIsland = memo(function ComposerIsland({
   const islandRef = useRef<HTMLDivElement | null>(null);
   const pillRef = useRef<HTMLDivElement | null>(null);
   const slotRef = useRef<HTMLDivElement | null>(null);
-  useIslandFit(islandRef, pillRef);
+  useIslandFit(islandRef, pillRef, Boolean(branch || files || git));
   const heldHeightRef = useRef(heldHeight);
   const carriedHeightRef = useRef(carriedHeight);
   const routeSessionIdRef = useRef(routeSessionId);
@@ -250,12 +272,12 @@ export const ComposerIsland = memo(function ComposerIsland({
   // the island pop in and out.
   const visibleFlash = useIslandFlash(flash ?? null);
 
-  // A tab whose content went away closes; a new session starts collapsed.
+  // A tab whose content went away closes (a pinned work tab stays, empty); a new session starts collapsed.
   useEffect(() => {
-    if (expanded === 'agents' && agentRows.length === 0) setExpanded('');
-    if (expanded === 'shells' && shellTotal === 0 && !selectedShellJob) setExpanded('');
+    if (expanded === 'agents' && !pinned && agentRows.length === 0) setExpanded('');
+    if (expanded === 'shells' && !pinned && shellTotal === 0 && !selectedShellJob) setExpanded('');
     if (expanded === 'resume' && !quotaResume) setExpanded('');
-  }, [expanded, quotaResume, agentRows.length, shellTotal, selectedShellJob]);
+  }, [expanded, pinned, quotaResume, agentRows.length, shellTotal, selectedShellJob]);
   // A shell's output is open only inside the shells panel: whatever closes or leaves the panel drops it.
   useEffect(() => {
     if (expanded !== 'shells') setSelectedShellJob(null);
@@ -271,8 +293,9 @@ export const ComposerIsland = memo(function ComposerIsland({
   else if (visibleFlash) mode = 'flash';
   else if (expanded) mode = 'panel';
   const resumePanel = mode === 'panel' && expanded === 'resume' && Boolean(quotaResume);
-  const agentsPanel = mode === 'panel' && expanded === 'agents' && agentRows.length > 0;
-  const shellsPanel = mode === 'panel' && expanded === 'shells' && (shellTotal > 0 || selectedShellJob !== null);
+  const agentsPanel = mode === 'panel' && expanded === 'agents' && (pinned || agentRows.length > 0);
+  const shellsPanel =
+    mode === 'panel' && expanded === 'shells' && (pinned || shellTotal > 0 || selectedShellJob !== null);
   const ownPanel = resumePanel || agentsPanel || shellsPanel;
   useMobileBack(ownPanel, () => {
     if (expanded === 'shells' && selectedShellJob) {
@@ -313,15 +336,17 @@ export const ComposerIsland = memo(function ComposerIsland({
                 />
               )}
               {goal}
-              {agentRows.length > 0 && (
+              {(pinned || agentRows.length > 0) && (
                 <AgentsSegment agents={agentRows} expanded={expanded === 'agents'} onClick={() => toggle('agents')} />
               )}
-              <ShellsSegment
-                runningCount={shellCount}
-                finishedCount={finishedShellCount}
-                expanded={expanded === 'shells'}
-                onClick={() => toggle('shells')}
-              />
+              {(pinned || shellTotal > 0) && (
+                <ShellsSegment
+                  runningCount={shellCount}
+                  finishedCount={finishedShellCount}
+                  expanded={expanded === 'shells'}
+                  onClick={() => toggle('shells')}
+                />
+              )}
               {/* Work (agents, shells) │ git (branch, files, git action); the
                   stylesheet shows the divider only between two groups. */}
               <span className="composer-island-divider" aria-hidden="true" />

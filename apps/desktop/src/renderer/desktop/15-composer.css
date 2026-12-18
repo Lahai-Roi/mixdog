@@ -1280,6 +1280,19 @@ ul.composer-island-jobs > .composer-island-row {
 .composer-island-pill > .composer-island-seg.composer-island-seg-shell[data-finished="true"] {
   color: var(--mx-text-muted);
 }
+/* A work segment at zero (no agents, shells or to-dos) stays in the pill, muted. */
+.composer-island-pill > .composer-island-seg[data-empty="true"],
+.composer-island-pill .session-goal-island[data-empty="true"] .session-goal-progress {
+  color: var(--mx-text-muted);
+}
+/* A zero segment's panel: one muted line in its list's place. */
+.composer-island-empty,
+.session-goal-empty {
+  margin: 0;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-ui);
+  line-height: var(--mx-line-ui);
+}
 /* Agents (AgentGroupList, AgentIslandRow), built as the session panel's
    To-do list: a kind line as To-do's "Remaining 6" line, then its agents one
    to-do row each on the list's shared columns: the step ring in the column of
@@ -2507,9 +2520,8 @@ html[data-mixdog-mobile-tabs] .composer-island-flash {
 .composer-footer {
   gap: 0;
 }
-/* A card with no line under it (the session panel holds the line's controls,
-   or the "simple" style shows none) closes its region on the panels' 12px,
-   not flush on the pane's edge. */
+/* A card with no line under it (the "simple" style shows none) closes its
+   region on the panels' 12px, not flush on the pane's edge. */
 html:not([data-mixdog-mobile-tabs])
   .composer-region
   > form.composer:is(:last-child, :has(+ .composer-tray:last-child > .composer-tray-body:empty)) {
@@ -2631,9 +2643,8 @@ html:not([data-mixdog-mobile-tabs])
   background: var(--mx-hover);
 }
 /* Composer style "detail": a muted icon + "workflow · mode" left of the model
-   trigger, a hairline between (under the card: at the line's right end, no
-   hairline). No box; hover answers like the readout. The workflow name and the
-   effort label are never dropped: a line too narrow for them is the card. */
+   trigger, a hairline between (in the card's row it gives way before the
+   model). No box; hover answers like the readout. */
 .composer-route-label {
   display: inline-flex;
   align-items: center;
@@ -2675,16 +2686,55 @@ html:not([data-mixdog-mobile-tabs])
   margin: 0 2px;
   background: var(--mx-border);
 }
-/* Under the card: "basic" centres the readout, "detail" puts the readout at
-   the left and the route label at the right end. */
-.composer-model-line[data-card="basic"] > .composer-usage-readout {
-  margin-inline: auto;
-}
-.composer-model-line[data-card] > .composer-route-label {
+/* Under the card: the session's project and branch at the left, the readout
+   at the right end. */
+.composer-model-line[data-card] > .composer-usage-readout {
   margin-left: auto;
 }
-/* The card (Composer.tsx `card`: a phone, or a PC bar too narrow for its
-   items): the typing band, then the + and the model with its
+.composer-session-context {
+  display: flex;
+  align-items: center;
+  flex: 0 1 auto;
+  min-width: 0;
+  gap: 2px;
+}
+.composer-session-project {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 220px;
+  height: 28px;
+  gap: 6px;
+  padding: 0 8px;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-ui);
+  white-space: nowrap;
+}
+.composer-session-project > svg {
+  flex: none;
+  color: var(--mx-icon-muted);
+}
+.composer-session-project-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.composer-session-context > .composer-branch-context {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+.composer-footer .composer-route-label {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+.composer-footer .composer-route-label > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* The card (Composer.tsx `card`: every coding composer, or a bot's bar too
+   narrow for its items): the typing band, then the + and the model with its
    gauge at the left, the mic and send at the right. 88 in all: a 44 band whose
    24 line sits centred over the 44 control row, its text on the same edge as
    the transcript and the + glyph below it. */

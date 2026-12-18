@@ -1499,7 +1499,7 @@ window.rig = {
     dockOpen = open;
     setLayout((current) => ({ ...current }));
   },
-  /** The pane's session panel shown for session `id`, taking its conversation's island; closed without one. */
+  /** The pane's session panel shown for session `id`, beside its conversation's island; closed without one. */
   panel(id) {
     if (id && !panelHost) {
       panelHost = document.createElement('div');

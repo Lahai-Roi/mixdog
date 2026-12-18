@@ -3,6 +3,7 @@ import test from 'node:test';
 import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { readFileSync } from 'node:fs';
 import { JSDOM } from 'jsdom';
 import { ContextBody } from './ContextBody.tsx';
 import { contextPreviewMarkdown, shownTokens, toolResultLine } from './ContextInspector.tsx';
@@ -223,7 +224,7 @@ const openFirstEntry = async () => {
 
 test('the context inspector requests no preview until an entry is selected', async (context) => {
   const { requests } = await mountPreviewInspector(context);
-  assert.equal(document.querySelectorAll('.context-block-map i').length, 128);
+  assert.equal(document.querySelectorAll('.context-block-map i').length, 100);
   assert.equal(requests.length, 0);
   assert.doesNotMatch(document.body.textContent, /PRIVATE_PREVIEW/);
   await click('button[data-context-key="system"]');
@@ -446,7 +447,8 @@ test('external agent self-compaction (negative hostInspectionGap) reconciles Con
   assert.equal(document.querySelector('.context-mix-row[data-context-key="free"]'), null);
   const map = document.querySelector('.context-block-map');
   assert.doesNotMatch(map.getAttribute('aria-label'), /Estimated content exceeds the context window\./);
-  assert.ok(map.querySelectorAll('i[data-context-key="free"]').length >= 90, 'block map shows ~79% free cells');
+  const freeCells = map.querySelectorAll('i[data-context-key="free"]').length;
+  assert.ok(freeCells >= 78 && freeCells <= 80, `block map shows ~79% free cells, got ${freeCells}`);
   assert.equal(document.querySelector('[data-context-key="host"]'), null, 'no host row when estimate exceeded used');
   // Opening Tools confirms the overhead entry was stripped.
   await click('button[data-context-key="tools"]');
@@ -548,12 +550,12 @@ test('ACP block map paints measured uncategorized usage as occupied rather than 
   const cells = [...document.querySelectorAll('.context-block-map i')];
   const usedCells = cells.filter((cell) => cell.dataset.contextKey === 'used');
   const freeCells = cells.filter((cell) => cell.dataset.contextKey === 'free');
-  assert.equal(cells.length, 128);
+  assert.equal(cells.length, 100);
   assert.ok(
-    usedCells.length >= 37 && usedCells.length <= 39,
-    `30% measured usage occupies ~38 cells, got ${usedCells.length}`
+    usedCells.length >= 29 && usedCells.length <= 31,
+    `30% measured usage occupies ~30 cells, got ${usedCells.length}`
   );
-  assert.equal(usedCells.length + freeCells.length, 128);
+  assert.equal(usedCells.length + freeCells.length, 100);
   assert.equal(
     document.querySelectorAll('.context-mix-list .context-mix-row').length,
     0,
@@ -613,4 +615,117 @@ test('a measured usage above the category estimates fills the map to it and list
     assert.equal(segment.title, `${t(label)} · ${t('Estimated share: {{percent}}%', { percent: share.slice(0, -1) })}`);
     assert.equal(document.querySelector(`.context-mix-list [data-context-key="${key}"] em`).textContent, share);
   }
+});
+
+async function mountTreeInspector(context) {
+  const root = installContextDom(context);
+  const requests = [];
+  const toolResult = (id, name, ordinal, tokens) => ({
+    id,
+    category: 'toolResults',
+    group: name,
+    name,
+    label: `${name} · ${ordinal}`,
+    tokens,
+    kind: 'toolResult',
+  });
+  const status = {
+    sessionId: 'tree',
+    contextWindow: 2000,
+    measurement: { source: 'last_api_request', tokens: 950 },
+    inspection: {
+      revision: 'tree',
+      estimatedTokens: 950,
+      categories: [
+        { key: 'system', label: 'System messages', tokens: 100, count: 1 },
+        { key: 'user', label: 'User messages', tokens: 50, count: 1 },
+        { key: 'assistant', label: 'Assistant messages', tokens: 200, count: 2 },
+        { key: 'toolResults', label: 'Tool results', tokens: 600, count: 3 },
+        { key: 'tools', label: 'System tools', tokens: 0, count: 0 },
+      ],
+      entries: [
+        toolResult('tool:0', 'read', 1, 300),
+        toolResult('tool:1', 'grep', 2, 100),
+        toolResult('tool:2', 'read', 3, 200),
+        { id: 'message:0', category: 'user', group: 'user', label: 'User 1', tokens: 50, kind: 'message' },
+      ],
+    },
+  };
+  const request = async (capability, args) => {
+    requests.push({ capability, args });
+    return { inspection: { preview: { id: args[0].entryId, text: 'TOOL_OUTPUT' } } };
+  };
+  await parseStreamingMarkdownAst('TOOL_OUTPUT');
+  await act(() => root.render(React.createElement(ContextBody, { status, snapshot: {}, request })));
+  return { requests };
+}
+
+test('the map is a 100-block grid laid out ten to a row, in the order of the category tree', async (context) => {
+  await mountTreeInspector(context);
+  const cells = [...document.querySelectorAll('.context-block-map i')].map((cell) => cell.dataset.contextKey);
+  assert.equal(cells.length, 100);
+  const runs = cells.filter((key, index) => key !== cells[index - 1]);
+  assert.deepEqual(runs, ['toolResults', 'assistant', 'user', 'system', 'free']);
+  assert.equal(cells.filter((key) => key === 'toolResults').length, 30, '600 of a 2,000 window is 30 blocks');
+  const css = readFileSync(new URL('./desktop/24-context-dock.css', import.meta.url), 'utf8');
+  const rule = css.match(/\.context-inspector \.context-block-map \{([^}]*)\}/);
+  assert.ok(rule, 'the inspector map has its own grid rule');
+  assert.match(rule[1], /grid-template-columns:\s*repeat\(10,/);
+});
+
+test('Messages nests tool results, assistant and user messages and sums them; the head folds them', async (context) => {
+  await mountTreeInspector(context);
+  const top = [...document.querySelector('.context-mix-list').children];
+  assert.deepEqual(
+    top.map((node) => node.dataset.contextKey ?? node.querySelector('.context-tree-head').dataset.contextGroup),
+    ['messages', 'system']
+  );
+  const head = document.querySelector('.context-tree-head');
+  assert.equal(head.getAttribute('aria-expanded'), 'true');
+  assert.equal(head.querySelector('span').firstChild.textContent, t('Messages'));
+  assert.equal(head.querySelector('small').textContent, t('{{count}} items', { count: 6 }));
+  assert.equal(head.querySelector('em').textContent, '42.5%');
+  assert.equal(head.querySelector('strong').textContent, '≈850');
+  const children = () =>
+    [...document.querySelectorAll('.context-tree-children > button.context-mix-row')].map((row) => row.dataset.contextKey);
+  assert.deepEqual(children(), ['toolResults', 'assistant', 'user']);
+  assert.equal(document.querySelector('button[data-context-key="tools"]'), null, '0-token categories stay hidden');
+  await click('.context-tree-head');
+  assert.equal(head.getAttribute('aria-expanded'), 'false');
+  assert.deepEqual(children(), []);
+  await click('.context-tree-head');
+  assert.deepEqual(children(), ['toolResults', 'assistant', 'user']);
+});
+
+test('choosing a tree row drills down into its tools by count and estimated tokens, each opening its previews', async (context) => {
+  const { requests } = await mountTreeInspector(context);
+  assert.ok(document.querySelector('.context-detail-empty'));
+  await click('button[data-context-key="toolResults"]');
+  assert.equal(document.querySelector('button[data-context-key="toolResults"]').getAttribute('aria-pressed'), 'true');
+  assert.equal(document.querySelector('.context-detail-bar h3').textContent, t('Tool results'));
+  assert.equal(
+    document.querySelector('.context-detail-bar > span').textContent,
+    `${t('{{count}} items', { count: 3 })} · ≈600`
+  );
+  const heads = [...document.querySelectorAll('.context-entry-group-head')].map((head) => [
+    head.querySelector('span').textContent,
+    head.querySelector('small').textContent,
+    head.querySelector('strong').textContent,
+  ]);
+  assert.deepEqual(heads, [
+    ['read', t('{{count}} items', { count: 2 }), '≈500'],
+    ['grep', t('{{count}} items', { count: 1 }), '≈100'],
+  ]);
+  assert.equal(document.querySelectorAll(ENTRY_BUTTON).length, 0);
+  await click('.context-entry-group-head');
+  assert.deepEqual(
+    [...document.querySelectorAll(`${ENTRY_BUTTON} > span`)].map((node) => node.textContent),
+    ['read · 1', 'read · 3']
+  );
+  assert.equal(requests.length, 0);
+  await click(ENTRY_BUTTON);
+  assert.deepEqual(requests[0].args, [{ inspect: true, entryId: 'tool:0', revision: 'tree' }]);
+  await click('button[data-context-key="user"]');
+  assert.equal(document.querySelector('.context-detail-bar h3').textContent, t('User messages'));
+  assert.equal(document.querySelector('.context-preview-content'), null, 'a new category drops the open preview');
 });

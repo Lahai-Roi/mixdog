@@ -35,11 +35,38 @@ const FIT_STEPS = [
   'resume-glyph',
   'tight',
 ] as const;
-const LAST_FIT = FIT_STEPS.length;
-/** The first fits that take the worktree name's cap and its glyph step. */
-const BRANCH_CAPPED = FIT_STEPS.indexOf('branch-cap') + 1;
-const BRANCH_GLYPH = FIT_STEPS.indexOf('branch-glyph') + 1;
-const fitTokens = (fit: number) => FIT_STEPS.slice(0, fit).join(' ');
+type FitStep = (typeof FIT_STEPS)[number];
+/** The steps only the Git group (branch, changed files, git action) gives way by. */
+const GIT_FIT_STEPS: readonly FitStep[] = ['git-word', 'files-word', 'files-lines', 'branch-cap', 'branch-glyph'];
+const PLAIN_FIT_STEPS = FIT_STEPS.filter((step) => !GIT_FIT_STEPS.includes(step));
+
+/** The fit's steps for a pill with or without its Git group: a pill built
+ *  without it has no forms that would only narrow those segments. */
+export function islandFitSteps(gitSegments: boolean): readonly FitStep[] {
+  return gitSegments ? FIT_STEPS : PLAIN_FIT_STEPS;
+}
+
+type FitTiers = {
+  steps: readonly FitStep[];
+  last: number;
+  /** The first fits that take the worktree name's cap and its glyph step (0 when the pill has neither). */
+  branchCapped: number;
+  branchGlyph: number;
+  tokens(fit: number): string;
+};
+
+function fitTiers(gitSegments: boolean): FitTiers {
+  const steps = islandFitSteps(gitSegments);
+  return {
+    steps,
+    last: steps.length,
+    branchCapped: steps.indexOf('branch-cap') + 1,
+    branchGlyph: steps.indexOf('branch-glyph') + 1,
+    tokens: (fit) => steps.slice(0, fit).join(' '),
+  };
+}
+const FULL_TIERS = fitTiers(true);
+const PLAIN_TIERS = fitTiers(false);
 
 /** A form's pill at its natural width, and how far its capped worktree name
  *  may still squeeze before only the glyph reads. */
@@ -61,10 +88,10 @@ function rootFitKey(): string {
   return `${root.className}|${root.getAttribute('style') ?? ''}|${JSON.stringify(root.dataset)}`;
 }
 
-/** The pill's markup plus the root's attributes: equal keys lay out to equal widths. */
-function labelFitKey(pill: Element): string {
+/** The pill's markup plus the root's attributes and the fit's steps: equal keys lay out to equal widths. */
+function labelFitKey(pill: Element, tiers: FitTiers): string {
   const markup = pill.innerHTML.replace(LINE_START_MARKS, '').replace(RESERVE_WIDTH, '$1');
-  return `${rootFitKey()}|${markup}`;
+  return `${rootFitKey()}|${tiers.last}|${markup}`;
 }
 
 /** Each undecided segment's reserve takes the width its segment has in `form`. */
@@ -93,10 +120,10 @@ function markLineStarts(pill: Element): void {
 }
 
 /** The last fit per room (the card's width, which every session of a window
- *  shares): a new island starts from it instead of the full labels. */
-const fitByRoom = new Map<number, number>();
+ *  shares) and per fit tiers: a new island starts from it instead of the full labels. */
+const fitByRoom = new Map<string, number>();
 const FIT_BY_ROOM_MAX = 40;
-let lastFit = 0;
+const lastFit = new Map<FitTiers, number>();
 /** A form that gave way comes back only with this much room to spare past its
  *  width: a count that grows or shrinks a digit near the limit never flips the
  *  island between two forms. */
@@ -107,27 +134,35 @@ const REST_WIDTH = '--island-rest-width';
  *  its floor and its slot's height (15-composer.css). */
 const REST_HEIGHT = '--island-rest-pill-height';
 
-function applyFit(island: HTMLElement, pill: Element, fit: number): void {
-  const tokens = fitTokens(fit);
+function applyFit(island: HTMLElement, pill: Element, tiers: FitTiers, fit: number): void {
+  const tokens = tiers.tokens(fit);
   if (island.getAttribute('data-fit') !== tokens) island.setAttribute('data-fit', tokens);
   sizeReserves(pill, fit);
 }
 
-function rememberFit(fit: number, room: number): void {
-  lastFit = fit;
-  fitByRoom.delete(room);
-  fitByRoom.set(room, fit);
+function rememberFit(tiers: FitTiers, fit: number, room: number): void {
+  const key = `${tiers.last}|${room}`;
+  lastFit.set(tiers, fit);
+  fitByRoom.delete(key);
+  fitByRoom.set(key, fit);
   evictOldest(fitByRoom, FIT_BY_ROOM_MAX);
 }
 
-export function useIslandFit(islandRef: RefObject<HTMLDivElement | null>, pillRef: RefObject<HTMLDivElement | null>) {
+/** Fits the resting pill to its room; `gitSegments`: the pill is built with
+ *  its Git group (islandFitSteps). */
+export function useIslandFit(
+  islandRef: RefObject<HTMLDivElement | null>,
+  pillRef: RefObject<HTMLDivElement | null>,
+  gitSegments = true
+) {
   useLayoutEffect(() => {
     const island = islandRef.current;
     const pill = pillRef.current;
     const stage = island?.parentElement;
     if (!island || !pill || !stage) return undefined;
+    const tiers = gitSegments ? FULL_TIERS : PLAIN_TIERS;
     let room = -1;
-    let fit = fitByRoom.get(stage.clientWidth) ?? lastFit;
+    let fit = fitByRoom.get(`${tiers.last}|${stage.clientWidth}`) ?? lastFit.get(tiers) ?? 0;
     let widths: FormWidth[] = [];
     let widthsKey = '';
     let singleLineHeight = 0;
@@ -144,11 +179,11 @@ export function useIslandFit(islandRef: RefObject<HTMLDivElement | null>, pillRe
     // at the pill's natural width over the fit shown (the stylesheet), so the
     // shown fit is never taken off to read.
     const readForm = (form: number): FormWidth => {
-      island.setAttribute('data-measuring', fitTokens(form));
+      island.setAttribute('data-measuring', tiers.tokens(form));
       sizeReserves(pill, form);
       const width = pill.getBoundingClientRect().width;
       const name =
-        form >= BRANCH_CAPPED && form < BRANCH_GLYPH
+        form >= tiers.branchCapped && form < tiers.branchGlyph
           ? pill.querySelector('.composer-island-seg-branch .composer-island-seg-text')
           : null;
       const squeeze = name ? Math.max(0, name.getBoundingClientRect().width - WORKTREE_NAME_MIN_PX) : 0;
@@ -179,7 +214,7 @@ export function useIslandFit(islandRef: RefObject<HTMLDivElement | null>, pillRe
       const shown = needOf(fit, reserve);
       let next = fit;
       if (shown > budget) {
-        while (next < LAST_FIT && needOf(next, reserve) > budget) next += 1;
+        while (next < tiers.last && needOf(next, reserve) > budget) next += 1;
       } else if (!pill.querySelector('[data-island-pending]')) {
         while (next > 0) {
           const wider = needOf(next - 1, reserve);
@@ -197,23 +232,23 @@ export function useIslandFit(islandRef: RefObject<HTMLDivElement | null>, pillRe
       // The widths are trusted only for what decides them, compared on every
       // path: a room change, the bot's reserve or the pill resizing may come
       // with other type (a smaller text size) and no change of markup.
-      const key = labelFitKey(pill);
+      const key = labelFitKey(pill, tiers);
       if (key !== widthsKey) readWidths(key, false);
       let decided = decide();
-      applyFit(island, pill, decided.next);
+      applyFit(island, pill, tiers, decided.next);
       // The remembered widths came from other glyph metrics (a web font that
       // landed since, a fallback face): a form that should fit overflows as
       // laid out, so the forms are read again instead of trusted.
       if (decided.fits && overflows()) {
         readWidths(key, true);
         decided = decide();
-        applyFit(island, pill, decided.next);
+        applyFit(island, pill, tiers, decided.next);
       }
       fit = decided.next;
-      rememberFit(fit, room);
+      rememberFit(tiers, fit, room);
       markLineStarts(pill);
       const box = pill.getBoundingClientRect();
-      writeRestSize(box.width, box.height, fit === LAST_FIT && !decided.fits);
+      writeRestSize(box.width, box.height, fit === tiers.last && !decided.fits);
     };
     const refit = () => {
       // A reserve arriving while nothing is fitted still takes the shown form's width.
@@ -250,7 +285,7 @@ export function useIslandFit(islandRef: RefObject<HTMLDivElement | null>, pillRe
       }
     };
     const initialRoom = stage.clientWidth;
-    applyFit(island, pill, fit);
+    applyFit(island, pill, tiers, fit);
     if (initialRoom > 0) {
       room = initialRoom;
       refit();
@@ -294,7 +329,7 @@ export function useIslandFit(islandRef: RefObject<HTMLDivElement | null>, pillRe
       stopReserve();
       fonts?.removeEventListener?.('loadingdone', reread);
     };
-  }, [islandRef, pillRef]);
+  }, [islandRef, pillRef, gitSegments]);
 }
 
 /** Identifier retained for callers/tests inspecting island animations (none run). */
@@ -364,8 +399,8 @@ export function rememberedSegmentAdvances(sessionId: string): Partial<IslandSegm
 function advancesInEveryForm(island: Element, segment: HTMLElement): number[] {
   const measuring = island.getAttribute('data-measuring');
   const advances: number[] = [];
-  for (let form = 0; form <= LAST_FIT; form += 1) {
-    island.setAttribute('data-measuring', fitTokens(form));
+  for (let form = 0; form <= FULL_TIERS.last; form += 1) {
+    island.setAttribute('data-measuring', FULL_TIERS.tokens(form));
     const margin = Number.parseFloat(window.getComputedStyle(segment).marginInlineStart) || 0;
     // The laid-out width, fractions included: a reserve of the rounded
     // offsetWidth stood up to half a pixel off the segment it holds room for.

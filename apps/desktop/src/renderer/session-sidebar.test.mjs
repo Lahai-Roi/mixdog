@@ -524,6 +524,7 @@ test('each session lists once: favourites, status groups by recency, then quiet 
   const { SessionSidebar } = await import('./session-sidebar.tsx');
   const root = createRoot(document.getElementById('root'));
   window.localStorage.removeItem('mixdog:session-sidebar-section-order');
+  window.localStorage.setItem('mixdog:session-sidebar-hidden-sections', '[]');
   const session = (id, activityAt, fields = {}) => ({
     id,
     title: id,
@@ -649,11 +650,15 @@ const placementRow = (id, activityAt, fields = {}) => ({
 test('a rename in progress keeps its editor and draft while its session changes status or group', async () => {
   const renamed = [];
   const sessions = [placementRow('loose', 5), placementRow('other', 4)];
-  const list = await renderPlacementSidebar(sessions, {
-    async onRenameSession(id, title) {
-      renamed.push([id, title]);
+  const list = await renderPlacementSidebar(
+    sessions,
+    {
+      async onRenameSession(id, title) {
+        renamed.push([id, title]);
+      },
     },
-  });
+    { 'mixdog:session-sidebar-hidden-sections': [] }
+  );
   try {
     const main = () => document.querySelector('.session-row[data-session-id="loose"] .session-row-main');
     await act(async () => {
@@ -713,7 +718,7 @@ test('a folded 작업 중 stays folded when the open session starts a turn, and 
   const list = await renderPlacementSidebar(
     sessions,
     { selection: { kind: 'session', id: 'open' } },
-    { 'mixdog:session-sidebar-section-open': { working: false } }
+    { 'mixdog:session-sidebar-section-open': { working: false }, 'mixdog:session-sidebar-hidden-sections': [] }
   );
   try {
     await list.render({ workingSessionIds: new Set(['open']) });

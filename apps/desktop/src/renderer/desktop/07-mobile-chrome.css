@@ -411,9 +411,6 @@ html[data-mixdog-mobile-tabs] form.composer[data-card] ~ .composer-model-line {
   min-height: 36px;
   margin-top: 4px;
 }
-html[data-mixdog-mobile-tabs] form.composer[data-card] ~ .composer-model-line > .composer-route-label {
-  padding-inline: 4px;
-}
 html[data-mixdog-mobile-tabs] form.composer[data-card] ~ .composer-model-line > .composer-usage-readout {
   height: auto;
   line-height: inherit;

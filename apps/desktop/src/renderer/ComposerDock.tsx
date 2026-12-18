@@ -55,6 +55,11 @@ interface ComposerDockProps {
   showProjectSelector: boolean;
   /** Agent mode: the island carries no branch, files or PR segment. */
   agentMode?: boolean;
+  /** The island carries its Git group (branch, files, git action); off, the
+   *  pill is built without it (Display → Composer). */
+  gitSegments?: boolean;
+  /** The session's Agents and Shell segments stay in the pill at zero. */
+  pinnedWork?: boolean;
   contextBar?: ReactNode;
   reviewItems: TranscriptItem[];
   reviewActive: boolean;
@@ -71,33 +76,12 @@ interface ComposerDockProps {
   /** A message sent behind the running turn waits to be read: the branch
    *  segment cannot switch. */
   pendingInput?: boolean;
-  /** The session panel shows the session's state, or session info is set to
-   *  Hidden: no island, unless for a live approval card. */
-  islandHidden?: boolean;
   children: ReactNode;
 }
 
 /** The changed-files segment's component, once its module has loaded. */
 export function useTurnReviewBar() {
   return useDeferredModule(turnReviewModule)?.TurnReviewBar;
-}
-
-/** True while a new `flash` (by key) is showing: the island's own 2.5 s and a
- *  little more. Beside the session panel the island is kept for it, so an
- *  approval settled on another device still says so. */
-function useFlashShowing(flash: ComposerIslandFlash | null | undefined): boolean {
-  const [showing, setShowing] = useState('');
-  const seen = useRef('');
-  const key = flash?.key ?? '';
-  useEffect(() => {
-    if (!key || key === seen.current) return undefined;
-    seen.current = key;
-    setShowing(key);
-    const timer = window.setTimeout(() => setShowing(''), WORKTREE_FLASH_MS);
-    return () => window.clearTimeout(timer);
-  }, [key]);
-  // A key not yet seen shows from its first render, so the island holding it is not dropped for a frame.
-  return Boolean(key) && (key !== seen.current || showing === key);
 }
 
 function useContextBarHeight(shown: boolean) {
@@ -158,6 +142,8 @@ export function ComposerDock({
   quotaResume,
   showProjectSelector,
   agentMode = false,
+  gitSegments = true,
+  pinnedWork = false,
   contextBar,
   reviewItems,
   reviewActive,
@@ -168,7 +154,6 @@ export function ComposerDock({
   onOpenAgentSession,
   workspace,
   pendingInput = false,
-  islandHidden = false,
   children,
 }: ComposerDockProps) {
   const [worktreeFlash, setWorktreeFlash] = useState<{ sessionId: string; flash: ComposerIslandFlash } | null>(null);
@@ -254,16 +239,9 @@ export function ComposerDock({
   // incoming island reserves that island's resting height when its own
   // session has none remembered (see ComposerIsland carriedHeight).
   const islandSession = useRef('');
-  // Beside the session panel the island stays only for what the panel does not
-  // carry: a live approval card, a waiting quota resume (its cancel), and an
-  // approval's result notice while it shows.
-  const flashShowing = useFlashShowing(islandFlash);
-  const islandCarries = !islandHidden || Boolean(dockedApproval) || Boolean(quotaResume) || flashShowing;
-  // Hidden beside the panel, the island stays mounted with nothing in it (no box): a card docking, answered and its
-  // slot closing then change the dock's height through the slot's motion and grace, not by the island mounting and
-  // unmounting under the transcript's tail.
   const islandMounted = !showProjectSelector && !awaitingLane;
-  const islandShown = islandMounted && islandCarries && Boolean(reviewSessionId);
+  const islandShown = islandMounted && Boolean(reviewSessionId);
+  const gitGroup = gitSegments && !agentMode;
   useLayoutEffect(() => {
     if (islandShown) islandSession.current = reviewSessionId;
   });
@@ -274,9 +252,7 @@ export function ComposerDock({
   // reserve at mount: dropping the slot for the wait lifted the composer by
   // the pill's height and set it back down once the lane landed.
   const awaitingSlotHeight =
-    awaitingLane && !showProjectSelector && !islandHidden
-      ? (rememberedSlotHeight(reviewSessionId) ?? carriedHeight)
-      : 0;
+    awaitingLane && !showProjectSelector ? (rememberedSlotHeight(reviewSessionId) ?? carriedHeight) : 0;
 
   return (
     <div className="composer-region">
@@ -287,18 +263,16 @@ export function ComposerDock({
       )}
       {islandMounted && (
         <ComposerIsland
-          // One island per session whatever the panel's place: a docked card, its typed fields included, survives it.
           key={reviewSessionId}
-          // Hidden, it rests empty: no resting height is remembered for the session from it.
-          routeSessionId={islandHidden ? '' : reviewSessionId}
-          // Beside the session panel the island carries the approval card alone.
-          sessionId={islandHidden ? '' : sessionId}
+          routeSessionId={reviewSessionId}
+          sessionId={sessionId}
+          pinnedWork={pinnedWork}
           onOpenAgentSession={openAgentSession}
-          goal={islandHidden ? undefined : goal}
-          files={agentMode || islandHidden ? undefined : files}
+          goal={goal}
+          files={gitGroup ? files : undefined}
           workBusy={reviewBusy || pendingInput}
-          branch={agentMode || islandHidden ? undefined : branch}
-          git={agentMode || islandHidden ? undefined : git}
+          branch={gitGroup ? branch : undefined}
+          git={gitGroup ? git : undefined}
           approval={dockedApproval}
           flash={islandFlash ?? (sessionId && worktreeFlash?.sessionId === sessionId ? worktreeFlash.flash : null)}
           quotaResume={quotaResume}

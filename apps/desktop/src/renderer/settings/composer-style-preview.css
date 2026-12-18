@@ -58,20 +58,6 @@
   align-self: flex-end;
   width: 35%;
 }
-.csp-bar {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  height: 26px;
-  margin-top: 4px;
-  padding: 0 4px 0 9px;
-  /* The composer's 16px card corner at this scale, not a pill. */
-  border-radius: 10px;
-  background: var(--mx-composer-surface);
-}
-.csp-input {
-  flex: 1;
-}
 .csp-card {
   margin-top: 4px;
   padding: 0 4px;
@@ -146,7 +132,6 @@ html[data-mixdog-mobile-tabs] .csp-send {
 }
 /* One line in every style and locale: a readout too long for the frame is
    cut, so the preview's height never changes. */
-.csp-line,
 .csp-under {
   display: flex;
   align-items: center;
@@ -156,9 +141,6 @@ html[data-mixdog-mobile-tabs] .csp-send {
 }
 .csp-under[data-spacer] {
   visibility: hidden;
-}
-.csp-under[data-centred] {
-  justify-content: center;
 }
 .csp-usage {
   min-width: 0;
@@ -176,14 +158,18 @@ html[data-mixdog-mobile-tabs] .csp-send {
 .csp-usage-sep {
   margin-left: 3px;
 }
-.csp-controls,
-.csp-under > .csp-route {
+.csp-under > .csp-usage {
   margin-left: auto;
 }
-.csp-controls {
-  display: flex;
+.csp-context {
+  display: inline-flex;
   flex: none;
   align-items: center;
+  gap: 6px;
+  color: var(--mx-text-muted);
+}
+.csp-branch {
+  color: var(--mx-text-faint);
 }
 .csp-route {
   display: inline-flex;

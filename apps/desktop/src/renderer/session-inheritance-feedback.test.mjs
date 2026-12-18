@@ -74,7 +74,11 @@ test('a quota fallback renders a switch divider with the localized reason and bo
     const row = JSDOM.fragment(renderToStaticMarkup(React.createElement(TranscriptRow, { item })));
     const divider = row.querySelector('.compaction-divider[role="status"]');
     assert.ok(divider?.querySelector('svg.lucide-arrow-left-right'));
-    assert.match(divider.textContent, /^Claude Fable 5\.2 \(사용 한도 도달\) — GPT-6\.2-Astra.*로 전환했습니다\.$/);
+    assert.equal(divider.querySelector('span').textContent, '[Lead] 응답 모델 변경: Claude Fable 5.2 → GPT-6.2-Astra');
+    assert.match(
+      divider.querySelector('small').textContent,
+      /^Claude Fable 5\.2 \(사용 한도 도달\) — GPT-6\.2-Astra.*로 전환했습니다\.$/
+    );
   } finally {
     await i18n.changeLanguage(previousLang);
   }
@@ -101,9 +105,9 @@ test('an in-place model switch renders the compaction-style divider naming only 
     const english = render();
     assert.ok(english.icon, 'swap glyph');
     const model = modelDisplayName('gpt-6-astra', 'openai-oauth');
-    assert.equal(english.text, `Switched to ${model}`);
+    assert.equal(english.text, `[Lead] Response model changed: ${model}`);
     await i18n.changeLanguage('ko');
-    assert.equal(render().text, `${model}로 전환`);
+    assert.equal(render().text, `[Lead] 응답 모델 변경: ${model}`);
   } finally {
     await i18n.changeLanguage(previousLang);
   }

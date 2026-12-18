@@ -191,8 +191,10 @@ const controls = (composer) => ({
   contextBar: Boolean(composer.querySelector('.composer-project-context')),
   modelControls: Boolean(composer.querySelector('.composer-model-line-controls, .model-trigger')),
 });
+/** What a composer carries for its conversation whatever the panel does: a draft its pickers and pill, a session its pill. */
+const ownControls = (selection) => ({ contextBar: selection.kind === 'new', modelControls: true });
 
-test('the first panel: the composer keeps its controls until the panel draws its rows, and never paints without either', async (t) => {
+test('the first panel: the composer keeps its controls before and after the panel draws its rows, and never paints without either', async (t) => {
   const view = await setup(t);
   const panes = [
     { leafId: 'cold-draft', selection: { kind: 'new', draftId: 'd-cold' } },
@@ -267,10 +269,10 @@ test('the first panel: the composer keeps its controls until the panel draws its
   assert.equal(panelProject(body('cold-session')), 'session s-cold', "the session's rows");
   assert.deepEqual(
     controls(composer('cold-draft')),
-    { contextBar: false, modelControls: false },
-    'then the composer is bare'
+    { contextBar: true, modelControls: true },
+    'the composer keeps its controls beside its panel'
   );
-  assert.deepEqual(controls(composer('cold-session')), { contextBar: false, modelControls: false });
+  assert.deepEqual(controls(composer('cold-session')), { contextBar: false, modelControls: true });
   assert.equal(
     controls(composer('cold-outgoing')).modelControls,
     true,
@@ -369,11 +371,7 @@ for (const [name, fromIndex, toIndex] of [
     assert.equal(pane.preparing(), 0);
     assert.equal(panelProject(pane.body()), label(from));
     const before = controls(pane.composer(from));
-    assert.deepEqual(
-      before,
-      { contextBar: false, modelControls: false },
-      'the shown composer is bare beside its panel'
-    );
+    assert.deepEqual(before, ownControls(from), 'the shown composer keeps its own controls beside its panel');
     const handed = await pane.switchTo(to, (when) => {
       const slot = sessionRailSlot('pane-h');
       assert.deepEqual(
@@ -392,8 +390,8 @@ for (const [name, fromIndex, toIndex] of [
     });
     assert.deepEqual(
       handed,
-      { preparing: 0, project: label(to), composer: { contextBar: false, modelControls: false } },
-      'the commit that hands the pane over hands the panel over, its composer bare from its first frame'
+      { preparing: 0, project: label(to), composer: ownControls(to) },
+      'the commit that hands the pane over hands the panel over, its composer with its own controls from its first frame'
     );
     await act(async () => pane.root.render(null));
   });
@@ -522,7 +520,7 @@ test('/persistent in a composer whose panel holds the model picker: it turns Per
   await view.settle();
   const { document } = view;
   const composer = document.querySelector('[data-leaf="persistent"] form');
-  assert.equal(controls(composer).modelControls, false, 'the composer is bare: the panel holds the picker');
+  assert.equal(controls(composer).modelControls, true, 'the composer keeps its pill beside the panel');
   const panelModel = () => document.querySelector('.session-rail-body .session-rail-model');
   assert.match(panelModel().textContent, /Low/);
   await runCommand(view, composer, '/persistent');
@@ -562,7 +560,7 @@ async function sessionPane(t, { model, effort, served }) {
   );
   await view.settle();
   const composer = view.document.querySelector('[data-leaf="pane"] form');
-  assert.equal(controls(composer).modelControls, false, 'the panel holds the picker');
+  assert.equal(controls(composer).modelControls, true, 'the composer keeps its pill beside the panel');
   const panelModel = () => view.document.querySelector('.session-rail-body .session-rail-model');
   const release = () =>
     act(async () => {
@@ -583,6 +581,12 @@ test('/persistent follows the catalog a picker refreshed: opening the panel pick
   const { requestOpenModelPicker } = await import('./model-picker-event.ts');
   await act(async () => requestOpenModelPicker());
   await pane.view.settle();
+  assert.equal(
+    pane.view.document.querySelectorAll('.route-sheet').length,
+    1,
+    "one picker opens for the request: the panel's, not the composer's pill as well"
+  );
+  assert.equal(pane.composer.querySelector('.route-sheet'), null);
   await act(async () =>
     pane.view.document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
   );
@@ -733,7 +737,7 @@ test('rail session handover aligns sessionId and reviewSessionId when sessionAdd
   await act(async () => view.root.render(null));
 });
 
-test('outgoing handover freezes composer controls when the incoming tab uncovers or covers the session rail', async (t) => {
+test('outgoing handover keeps the composer controls whether the incoming tab uncovers or covers the session rail', async (t) => {
   const view = await setup(t);
   await import('./SessionRail.tsx');
   const { PaneHandOverContext } = await import('./session-rail-layout.ts');
@@ -766,19 +770,11 @@ test('outgoing handover freezes composer controls when the incoming tab uncovers
   };
   await render({ covered: true, handOver: null });
   const composer = () => view.document.querySelector('[data-conversation="out"]');
-  assert.equal(
-    controls(composer()).modelControls,
-    true,
-    'covered panel leaves the composer with its own model controls'
-  );
-  // Incoming tab has its side dock closed (covered flips false): outgoing freeze-frame keeps its own controls
-  // while the newly uncovered panel still shows its rows instead of going blank.
+  assert.equal(controls(composer()).modelControls, true, 'covered panel: the composer has its own model controls');
+  // Incoming tab has its side dock closed (covered flips false): the outgoing composer keeps its controls while the
+  // newly uncovered panel still shows its rows instead of going blank.
   await render({ covered: false, handOver: 'outgoing' });
-  assert.equal(
-    controls(composer()).modelControls,
-    true,
-    'outgoing composer must stay frozen instead of stripping model controls mid-handover'
-  );
+  assert.equal(controls(composer()).modelControls, true, 'outgoing composer keeps its model controls mid-handover');
   const body = () => view.document.querySelector('[data-leaf="freeze"] .session-rail-body');
   assert.equal(
     panelProject(body()),
@@ -786,16 +782,12 @@ test('outgoing handover freezes composer controls when the incoming tab uncovers
     'uncovered session panel stays populated during outgoing handover'
   );
   assert.equal(body().inert, true, 'outgoing session panel host is inert so old rows cannot fire actions');
-  // Reverse direction: settled with uncovered rail (composer bare), then incoming tab opens dock (covered=true).
+  // Reverse direction: settled with uncovered rail, then incoming tab opens dock (covered=true).
   await render({ covered: false, handOver: null });
-  assert.equal(controls(composer()).modelControls, false, 'uncovered panel takes the composer controls');
+  assert.equal(controls(composer()).modelControls, true, 'the composer keeps its controls beside the panel');
   assert.equal(body().inert, false, 'settled session panel host is interactive again');
   await render({ covered: true, handOver: 'outgoing' });
-  assert.equal(
-    controls(composer()).modelControls,
-    false,
-    'outgoing composer stays bare instead of expanding controls mid-handover when incoming tab covers the panel'
-  );
+  assert.equal(controls(composer()).modelControls, true, 'nor does a covering dock mid-handover change them');
   await act(async () => view.root.render(null));
 });
 

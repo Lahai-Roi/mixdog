@@ -95,7 +95,9 @@ test('coded transcript notice renders in Korean with Show details for raw error,
     await act(async () =>
       root.render(React.createElement(TranscriptRow, { item: routeRecovered, sessionId: 'sess-1' }))
     );
-    assert.match(document.querySelector('.compaction-divider[role="status"]').textContent, /Claude 5.*GPT-6\.2/);
+    const recoveredDivider = document.querySelector('.compaction-divider[role="status"]');
+    assert.equal(recoveredDivider.querySelector('span').textContent, '[Lead] 응답 모델 변경: GPT-6.2 → Claude 5');
+    assert.match(recoveredDivider.querySelector('small').textContent, /Claude 5.*GPT-6\.2/);
 
     // Coded route-switched notice with refusal detail renders ModelSwitchDivider plus Show details disclosure.
     const routeSwitchedWithDetail = {
@@ -110,7 +112,9 @@ test('coded transcript notice renders in Korean with Show details for raw error,
     await act(async () =>
       root.render(React.createElement(TranscriptRow, { item: routeSwitchedWithDetail, sessionId: 'sess-1' }))
     );
-    assert.match(document.querySelector('.compaction-divider[role="status"]').textContent, /Antigravity.*Claude 5/);
+    const switchedDivider = document.querySelector('.compaction-divider[role="status"]');
+    assert.equal(switchedDivider.querySelector('span').textContent, '[Lead] 응답 모델 변경: Antigravity → Claude 5');
+    assert.match(switchedDivider.querySelector('small').textContent, /Antigravity.*Claude 5/);
     const dividerToggle = document.querySelector('.model-switch-divider-group button[aria-expanded="false"]');
     assert.ok(dividerToggle, 'route-switched divider with detail offers Show details');
     await act(async () => dividerToggle.click());
@@ -119,6 +123,22 @@ test('coded transcript notice renders in Korean with Show details for raw error,
       'Antigravity is not installed: `ag` was not found.'
     );
 
+    // A switch without a source model names only the target.
+    const routeSwitchedNoSource = {
+      kind: 'notice',
+      id: 'n-2e',
+      tone: 'info',
+      code: 'route-switched',
+      params: { to: 'Claude 5', reason: 'auth' },
+      text: 'switched to Claude 5.',
+    };
+    await act(async () =>
+      root.render(React.createElement(TranscriptRow, { item: routeSwitchedNoSource, sessionId: 'sess-1' }))
+    );
+    assert.equal(
+      document.querySelector('.compaction-divider[role="status"] span').textContent,
+      '[Lead] 응답 모델 변경: Claude 5'
+    );
     const unknownCode = {
       kind: 'notice',
       id: 'n-3',

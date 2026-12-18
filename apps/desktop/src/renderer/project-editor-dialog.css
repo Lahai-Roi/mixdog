@@ -1,0 +1,96 @@
+/* Project editor: the project's settings in a narrow column, its Instructions
+   in the pane beside it, which takes the rest of the card. Common memory has
+   no settings column and stays one column. */
+.projects-edit-dialog-split {
+  --mx-editor-width: 960px;
+  --mx-dialog-max-height: 760px;
+  height: min(var(--mx-dialog-max-height), 100%);
+}
+.projects-edit-dialog-split .extensions-dialog-body {
+  grid-template-rows: auto minmax(0, 1fr);
+  align-content: stretch;
+}
+.projects-edit-layout,
+.projects-edit-side,
+.projects-edit-main {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 16px;
+}
+.projects-edit-layout[data-split="true"] {
+  min-height: 0;
+  grid-template-columns: minmax(240px, 320px) minmax(0, 1fr);
+  align-content: stretch;
+  gap: 0;
+}
+.projects-edit-layout[data-split="true"] > .projects-edit-side {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: 20px;
+  border-right: var(--mx-hairline) solid var(--mx-border-muted);
+}
+.projects-edit-layout[data-split="true"] > .projects-edit-main {
+  min-height: 0;
+  grid-template-rows: minmax(0, 1fr);
+  align-content: stretch;
+  padding-left: 20px;
+}
+.projects-edit-layout[data-split="true"] > .projects-edit-main > .extensions-section {
+  min-height: 0;
+  grid-template-rows: auto minmax(0, 1fr);
+}
+.projects-edit-layout[data-split="true"] .projects-memory-editor {
+  min-height: 0;
+  align-content: start;
+}
+.projects-edit-layout[data-split="true"] .projects-memory-viewport {
+  max-height: 100%;
+}
+
+/* Narrow windows and phones stack the column over the pane; the body scrolls. */
+@media (max-width: 760px) {
+  .projects-edit-dialog-split {
+    height: auto;
+  }
+  .projects-edit-dialog-split .extensions-dialog-body {
+    grid-template-rows: none;
+    align-content: start;
+  }
+  .projects-edit-layout[data-split="true"] {
+    grid-template-columns: minmax(0, 1fr);
+    align-content: start;
+    gap: 16px;
+  }
+  .projects-edit-layout[data-split="true"] > .projects-edit-side,
+  .projects-edit-layout[data-split="true"] > .projects-edit-main {
+    overflow: visible;
+    padding: 0;
+    border: 0;
+  }
+  .projects-edit-layout[data-split="true"] .projects-memory-viewport {
+    max-height: min(60vh, 640px);
+  }
+}
+html[data-mixdog-mobile-tabs] .projects-edit-dialog-split {
+  height: auto;
+}
+html[data-mixdog-mobile-tabs] .projects-edit-dialog-split .extensions-dialog-body {
+  grid-template-rows: none;
+  align-content: start;
+}
+html[data-mixdog-mobile-tabs] .projects-edit-layout[data-split="true"] {
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 16px;
+}
+html[data-mixdog-mobile-tabs] .projects-edit-layout[data-split="true"] > :is(.projects-edit-side, .projects-edit-main) {
+  overflow: visible;
+  padding: 0;
+  border: 0;
+}
+html[data-mixdog-mobile-tabs] .projects-edit-layout[data-split="true"] .projects-memory-viewport {
+  max-height: min(60vh, 640px);
+}

@@ -29,6 +29,7 @@ const SELECTED = 's-100';
  *  scroller whose scrollTop/clientHeight the test drives. */
 async function mountSidebar(t, handlers = {}) {
   const { root, document, window } = installTestDom(t, { rootId: 'root', expose: ['HTMLElement', 'CustomEvent'] });
+  window.localStorage.setItem('mixdog:session-sidebar-hidden-sections', '[]');
   const { SessionSidebar } = await import('./session-sidebar.tsx');
   const props = {
     open: true,

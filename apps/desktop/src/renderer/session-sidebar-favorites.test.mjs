@@ -17,8 +17,10 @@ const row = (id, extra = {}) => ({
   ...extra,
 });
 
-async function mount(t, sessions, handlers = {}) {
+async function mount(t, sessions, handlers = {}, hiddenSections) {
   const { root, document } = installTestDom(t, { rootId: 'root', expose: ['HTMLElement', 'CustomEvent'] });
+  if (hiddenSections !== undefined)
+    document.defaultView.localStorage.setItem('mixdog:session-sidebar-hidden-sections', hiddenSections);
   const { SessionSidebar } = await import('./session-sidebar.tsx');
   await act(async () =>
     root.render(
@@ -69,7 +71,7 @@ test('Lead-only display hides agent rows without removing them from the supplied
 
 test('the ⋯ menu Show sections submenu toggles section visibility and persists it', async (t) => {
   const sessions = [row('fav', { favorite: true }), row('plain'), row('old', { archived: true })];
-  const document = await mount(t, sessions);
+  const document = await mount(t, sessions, {}, '[]');
   const labels = () =>
     [...document.querySelectorAll('.session-sidebar-scroll > section')].map((s) => s.getAttribute('aria-label'));
   assert.deepEqual(labels(), ['Favorites', 'Recent sessions', 'Archived sessions']);
@@ -160,6 +162,32 @@ test('hidden sections persist across a remount', async (t) => {
   }
   await act(async () => root.render(React.createElement(Probe)));
   assert.equal(document.getElementById('probe').textContent, 'recent,bogus');
+});
+
+async function renderHiddenSections(t, stored) {
+  const { root, document } = installTestDom(t, { rootId: 'root', expose: ['HTMLElement', 'CustomEvent'] });
+  if (stored !== undefined) document.defaultView.localStorage.setItem('mixdog:session-sidebar-hidden-sections', stored);
+  const { useSidebarHiddenSections } = await import('./session-sidebar-state.ts');
+  function Probe() {
+    return React.createElement('i', { id: 'probe' }, [...useSidebarHiddenSections().hiddenSections].join(','));
+  }
+  await act(async () => root.render(React.createElement(Probe)));
+  return document.getElementById('probe').textContent;
+}
+
+test('Working is hidden until the sections are configured', async (t) => {
+  assert.equal(await renderHiddenSections(t), 'working');
+});
+
+test('an explicit empty hidden-sections list keeps Working shown', async (t) => {
+  assert.equal(await renderHiddenSections(t, '[]'), '');
+});
+
+test('by default a running session stays in its list with its running mark instead of a Working group', async (t) => {
+  const document = await mount(t, [row('run'), row('quiet')], { workingSessionIds: new Set(['run']) });
+  assert.equal(document.querySelector('[data-status-group="working"]'), null);
+  const running = document.querySelector('section[aria-label="Recent sessions"] .session-row[data-session-id="run"]');
+  assert.ok(running?.classList.contains('working'));
 });
 
 test('Favorites render first, are excluded from Recent, and never include archived sessions', async (t) => {

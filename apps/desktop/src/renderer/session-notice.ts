@@ -316,15 +316,28 @@ export function sessionNoticeText(notice: SessionNotice): string | null {
   }
 }
 
+export function modelSwitchLabel(to: string, from?: string): string {
+  return from
+    ? t('[{{agent}}] Response model changed: {{from}} → {{to}}', { agent: 'Lead', from, to })
+    : t('[{{agent}}] Response model changed: {{to}}', { agent: 'Lead', to });
+}
+
 /** Localizes a transcript notice row or runtime toast carrying a known `code`, or null. */
 export function localizeSessionNotice(
   value: unknown
-): { code: SessionNoticeCode; text: string; detail?: string } | null {
+): { code: SessionNoticeCode; text: string; detail?: string; switchLabel?: string } | null {
   const notice = readSessionNotice(value);
   if (!notice) return null;
   const text = sessionNoticeText(notice);
   if (!text) return null;
-  return notice.detail
-    ? { code: notice.code, text, detail: notice.detail }
-    : { code: notice.code, text };
+  const switchLabel =
+    notice.code === 'route-switched' || notice.code === 'route-recovered'
+      ? modelSwitchLabel(notice.params.to || '', notice.params.from || undefined)
+      : undefined;
+  return {
+    code: notice.code,
+    text,
+    ...(notice.detail ? { detail: notice.detail } : {}),
+    ...(switchLabel ? { switchLabel } : {}),
+  };
 }

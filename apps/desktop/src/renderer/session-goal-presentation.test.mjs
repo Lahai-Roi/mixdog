@@ -230,12 +230,26 @@ async function withTodoHost(run) {
   }
 }
 
-test('no list and no Goal, or an empty list, draw no segment', () =>
+test('no list and no Goal, or an empty list, keep a 0/0 To-do segment whose panel says there is nothing yet', () =>
   withTodoHost(async ({ host, render }) => {
-    await render({});
-    assert.equal(host.querySelector('.session-goal-island'), null, 'no list and no Goal: no segment');
-    await render({ todo: todoOf([]) });
-    assert.equal(host.querySelector('.session-goal-island'), null, 'an empty list is no segment');
+    for (const snapshot of [{}, { todo: todoOf([]) }]) {
+      await render(snapshot);
+      const island = host.querySelector('.session-goal-island');
+      assert.equal(island?.dataset.empty, 'true', 'the segment stays, marked empty');
+      const trigger = island.querySelector('.session-goal-trigger');
+      assert.equal(trigger.querySelector('.session-goal-progress').textContent, '0/0');
+      assert.equal(
+        trigger.getAttribute('aria-label'),
+        t('To-do {{completed}} of {{total}} done', { completed: 0, total: 0 })
+      );
+      const ring = trigger.querySelector('.session-goal-state');
+      assert.equal(ring.getAttribute('title'), t('No to-dos yet.'), 'nothing to do is not in progress');
+      assert.equal(ring.getAttribute('aria-label'), t('No to-dos yet.'));
+      assert.equal(host.querySelector('.session-goal-panel').getAttribute('aria-label'), t('To-do'));
+      assert.equal(host.querySelector('.session-goal-empty').textContent, t('No to-dos yet.'));
+      assert.equal(host.querySelector('.session-goal-controls, .session-goal-dismiss, .session-goal-title'), null);
+      assert.equal(host.querySelector('.session-goal-content ul'), null, 'no invented steps');
+    }
   }));
 
 test('a list without a Goal shows a To-do segment and panel with no time or controls', async () => {

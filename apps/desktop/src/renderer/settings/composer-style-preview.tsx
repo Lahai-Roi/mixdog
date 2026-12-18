@@ -10,7 +10,8 @@ import {
 } from '../composer-style-preference';
 import { readoutVariants, usageReadoutParts } from '../composer-usage-readout';
 import { t } from '../i18n';
-import { Group } from './capability-controls';
+import { setIslandGitSegments, useIslandGitSegments } from '../island-git-segments-preference';
+import { Group, ToggleRow } from './capability-controls';
 import type { PanelContext } from './capability-data';
 import { Segmented } from './skin-panel';
 import './composer-style-preview.css';
@@ -27,7 +28,7 @@ const SAMPLE_TOTALS = {
 };
 
 /** The usage readout in the composer's own words, or (`icons`) its narrow
- *  icon form, which a phone's line takes beside the route label. */
+ *  icon form, which a phone's line takes beside the project and branch. */
 function UsageSample({ icons = false }: { icons?: boolean }) {
   const [worded, iconForm] = readoutVariants(usageReadoutParts(SAMPLE_TOTALS));
   return (
@@ -78,19 +79,48 @@ function ModelSample() {
 }
 
 /** The two-row card: the typing band (empty in a conversation), then +, the
- *  model and send. */
-function CardSample() {
+ *  route label ("detail"), the model and send. */
+function CardSample({ route }: { route: boolean }) {
   return (
     <div className="csp-card">
       <div className="csp-band" />
       <div className="csp-row">
         <span className="csp-plus">＋</span>
+        {route && <RouteSample />}
+        {route && <span className="csp-divider" />}
         <ModelSample />
         <span className="csp-gauge" />
         <span className="csp-actions">
           <span className="csp-send">↑</span>
         </span>
       </div>
+    </div>
+  );
+}
+
+// A branch name, which the composer shows as git names it.
+const SAMPLE_BRANCH = 'main';
+
+/** The line under the card's left end: the session's project and branch. */
+function ContextSample() {
+  return (
+    <span className="csp-context">
+      {t('Project')}
+      <span className="csp-branch">{SAMPLE_BRANCH}</span>
+    </span>
+  );
+}
+
+/** The line under the card: the project and branch at the left, the readout
+ *  (worded on the PC, its icon form on the phone) at the right. "Simple" has
+ *  no line, but keeps its room: the previewed style must never change the
+ *  preview's height, or the style control below it would move out from under
+ *  a hovering pointer. */
+function LineSample({ simple, icons = false }: { simple: boolean; icons?: boolean }) {
+  return (
+    <div className="csp-under" data-spacer={simple ? '' : undefined}>
+      {!simple && <ContextSample />}
+      {!simple && <UsageSample icons={icons} />}
     </div>
   );
 }
@@ -105,20 +135,8 @@ function ComposerStylePreview({ style }: { style: ComposerStyle }) {
         <div className="csp-pc">
           <div className="csp-bubble" data-me="true" />
           <div className="csp-bubble" />
-          <div className="csp-bar">
-            <span className="csp-plus">＋</span>
-            <span className="csp-input" />
-            <span className="csp-send">↑</span>
-          </div>
-          <div className="csp-line">
-            {!simple && <UsageSample />}
-            <span className="csp-controls">
-              {route && <RouteSample />}
-              {route && <span className="csp-divider" />}
-              <ModelSample />
-              <span className="csp-gauge" />
-            </span>
-          </div>
+          <CardSample route={route} />
+          <LineSample simple={simple} />
         </div>
       </div>
       <div className="csp-frame">
@@ -126,24 +144,19 @@ function ComposerStylePreview({ style }: { style: ComposerStyle }) {
         <div className="csp-phone">
           <div className="csp-bubble" data-me="true" />
           <div className="csp-bubble" />
-          <CardSample />
-          {/* Simple's phone card has no line, but keeps its room: the previewed
-              style must never change the preview's height, or the style control
-              below it would move out from under a hovering pointer. */}
-          <div className="csp-under" data-centred={route ? undefined : ''} data-spacer={simple ? '' : undefined}>
-            {!simple && <UsageSample icons={route} />}
-            {route && <RouteSample />}
-          </div>
+          <CardSample route={route} />
+          <LineSample simple={simple} icons />
         </div>
       </div>
     </div>
   );
 }
 
-/** The Composer group: the preview, then the style row. Saved on this device. */
+/** The Composer group: the preview, the style row and the island's Git group switch. Saved on this device. */
 export function ComposerStyleGroup({ pending }: Pick<PanelContext, 'pending'>) {
   const style = useSyncExternalStore<ComposerStyle>(subscribeComposerStyle, getComposerStyle, () => 'detail');
   const [hover, setHover] = useState<ComposerStyle | null>(null);
+  const gitSegments = useIslandGitSegments();
   return (
     <Group title={t('Composer')}>
       <ComposerStylePreview style={hover ?? style} />
@@ -167,6 +180,12 @@ export function ComposerStyleGroup({ pending }: Pick<PanelContext, 'pending'>) {
           />
         </div>
       </div>
+      <ToggleRow
+        title={t('Show branch, changes and worktree in the status bar')}
+        checked={gitSegments}
+        disabled={Boolean(pending)}
+        onChange={(shown) => setIslandGitSegments(shown)}
+      />
     </Group>
   );
 }

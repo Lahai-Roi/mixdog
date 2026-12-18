@@ -51,15 +51,18 @@ export function useSidebarSessionFilter() {
 }
 
 const HIDDEN_SECTIONS_KEY = 'mixdog:session-sidebar-hidden-sections';
+const DEFAULT_HIDDEN_SECTIONS: readonly string[] = ['working'];
 
-/** Sidebar sections the user hid from the ⋯ menu (persisted; none by default). */
+/** Sidebar sections the user hid from the ⋯ menu (persisted; Working hidden until configured). */
 export function useSidebarHiddenSections() {
   const [hiddenSections, setHiddenSections] = useState<ReadonlySet<string>>(() => {
     try {
-      const value = JSON.parse(window.localStorage.getItem(HIDDEN_SECTIONS_KEY) || '[]');
+      const stored = window.localStorage.getItem(HIDDEN_SECTIONS_KEY);
+      if (stored === null) return new Set(DEFAULT_HIDDEN_SECTIONS);
+      const value = JSON.parse(stored || '[]');
       return new Set(Array.isArray(value) ? value.filter((id): id is string => typeof id === 'string') : []);
     } catch {
-      return new Set<string>();
+      return new Set(DEFAULT_HIDDEN_SECTIONS);
     }
   });
   const toggleSectionHidden = useCallback((section: string) => {

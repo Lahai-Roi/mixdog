@@ -24,6 +24,7 @@ import {
 } from './settings/extension-detail';
 import { useSidebarPanelDismiss } from './sidebar-panel-surface';
 import './desktop/extension-dialog.css';
+import './project-editor-dialog.css';
 import {
   memoryFailedCopy,
   memoryRuntimeState,
@@ -535,10 +536,11 @@ export const ProjectEditorDialog = forwardRef<ProjectEditorDialogHandle, Project
     useSidebarPanelDismiss(active, resetEdit);
 
     if (!active || !editTarget) return null;
+    const split = editTarget.path !== null && Boolean(onMemoryControl);
     return (
       <ExtensionDetailDialog
         width="detail"
-        className="projects-edit-dialog"
+        className={split ? 'projects-edit-dialog projects-edit-dialog-split' : 'projects-edit-dialog'}
         titleId="projects-edit-title"
         icon={
           editTarget.path === null ? <FileText size={16} aria-hidden="true" /> : <Folder size={16} aria-hidden="true" />
@@ -576,163 +578,167 @@ export const ProjectEditorDialog = forwardRef<ProjectEditorDialogHandle, Project
           onRemove,
         })}
       >
-        {editTarget.path !== null && (
-          <ExtensionField
-            className="projects-edit-field"
-            label={t('Name')}
-            note={t('Changes the display name without renaming the folder.')}
-          >
-            <input
-              name="project-alias"
-              value={editName}
-              maxLength={120}
-              // biome-ignore lint/a11y/noAutofocus: the edit dialog opens to rename the project immediately.
-              autoFocus
-              disabled={editBusy}
-              aria-label={t('Project display name')}
-              onChange={(event) => setEditName(event.currentTarget.value)}
-            />
-          </ExtensionField>
-        )}
-        {editTarget.path !== null && (
-          <ExtensionSection title={t('Connectors')}>
-            <ConnectorSwitchList api={connectorApi} kind="project" target={editTarget.path} />
-          </ExtensionSection>
-        )}
-        {onMemoryControl && (
-          <ExtensionSection
-            title={t('Instructions')}
-            description={t('Saved memories are included in new conversations. Common memories apply to every project.')}
-            action={
-              <div className="projects-memory-head-actions">
-                <button
-                  type="button"
-                  className="extensions-action"
-                  disabled={memoryBusy || memoriesLoading}
-                  onClick={() => {
-                    setMemoryBusy(true);
-                    setEditError('');
-                    setMoveTargets({});
-                    setConfirmDeleteMemory(null);
-                    void refreshMemories()
-                      .catch((reason) => {
-                        const runtime = memoryRuntimeState(reason);
-                        if (!runtime) {
-                          setEditError(errorMessage(reason));
-                          return;
-                        }
-                        setMemoryRuntime({ ...runtime, seconds: 0 });
-                        if (runtime.kind === 'starting') retryMemories();
-                      })
-                      .finally(() => setMemoryBusy(false));
-                  }}
-                >
-                  {t('Refresh')}
-                </button>
-                <button
-                  type="button"
-                  className="extensions-action"
-                  disabled={memoriesLoading || memoryBusy || addingMemory || !memoryScope}
-                  aria-label={t('Add memory')}
-                  onClick={() => {
-                    setAddingMemory(true);
-                    setAddMemoryDraft('');
-                    setAddMemoryScope(editTarget.path ?? '');
-                    setConfirmDeleteMemory(null);
-                  }}
-                >
-                  <Plus size={14} aria-hidden="true" />
-                  {t('Add')}
-                </button>
-              </div>
-            }
-          >
-            <div className="projects-memory-editor" aria-busy={memoriesLoading}>
-              <div className={`projects-memory-viewport${memories.length || addingMemory ? '' : ' is-empty'}`}>
-                {/* Add row and saved rows share one vertical shape: text on top,
-                then scope + actions on one line. */}
-                {addingMemory &&
-                  !memoriesLoading &&
-                  memoryCatalog &&
-                  memoryScope &&
-                  memoryAddRow({
-                    addMemoryDraft,
-                    addMemoryScope,
-                    memoryBusy,
-                    projects,
-                    memoryCatalog,
-                    onMemoryControl,
-                    refreshMemories,
-                    setAddMemoryDraft,
-                    setAddMemoryScope,
-                    setAddingMemory,
-                    setEditError,
-                    setMemoryBusy,
-                  })}
-                {memoriesLoading && memoryRuntime?.kind !== 'starting' && (
-                  <p className="projects-memory-empty mx-empty-state" ref={emptyStateHost}>
-                    {t('Loading…')}
-                  </p>
+        <div className="projects-edit-layout" data-split={split ? 'true' : undefined}>
+          {editTarget.path !== null && (
+            <div className="projects-edit-side">
+              <ExtensionField
+                className="projects-edit-field"
+                label={t('Name')}
+                note={t('Changes the display name without renaming the folder.')}
+              >
+                <input
+                  name="project-alias"
+                  value={editName}
+                  maxLength={120}
+                  // biome-ignore lint/a11y/noAutofocus: the edit dialog opens to rename the project immediately.
+                  autoFocus
+                  disabled={editBusy}
+                  aria-label={t('Project display name')}
+                  onChange={(event) => setEditName(event.currentTarget.value)}
+                />
+              </ExtensionField>
+              <ExtensionSection title={t('Connectors')}>
+                <ConnectorSwitchList api={connectorApi} kind="project" target={editTarget.path} />
+              </ExtensionSection>
+              <ProjectUndoSnapshotsSection
+                key={`${editTarget.openId}:${editTarget.path}`}
+                api={window.mixdogDesktop}
+                projectPath={editTarget.path}
+                active={active}
+              />
+            </div>
+          )}
+          {onMemoryControl && (
+            <div className="projects-edit-main">
+              <ExtensionSection
+                title={t('Instructions')}
+                description={t(
+                  'Saved memories are included in new conversations. Common memories apply to every project.'
                 )}
-                {memoryRuntime?.kind === 'starting' && (
-                  <p className="projects-memory-empty mx-empty-state" role="status" ref={emptyStateHost}>
-                    {memoryStartingText(memoryRuntime)}
-                  </p>
-                )}
-                {!memoriesLoading && memoryRuntime?.kind === 'failed' && (
-                  <ErrorNotice
-                    error={memoryRuntime.cause}
-                    {...memoryFailedCopy(memoryRuntime)}
-                    onRetry={memoryRuntime.retry ? retryMemories : undefined}
-                    retryDisabled={memoryBusy}
-                  />
-                )}
-                {!memoriesLoading && memoryCatalog && memoryScope && memories.length > 0 && (
-                  <div className="core-memory-list">
-                    {memories.map((entry) =>
-                      memoryEditRow({
-                        entry,
-                        moveTarget: moveTargets[entry.id] ?? editTarget.path ?? '',
-                        memoryDrafts,
+                action={
+                  <div className="projects-memory-head-actions">
+                    <button
+                      type="button"
+                      className="extensions-action"
+                      disabled={memoryBusy || memoriesLoading}
+                      onClick={() => {
+                        setMemoryBusy(true);
+                        setEditError('');
+                        setMoveTargets({});
+                        setConfirmDeleteMemory(null);
+                        void refreshMemories()
+                          .catch((reason) => {
+                            const runtime = memoryRuntimeState(reason);
+                            if (!runtime) {
+                              setEditError(errorMessage(reason));
+                              return;
+                            }
+                            setMemoryRuntime({ ...runtime, seconds: 0 });
+                            if (runtime.kind === 'starting') retryMemories();
+                          })
+                          .finally(() => setMemoryBusy(false));
+                      }}
+                    >
+                      {t('Refresh')}
+                    </button>
+                    <button
+                      type="button"
+                      className="extensions-action"
+                      disabled={memoriesLoading || memoryBusy || addingMemory || !memoryScope}
+                      aria-label={t('Add memory')}
+                      onClick={() => {
+                        setAddingMemory(true);
+                        setAddMemoryDraft('');
+                        setAddMemoryScope(editTarget.path ?? '');
+                        setConfirmDeleteMemory(null);
+                      }}
+                    >
+                      <Plus size={14} aria-hidden="true" />
+                      {t('Add')}
+                    </button>
+                  </div>
+                }
+              >
+                <div className="projects-memory-editor" aria-busy={memoriesLoading}>
+                  <div className={`projects-memory-viewport${memories.length || addingMemory ? '' : ' is-empty'}`}>
+                    {/* Add row and saved rows share one vertical shape: text on top,
+                    then scope + actions on one line. */}
+                    {addingMemory &&
+                      !memoriesLoading &&
+                      memoryCatalog &&
+                      memoryScope &&
+                      memoryAddRow({
+                        addMemoryDraft,
+                        addMemoryScope,
                         memoryBusy,
-                        memoriesLoading,
-                        confirmDeleteMemory,
-                        sourceProjectId: memoryScope.projectId,
                         projects,
                         memoryCatalog,
                         onMemoryControl,
                         refreshMemories,
-                        setMemoryDrafts,
-                        setMoveTargets,
-                        setConfirmDeleteMemory,
+                        setAddMemoryDraft,
+                        setAddMemoryScope,
+                        setAddingMemory,
                         setEditError,
                         setMemoryBusy,
-                      })
+                      })}
+                    {memoriesLoading && memoryRuntime?.kind !== 'starting' && (
+                      <p className="projects-memory-empty mx-empty-state" ref={emptyStateHost}>
+                        {t('Loading…')}
+                      </p>
+                    )}
+                    {memoryRuntime?.kind === 'starting' && (
+                      <p className="projects-memory-empty mx-empty-state" role="status" ref={emptyStateHost}>
+                        {memoryStartingText(memoryRuntime)}
+                      </p>
+                    )}
+                    {!memoriesLoading && memoryRuntime?.kind === 'failed' && (
+                      <ErrorNotice
+                        error={memoryRuntime.cause}
+                        {...memoryFailedCopy(memoryRuntime)}
+                        onRetry={memoryRuntime.retry ? retryMemories : undefined}
+                        retryDisabled={memoryBusy}
+                      />
+                    )}
+                    {!memoriesLoading && memoryCatalog && memoryScope && memories.length > 0 && (
+                      <div className="core-memory-list">
+                        {memories.map((entry) =>
+                          memoryEditRow({
+                            entry,
+                            moveTarget: moveTargets[entry.id] ?? editTarget.path ?? '',
+                            memoryDrafts,
+                            memoryBusy,
+                            memoriesLoading,
+                            confirmDeleteMemory,
+                            sourceProjectId: memoryScope.projectId,
+                            projects,
+                            memoryCatalog,
+                            onMemoryControl,
+                            refreshMemories,
+                            setMemoryDrafts,
+                            setMoveTargets,
+                            setConfirmDeleteMemory,
+                            setEditError,
+                            setMemoryBusy,
+                          })
+                        )}
+                      </div>
+                    )}
+                    {!memoriesLoading && memoryCatalog && !memoryScope && (
+                      <p className="projects-memory-empty mx-empty-state" ref={emptyStateHost}>
+                        {t('Memory is temporarily unavailable.')}
+                      </p>
+                    )}
+                    {!memoriesLoading && memoryScope && memories.length === 0 && (
+                      <p className="projects-memory-empty mx-empty-state" ref={emptyStateHost}>
+                        {t('No memories yet.')}
+                      </p>
                     )}
                   </div>
-                )}
-                {!memoriesLoading && memoryCatalog && !memoryScope && (
-                  <p className="projects-memory-empty mx-empty-state" ref={emptyStateHost}>
-                    {t('Memory is temporarily unavailable.')}
-                  </p>
-                )}
-                {!memoriesLoading && memoryScope && memories.length === 0 && (
-                  <p className="projects-memory-empty mx-empty-state" ref={emptyStateHost}>
-                    {t('No memories yet.')}
-                  </p>
-                )}
-              </div>
+                </div>
+              </ExtensionSection>
             </div>
-          </ExtensionSection>
-        )}
-        {editTarget.path !== null && (
-          <ProjectUndoSnapshotsSection
-            key={`${editTarget.openId}:${editTarget.path}`}
-            api={window.mixdogDesktop}
-            projectPath={editTarget.path}
-            active={active}
-          />
-        )}
+          )}
+        </div>
       </ExtensionDetailDialog>
     );
   }

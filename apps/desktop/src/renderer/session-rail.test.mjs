@@ -1449,9 +1449,9 @@ test('a model picker request while the panel is shown is answered by its Model r
   assert.deepEqual(opened, ['model row', 'model row'], 'with Info open the row answers at once');
 });
 
-test('the island is not drawn while the panel is shown, the composer is', async (t) => {
+test('the island stays drawn beside the session panel: its goal and its work segments, at zero too, with its room held', async (t) => {
   const { ComposerDock } = await import('./ComposerDock.tsx');
-  const element = (islandHidden) =>
+  const element = (extra = {}) =>
     React.createElement(
       ComposerDock,
       {
@@ -1464,83 +1464,27 @@ test('the island is not drawn while the panel is shown, the composer is', async 
         reviewBusy: false,
         reviewSessionId: 'dock',
         reviewCwd: 'C:/work/app',
-        islandHidden,
+        // As the conversation's dock draws it by default: work pinned, no Git group.
+        pinnedWork: true,
+        gitSegments: false,
+        ...extra,
       },
       React.createElement('form', { className: 'composer' })
     );
-  const { document, root } = await mount(t, element(false));
-  assert.ok(document.querySelector('.probe-goal'), 'no panel: the island carries the goal');
-  await act(async () => root.render(element(true)));
-  assert.equal(document.querySelector('.probe-goal'), null, 'panel shown: no island');
+  const { document, root } = await mount(t, element());
+  assert.ok(document.querySelector('.probe-goal'), 'the island carries the goal');
+  assert.ok(document.querySelector('.composer-island-seg-agents[data-empty="true"]'), 'Agents at 0');
+  assert.ok(document.querySelector('.composer-island-seg-shell[data-empty="true"]'), 'Shell at 0');
   assert.ok(document.querySelector('form.composer'));
-  assert.equal(
-    document.querySelector('.composer-island-slot')?.getAttribute('data-presence'),
-    'closed',
-    'the island carries nothing and takes no room'
-  );
+  assert.equal(document.querySelector('.composer-island-slot')?.getAttribute('data-presence'), 'open');
+  const gitGroup = '.composer-island-seg-branch, .composer-island-git, .turn-review-segment, [data-island-pending]';
+  assert.equal(document.querySelector(gitGroup), null, 'no Git group, not even its reserve');
 
-  // Under the panel the island still holds what the panel has no place for.
-  const withIsland = (extra) =>
-    React.cloneElement(element(true), extra, React.createElement('form', { className: 'composer' }));
-  let cancelled = 0;
   await act(async () =>
-    root.render(
-      withIsland({ quotaResume: { model: 'Model', resetAt: Date.now() + 60_000, onCancel: () => cancelled++ } })
-    )
+    root.render(element({ quotaResume: { model: 'Model', resetAt: Date.now() + 60_000, onCancel: () => {} } }))
   );
-  assert.ok(document.querySelector('.composer-island'), 'a waiting quota resume keeps its cancel');
-  assert.equal(document.querySelector('.probe-goal'), null);
-  await act(async () => root.render(element(true)));
-  await act(async () =>
-    root.render(withIsland({ islandFlash: { key: 'approval:1', text: 'Approved on another device' } }))
-  );
-  assert.ok(
-    document.querySelector('.composer-island'),
-    "an approval's result notice has its island from the first frame"
-  );
-  assert.equal(document.querySelector('.probe-goal'), null);
-});
-
-test('a docked card keeps what was typed into it while the session panel takes the island’s place and gives it back', async (t) => {
-  const { ComposerDock } = await import('./ComposerDock.tsx');
-  let mounts = 0;
-  const typing = {};
-  function Card() {
-    const [code, setCode] = React.useState('');
-    typing.type = setCode;
-    React.useEffect(() => {
-      mounts += 1;
-    }, []);
-    return React.createElement(
-      'div',
-      { className: 'approval-prompt' },
-      React.createElement('input', { className: 'probe-code', value: code, readOnly: true })
-    );
-  }
-  const element = (islandHidden) =>
-    React.createElement(
-      ComposerDock,
-      {
-        sessionId: 'dock',
-        goalSubmissionId: '',
-        showProjectSelector: false,
-        reviewItems: [],
-        reviewActive: true,
-        reviewBusy: false,
-        reviewSessionId: 'dock',
-        reviewCwd: 'C:/work/app',
-        approval: React.createElement(Card),
-        islandHidden,
-      },
-      React.createElement('form', { className: 'composer' })
-    );
-  const { document, root } = await mount(t, element(false));
-  await act(async () => typing.type('483920'));
-  for (const hidden of [true, false, true]) {
-    await act(async () => root.render(element(hidden)));
-    assert.equal(document.querySelector('.probe-code')?.value, '483920', `panel shown: ${hidden}`);
-  }
-  assert.equal(mounts, 1, 'the card was never mounted again');
+  assert.ok(document.querySelector('.composer-island-seg-resume'), 'a waiting quota resume joins it');
+  assert.ok(document.querySelector('.probe-goal'));
 });
 
 const goalSnapshot = (goal, todo) => ({ sessionId: LEAD, goal, ...(todo ? { todo } : {}) });
@@ -6758,8 +6702,8 @@ const RAIL_PROJECT_MENU = {
 };
 
 /** Panes of a cell each: the session panel and the pane's conversation (the composer dock), with a retained one behind
- *  it when asked. `calls` records what the draft's controls staged. */
-async function railPanes(t, projectMenu = () => RAIL_PROJECT_MENU) {
+ *  it when asked. `calls` records what the draft's controls staged; `host` adds to the desktop bridge. */
+async function railPanes(t, projectMenu = () => RAIL_PROJECT_MENU, host = {}) {
   const { ConversationComposerDock } = await import('./conversation-pane-composer-dock.tsx');
   const { SessionRailCard } = await import('./SessionRailCard.tsx');
   const { SurfaceActiveContext } = await import('./surface-activity.ts');
@@ -6782,6 +6726,7 @@ async function railPanes(t, projectMenu = () => RAIL_PROJECT_MENU) {
         if (request.capability === 'getProjectBranchMenu') return { value: await projectMenu() };
         return { value: null };
       },
+      ...host,
     },
     (window) => {
       window.HTMLElement.prototype.scrollIntoView ??= noop;
@@ -6909,7 +6854,7 @@ async function railPanes(t, projectMenu = () => RAIL_PROJECT_MENU) {
   };
   const cell = (leafId) => mounted.document.querySelector(`[data-leaf="${leafId}"]`);
   const body = (leafId) => cell(leafId).querySelector('.session-rail-body');
-  return { ...mounted, calls, pane, render, settle, cell, body };
+  return { ...mounted, calls, island, pane, render, settle, cell, body };
 }
 
 function assertUsageIconOnly(container) {
@@ -6923,7 +6868,7 @@ function assertUsageIconOnly(container) {
 const menuItemNamed = (document, label) =>
   [...document.querySelectorAll('[role^="menuitem"]')].find((item) => item.textContent.trim() === label);
 
-test("a New Task's panel holds its Info alone, each row the draft's own; its composer draws none of them", async (t) => {
+test("a New Task's panel holds its Info alone, each row the draft's own; its composer keeps its own pickers beside it", async (t) => {
   const { getBranchIntent } = await import('./worktree-branch-model.ts');
   const view = await railPanes(t);
   const { document, calls } = view;
@@ -6963,10 +6908,9 @@ test("a New Task's panel holds its Info alone, each row the draft's own; its com
     /Rail draft model/,
     "the Model row: the draft's model"
   );
-  // The composer draws none of it a second time.
-  assert.equal(composer().querySelector('.composer-project-context'), null, 'no context bar');
-  assert.equal(composer().querySelector('.composer-model-line'), null);
-  assert.equal(composer().querySelector('.model-trigger'), null, 'no model pill');
+  // The composer keeps its own pickers and model pill beside the panel; a picker request stays the panel's.
+  assert.ok(composer().querySelector('.composer-project-context'), 'the context bar, beside the panel too');
+  assert.ok(composer().querySelector('.model-trigger'), 'the model pill, beside the panel too');
   assert.ok(composer().querySelector('form.composer'), 'the composer itself');
 
   // Project: an arrow key opens its listbox in the body; a pick, no project and a new one stage the draft's.
@@ -7080,7 +7024,85 @@ test("a draft's first message keeps its panel: the same element, width and reser
   assert.equal(view.cell('promote').style.getPropertyValue('--session-rail-reserve'), reserve);
   assert.ok(view.body('promote').querySelector('.session-rail-project'), "the session's Project row");
   const composer = view.cell('promote').querySelector('[data-conversation="shown"]');
-  assert.equal(composer.querySelector('.model-trigger'), null, 'the composer stays bare');
+  assert.ok(
+    composer.querySelector('form.composer .model-trigger'),
+    'the model pill stays in the card beside the panel'
+  );
+  assert.ok(
+    composer.querySelector('.composer-model-line .composer-session-context'),
+    "the line under the card leads with the session's project"
+  );
+  await act(async () => view.root.render(null));
+});
+
+test('a docked card keeps what was typed into it while the session panel opens and closes beside the island', async (t) => {
+  const view = await railPanes(t);
+  let mounts = 0;
+  const typing = {};
+  function Card() {
+    const [code, setCode] = React.useState('');
+    typing.type = setCode;
+    React.useEffect(() => {
+      mounts += 1;
+    }, []);
+    return React.createElement(
+      'div',
+      { className: 'approval-prompt' },
+      React.createElement('input', { className: 'probe-code', value: code, readOnly: true })
+    );
+  }
+  view.island.approval = React.createElement(Card);
+  const show = (rail) => view.render({ leafId: 'typed', selection: { kind: 'session', id: 'typed-session' }, rail });
+  await show(false);
+  assert.ok(view.cell('typed').querySelector('.approval-prompt'), 'the card is docked');
+  await act(async () => typing.type('483920'));
+  for (const rail of [true, false, true]) {
+    await show(rail);
+    assert.equal(view.cell('typed').querySelector('.session-rail') != null, rail, `panel shown: ${rail}`);
+    assert.equal(view.cell('typed').querySelector('.probe-code')?.value, '483920', `panel shown: ${rail}`);
+  }
+  assert.equal(mounts, 1, 'the card was never mounted again');
+  await act(async () => view.root.render(null));
+});
+
+test("the session line's branch chip keeps the island's branch lock: a running shell or an unfinished agent holds it", async (t) => {
+  const { defaultSessionLaneStore } = await import('./session-lane-store.ts');
+  const { sectionStoreFor } = await import('./section-store.ts');
+  const id = 'branch-lock';
+  const shelled = 'branch-lock-shell';
+  let listener = () => {};
+  let revision = 1;
+  const entry = (value) => ({ section: 'agentPool', key: null, revision: ++revision, value });
+  const view = await railPanes(t, undefined, {
+    invokeCapability: async (request) => ({ value: request.capability === 'getBranchMenu' ? RAIL_PROJECT_MENU : null }),
+    sections: {
+      snapshot: async () => ({ status: 'ready', entries: [entry([])] }),
+      subscribe: (next) => {
+        listener = next;
+        return () => {};
+      },
+    },
+  });
+  await sectionStoreFor(window.mixdogDesktop).ready();
+  const push = (rows) =>
+    act(async () => listener({ kind: 'sections', changes: [{ section: 'agentPool', key: null, entry: entry(rows) }] }));
+  const worker = (status, stage) => ({ ...agent('lock-worker', status, stage), ownerSessionId: id, parentSessionId: id });
+  const running = { count: 1, jobs: [{ taskId: 'lock-dev', command: 'npm run dev', startedAt: Date.now() }] };
+  defaultSessionLaneStore.apply({ sessionId: id, snapshot: { sessionId: id } });
+  defaultSessionLaneStore.apply({ sessionId: shelled, snapshot: { sessionId: shelled, shellJobs: running } });
+  const show = (session) => view.render({ leafId: 'lock', selection: { kind: 'session', id: session }, rail: false });
+  const trigger = () =>
+    view.cell('lock').querySelector('.composer-model-line .composer-branch-context .branch-chip-trigger');
+  await show(id);
+  assert.ok(trigger(), 'the Git group is off: the branch chip sits on the line under the card');
+  assert.equal(trigger().disabled, false, 'nothing works: the chip switches');
+  await push([worker('running', 'streaming')]);
+  assert.equal(trigger().disabled, true, 'an unfinished agent holds it');
+  await push([worker('completed', 'done')]);
+  assert.equal(trigger().disabled, false, 'a finished one lets it go');
+  await show(shelled);
+  assert.equal(view.cell('lock').querySelector('.composer-island-seg-shell .composer-island-seg-count').textContent, '1');
+  assert.equal(trigger().disabled, true, 'a running shell holds it');
   await act(async () => view.root.render(null));
 });
 
