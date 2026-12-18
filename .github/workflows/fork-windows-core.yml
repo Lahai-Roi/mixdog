@@ -131,9 +131,20 @@ jobs:
           cargo nextest run --locked \
             --manifest-path native/core/Cargo.toml \
             --config-file native/core/.config/nextest.toml --profile ci \
-            --retries 2 \
             --no-tests=fail -p mixdog-tools \
             --features mixdog-tools/policy-observer,mixdog-tools/test-support
+
+      # Verify atomic job membership and suspended-until-resumed spawn semantics directly in mixdog-spawn.
+      - name: Test mixdog-spawn (winspawn + atomic_job)
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/test-env.sh"
+          cargo nextest run --locked \
+            --manifest-path native/mixdog-spawn/Cargo.toml \
+            --config-file native/.config/nextest-standalone.toml --profile ci \
+            --features core-test \
+            --no-tests=fail \
+            -E 'binary(atomic_job) | test(/winspawn/)'
 
       # mixdog-scm carries one Windows link fix the mixdog-core-session tests above exercise; its own suite has never run on a
       # hosted Windows runner, so it reports here without holding the build.
