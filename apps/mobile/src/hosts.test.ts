@@ -3,14 +3,17 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
 import {
+  codeRelayOrigins,
   DEFAULT_RELAY_ORIGIN,
   emptyHostBook,
   fetchHostPresence,
   extractPairingLink,
+  installPageRelayOrigin,
   launchTarget,
   pairingTextFromAppUrl,
   parseCodeInput,
   redeemCode,
+  redeemCodeAt,
   rememberHost,
 } from './hosts.ts';
 
@@ -175,4 +178,40 @@ test('the first screen offers the QR scanner and the code only, with no link fie
   assert.match(ui, /act\('scan'/);
   assert.match(ui, /act\('enter-code'/);
   assert.doesNotMatch(html + ui, /type="url"|id="link"/);
+});
+
+test('installPageRelayOrigin accepts https and loopback /app or /connect URLs only', () => {
+  assert.equal(installPageRelayOrigin('https://custom.relay.example/app'), 'https://custom.relay.example');
+  assert.equal(installPageRelayOrigin('https://custom.relay.example/connect/'), 'https://custom.relay.example');
+  assert.equal(installPageRelayOrigin('http://127.0.0.1:9800/app'), 'http://127.0.0.1:9800');
+  assert.equal(installPageRelayOrigin('http://custom.relay.example/app'), null);
+  assert.equal(installPageRelayOrigin('https://custom.relay.example/other'), null);
+});
+
+test('codeRelayOrigins prioritizes hint, default relay, and saved hosts up to max 3', () => {
+  let book = rememberHost(emptyHostBook(), { url: `https://old.example/d/${DEVICE}/`, deviceId: DEVICE }, 1, 'Old');
+  book = rememberHost(book, { url: `https://new.example/d/${OTHER}/`, deviceId: OTHER }, 2, 'New');
+  assert.deepEqual(codeRelayOrigins(book, 'https://hint.example'), [
+    'https://hint.example',
+    DEFAULT_RELAY_ORIGIN,
+    'https://new.example',
+  ]);
+  assert.deepEqual(codeRelayOrigins(book, null), [DEFAULT_RELAY_ORIGIN, 'https://new.example', 'https://old.example']);
+});
+
+test('redeemCodeAt falls back to secondary relay and ranks failure reasons', async () => {
+  const seen: string[] = [];
+  const hitSecond = await redeemCodeAt(['https://old.example', 'https://new.example'], '123456', (async (url: string) => {
+    seen.push(url);
+    if (url.startsWith('https://old.example')) throw new TypeError('offline');
+    return new Response(JSON.stringify({ deviceId: DEVICE, name: 'Main PC', ticket: 'a'.repeat(32) }), { status: 200 });
+  }) as typeof fetch);
+  assert.equal(hitSecond.ok, true);
+  assert.deepEqual(seen, ['https://old.example/pair-code/resolve', 'https://new.example/pair-code/resolve']);
+
+  const allFail = await redeemCodeAt(['https://a.example', 'https://b.example'], '123456', (async (url: string) => {
+    if (url.startsWith('https://a.example')) throw new TypeError('offline');
+    return new Response(JSON.stringify({ status: 'invalid-code' }), { status: 404 });
+  }) as typeof fetch);
+  assert.deepEqual(allFail, { ok: false, reason: 'invalid' });
 });

@@ -232,6 +232,72 @@ export async function redeemCode(
   return { ok: false, reason: 'outdated' };
 }
 
+export const MAX_CODE_RELAY_ORIGINS = 3;
+
+function parseAllowedRelayOrigin(text: unknown): string | null {
+  let url: URL;
+  try {
+    url = new URL(String(text ?? '').trim());
+  } catch {
+    return null;
+  }
+  const secure = url.protocol === 'https:';
+  if (!secure && !(url.protocol === 'http:' && LOOPBACK_HOSTS.has(url.hostname))) return null;
+  if (url.username || url.password) return null;
+  return url.origin;
+}
+
+/** Origin of a scanned relay install/connect page (`<relay>/app` or `<relay>/connect`), or null. */
+export function installPageRelayOrigin(text: unknown): string | null {
+  let url: URL;
+  try {
+    url = new URL(String(text ?? '').trim());
+  } catch {
+    return null;
+  }
+  const origin = parseAllowedRelayOrigin(url.href);
+  if (!origin) return null;
+  return /^\/(?:app|connect)\/?$/u.test(url.pathname) ? origin : null;
+}
+
+/** Ordered, deduplicated relay origins to try when redeeming a 6-digit code:
+ *  a just-scanned relay hint first, then the build default, then saved PC relays (most recent first). */
+export function codeRelayOrigins(book: HostBook, hintOrigin?: string | null): string[] {
+  const out: string[] = [];
+  const add = (candidate: unknown): void => {
+    if (out.length >= MAX_CODE_RELAY_ORIGINS) return;
+    const origin = parseAllowedRelayOrigin(candidate);
+    if (origin && !out.includes(origin)) out.push(origin);
+  };
+  add(hintOrigin);
+  add(DEFAULT_RELAY_ORIGIN);
+  for (const host of book.hosts) add(host.url);
+  return out;
+}
+
+const FAILURE_RANK: Record<Extract<RedeemResult, { ok: false }>['reason'], number> = {
+  network: 0,
+  outdated: 1,
+  invalid: 2,
+  'rate-limited': 3,
+};
+
+/** Redeems a 6-digit code across candidate relays in order, stopping at the first match. */
+export async function redeemCodeAt(
+  origins: readonly string[],
+  code: string,
+  doFetch: typeof fetch = fetch
+): Promise<RedeemResult> {
+  const candidates = origins.length > 0 ? origins : [DEFAULT_RELAY_ORIGIN];
+  let bestFailure: Extract<RedeemResult, { ok: false }> = { ok: false, reason: 'network' };
+  for (const origin of candidates) {
+    const result = await redeemCode(origin, code, doFetch);
+    if (result.ok) return result;
+    if (FAILURE_RANK[result.reason] > FAILURE_RANK[bestFailure.reason]) bestFailure = result;
+  }
+  return bestFailure;
+}
+
 /** The pairing link inside a scanned QR payload or pasted text (the desktop
  *  may wrap it in whitespace or a sentence). */
 export function extractPairingLink(text: string): { url: string; deviceId: string } | null {

@@ -4,14 +4,15 @@ import { Browser } from '@capacitor/browser';
 import { Capacitor, CapacitorHttp } from '@capacitor/core';
 import { Preferences } from '@capacitor/preferences';
 import {
-  DEFAULT_RELAY_ORIGIN,
+  codeRelayOrigins,
   emptyHostBook,
   extractPairingLink,
   fetchHostPresence,
+  installPageRelayOrigin,
   pairingTextFromAppUrl,
   launchTarget,
   parseCodeInput,
-  redeemCode,
+  redeemCodeAt,
   readHostBook,
   type HostBook,
 } from './hosts.ts';
@@ -80,6 +81,7 @@ let presence = new Map<string, boolean>();
 let presenceEpoch = 0;
 let ui: ScreenState = { step: 'start' };
 let codeValue = '';
+let scannedRelayOrigin: string | null = null;
 let previewing = false;
 // The user pressed "Download update": the flow runs download → install.
 let updateRequested = false;
@@ -307,9 +309,10 @@ async function connectWithCode(): Promise<void> {
   ui = { ...ui, busy: true };
   render();
   try {
-    const result = await redeemCode(DEFAULT_RELAY_ORIGIN, code, relayFetch);
+    const result = await redeemCodeAt(codeRelayOrigins(book, scannedRelayOrigin), code, relayFetch);
     if (attempt !== openGeneration) return;
     if (result.ok) {
+      scannedRelayOrigin = null;
       await openHost(result.link.url, { name: result.name, ticket: result.ticket }, attempt);
     } else if (result.reason === 'invalid') {
       go('code', { error: strings.codeInvalid });
@@ -328,21 +331,14 @@ async function connectWithCode(): Promise<void> {
   }
 }
 
-function isInstallPageUrl(text: string): boolean {
-  try {
-    const url = new URL(text.trim());
-    return url.protocol === 'https:' && /^\/app\/?$/u.test(url.pathname);
-  } catch {
-    return false;
-  }
-}
-
 async function connectFrom(text: string): Promise<void> {
   const link = extractPairingLink(text);
   if (!link) {
-    // The PC's phone tab shows the install-page QR (`<relay>/app`); pairing
-    // from there is by code, so take the user straight to the code step.
-    if (isInstallPageUrl(text)) {
+    // The PC's phone tab may show the install/connect QR (`<relay>/app` or `/connect`);
+    // remember its relay origin so the 6-digit code resolves against that relay too.
+    const installOrigin = installPageRelayOrigin(text);
+    if (installOrigin) {
+      scannedRelayOrigin = installOrigin;
       codeValue = '';
       go('code', { error: strings.installQr });
       return;
