@@ -59,7 +59,7 @@ export async function showRemoteAccessWindow(
   parent?: BrowserWindow | null
 ): Promise<void> {
   const { BrowserWindow: ElectronBrowserWindow } = await import('electron');
-  const browserQr = info.relayAppQrSvg;
+  const browserQr = info.relayBrowserQrSvg || info.relayAppQrSvg;
   const paired = Boolean(browserQr);
   const body = paired
     ? `<div class="grid single">

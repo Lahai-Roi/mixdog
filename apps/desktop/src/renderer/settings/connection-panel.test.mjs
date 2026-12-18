@@ -568,7 +568,7 @@ test('Connect a device: the phone view shows the install QR, the code and the ap
     ]
   );
   await settle();
-  assert.ok(dialog.querySelector('.conn-qr svg[data-device="aaaaaaaa"]'));
+  assert.ok(dialog.querySelector('.conn-qr svg[data-browser="aaaaaaaa"]'));
   assert.deepEqual(
     [...dialog.querySelectorAll('.conn-steps li')].map((li) => [li.dataset.n, li.textContent]),
     [
