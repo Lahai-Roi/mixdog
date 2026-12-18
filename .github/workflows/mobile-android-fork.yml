@@ -4,6 +4,8 @@
 # Required repository secrets on the fork:
 #   ANDROID_KEYSTORE_B64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS,
 #   ANDROID_KEY_PASSWORD, FIREBASE_GOOGLE_SERVICES_JSON_B64
+# Optional repository secret:
+#   MIXDOG_MOBILE_RELAY_ORIGIN (custom self-hosted relay origin for 6-digit code pairing)
 
 name: Fork Mobile Android APK
 
@@ -98,6 +100,7 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          MIXDOG_MOBILE_RELAY_ORIGIN: ${{ secrets.MIXDOG_MOBILE_RELAY_ORIGIN }}
         run: |
           set -euo pipefail
           for name in ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
