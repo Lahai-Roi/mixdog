@@ -1261,6 +1261,78 @@ test('a wheel releases follow only through the scroll its vertical upward notch 
   }
 });
 
+test('a scroll up chained on from an inline preview frame is the reader leaving, by wheel or by finger', async () => {
+  const { forwardFrameGestures } = await import('./visualize-chat-frame-gestures.ts');
+  const harness = await tailHarness('frame-chain');
+  const { state, viewport } = harness;
+  try {
+    // An expanded static preview in the transcript, scrolled to its own top.
+    const frame = document.createElement('iframe');
+    viewport.appendChild(frame);
+    const inner = frame.contentDocument;
+    const innerRoot = inner.scrollingElement ?? inner.documentElement;
+    for (const [key, value] of Object.entries({ scrollTop: 0, scrollHeight: 900, clientHeight: 300 })) {
+      Object.defineProperty(innerRoot, key, { configurable: true, value });
+    }
+    // The transcript viewport's own handlers, as conversation-pane-transcript.tsx wires them.
+    viewport.addEventListener('wheel', (event) =>
+      state.hook.handleWheel({ target: event.target, currentTarget: viewport, deltaY: event.deltaY, deltaMode: 0 })
+    );
+    const relay = (handler) => (event) =>
+      state.hook[handler]({
+        target: event.target,
+        currentTarget: viewport,
+        touches: event.touches,
+        changedTouches: event.changedTouches,
+      });
+    viewport.addEventListener('touchstart', relay('handleTouchStart'));
+    viewport.addEventListener('touchmove', relay('handleTouchMove'));
+    viewport.addEventListener('touchend', relay('handleTouchEnd'));
+    const wheelInFrame = () =>
+      harness.act(() => {
+        inner.body.dispatchEvent(new frame.contentWindow.WheelEvent('wheel', { bubbles: true, deltaY: -120 }));
+      });
+    const touchInFrame = (type, clientY) =>
+      harness.act(() => {
+        const event = new frame.contentWindow.Event(type, { bubbles: true });
+        const points = type === 'touchend' ? [] : [{ identifier: 3, clientX: 20, clientY }];
+        Object.defineProperties(event, {
+          touches: { value: points },
+          targetTouches: { value: points },
+          changedTouches: { value: [{ identifier: 3, clientX: 20, clientY }] },
+        });
+        inner.body.dispatchEvent(event);
+      });
+    // Unheard, the transcript's chained move is nobody's: put back to the end.
+    const before = state.restores;
+    await wheelInFrame();
+    await harness.scroll(1880);
+    assert.equal(state.hook.followingRef.current, true);
+    assert.equal(state.restores, before + 1, 'the snap back');
+    await harness.scroll(2000);
+    state.now += 1_000;
+    const stop = forwardFrameGestures(frame);
+    await wheelInFrame();
+    await harness.scroll(1880);
+    assert.equal(state.hook.followingRef.current, false, 'the notch the frame could not take lets go');
+    assert.equal(state.restores, before + 1, 'and nothing is put back');
+    // A finger dragging down over the frame at its top carries the transcript up: that leaves too.
+    await harness.rearm();
+    await harness.scroll(2000);
+    state.now += 1_000;
+    await touchInFrame('touchstart', 100);
+    await touchInFrame('touchmove', 130);
+    await touchInFrame('touchmove', 170);
+    await harness.scroll(1930);
+    assert.equal(state.hook.followingRef.current, false, 'the finger the frame passed on lets go');
+    await touchInFrame('touchend', 170);
+    assert.equal(state.restores, before + 1);
+    stop();
+  } finally {
+    await harness.dispose();
+  }
+});
+
 test('a release is recorded where the scroll that let go took the view, with the input behind it', async () => {
   const harness = await tailHarness('release-record');
   const lines = [];

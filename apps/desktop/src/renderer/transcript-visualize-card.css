@@ -258,3 +258,149 @@ html[data-mixdog-mobile-tabs] .transcript-visualize-head {
   outline: 2px solid var(--mx-focus);
   outline-offset: -2px;
 }
+/* A tile that previews in the chat: its toggle at the title strip's right end. */
+.transcript-visualize-tile-seat {
+  position: relative;
+  min-width: 0;
+  display: grid;
+}
+.transcript-visualize-tile-seat > .transcript-visualize-tile .transcript-visualize-name {
+  padding-right: 32px;
+}
+.transcript-visualize-inline-toggle,
+.transcript-visualize-inline-action {
+  display: grid;
+  place-items: center;
+  width: calc(24px * var(--mx-content-scale, 1));
+  height: calc(24px * var(--mx-content-scale, 1));
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--mx-text-soft);
+  cursor: pointer;
+}
+.transcript-visualize-inline-toggle {
+  position: absolute;
+  right: 4px;
+  bottom: 3px;
+}
+.transcript-visualize-inline-toggle[aria-expanded="true"] {
+  color: var(--mx-text-accent);
+}
+.transcript-visualize-inline-toggle:hover,
+.transcript-visualize-inline-action:hover {
+  background: var(--mx-hover);
+  color: var(--mx-text);
+}
+.transcript-visualize-inline-toggle:focus-visible,
+.transcript-visualize-inline-action:focus-visible,
+.transcript-visualize-inline-shield:focus-visible {
+  outline: 2px solid var(--mx-focus);
+  outline-offset: -2px;
+}
+/* The live previews under the tiles: one framed block each. */
+.transcript-visualize-inline-list {
+  display: grid;
+  gap: 8px;
+  padding: 0 12px 12px;
+}
+html[data-mixdog-mobile-tabs] .transcript-visualize-inline-list {
+  padding: 0 10px 10px;
+}
+.transcript-visualize-inline {
+  min-width: 0;
+  overflow: hidden;
+  border-radius: var(--mx-radius-md);
+  background: var(--mx-card-header-surface);
+  box-shadow: 0 0 0 var(--mx-hairline) var(--mx-border-muted);
+}
+.transcript-visualize-inline-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 34px;
+  padding: 4px 4px 4px 10px;
+  border-bottom: var(--mx-hairline) solid var(--mx-border-muted);
+}
+.transcript-visualize-inline-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--mx-font-ui);
+  font-weight: var(--mx-weight-medium);
+  line-height: var(--mx-line-ui);
+}
+.transcript-visualize-inline-note {
+  padding: 6px 10px;
+  border-bottom: var(--mx-hairline) solid var(--mx-border-muted);
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+}
+/* At most 60% of the view (480px, 360px on a phone); a taller page scrolls inside its frame. */
+.transcript-visualize-inline-body {
+  --transcript-inline-cap: min(60vh, 480px);
+  position: relative;
+}
+html[data-mixdog-mobile-tabs] .transcript-visualize-inline-body {
+  --transcript-inline-cap: min(60vh, 360px);
+}
+.transcript-visualize-inline-frame {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  height: 160px;
+  min-height: 48px;
+  max-height: var(--transcript-inline-cap);
+  border: 0;
+  background: var(--mx-bg-base);
+}
+/* A scripted page's height is its own (opaque origin): it takes the cap, and
+   keeps its scroll at its edges since the transcript cannot hear its input. */
+.transcript-visualize-inline-frame.is-scripted {
+  height: var(--transcript-inline-cap);
+  overscroll-behavior: contain;
+}
+.transcript-visualize-inline-status {
+  display: grid;
+  place-items: center;
+  min-height: 96px;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+}
+.transcript-visualize-inline-error {
+  padding: 8px 10px;
+  color: var(--mx-text);
+}
+.transcript-visualize-inline-error pre {
+  max-height: 160px;
+  margin: 6px 0 0;
+  overflow: auto;
+  white-space: pre-wrap;
+  color: var(--mx-text-muted);
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: var(--mx-font-meta);
+}
+/* Touch: the frame takes no swipe until tapped, so the transcript keeps scrolling. */
+.transcript-visualize-inline-shield {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  padding: 0 0 10px;
+  border: 0;
+  background: transparent;
+  touch-action: pan-y;
+  cursor: pointer;
+}
+.transcript-visualize-inline-shield > span {
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--mx-card-header-surface);
+  box-shadow: inset 0 0 0 var(--mx-hairline) var(--mx-border);
+  color: var(--mx-text-soft);
+  font-size: var(--mx-font-meta);
+}

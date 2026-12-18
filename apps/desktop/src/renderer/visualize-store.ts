@@ -19,6 +19,7 @@ import { estimateRetainedChars } from './renderer-value-weight';
 import { useSurfaceActive } from './surface-activity';
 import { timeFormatOptions } from './time-format-preference';
 import { livePanes, releaseVisualizeSessionCards, sameTarget } from './visualize-card-model';
+import { releaseChatInlinePreviews } from './visualize-chat-inline';
 import { pruneVisualizeProposals, releaseVisualizeProposals } from './visualize-feedback-gate';
 import { pruneVisualizeInlineBodies } from './visualize-inline-body';
 import { pruneVisualizeTweaks, releaseVisualizeTweaks } from './visualize-tweaks-store';
@@ -665,6 +666,7 @@ export function releaseVisualizeSession(sessionId: string): void {
   releaseVisualizeTweaks(sessionId);
   releaseVisualizeProposals(sessionId);
   releaseVisualizeSessionCards(sessionId);
+  releaseChatInlinePreviews(sessionId);
 }
 
 function requestReveal(sessionId: string): void {

@@ -1,8 +1,10 @@
 import {
   AlertTriangle,
   BarChart3,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   CodeXml,
   Columns3,
   FileText,
@@ -68,6 +70,8 @@ import {
 } from './TurnChangesCard';
 import type { TranscriptRowModel } from './transcript-rows';
 import { HeightSeat } from './transcript-height-motion';
+import { ChatInlinePreviews, chatInlineScripted, useChatInlineExpanded } from './transcript-visualize-inline';
+import { chatInlineMode, toggleChatInline } from './visualize-chat-inline';
 import {
   type TurnChangesFile,
   type TurnChangesRef,
@@ -238,7 +242,10 @@ function VisualizeTile({
   const markClass = reverted ? 'is-reverted' : call.badge ? `is-${call.badge}` : '';
   const versionLabel = version ? `${t('Version')} ${version}` : '';
   const tileAriaLabel = [title, reverted ? t('Undone') : '', versionLabel].filter(Boolean).join(', ');
-  return (
+  // Only a tab's newest card of inline content previews in the chat; an earlier one stays its picture.
+  const inlineOffered = newest && chatInlineMode(call.content, chatInlineScripted()) !== null;
+  const inlineExpanded = useChatInlineExpanded(sessionId).includes(call.id);
+  const tile = (
     <button
       type="button"
       aria-label={tileAriaLabel}
@@ -286,6 +293,25 @@ function VisualizeTile({
         {title}
       </b>
     </button>
+  );
+  if (!inlineOffered) return tile;
+  const inlineLabel = inlineExpanded ? t('Collapse') : t('Show inline');
+  return (
+    <div className="transcript-visualize-tile-seat">
+      {tile}
+      <button
+        type="button"
+        className="transcript-visualize-inline-toggle"
+        aria-label={inlineLabel}
+        title={inlineLabel}
+        aria-expanded={inlineExpanded}
+        data-visualize-inline-toggle={call.id}
+        onPointerDown={(event) => event.stopPropagation()}
+        onClick={() => toggleChatInline(sessionId, call)}
+      >
+        {inlineExpanded ? <ChevronUp size={14} aria-hidden="true" /> : <ChevronDown size={14} aria-hidden="true" />}
+      </button>
+    </div>
   );
 }
 
@@ -404,6 +430,14 @@ function VisualizeTurnCard({
           </div>
         ) : null}
       </HeightSeat>
+      {calls.some((call) => call.content) ? (
+        <ChatInlinePreviews
+          calls={calls}
+          sessionId={sessionId}
+          titleOf={(call) => callTitle(call, visualizeCardTab(state, call))}
+          onOpen={(one) => run([one])}
+        />
+      ) : null}
     </section>
   );
 }

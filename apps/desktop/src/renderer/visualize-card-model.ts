@@ -328,7 +328,7 @@ export function noteVisualizeCards(sessionId: string, calls: readonly VisualizeC
 }
 
 /** Whether `call` is its tab's newest card (a pending or unseen one is). */
-export function visualizeCardNewest(sessionId: string, call: VisualizeCardCall): boolean {
+export function visualizeCardNewest(sessionId: string, call: Pick<VisualizeCardCall, 'id' | 'tabId'>): boolean {
   const known = call.tabId ? newestCards.get(sessionId)?.get(call.tabId) : undefined;
   return !known || known.id === call.id;
 }
