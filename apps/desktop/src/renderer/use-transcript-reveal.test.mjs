@@ -370,3 +370,270 @@ test('a visit stuck on reader past the reader bound reveals even when rows are s
   entry.tick(TRANSCRIPT_REVEAL_READER_BOUND_MS);
   assert.equal(entry.revealed(), true, 'past the reader bound, the visit is no longer stuck behind a spinner');
 });
+
+test('pinned sub-2px fractional bottom residuals reveal immediately while gaps above 2px still wait', async (t) => {
+  const fallbacks = [];
+  let now = 0;
+  let frameId = 0;
+  const frames = new Map();
+  const { root, document } = installTestDom(t, {
+    html: '<!doctype html><div id="root"></div><section id="scope"><div id="viewport"><div id="content" style="height:300px"><div class="transcript-virtual-row" data-index="0" data-timeline-key="r0" style="top:0px"></div></div></div></section>',
+    rootId: 'root',
+    globals: {
+      requestAnimationFrame(callback) {
+        frames.set(++frameId, callback);
+        return frameId;
+      },
+      cancelAnimationFrame(id) {
+        frames.delete(id);
+      },
+    },
+  });
+  t.mock.method(performance, 'now', () => now);
+  const viewport = { current: document.getElementById('viewport') };
+  const content = { current: document.getElementById('content') };
+  let scrollTop = 198.5;
+  Object.defineProperties(viewport.current, {
+    clientHeight: { value: 100 },
+    scrollHeight: { value: 300 },
+    scrollTop: {
+      configurable: true,
+      get: () => scrollTop,
+      set: (value) => {
+        scrollTop = value;
+      },
+    },
+  });
+  const waits = { current: null };
+  let revealed = false;
+  let visit = 0;
+  function Harness() {
+    revealed = useTranscriptReveal({
+      identity: 'fractional',
+      visit,
+      pinned: true,
+      enabled: true,
+      draft: false,
+      viewport,
+      content,
+      hasScrollGesture: () => false,
+      waits,
+      onFallback: (details) => fallbacks.push(details),
+    });
+    return null;
+  }
+  const render = () => act(() => root.render(React.createElement(Harness)));
+  render();
+  await act(async () => {});
+  assert.equal(revealed, true, '1.5px residual reveals immediately without hitting 2500ms fallback');
+  assert.equal(fallbacks.length, 0);
+
+  scrollTop = 198.9;
+  visit += 1;
+  render();
+  await act(async () => {});
+  assert.equal(revealed, true, '1.1px residual reveals immediately');
+
+  scrollTop = 198.2;
+  visit += 1;
+  render();
+  await act(async () => {});
+  assert.equal(revealed, true, '1.8px residual (>1.5px, <=2px) reveals immediately');
+
+  scrollTop = 198;
+  visit += 1;
+  render();
+  await act(async () => {});
+  assert.equal(revealed, true, 'exact 2.0px tolerance reveals immediately');
+
+  scrollTop = 197.5;
+  visit += 1;
+  render();
+  await act(async () => {});
+  assert.equal(revealed, false, '2.5px gap still waits for reader placement');
+  assert.deepEqual(waits.current, ['reader']);
+  now = TRANSCRIPT_REVEAL_READER_BOUND_MS;
+  act(() => {
+    const scheduled = [...frames.values()];
+    frames.clear();
+    for (const cb of scheduled) cb(now);
+  });
+  assert.equal(revealed, true);
+  assert.equal(fallbacks.length, 1);
+  assert.deepEqual(fallbacks[0].waits, ['reader']);
+  assert.equal(fallbacks[0].pinned, true);
+  assert.equal(fallbacks[0].domGap, 2.5);
+  assert.equal(scrollTop, 200);
+});
+
+test('reader-bound fallback reports both reader and active settle waits before snapping', async (t) => {
+  const fallbacks = [];
+  let now = 0;
+  let frameId = 0;
+  const frames = new Map();
+  const { root, document } = installTestDom(t, {
+    html: '<!doctype html><div id="root"></div><section id="scope"><div id="viewport"><div id="content" style="height:300px"><div class="transcript-virtual-row" data-index="0" data-timeline-key="r0" style="top:0px"></div></div></div></section>',
+    rootId: 'root',
+    globals: {
+      requestAnimationFrame(callback) {
+        frames.set(++frameId, callback);
+        return frameId;
+      },
+      cancelAnimationFrame(id) {
+        frames.delete(id);
+      },
+    },
+  });
+  t.mock.method(performance, 'now', () => now);
+  const viewport = { current: document.getElementById('viewport') };
+  const content = { current: document.getElementById('content') };
+  viewport.current.setAttribute('data-transcript-relearn', '');
+  content.current.setAttribute('data-entry-layout', 'pending');
+  Object.defineProperties(viewport.current, {
+    clientHeight: { value: 100 },
+    scrollHeight: { value: 300 },
+  });
+  let revealed = false;
+  function Harness() {
+    revealed = useTranscriptReveal({
+      identity: 'fallback-waits',
+      pinned: true,
+      enabled: true,
+      draft: false,
+      viewport,
+      content,
+      hasScrollGesture: () => false,
+      onFallback: (details) => fallbacks.push(details),
+    });
+    return null;
+  }
+  act(() => root.render(React.createElement(Harness)));
+  await act(async () => {});
+  now = TRANSCRIPT_REVEAL_READER_BOUND_MS;
+  act(() => {
+    const scheduled = [...frames.values()];
+    frames.clear();
+    for (const cb of scheduled) cb(now);
+  });
+  assert.equal(revealed, true);
+  assert.equal(fallbacks.length, 1);
+  assert.deepEqual(fallbacks[0].waits, ['reader', 'relearn', 'layout']);
+  assert.equal(fallbacks[0].domGap, 200);
+});
+
+test('TranscriptList marks entry and flow layout ready on a clamped 1.8px residual without repeating row geometry or selector walks', async (t) => {
+  const { TranscriptList } = await import('./TranscriptList.tsx');
+  const { root, document, window } = installTestDom(t, {
+    html: '<!doctype html><div id="root"></div>',
+    rootId: 'root',
+    jsdom: { url: 'http://localhost/', pretendToBeVisual: true },
+    expose: ['HTMLElement', 'Element', 'ResizeObserver'],
+    globals: {
+      requestAnimationFrame: (cb) => setTimeout(() => cb(performance.now()), 0),
+      cancelAnimationFrame: (id) => clearTimeout(id),
+    },
+  });
+  const viewport = document.createElement('div');
+  viewport.style.visibility = 'hidden';
+  document.body.append(viewport);
+  const content = { current: null };
+  // Simulate Chromium fractional-DPI clamping where assigning scrollTop = 200 lands 1.8px short at 198.2
+  // (strictly above the old 1.5px threshold and within END_TOLERANCE_PX = 2px).
+  let clampedTop = 198.2;
+  Object.defineProperties(viewport, {
+    clientHeight: { configurable: true, get: () => 200 },
+    offsetHeight: { configurable: true, get: () => 200 },
+    offsetWidth: { configurable: true, get: () => 600 },
+    clientWidth: { configurable: true, get: () => 600 },
+    scrollHeight: { configurable: true, get: () => 400 },
+    scrollTop: {
+      configurable: true,
+      get: () => clampedTop,
+      set: (value) => {
+        clampedTop = Math.min(value, 198.2);
+      },
+    },
+  });
+  const rowRectCalls = new Map();
+  const streamingSelectorCalls = new Map();
+  const pendingSelectorCalls = new Map();
+  const origGetRect = window.HTMLElement.prototype.getBoundingClientRect;
+  const origQuerySelector = window.HTMLElement.prototype.querySelector;
+  window.HTMLElement.prototype.getBoundingClientRect = function getBoundingClientRect() {
+    if (this === viewport) {
+      return { top: 0, bottom: 200, height: 200, left: 0, right: 600, width: 600, x: 0, y: 0 };
+    }
+    if (this.classList?.contains('transcript-virtual-row')) {
+      const key = this.dataset.timelineKey;
+      rowRectCalls.set(key, (rowRectCalls.get(key) ?? 0) + 1);
+      if (key === 'r4') {
+        return { top: 150, bottom: 150, height: 0, left: 0, right: 0, width: 0, x: 0, y: 0 };
+      }
+      const index = Number(this.dataset.index) || 0;
+      const top = index * 50;
+      return { top, bottom: top + 50, height: 50, left: 0, right: 600, width: 600, x: 0, y: 0 };
+    }
+    return origGetRect.call(this);
+  };
+  window.HTMLElement.prototype.querySelector = function querySelector(selector) {
+    if (this.classList?.contains('transcript-virtual-row')) {
+      const key = this.dataset.timelineKey;
+      if (selector === '.message.streaming') {
+        streamingSelectorCalls.set(key, (streamingSelectorCalls.get(key) ?? 0) + 1);
+      } else if (selector.startsWith('[data-transcript-pending]:not(')) {
+        pendingSelectorCalls.set(key, (pendingSelectorCalls.get(key) ?? 0) + 1);
+      }
+    }
+    return origQuerySelector.call(this, selector);
+  };
+  const rows = [
+    ...Array.from({ length: 4 }, (_, i) => ({
+      _tag: 'UserMessage',
+      key: `r${i}`,
+      turnKey: `t${i}`,
+      item: { kind: 'user', id: `u${i}`, text: `msg ${i}` },
+    })),
+    // Unmeasured 0-height row (marked data-transcript-pending="read" so measureMountedRows skips caching its height
+    // and syncLayoutReadiness hits the unmeasured box check while overlapping flow & entry ranges).
+    {
+      _tag: 'UserMessage',
+      key: 'r4',
+      turnKey: 't4',
+      item: { kind: 'user', id: 'u4', text: 'msg 4' },
+    },
+  ];
+  await act(async () => {
+    root.render(
+      React.createElement(TranscriptList, {
+        sessionKey: 'clamped-dpi',
+        rows,
+        viewport: { current: viewport },
+        content,
+        shouldAnchorBottom: true,
+        scrollToEndRef: { current: () => {} },
+        renderRow: (row) =>
+          row.key === 'r4'
+            ? React.createElement('div', { 'data-transcript-pending': 'read' }, row.key)
+            : React.createElement('div', null, row.key),
+        markProgrammaticScroll: () => {},
+        hasScrollGesture: () => false,
+        onSelectionAutoScroll: () => {},
+      })
+    );
+  });
+  // Clear counters before the relearn rAF pass so we measure exact per-pass syncLayoutReadiness DOM reads.
+  rowRectCalls.clear();
+  streamingSelectorCalls.clear();
+  pendingSelectorCalls.clear();
+  await act(async () => new Promise((resolve) => setTimeout(resolve, 20)));
+  const space = content.current;
+  assert.ok(space);
+  assert.equal(space.getAttribute('data-flow-layout'), 'ready');
+  assert.equal(space.getAttribute('data-entry-layout'), 'ready');
+  assert.equal(rowRectCalls.size, 5);
+  assert.equal(streamingSelectorCalls.size, 5);
+  assert.equal(pendingSelectorCalls.size, 5);
+  assert.ok([...rowRectCalls.values()].every((count) => count === 1), 'each row rect read once per readiness pass');
+  assert.ok([...streamingSelectorCalls.values()].every((count) => count === 1), 'streaming selector checked once per row');
+  assert.ok([...pendingSelectorCalls.values()].every((count) => count === 1), 'pending selector checked once per row');
+});

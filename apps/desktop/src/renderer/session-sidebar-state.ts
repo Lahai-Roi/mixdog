@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { DesktopSessionSummary } from '../shared/contract';
 import { beginBootSurface, reportBootSurfaceReady, reportBootSurfaceStage } from './boot-metrics';
 import { commitForkGroupOrder, visibleForkRootIds } from './session-fork-groups';
@@ -176,20 +176,53 @@ export function useCustomOrderSync({
   activityProjectGroups: readonly ProjectSessionGroup[];
   updateCustomOrders: (update: (current: CustomSessionOrders) => CustomSessionOrders) => void;
 }) {
-  useEffect(() => {
-    if (!sessionsReady) return;
-    const lists: { key: string; ids: string[] }[] = [];
-    if (orderPrefs.favorites === 'custom') {
-      lists.push({ key: 'favorites', ids: activityFavoriteRows.map((session) => session.id) });
+  const favoritesCustom = sessionsReady && orderPrefs.favorites === 'custom';
+  const sessionsCustom = sessionsReady && orderPrefs.sessions === 'custom';
+  const favoriteIds = useMemo(
+    () => (favoritesCustom ? activityFavoriteRows.map((session) => session.id) : null),
+    [activityFavoriteRows, favoritesCustom]
+  );
+  const recentIds = useMemo(
+    () => (sessionsCustom ? liveRows.map((session) => session.id) : null),
+    [liveRows, sessionsCustom]
+  );
+  const projectIdsCacheRef = useRef(
+    new Map<string, { rows: readonly DesktopSessionSummary[]; ids: string[] }>()
+  );
+  const projectLists = useMemo(() => {
+    const cache = projectIdsCacheRef.current;
+    if (!sessionsCustom) {
+      cache.clear();
+      return null;
     }
-    if (orderPrefs.sessions === 'custom') {
-      lists.push({ key: 'recent', ids: liveRows.map((session) => session.id) });
-      for (const group of activityProjectGroups) {
-        lists.push({ key: `project:${group.key}`, ids: group.rows.map((session) => session.id) });
+    const activeKeys = new Set<string>();
+    const next: { key: string; ids: string[] }[] = [];
+    for (const group of activityProjectGroups) {
+      activeKeys.add(group.key);
+      const cached = cache.get(group.key);
+      if (cached && cached.rows === group.rows) {
+        next.push({ key: `project:${group.key}`, ids: cached.ids });
+      } else {
+        const ids = group.rows.map((session) => session.id);
+        cache.set(group.key, { rows: group.rows, ids });
+        next.push({ key: `project:${group.key}`, ids });
       }
     }
+    for (const key of cache.keys()) {
+      if (!activeKeys.has(key)) cache.delete(key);
+    }
+    return next;
+  }, [activityProjectGroups, sessionsCustom]);
+  const lists = useMemo(() => {
+    const next: { key: string; ids: string[] }[] = [];
+    if (favoriteIds) next.push({ key: 'favorites', ids: favoriteIds });
+    if (recentIds) next.push({ key: 'recent', ids: recentIds });
+    if (projectLists) next.push(...projectLists);
+    return next;
+  }, [favoriteIds, projectLists, recentIds]);
+  useEffect(() => {
     if (lists.length) updateCustomOrders((current) => syncCustomOrders(current, lists));
-  }, [activityFavoriteRows, activityProjectGroups, liveRows, orderPrefs, sessionsReady, updateCustomOrders]);
+  }, [lists, updateCustomOrders]);
 }
 
 /** Drag-reorder of session rows inside their own list (Favorites, Recent, one
@@ -222,44 +255,88 @@ export function useSessionRowReorder({
   updateOrderPrefs: (update: Partial<SessionOrderPrefs>) => void;
   updateCustomOrders: (update: (current: CustomSessionOrders) => CustomSessionOrders) => void;
 }) {
-  const orderLists = new Map<
-    string,
-    { rows: readonly DesktopSessionSummary[]; visible: number; order: readonly DesktopSessionSummary[] }
-  >();
-  orderLists.set('favorites', { rows: favoriteRows, visible: favoriteRows.length, order: favoriteRows });
-  orderLists.set('recent', { rows: recentRows, visible: visibleRecentRowCount, order: recentOrder });
-  for (const group of projectGroups) {
-    const limit = projectRowLimits.get(group.key) ?? PROJECT_SESSION_PAGE_ROWS;
-    orderLists.set(`project:${group.key}`, {
-      rows: group.rows,
-      visible: isOpen(projectOpen, group.key) ? Math.min(limit, group.rows.length) : 0,
-      order: projectOrders.get(group.key) ?? group.rows,
-    });
-  }
+  const orderLists = useMemo(() => {
+    const lists = new Map<
+      string,
+      { rows: readonly DesktopSessionSummary[]; visible: number; order: readonly DesktopSessionSummary[] }
+    >();
+    lists.set('favorites', { rows: favoriteRows, visible: favoriteRows.length, order: favoriteRows });
+    lists.set('recent', { rows: recentRows, visible: visibleRecentRowCount, order: recentOrder });
+    for (const group of projectGroups) {
+      const limit = projectRowLimits.get(group.key) ?? PROJECT_SESSION_PAGE_ROWS;
+      lists.set(`project:${group.key}`, {
+        rows: group.rows,
+        visible: isOpen(projectOpen, group.key) ? Math.min(limit, group.rows.length) : 0,
+        order: projectOrders.get(group.key) ?? group.rows,
+      });
+    }
+    return lists;
+  }, [
+    favoriteRows,
+    projectGroups,
+    projectOpen,
+    projectOrders,
+    projectRowLimits,
+    recentOrder,
+    recentRows,
+    visibleRecentRowCount,
+  ]);
+  const visibleIdsCacheRef = useRef(
+    new Map<string, { rows: readonly DesktopSessionSummary[]; visible: number; ids: string[] }>()
+  );
   // Reordering is group-aware like rendering: one id per fork group (its
   // original), over the same whole-group head the list renders.
-  const visibleOrderIds = [...orderLists].flatMap(([listKey, list]) =>
-    visibleForkRootIds(list.rows, list.visible).map((sessionId) => listOrderId(listKey, sessionId))
+  const visibleOrderIds = useMemo(() => {
+    const cache = visibleIdsCacheRef.current;
+    const out: string[] = [];
+    for (const [listKey, list] of orderLists) {
+      const cached = cache.get(listKey);
+      let listIds: string[];
+      if (cached && cached.rows === list.rows && cached.visible === list.visible) {
+        listIds = cached.ids;
+      } else {
+        listIds = visibleForkRootIds(list.rows, list.visible).map((sessionId) => listOrderId(listKey, sessionId));
+        cache.set(listKey, { rows: list.rows, visible: list.visible, ids: listIds });
+      }
+      out.push(...listIds);
+    }
+    for (const listKey of cache.keys()) {
+      if (!orderLists.has(listKey)) cache.delete(listKey);
+    }
+    return out;
+  }, [orderLists]);
+  const commitStateRef = useRef({ orderLists, orderPrefs, updateOrderPrefs, updateCustomOrders });
+  commitStateRef.current = { orderLists, orderPrefs, updateOrderPrefs, updateCustomOrders };
+  const accepts = useCallback(
+    (sourceId: string, targetId: string) => splitListOrderId(sourceId).listKey === splitListOrderId(targetId).listKey,
+    []
   );
+  const onCommit = useCallback((next: string[], sourceId: string) => {
+    const {
+      orderLists: lists,
+      orderPrefs: prefs,
+      updateOrderPrefs: setPrefs,
+      updateCustomOrders: setCustom,
+    } = commitStateRef.current;
+    const { listKey } = splitListOrderId(sourceId);
+    const list = lists.get(listKey);
+    if (!list) return;
+    const nextRootIds = next
+      .map(splitListOrderId)
+      .filter((entry) => entry.listKey === listKey)
+      .map((entry) => entry.sessionId);
+    const full = commitShownOrder(
+      list.order.map((session) => session.id),
+      commitForkGroupOrder(list.rows, list.visible, nextRootIds)
+    );
+    setCustom((current) => ({ ...current, [listKey]: full }));
+    // Dragging in an activity-ordered list turns that list's mode to Custom.
+    const kind = listKey === 'favorites' ? 'favorites' : 'sessions';
+    if (prefs[kind] !== 'custom') setPrefs({ [kind]: 'custom' });
+  }, []);
   return usePersistedListOrder('mixdog:session-sidebar-session-rows', visibleOrderIds, {
-    accepts: (sourceId, targetId) => splitListOrderId(sourceId).listKey === splitListOrderId(targetId).listKey,
-    onCommit: (next, sourceId) => {
-      const { listKey } = splitListOrderId(sourceId);
-      const list = orderLists.get(listKey);
-      if (!list) return;
-      const nextRootIds = next
-        .map(splitListOrderId)
-        .filter((entry) => entry.listKey === listKey)
-        .map((entry) => entry.sessionId);
-      const full = commitShownOrder(
-        list.order.map((session) => session.id),
-        commitForkGroupOrder(list.rows, list.visible, nextRootIds)
-      );
-      updateCustomOrders((current) => ({ ...current, [listKey]: full }));
-      // Dragging in an activity-ordered list turns that list's mode to Custom.
-      const kind = listKey === 'favorites' ? 'favorites' : 'sessions';
-      if (orderPrefs[kind] !== 'custom') updateOrderPrefs({ [kind]: 'custom' });
-    },
+    accepts,
+    onCommit,
   });
 }
 

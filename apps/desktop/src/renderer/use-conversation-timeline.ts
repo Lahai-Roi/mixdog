@@ -250,12 +250,17 @@ export function useConversationTimeline({
   // are left above); a later page lands above rows shown, under the list's anchor.
   const fillAsking = useTranscriptHistoryFill(viewport, fillRequestEarlier, revision, populated, Boolean(readerAt));
   const revealWaits = useRef<TranscriptEntryWait[] | null>(null);
+  const surfaceActive = useSurfaceActive();
+  const { visit } = presentation;
+  const entryVisit = `${sessionKey}\n${visit}`;
+  const watchVisible = useEntryOnScreen() && surfaceActive;
   // The dock's bands (Files, Git, turn review) are not waited for: each settles on its own read, and one opening, closing
   // or changing height later moves the list's inset under the reader's anchor or followed end (TranscriptList.tsx).
   const transcriptRevealed = useTranscriptReveal({
     identity,
     visit: presentation.visit,
     enabled: populated,
+    active: watchVisible,
     // Keep preview rows mounted while hidden, but let only the authoritative transcript complete the visit.
     provisional: !authoritative,
     draft,
@@ -264,8 +269,26 @@ export function useConversationTimeline({
     hasScrollGesture,
     pinned: following,
     placed: readerPlaced,
+    holdReader: Boolean(source.transcriptAroundReading),
     retryPin: () => {
       if (following) scrollToEndRef.current?.();
+    },
+    onFallback: ({ waits: fallbackWaits, elapsedMs, pinned: isPinned, positionGap, domGap }) => {
+      if (!watchVisibleRef.current) return;
+      const alreadyReported = entryWatch.current.visit === entryVisit && entryWatch.current.reported;
+      if (entryWatch.current.visit === entryVisit) entryWatch.current.reported = true;
+      const resolvedWaits = entryWaits(holds.current, fallbackWaits);
+      if (!alreadyReported) {
+        reportPaneEntry(sessionKey, pane, visit, 'entry-waiting', {
+          elapsedMs,
+          itemCount: recordsRef.current,
+          hasLane: authoritative,
+          waits: resolvedWaits,
+        });
+      }
+      window.mixdogDesktop?.perfLog?.(
+        `transcript-reveal-fallback session=${sessionKey} waits=${resolvedWaits.join(',')} pinned=${isPinned} positionGap=${positionGap.toFixed(2)} domGap=${domGap.toFixed(2)} elapsedMs=${Math.round(elapsedMs)}`
+      );
     },
     waits: revealWaits,
     reentry: placeEntry.current.away ? timelineVisit : null,
@@ -310,11 +333,9 @@ export function useConversationTimeline({
   const recordsRef = useRef(records);
   recordsRef.current = records;
   // An empty tail can wait on a history page before the first record arrives.
-  const surfaceActive = useSurfaceActive();
-  const { visit } = presentation;
-  const entryVisit = `${sessionKey}\n${visit}`;
+  const watchVisibleRef = useRef(watchVisible);
+  watchVisibleRef.current = watchVisible;
   const entryUnshown = !draft && !entered && recordsInHand;
-  const watchVisible = useEntryOnScreen() && surfaceActive;
   const observeWait = !draft && !entered && (recordsInHand || holdsNow.readOlder || holdsNow.readAround);
   const entryWatch = useRef({ visit: '', at: 0, reported: false });
   useEffect(() => {
@@ -346,13 +367,18 @@ export function useConversationTimeline({
   // What the entry still waits on when no read is out that may bring it (a stored preview is the lane read's own wait)
   // ends nowhere by itself: past the bound a read has, the entry has failed.
   const entryStalling =
-    entryUnshown && authoritative && !listHeld && !source.transcriptOlderReading && !source.transcriptAroundReading;
+    entryUnshown &&
+    watchVisible &&
+    authoritative &&
+    !listHeld &&
+    !source.transcriptOlderReading &&
+    !source.transcriptAroundReading;
   // biome-ignore lint/correctness/useExhaustiveDependencies: each visit is waited on anew
   useEffect(() => {
-    if (!surfaceActive || !entryStalling || !onEntryStalled) return undefined;
+    if (!watchVisible || !entryStalling || !onEntryStalled) return undefined;
     const timer = setTimeout(() => onEntryStalled(sessionKey), TRANSCRIPT_READ_TIMEOUT_MS);
     return () => clearTimeout(timer);
-  }, [entryStalling, entryVisit, onEntryStalled, sessionKey, surfaceActive]);
+  }, [entryStalling, entryVisit, onEntryStalled, sessionKey, watchVisible]);
   // A disabled reveal reads as revealed: rows count as an entry once revealed, and only an authoritative lane's.
   useLayoutEffect(() => {
     if (authoritative && entered) onEntryRevealed?.(sessionKey);

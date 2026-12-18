@@ -1512,3 +1512,67 @@ test('reportReader in an unfilled bot pane always reports the real reader positi
     restore();
   }
 });
+
+test('a visit hitting the 2500ms reader-bound fallback emits entry-waiting and bottom-gap perfLog before revealing', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const entry = mount(t, { scrollHeight: 300 });
+  const records = [];
+  const perfLines = [];
+  entry.window.mixdogDesktop = {
+    rendererDiagnostic: (record) => records.push(record),
+    perfLog: (line) => perfLines.push(line),
+  };
+  entry.ready();
+  entry.tick(16);
+  assert.equal(entry.hidden(), true);
+  assert.deepEqual(records, []);
+  entry.tick(2500);
+  assert.equal(entry.hidden(), false);
+  assert.deepEqual(entry.calls.revealed, ['session-a']);
+  assert.equal(records.length, 1);
+  assert.equal(records[0].stage, 'entry-waiting');
+  assert.deepEqual(records[0].waits, ['reader']);
+  assert.equal(perfLines.length, 1);
+  assert.match(perfLines[0], /^transcript-reveal-fallback session=session-a waits=reader pinned=true positionGap=200\.00 domGap=200\.00 elapsedMs=2500$/);
+  act(() => t.mock.timers.tick(6000));
+  assert.equal(records.length, 1, 'does not emit a duplicate entry-waiting record after fallback');
+});
+
+test('an off-screen entry with surfaceActive === true does not fire onEntryStalled', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const entry = mount(t, { scrollHeight: 400 });
+  entry.ready();
+  entry.show(false);
+  entry.tick(16);
+  act(() => t.mock.timers.tick(TRANSCRIPT_READ_TIMEOUT_MS * 2));
+  assert.deepEqual(entry.calls.stalled, [], 'off-screen entry never times out while reveal is paused');
+  entry.show(true);
+  act(() => t.mock.timers.tick(TRANSCRIPT_READ_TIMEOUT_MS - 1));
+  assert.deepEqual(entry.calls.stalled, []);
+  act(() => t.mock.timers.tick(1));
+  assert.deepEqual(entry.calls.stalled, ['session-a']);
+});
+
+test('a 5s entry-waiting diagnostic followed by a 6s settle fallback does not emit a duplicate entry-waiting', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const entry = mount(t, { scrollHeight: 100 });
+  const records = [];
+  const perfLines = [];
+  entry.window.mixdogDesktop = {
+    rendererDiagnostic: (record) => records.push(record),
+    perfLog: (line) => perfLines.push(line),
+  };
+  entry.window.document.getElementById('viewport').setAttribute('data-transcript-relearn', '');
+  entry.ready();
+  entry.tick(16);
+  assert.equal(entry.hidden(), true);
+  act(() => t.mock.timers.tick(TRANSCRIPT_ENTRY_REPORT_MS));
+  assert.equal(records.length, 1);
+  assert.equal(records[0].stage, 'entry-waiting');
+  assert.deepEqual(records[0].waits, ['relearn']);
+  entry.tick(6000);
+  assert.equal(entry.hidden(), false);
+  assert.equal(records.length, 1, 'onFallback skips duplicate entry-waiting when 5s timer already reported');
+  assert.equal(perfLines.length, 1);
+  assert.match(perfLines[0], /^transcript-reveal-fallback session=session-a waits=relearn /);
+});

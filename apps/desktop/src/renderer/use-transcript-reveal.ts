@@ -2,10 +2,11 @@ import { useLayoutEffect, useRef, useState, type MutableRefObject, type RefObjec
 import { flushSync } from 'react-dom';
 import type { TranscriptEntryWait } from '../shared/transcript-read-diagnostics';
 import { syncScrollProgress } from './scroll-progress';
+import { END_TOLERANCE_PX } from './transcript-follow-rules';
 import { dockInsetMatches, onDockInsetLaidOut, transcriptDockInset } from './transcript-list-dock-inset';
+import { logTranscriptScroll } from './transcript-scroll-diagnostics';
 import { TRANSCRIPT_ENTRY_LAYOUT_ATTRIBUTE, TRANSCRIPT_RELEARN_ATTRIBUTE } from './transcript-virtual-cache';
 import { transcriptScrollPosition } from './use-transcript-follow';
-
 const readerPlaced = () => true;
 const notAsking = () => false;
 
@@ -83,17 +84,28 @@ function fontLoadingInView(root: HTMLElement, space: HTMLElement): boolean {
  * for: the list keeps its reader's anchor, or its end, as each lands (TranscriptList.tsx). Elapsed time presents a view
  * only past `TRANSCRIPT_REVEAL_SETTLE_BOUND_MS`, and never before its reader is placed. No scroll is written here.
  */
+export interface TranscriptRevealFallback {
+  waits: TranscriptEntryWait[];
+  elapsedMs: number;
+  pinned: boolean;
+  positionGap: number;
+  domGap: number;
+}
+
 export function useTranscriptReveal({
   identity,
   visit = 0,
   enabled,
+  active = true,
   draft,
   viewport,
   content,
   hasScrollGesture,
   pinned = false,
   placed = readerPlaced,
+  holdReader = false,
   retryPin,
+  onFallback,
   provisional = false,
   waits,
   reentry = null,
@@ -107,10 +119,14 @@ export function useTranscriptReveal({
   pinned?: boolean;
   /** A timeline off its end: its reader is on the row the visit puts it on. */
   placed?: () => boolean;
+  /** True while an active read (e.g. read-around) is fetching the reader's place; reader bound waits for it. */
+  holdReader?: boolean;
   /** Re-requests the list's end pin when a pinned visit stalls on `reader`. */
   retryPin?: () => void;
-  /** True while showing a provisional stored preview: reveal stays held until the authoritative live frame arrives, also
-   *  for a timeline shown before. */
+  /** Fires once right before a timed-out reader or settle fallback forces reveal, with exact wait state and gaps. */
+  onFallback?: (details: TranscriptRevealFallback) => void;
+  /** False when the visit's surface is parked/hidden; pauses reveal checks and timeout clocks. */
+  active?: boolean;
   provisional?: boolean;
   /** Written at each look with what holds the visit (read by the entry's diagnostic, never by the reveal); null before
    *  the visit's first look. */
@@ -150,8 +166,12 @@ export function useTranscriptReveal({
   pinnedRef.current = pinned;
   const placedRef = useRef(placed);
   placedRef.current = placed;
+  const holdReaderRef = useRef(holdReader);
+  holdReaderRef.current = holdReader;
   const retryPinRef = useRef(retryPin);
   retryPinRef.current = retryPin;
+  const onFallbackRef = useRef(onFallback);
+  onFallbackRef.current = onFallback;
   const growingRef = useRef(growing);
   growingRef.current = growing;
   const askingRef = useRef(asking);
@@ -159,11 +179,16 @@ export function useTranscriptReveal({
   /** When this visit's rows were first looked at: its settle bound counts from there. */
   const lookedSince = useRef({ key: '', at: 0 });
   const pinRetries = useRef({ key: '', count: 0 });
+  const fallbackReported = useRef('');
   useLayoutEffect(() => {
     if (revealedTimeline === visitKey) return undefined;
     if (waits) waits.current = null;
     if (draft) {
       setRevealedTimeline(visitKey);
+      return undefined;
+    }
+    if (!active) {
+      lookedSince.current = { key: '', at: 0 };
       return undefined;
     }
     if (!enabled || provisional) return undefined;
@@ -176,14 +201,78 @@ export function useTranscriptReveal({
     // away and back within its window): it owns nothing of this visit. Once it ends, a gesture made now does.
     let earlierGesture = hasScrollGesture();
     /** What still holds the visit, by name; null once nothing does. */
+    const activeSettleWaits = (
+      root: HTMLElement,
+      space: HTMLElement,
+      maxScrollTop: number,
+      collectAll: boolean
+    ): TranscriptEntryWait[] => {
+      const found: TranscriptEntryWait[] = [];
+      if (maxScrollTop < 1 && (growingRef.current || askingRef.current())) {
+        found.push('read-older');
+        if (!collectAll) return found;
+      }
+      if (root.hasAttribute(TRANSCRIPT_RELEARN_ATTRIBUTE)) {
+        found.push('relearn');
+        if (!collectAll) return found;
+      }
+      if (!dockInsetMatches(root)) {
+        found.push('dock-inset');
+        if (!collectAll) return found;
+      }
+      if (bodyPendingInView(root, space)) {
+        found.push('parse');
+        if (!collectAll) return found;
+      }
+      if (space.getAttribute(TRANSCRIPT_ENTRY_LAYOUT_ATTRIBUTE) === 'pending') {
+        found.push('layout');
+        if (!collectAll) return found;
+      }
+      if (fontLoadingInView(root, space)) {
+        found.push('font');
+        if (!collectAll) return found;
+      }
+      return found;
+    };
+    const emitFallback = (
+      activeWaits: TranscriptEntryWait[],
+      elapsed: number,
+      positionGap: number,
+      domGap: number
+    ) => {
+      if (fallbackReported.current === lookKey) return;
+      fallbackReported.current = lookKey;
+      logTranscriptScroll('reveal-fallback', {
+        waits: activeWaits.join(','),
+        pinned: pinnedRef.current,
+        positionGap,
+        domGap,
+        elapsedMs: elapsed,
+      });
+      onFallbackRef.current?.({
+        waits: activeWaits,
+        elapsedMs: elapsed,
+        pinned: pinnedRef.current,
+        positionGap,
+        domGap,
+      });
+    };
+    /** What still holds the visit, by name; null once nothing does. */
     const holding = (root: HTMLElement, space: HTMLElement): TranscriptEntryWait | null => {
       const position = transcriptScrollPosition(root);
       const elapsed = performance.now() - lookedSince.current.at;
+      const positionGap = position.maxScrollTop - position.top;
+      const domGap = root.scrollHeight - root.clientHeight - root.scrollTop;
       const set = pinnedRef.current
-        ? position.maxScrollTop - position.top <= 1 || root.scrollHeight - root.clientHeight - root.scrollTop <= 1
+        ? positionGap <= END_TOLERANCE_PX || domGap <= END_TOLERANCE_PX
         : placedRef.current();
       if (!set) {
-        if (elapsed >= TRANSCRIPT_REVEAL_READER_BOUND_MS) {
+        if (!holdReaderRef.current && elapsed >= TRANSCRIPT_REVEAL_READER_BOUND_MS) {
+          const activeWaits: TranscriptEntryWait[] = [
+            'reader',
+            ...activeSettleWaits(root, space, position.maxScrollTop, true),
+          ];
+          emitFallback(activeWaits, elapsed, positionGap, domGap);
           if (pinnedRef.current) {
             root.scrollTop = Math.max(0, root.scrollHeight - root.clientHeight);
           }
@@ -196,14 +285,12 @@ export function useTranscriptReveal({
         }
         return 'reader';
       }
-      if (elapsed >= TRANSCRIPT_REVEAL_SETTLE_BOUND_MS) return null;
-      if (position.maxScrollTop < 1 && (growingRef.current || askingRef.current())) return 'read-older';
-      if (root.hasAttribute(TRANSCRIPT_RELEARN_ATTRIBUTE)) return 'relearn';
-      if (!dockInsetMatches(root)) return 'dock-inset';
-      if (bodyPendingInView(root, space)) return 'parse';
-      if (space.getAttribute(TRANSCRIPT_ENTRY_LAYOUT_ATTRIBUTE) === 'pending') return 'layout';
-      if (fontLoadingInView(root, space)) return 'font';
-      return null;
+      if (elapsed >= TRANSCRIPT_REVEAL_SETTLE_BOUND_MS) {
+        const activeWaits = activeSettleWaits(root, space, position.maxScrollTop, true);
+        if (activeWaits.length > 0) emitFallback(activeWaits, elapsed, positionGap, domGap);
+        return null;
+      }
+      return activeSettleWaits(root, space, position.maxScrollTop, false)[0] ?? null;
     };
     /** The reader is where the visit puts it (on the end, by the list's own extent, or by the document's while the list
      *  still holds the viewport height it first observed; or on its place's row), a reader who scrolls in this visit
@@ -254,6 +341,6 @@ export function useTranscriptReveal({
       cancelAnimationFrame(frame);
       stopInset?.();
     };
-  }, [content, draft, enabled, hasScrollGesture, provisional, reentry, revealedTimeline, viewport, visitKey, waits]);
+  }, [active, content, draft, enabled, hasScrollGesture, provisional, reentry, revealedTimeline, viewport, visitKey, waits]);
   return draft || !enabled || revealedTimeline === visitKey;
 }
