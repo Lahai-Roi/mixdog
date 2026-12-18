@@ -439,9 +439,10 @@ mod tests {
         }
         let body = "result".repeat(10_000);
         let mut entries = [BatchEntry { tool: "grep".into(), content: Content::Text(body.clone().into()) }];
+        let limits = OffloadLimits::default();
         tokio::select! {
             biased;
-            _ = offload_batch(&Pending, &mut entries, &OffloadLimits::default()) => panic!("persistence is still pending"),
+            _ = offload_batch(&Pending, &mut entries, &limits) => panic!("persistence is still pending"),
             _ = std::future::ready(()) => {}
         }
         assert_eq!(entries[0].content, Content::Text(body.into()));

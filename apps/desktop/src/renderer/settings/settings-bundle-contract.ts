@@ -14,7 +14,8 @@ export interface BundleChange {
   key: string;
   /** Absent: the key is not set now. */
   before?: unknown;
-  after: unknown;
+  /** Absent: the import removes the key (a member the merge drops). */
+  after?: unknown;
 }
 
 export interface BundleSectionPreview {
@@ -98,14 +99,13 @@ export function exportedBundle(value: unknown): SettingsBundle | undefined {
   return parsed.ok ? parsed.bundle : undefined;
 }
 
-/** A change sets `after`: a key the bundle leaves out is left unchanged, so an
- *  entry without `after` changes nothing and is dropped. */
 function parseChange(value: unknown): BundleChange | undefined {
   const raw = object(value);
   const key = str(raw?.key);
-  if (!raw || !key || !('after' in raw)) return undefined;
-  const change: BundleChange = { key, after: raw.after };
+  if (!raw || !key) return undefined;
+  const change: BundleChange = { key };
   if ('before' in raw) change.before = raw.before;
+  if ('after' in raw) change.after = raw.after;
   return change;
 }
 
@@ -169,6 +169,10 @@ export const orderSections = (sections: readonly BundleSectionPreview[]): Bundle
   [...sections].sort((left, right) => sectionRank(left.id) - sectionRank(right.id));
 
 export const isConflict = (message: string): boolean => /CONFLICT/.test(message);
+
+/** An apply the core stopped part-way because the settings changed under it. */
+export const isConflictFailure = (failed: BundleApplyResult['failed']): boolean =>
+  Boolean(failed?.message.startsWith('INSTRUCTION_FILE_CONFLICT'));
 
 // ── client section ──────────────────────────────────────────────────────────
 

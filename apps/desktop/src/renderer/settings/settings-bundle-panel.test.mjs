@@ -151,7 +151,7 @@ test('the preview lists every section; PC-only parts cannot be picked and change
   await unmount();
 });
 
-test('general settings show their real before → after values; a key the file leaves out is not listed', async () => {
+test('changes show their real before → after values, and a member the merge drops shows as removed', async () => {
   const general = {
     id: 'general',
     status: 'change',
@@ -159,26 +159,33 @@ test('general settings show their real before → after values; a key the file l
       { key: 'compaction.autoCompactTokenLimit', before: 120000, after: 180000 },
       { key: 'notifications.sound', before: false, after: true },
       { key: 'profile.nickname', before: '', after: 'Hasu' },
-      { key: 'context.autoClear', before: 'off' },
     ],
   };
+  const routes = {
+    id: 'routes',
+    status: 'change',
+    changes: [{ key: 'lead.fast', before: true }],
+  };
   const run = fixtureRun([], {
-    saveInstructionFile: () => ({ ...PREVIEW, preview: { ...PREVIEW.preview, sections: [general] } }),
+    saveInstructionFile: () => ({ ...PREVIEW, preview: { ...PREVIEW.preview, sections: [general, routes] } }),
   });
   const { host, pick, unmount } = await mount({ run });
   await pick(JSON.stringify(BUNDLE));
+  const rows = (id) =>
+    [...section(host, id).querySelectorAll('.settings-bundle-changes li')].map((row) => [
+      row.querySelector('code').textContent,
+      row.querySelector('.settings-bundle-before').textContent,
+      row.querySelector('.settings-bundle-after').textContent,
+    ]);
   assert.match(section(host, 'general').textContent, /Changes: 3/);
-  const rows = [...section(host, 'general').querySelectorAll('.settings-bundle-changes li')].map((row) => [
-    row.querySelector('code').textContent,
-    row.querySelector('.settings-bundle-before').textContent,
-    row.querySelector('.settings-bundle-after').textContent,
-  ]);
-  assert.deepEqual(rows, [
+  assert.deepEqual(rows('general'), [
     ['compaction.autoCompactTokenLimit', '120000', '180000'],
     ['notifications.sound', 'false', 'true'],
     ['profile.nickname', '""', 'Hasu'],
   ]);
-  assert.doesNotMatch(section(host, 'general').textContent, /removed|context\.autoClear/);
+  assert.doesNotMatch(section(host, 'general').textContent, /\(removed\)/);
+  assert.match(section(host, 'routes').textContent, /Changes: 1/);
+  assert.deepEqual(rows('routes'), [['lead.fast', 'true', '(removed)']]);
   await unmount();
 });
 
@@ -284,6 +291,50 @@ test('a stale revision re-runs the preview instead of overwriting newer settings
   await click(button(host, 'Import selected'));
   await confirmLast();
   assert.equal(calls.filter((call) => call.input.dryRun === false).at(-1).input.expectedRevision, 'rev-9');
+  await unmount();
+});
+
+test('a conflict the core reports part-way re-runs the preview and names what was already imported', async () => {
+  window.localStorage.setItem('mixdog.desktop.chat-text-size.v1', 'large');
+  const calls = [];
+  const twoChanges = {
+    ...PREVIEW,
+    preview: {
+      ...PREVIEW.preview,
+      sections: [PREVIEW.preview.sections[0], { id: 'general', status: 'change', changes: [{ key: 'a', after: 1 }] }],
+    },
+  };
+  let applies = 0;
+  const run = fixtureRun(calls, {
+    saveInstructionFile: (input) => {
+      if (input.dryRun) return { ...twoChanges, revision: applies ? 'rev-9' : 'rev-1' };
+      applies += 1;
+      return {
+        applied: ['routes'],
+        failed: { section: 'general', message: 'INSTRUCTION_FILE_CONFLICT: config.json changed' },
+        archive: 'C:/a',
+        revision: 'rev-9',
+      };
+    },
+  });
+  const { host, notices, pick, click, confirmLast, unmount } = await mount({ run });
+  await pick(JSON.stringify(BUNDLE));
+  await click(button(host, 'Import selected'));
+  await confirmLast();
+
+  assert.deepEqual(
+    calls.map((call) => call.input.dryRun),
+    [true, false, true]
+  );
+  assert.equal(notices.at(-1)[1], 'warn');
+  assert.match(notices.at(-1)[0], /changed while you were reviewing/);
+  assert.match(
+    host.querySelector('.settings-bundle-review').textContent,
+    /Already imported before the settings changed: Models, roles and fallbacks/
+  );
+  assert.equal(host.querySelector('.settings-bundle-outcome'), null, 'no final result yet');
+  assert.equal(window.localStorage.getItem('mixdog.desktop.chat-text-size.v1'), 'large', 'this device is untouched');
+  assert.equal(window.localStorage.getItem(CLIENT_BACKUP_KEY), null);
   await unmount();
 });
 

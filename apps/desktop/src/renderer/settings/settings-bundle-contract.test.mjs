@@ -14,6 +14,7 @@ const {
   defaultSelection,
   exportedBundle,
   isClientPreferenceKey,
+  isConflictFailure,
   orderSections,
   parseApplyResult,
   parseBundleText,
@@ -225,7 +226,14 @@ test('the preview answer is parsed, its client entry dropped, and only change se
     preview.sections.map((section) => section.id),
     ['general', 'routes', 'harness']
   );
-  assert.deepEqual(preview.sections[1].changes, [{ key: 'lead', before: 'a', after: 'b' }]);
+  assert.deepEqual(
+    preview.sections[1].changes,
+    [{ key: 'lead', before: 'a', after: 'b' }, { key: 'kept', before: 'x' }],
+    'a change without `after` is a removal and stays listed'
+  );
+  assert.equal(isConflictFailure({ section: 'general', message: 'INSTRUCTION_FILE_CONFLICT: changed' }), true);
+  assert.equal(isConflictFailure({ section: 'general', message: 'disk full' }), false);
+  assert.equal(isConflictFailure(undefined), false);
   assert.deepEqual(preview.skipped, ['secrets']);
   assert.equal(preview.revision, 'rev-1');
   assert.equal(parsePreview({ revision: 'x' }), undefined);

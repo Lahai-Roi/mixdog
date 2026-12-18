@@ -16,6 +16,7 @@ import {
   defaultSelection,
   exportedBundle,
   isConflict,
+  isConflictFailure,
   orderSections,
   parseApplyResult,
   parseBundleText,
@@ -40,6 +41,8 @@ interface Review {
   sections: BundleSectionPreview[];
   client: Record<string, string>;
   selected: string[];
+  /** Sections an import stopped by a conflict had already applied. */
+  alreadyApplied: string[];
 }
 
 type ClientOutcome = 'none' | 'applied' | 'skipped' | 'failed';
@@ -138,7 +141,7 @@ export function SettingsBundleGroup({ context }: { context: BundleContext }) {
     }
   };
 
-  const previewBundle = async (bundle: SettingsBundle, fileName: string) => {
+  const previewBundle = async (bundle: SettingsBundle, fileName: string, alreadyApplied: string[] = []) => {
     setBusy('preview');
     setError('');
     setReview(undefined);
@@ -175,6 +178,7 @@ export function SettingsBundleGroup({ context }: { context: BundleContext }) {
         sections,
         client: clientValues(clientSection) ?? {},
         selected: defaultSelection(sections),
+        alreadyApplied,
       });
     } finally {
       setBusy('');
@@ -207,6 +211,14 @@ export function SettingsBundleGroup({ context }: { context: BundleContext }) {
     setBusy('apply');
     setError('');
     let result: BundleApplyResult | undefined;
+    const reviewAgain = async (applied: string[]) => {
+      notice(
+        t('The settings changed while you were reviewing. The preview is updated; check it and import again.'),
+        'warn'
+      );
+      setBusy('');
+      await previewBundle(current.bundle, current.fileName, applied);
+    };
     try {
       if (core.length) {
         try {
@@ -233,15 +245,14 @@ export function SettingsBundleGroup({ context }: { context: BundleContext }) {
         } catch (reason) {
           const message = errorMessage(reason);
           if (isConflict(message)) {
-            notice(
-              t('The settings changed while you were reviewing. The preview is updated; check it and import again.'),
-              'warn'
-            );
-            setBusy('');
-            await previewBundle(current.bundle, current.fileName);
+            await reviewAgain([]);
             return;
           }
           setError(t('Import failed: {{message}}', { message }));
+          return;
+        }
+        if (isConflictFailure(result.failed)) {
+          await reviewAgain(result.applied);
           return;
         }
       }
@@ -381,6 +392,13 @@ function BundleReview({
         <b>{review.fileName}</b>
         {origin && <span>{origin}</span>}
       </div>
+      {review.alreadyApplied.length > 0 && (
+        <p className="settings-bundle-note settings-bundle-note--warn">
+          {t('Already imported before the settings changed: {{sections}}', {
+            sections: review.alreadyApplied.map(sectionLabel).join(', '),
+          })}
+        </p>
+      )}
       {preview.warnings.map((warning) => (
         <p key={warning} className="settings-bundle-note settings-bundle-note--warn">
           {warning}
@@ -431,7 +449,9 @@ function BundleReview({
                             {'before' in change ? changeText(change.before) : t('(not set)')}
                           </span>
                           <span aria-hidden="true">→</span>
-                          <span className="settings-bundle-after">{changeText(change.after)}</span>
+                          <span className="settings-bundle-after">
+                            {'after' in change ? changeText(change.after) : t('(removed)')}
+                          </span>
                         </span>
                       </li>
                     ))}

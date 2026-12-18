@@ -44,7 +44,6 @@ use super::MODES;
 use super::STYLES;
 use super::bad_argument;
 use super::decode_file;
-use super::locked;
 use super::op_tag;
 use super::presets::Archive;
 use super::presets::Disk;
