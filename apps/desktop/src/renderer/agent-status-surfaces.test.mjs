@@ -199,7 +199,7 @@ test("the composer island's head reads as its segment, a failure is its row's st
   assert.doesNotMatch(segment().title, /failed/);
   await act(async () => segment().click());
   const row = (tag) => document.querySelector(`.agent-pool-row[data-agent-tag="${tag}"] .agent-activity-elapsed`);
-  assert.match(row('stalled').textContent, /^\d\d:\d\d$/);
+  assert.equal(row('stalled').textContent, 'Just now');
   assert.equal(row('stalled').dataset.state, 'failed');
   const failed = row('stalled').closest('.agent-pool-row');
   assert.match(failed.title, /Failed/);
@@ -635,4 +635,76 @@ test('AgentsPanel does not subscribe to the 1s clock when no agent is running an
   );
   assert.ok(intervals.size > 0, 'running leaf subscribes to 1s clock');
   assert.match(document.querySelector('.agent-activity-elapsed')?.textContent ?? '', /\d+:\d+/);
+});
+
+test('AgentsPanel shows model · steps · elapsed while active and model · worked · relative age when finished (keeping h:mm:ss past 1h)', async (t) => {
+  const { AgentsPanel } = await import('./island-agent-list.tsx');
+  const { islandAgentRows } = await import('./agent-activity-model.ts');
+  const { root, document } = mount(t);
+  const baseNow = Date.now();
+  const emptyUsage = {
+    agentTokens: null,
+    cacheHitRate: null,
+    costUsd: null,
+    costFloor: false,
+    agentsFloor: false,
+    agentRowTokens: new Map(),
+    agentRowFloors: new Set(),
+  };
+  const pool = [
+    lead,
+    worker('active-long', {
+      status: 'running',
+      stage: 'running',
+      idleSince: null,
+      settledAt: null,
+      provider: 'anthropic',
+      model: 'claude-opus',
+      turnStartedAt: baseNow - (3_600_000 + 309_000),
+      todo: { total: 5, completed: 2, current: 'Check layout' },
+    }),
+    worker('done-long', {
+      status: 'idle',
+      stage: 'idle',
+      provider: 'anthropic',
+      model: 'claude-fable',
+      turnStartedAt: baseNow - (3_600_000 + 309_000 + 300_000),
+      settledAt: iso(baseNow - 300_000),
+      idleSince: iso(baseNow - 300_000),
+    }),
+  ];
+  await act(async () =>
+    root.render(
+      React.createElement(AgentsPanel, {
+        sessionId: 'lead-a',
+        agents: islandAgentRows(pool, 'lead-a'),
+        shellKeys: null,
+        usage: emptyUsage,
+        onClose() {},
+      })
+    )
+  );
+  const readMeta = (tag) => {
+    const status = document.querySelector(`.agent-pool-row[data-agent-tag="${tag}"] .agent-activity-status`);
+    return {
+      model: status.querySelector('.agent-row-model')?.textContent ?? '',
+      steps: status.querySelector('.agent-row-steps')?.textContent ?? '',
+      worked: status.querySelector('.agent-row-worked')?.textContent ?? '',
+      elapsed: status.querySelector('.agent-activity-elapsed')?.textContent ?? '',
+      seps: status.querySelectorAll('.agent-row-meta-sep').length,
+    };
+  };
+  const active = readMeta('active-long');
+  assert.match(active.model, /opus/i);
+  assert.equal(active.steps, '2/5');
+  assert.equal(active.worked, '');
+  assert.match(active.elapsed, /^1:05:0\d$/);
+  assert.equal(active.seps, 2);
+
+  const done = readMeta('done-long');
+  assert.match(done.model, /fable/i);
+  assert.equal(done.steps, '');
+  assert.equal(done.worked, '1:05:09');
+  assert.equal(done.elapsed, '5m ago');
+  assert.equal(done.seps, 2);
 });

@@ -1307,7 +1307,7 @@ ul.composer-island-jobs > .composer-island-row {
   --island-kind-row: var(--mx-control-sm);
   --island-row-bleed: min(6px, calc(var(--island-panel-inset) - var(--mx-scrollbar-gutter, 8px)));
   --island-row-bleed-end: var(--island-row-bleed);
-  grid-template-columns: var(--mx-icon-md, 16px) minmax(0, 1fr) minmax(min(48%, 10rem), auto);
+  grid-template-columns: var(--mx-icon-md, 16px) minmax(0, 1fr) minmax(min(54%, 14rem), auto);
   /* The rows' 6px (the left sidebar's slot-to-name gap), over the list's own. */
   column-gap: 6px;
   row-gap: 0;
@@ -1442,7 +1442,7 @@ ul.composer-island-jobs > .composer-island-row {
   color: var(--mx-text-faint);
 }
 /* The step figure and separator inside the trailing meta cluster. */
-.composer-island-agents .agent-activity-status[data-finished] {
+.composer-island-agents .agent-activity-status:is([data-finished], [data-has-model]) {
   min-width: 0;
   contain: inline-size;
 }
@@ -1451,7 +1451,10 @@ ul.composer-island-jobs > .composer-island-row {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.composer-island-agents :is(.agent-row-steps, .agent-row-model) {
+.composer-island-agents :is(.agent-row-steps, .agent-row-worked) {
+  flex: none;
+}
+.composer-island-agents :is(.agent-row-steps, .agent-row-model, .agent-row-worked) {
   color: var(--mx-row-meta-ink);
   font-size: var(--mx-font-supporting);
   font-weight: var(--mx-weight-regular);
@@ -1459,7 +1462,7 @@ ul.composer-island-jobs > .composer-island-row {
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
-.composer-island .composer-island-agents :is(.agent-row-steps, .agent-row-model) {
+.composer-island .composer-island-agents :is(.agent-row-steps, .agent-row-model, .agent-row-worked) {
   font-size: var(--mx-font-meta);
 }
 .composer-island .composer-island-agents .agent-row-steps[data-active="true"] {
@@ -1473,7 +1476,7 @@ ul.composer-island-jobs > .composer-island-row {
   font-size: var(--mx-font-supporting);
   line-height: var(--mx-line-meta);
 }
-.composer-island-agents .agent-activity-elapsed[data-clock] {
+.composer-island-agents .agent-activity-elapsed {
   flex: none;
   white-space: nowrap;
 }

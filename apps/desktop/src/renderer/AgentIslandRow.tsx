@@ -1,4 +1,4 @@
-import { memo, useId } from 'react';
+import { memo, useEffect, useId, useState } from 'react';
 import type { DesktopAgentActivityState } from '../shared/agent-activity';
 import type { DesktopAgentPoolRow } from '../shared/contract';
 import { AgentRowElapsed, AgentRowFrame } from './agent-activity-groups';
@@ -9,6 +9,8 @@ import { AgentTodoRing, type StepGlyph, agentTodoFigure, agentTodoLabel } from '
 import { formatCompactTokens, tokensReadoutItem } from './composer-usage-readout';
 import { t } from './i18n';
 import { pinnedAccountProblemText, usePinnedAccount } from './route-account';
+import { sessionOutputAge } from './session-rail-outputs';
+import { useSurfaceActive } from './surface-activity';
 import { formatCompactElapsed, formatElapsed } from './text-format';
 import { timeMs } from './transcript-primitives';
 import { plainFloorNote } from './usage-stats-model';
@@ -32,18 +34,54 @@ function workedMs(agent: DesktopAgentPoolRow, end: number): number {
   return start && end > start ? end - start : 0;
 }
 
-function finishClock(ms: number): string {
-  const date = new Date(ms);
-  return [date.getHours(), date.getMinutes()].map((part) => String(part).padStart(2, '0')).join(':');
+const MINUTE_MS = 60_000;
+const HOUR_MS = 3_600_000;
+const DAY_MS = 86_400_000;
+
+function nextAgeTickDelay(end: number, now: number): number | null {
+  const elapsed = Math.max(0, now - end);
+  if (elapsed < HOUR_MS) return MINUTE_MS - (elapsed % MINUTE_MS) + 50;
+  if (elapsed < DAY_MS) return HOUR_MS - (elapsed % HOUR_MS) + 50;
+  return null;
+}
+
+function AgentFinishedAge({
+  end,
+  state,
+  clock,
+}: {
+  end: number;
+  state: DesktopAgentActivityState;
+  clock?: number;
+}) {
+  const surfaceActive = useSurfaceActive();
+  const [now, setNow] = useState(() => clock ?? Date.now());
+  const current = clock ?? now;
+  const active = clock === undefined && surfaceActive;
+  useEffect(() => {
+    if (!active) return undefined;
+    const latest = Date.now();
+    if (latest !== now) setNow(latest);
+    const delay = nextAgeTickDelay(end, latest);
+    if (delay === null) return undefined;
+    const timer = window.setTimeout(() => setNow(Date.now()), delay);
+    return () => window.clearTimeout(timer);
+  }, [active, end, now]);
+  return (
+    <time className="agent-activity-elapsed" dateTime={new Date(end).toISOString()} data-state={state} data-clock="">
+      {sessionOutputAge(end, current)}
+    </time>
+  );
 }
 
 /** One agent in an agents list (the island's Agents tab, the session panel's
  *  Agents section), built as a to-do row: one line under its kind's group
  *  (level 2 of the tree, whatever its depth in the pool), its step ring where
  *  a to-do's state circle stands, its own name, then a single right-aligned
- *  trailing cluster of steps and state or model and finish time.
+ *  trailing cluster of model, steps and elapsed while active or model, worked
+ *  time and relative finish age once finished.
  *  An agent at work is marked data-working; its name stays a row name. Its
- *  tooltip and description say the rest: the model, the step in hand, a
+ *  tooltip and description say the rest: the route, the step in hand, a
  *  finished agent's worked time and the ledger total. */
 export const AgentIslandRow = memo(function AgentIslandRow({
   node,
@@ -86,9 +124,11 @@ export const AgentIslandRow = memo(function AgentIslandRow({
     String(routeAgent.account || '')
   );
   const problem = pin?.problem ? pinnedAccountProblemText(pin.problem) : '';
+  const working = state === 'running' || state === 'waiting';
+  const showModel = Boolean(model) && (finished || working);
   const routeDetail = pin && routeText ? `${routeText} · ${pin.label}` : routeText;
   const routeExtra =
-    finished && model && routeText.startsWith(model)
+    showModel && routeText.startsWith(model)
       ? [routeText.slice(model.length).trim(), pin ? pin.label : ''].filter(Boolean).join(' · ')
       : routeDetail;
   const commonDetail = [
@@ -100,6 +140,12 @@ export const AgentIslandRow = memo(function AgentIslandRow({
   ].filter(Boolean);
   const detail = [routeDetail, ...commonDetail].filter(Boolean).join('\n');
   const describedDetail = [routeExtra, ...commonDetail].filter(Boolean).join('\n');
+  const workedText = finished && worked > 0 ? formatCompactElapsed(worked) : '';
+  const sep = (
+    <span className="agent-row-meta-sep" aria-hidden="true">
+      ·
+    </span>
+  );
   return (
     <AgentRowFrame
       agent={agent}
@@ -111,7 +157,7 @@ export const AgentIslandRow = memo(function AgentIslandRow({
       ownerSessionId={ownerSessionId}
       describedBy={describedDetail ? `${statusId} ${detailId}` : statusId}
       title={detail}
-      working={state === 'running' || state === 'waiting'}
+      working={working}
       onOpenSession={onOpenSession}
     >
       {/* The ring in the column of a to-do's state circle, with or without a step list. */}
@@ -122,28 +168,36 @@ export const AgentIslandRow = memo(function AgentIslandRow({
         <b className="agent-pool-name">{agentOwnName(agent, node.sessionId === ownerSessionId)}</b>
         {problem && <i className="route-account-dot" role="img" aria-label={problem} />}
       </span>
-      <span className="agent-activity-status" id={statusId} data-finished={finished || undefined}>
-        {finished && model && <span className="agent-row-model">{model}</span>}
+      <span
+        className="agent-activity-status"
+        id={statusId}
+        data-finished={finished || undefined}
+        data-has-model={showModel ? 'true' : undefined}
+      >
+        {showModel && <span className="agent-row-model">{model}</span>}
         {!finished && agent.todo && (
-          <span
-            className="agent-row-steps"
-            data-active="true"
-            role="img"
-            aria-label={agentTodoLabel(agent.todo)}
-            title={agentTodoLabel(agent.todo)}
-          >
-            {agentTodoFigure(agent.todo)}
-          </span>
+          <>
+            {showModel && sep}
+            <span
+              className="agent-row-steps"
+              data-active="true"
+              role="img"
+              aria-label={agentTodoLabel(agent.todo)}
+              title={agentTodoLabel(agent.todo)}
+            >
+              {agentTodoFigure(agent.todo)}
+            </span>
+          </>
         )}
-        {(finished ? model : agent.todo) && (
-          <span className="agent-row-meta-sep" aria-hidden="true">
-            ·
-          </span>
+        {workedText && (
+          <>
+            {showModel && sep}
+            <span className="agent-row-worked">{workedText}</span>
+          </>
         )}
+        {(showModel || (!finished && agent.todo) || workedText) && sep}
         {end ? (
-          <time className="agent-activity-elapsed" dateTime={new Date(end).toISOString()} data-state={state} data-clock="">
-            {finishClock(end)}
-          </time>
+          <AgentFinishedAge end={end} state={state} clock={clock} />
         ) : (
           <AgentRowElapsed state={state} agent={agent} clock={clock} format={formatCompactElapsed} />
         )}

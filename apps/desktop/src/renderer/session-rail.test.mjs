@@ -695,20 +695,22 @@ test("the Agents section is the island's list: a fold a kind, a line an agent wi
     name: row.querySelector('.agent-pool-name').textContent,
     ring: Boolean(row.querySelector(':scope > .agent-row-ring > svg')),
     dot: Boolean(row.querySelector(':scope > .agent-row-ring > svg > [data-glyph="active"]')),
+    model: Boolean(row.querySelector(':scope > .agent-activity-status > .agent-row-model')?.textContent),
     step: row.querySelector(':scope > .agent-activity-status > .agent-row-steps')?.textContent ?? '',
+    worked: row.querySelector(':scope > .agent-activity-status > .agent-row-worked')?.textContent ?? '',
     sep: Boolean(row.querySelector(':scope > .agent-activity-status > .agent-row-meta-sep')),
     time: row.querySelector(':scope > .agent-activity-status > .agent-activity-elapsed').textContent,
     working: row.hasAttribute('data-working'),
   });
   assert.deepEqual(rows.map(read), [
-    { name: 'fold-rules', ring: true, dot: true, step: '2/8', sep: true, time: '11:52', working: true },
-    { name: 'no-step', ring: true, dot: true, step: '', sep: false, time: '1:16:05', working: true },
-    { name: 'tasks', ring: true, dot: true, step: '', sep: false, time: '0:30', working: true },
-    { name: 'unconfirmed', ring: true, dot: true, step: '', sep: false, time: 'Cancel unconfirmed', working: false },
-    { name: 'queued', ring: true, dot: true, step: '', sep: false, time: 'Queued', working: false },
-    { name: 'ask', ring: true, dot: true, step: '', sep: false, time: 'Waiting for approval', working: false },
-    { name: 'audit', ring: true, dot: false, step: '', sep: true, time: '19:34', working: false },
-    { name: 'review', ring: true, dot: false, step: '', sep: true, time: '09:38', working: false },
+    { name: 'fold-rules', ring: true, dot: true, model: true, step: '2/8', worked: '', sep: true, time: '11:52', working: true },
+    { name: 'no-step', ring: true, dot: true, model: true, step: '', worked: '', sep: true, time: '1:16:05', working: true },
+    { name: 'tasks', ring: true, dot: true, model: true, step: '', worked: '', sep: true, time: '0:30', working: true },
+    { name: 'unconfirmed', ring: true, dot: true, model: false, step: '', worked: '', sep: false, time: 'Cancel unconfirmed', working: false },
+    { name: 'queued', ring: true, dot: true, model: false, step: '', worked: '', sep: false, time: 'Queued', working: false },
+    { name: 'ask', ring: true, dot: true, model: false, step: '', worked: '', sep: false, time: 'Waiting for approval', working: false },
+    { name: 'audit', ring: true, dot: false, model: true, step: '', worked: '11:53', sep: true, time: '4m ago', working: false },
+    { name: 'review', ring: true, dot: false, model: true, step: '', worked: '', sep: true, time: '10h ago', working: false },
   ]);
   for (const row of rows) {
     assert.deepEqual(
@@ -739,7 +741,9 @@ test("the Agents section is the island's list: a fold a kind, a line an agent wi
   const [model, step] = rows[0].title.split('\n');
   assert.match(model, /\S/);
   assert.equal(step, 'To-do 2 of 8 done: Rewrite the fold rules');
-  assert.deepEqual(described(rows[0]), ['2/8·11:52', rows[0].title]);
+  const row0Model = rows[0].querySelector('.agent-row-model').textContent;
+  const row0Extra = model.slice(row0Model.length).trim();
+  assert.deepEqual(described(rows[0]), [`${row0Model}·2/8·11:52`, row0Extra ? `${row0Extra}\n${step}` : step]);
   const [auditModel, worked] = rows[6].title.split('\n');
   assert.notEqual(auditModel, model, 'each its own model');
   assert.equal(worked, 'Worked 11m 53s');
@@ -774,7 +778,7 @@ test("the Agents section is the island's list: a fold a kind, a line an agent wi
   // A row is described by its trailing meta cluster first.
   assert.equal(
     document.getElementById(rows[0].getAttribute('aria-describedby').split(' ')[0]).textContent,
-    '2/8·11:52'
+    `${row0Model}·2/8·11:52`
   );
 
   // A second's tick moves the working rows' clocks; their model lines do not read the catalog again.
@@ -796,7 +800,7 @@ test("the Agents section is the island's list: a fold a kind, a line an agent wi
   assert.equal(read(rows[2]).time, '0:31', 'the clock ticked');
   assert.equal(read(rows[0]).time, '11:53', 'past a minute, still minutes and seconds');
   assert.equal(catalogReads, 0, 'a tick reads the catalog zero times');
-  assert.equal(read(rows[6]).time, '19:34');
+  assert.equal(read(rows[6]).time, '4m ago');
 
   // Any row opens its agent's session.
   await act(async () => rows[0].click());
