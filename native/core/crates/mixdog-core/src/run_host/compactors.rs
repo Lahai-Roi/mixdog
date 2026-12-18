@@ -124,7 +124,7 @@ impl SessionCompactors {
     async fn fresh(&self, thread: &ThreadId, header: &Header, prior: &[Value], input: CompactorInput) -> Option<Arc<FreshCompactor>> {
         let session = self.session(thread, header, prior, input).await;
         let (planned, mut config) = PlannedHandoff::for_session(&session)?;
-        config.relaxed_continuation = HarnessKnobs::from_header(header).is_some();
+        config.relaxed_continuation = HarnessKnobs::from_header(header).is_some_and(|knobs| knobs.neutral_wording());
         let summary = self.world.handoff(thread, header, &self.clock, planned);
         Some(Arc::new(FreshCompactor { parts: session.parts, triggers: Some(session.triggers), summary: Some(summary), config }))
     }
@@ -443,8 +443,9 @@ mod tests {
         }
     }
 
-    /// A conversation pinned with `compaction.summaryMode` summarizes in that mode whatever the saved config says, and its
-    /// compactor resumes a turn with the relaxed tool rule; stray knobs beside no pin or a `mixdog` one change neither.
+    /// A conversation pinned with `compaction.summaryMode` summarizes in that mode whatever the saved config says, and a
+    /// Freedog-based one's compactor resumes a turn with the relaxed tool rule; stray knobs beside no pin or a `mixdog` one
+    /// change neither.
     #[tokio::test]
     async fn a_pinned_conversation_takes_its_summary_mode_and_relaxed_continuation() {
         let saved = json!({ "summaryMode": "maintainer" });
@@ -461,9 +462,12 @@ mod tests {
         }
         let rows = Arc::new(StoredRows::new());
         let (compactors, _) = source(Some(saved));
-        let relaxed = compactors.fresh(&thread(), &pinned, &[], input(Some(200_000), &rows)).await.unwrap();
+        let freedog = with(json!({ "harnessPresetId": "freedog", "harnessKnobs": { "summaryMode": "self", "freedogWording": true } }));
+        let relaxed = compactors.fresh(&thread(), &freedog, &[], input(Some(200_000), &rows)).await.unwrap();
         assert!(relaxed.config.relaxed_continuation);
-        let plain = compactors.fresh(&thread(), &with(json!({ "harnessKnobs": knobs })), &[], input(Some(200_000), &rows)).await.unwrap();
+        let on_mixdog = compactors.fresh(&thread(), &pinned, &[], input(Some(200_000), &rows)).await.unwrap();
+        assert!(!on_mixdog.config.relaxed_continuation, "a preset without the Freedog layer keeps the upstream continuation");
+        let plain = compactors.fresh(&thread(), &with(json!({ "harnessKnobs": { "freedogWording": true } })), &[], input(Some(200_000), &rows)).await.unwrap();
         assert!(!plain.config.relaxed_continuation);
     }
 

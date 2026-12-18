@@ -1933,7 +1933,7 @@ pub async fn drive(agents: &Arc<Agents>, preset: &AgentPreset, now_ms: Arc<dyn F
         defer_final,
         defer_cut_short_notice: false,
         tail_reminder,
-        relaxed_continuation: HarnessKnobs::from_header(&header).is_some(),
+        relaxed_continuation: HarnessKnobs::from_header(&header).is_some_and(|knobs| knobs.neutral_wording()),
         fit: agents.parts.fit.clone(),
     };
     let stop = context.cancel.clone();

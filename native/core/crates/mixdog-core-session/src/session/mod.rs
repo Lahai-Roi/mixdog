@@ -159,6 +159,8 @@ pub use mixdog_core_session_input::composer_image;
 mod context_lens;
 pub mod delegated_host;
 #[cfg(test)]
+mod draft_cadence_tests;
+#[cfg(test)]
 mod durability_invariant_tests;
 pub mod gateway_usage;
 pub mod goal_recovery_host;

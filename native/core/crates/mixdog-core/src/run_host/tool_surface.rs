@@ -747,7 +747,7 @@ impl ToolSurface<'_> {
             !name.is_empty() && seen.insert(name)
         });
         let catalog = sorted_catalog_by_measured_usage(by_name.collect());
-        match HarnessKnobs::from_session(session) {
+        match HarnessKnobs::from_session(session).filter(HarnessKnobs::neutral_wording) {
             Some(knobs) => catalog.into_iter().map(|tool| harness_described(tool, &knobs)).collect(),
             None => catalog,
         }
@@ -1006,7 +1006,8 @@ pub(super) fn rendered_manifest(session: &Value) -> String {
 /// words to the next `. `.
 const SHELL_HARNESS_DROPPED: [&str; 2] = ["Never use shell for dedicated-tool work:", "Keep output small:"];
 
-/// `shell` and `task` described for a conversation pinned with `knobs`: the shell restrictions the preset's rules replace
+/// `shell` and `task` described for a conversation pinned to a Freedog-based preset ([`HarnessKnobs::neutral_wording`]): the
+/// shell restrictions the preset's rules replace
 /// are left out and the delivery cap the knobs set is stated. Every other tool is returned as is; applying it again changes
 /// nothing.
 fn harness_described(mut tool: Value, knobs: &HarnessKnobs) -> Value {
@@ -1534,17 +1535,18 @@ mod tests {
     }
 
     /// A Lead pinned with knobs defines only its exposure's eager list (`load_tool` stays the core's, the bridge's own
-    /// stay), the rest deferred, and describes `shell` with the delivery cap; the same knobs beside no pin or a `mixdog`
-    /// pin compose today's surface.
+    /// stay), the rest deferred; only a Freedog-based pin describes `shell` with the delivery cap. The same knobs beside no
+    /// pin or a `mixdog` pin compose today's surface.
     #[test]
     fn a_pinned_lead_takes_its_presets_eager_list_and_ignores_stray_knobs() {
         let host = lead_host();
         let surface = ToolSurface { host: &host, clock: &Fixed };
-        let knobs = json!({ "eagerNative": ["read", "shell", "task"], "eagerBridge": ["read", "grep"], "deliveryShellChars": 24000 });
+        let knobs = json!({ "eagerNative": ["read", "shell", "task"], "eagerBridge": ["read", "grep"], "deliveryShellChars": 24000, "freedogWording": true });
         let sorted = |mut names: Vec<String>| {
             names.sort_unstable();
             names
         };
+        let shell_of = |session: &Value| session["deferredToolCatalog"].as_array().expect("catalog").iter().find(|tool| tool["name"] == "shell").expect("shell")["description"].clone();
         for (provider, bridge) in LEAD_PROVIDERS {
             let plain = new_lead_session(&surface, provider);
             for pin in [Value::Null, json!("mixdog")] {
@@ -1557,9 +1559,11 @@ mod tests {
             let expected: &[&str] = if bridge { &["call_tool", "grep", "load_tool", "read"] } else { &["load_tool", "read", "shell", "task"] };
             assert_eq!(sorted(tool_names_of(&pinned, "tools")), expected, "{provider}");
             assert!(surface.pool_tool_names(&pinned).iter().any(|name| name == "edit"), "{provider}: the rest stay loadable");
-            let catalog = pinned["deferredToolCatalog"].as_array().expect("catalog");
-            let shell = catalog.iter().find(|tool| tool["name"] == "shell").expect("shell");
-            assert_eq!(shell["description"], "shell. Output up to 24,000 chars is delivered whole; longer output keeps its head and tail and names the full log.");
+            assert_eq!(shell_of(&pinned), "shell. Output up to 24,000 chars is delivered whole; longer output keeps its head and tail and names the full log.");
+            // A preset on `mixdog` (no Freedog layer) keeps the upstream wording whatever else it sets.
+            let on_mixdog = json!({ "deliveryShellChars": 24000, "meterEnabled": true });
+            let user = lead_session_with(&surface, provider, json!({ "harnessPresetId": "mine", "harnessKnobs": on_mixdog }));
+            assert_eq!(shell_of(&user), shell_of(&plain), "{provider}");
         }
     }
 

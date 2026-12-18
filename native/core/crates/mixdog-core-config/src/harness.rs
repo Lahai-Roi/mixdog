@@ -37,7 +37,12 @@ pub const PROTECTED_BLOCKS: [&str; 2] = ["shared/10-boundaries", LEAD_BLOCK];
 /// The v1 keys, dotted, that are validated but take no effect yet. Every other key is live: `tools.eager`, `offload.*`,
 /// `delivery.shellChars`, `compaction.idleAutoClear`, `compaction.summaryMode`, `loopGuard.repeatFailLimit`, `guards.*`
 /// and `meter.*`, frozen into a pinned conversation as [`HarnessKnobs`].
-pub const INERT_KEYS: [&str; 4] = ["skills", "compaction.auto", "compaction.autoCompactTokenLimit", "compaction.timeoutMs"];
+pub const INERT_KEYS: [&str; 4] = ["skills", "compaction.auto", NULLABLE_INERT_KEY, "compaction.timeoutMs"];
+/// The one inert key whose `null` is a value (no limit) rather than absence.
+pub const NULLABLE_INERT_KEY: &str = "compaction.autoCompactTokenLimit";
+/// The largest `loopGuard.repeatFailLimit`: the loop guard remembers 25 failures and a cycle of up to 5 calls must repeat
+/// `limit` times within them to be caught.
+pub const REPEAT_FAIL_LIMIT_MAX: u32 = 5;
 /// The logical tool names an eager list may hold: the Lead's default tools less `load_tool`, which the core manages.
 pub const EAGER_TOOL_NAMES: [&str; 17] = [
     "explore",
@@ -483,8 +488,10 @@ pub fn validate_preset(preset: &Preset, dir_id: &str) -> Vec<String> {
             diagnostics.push("compaction.timeoutMs must be a positive whole number".to_owned());
         }
     }
-    if preset.loop_guard.as_ref().and_then(|guard| guard.repeat_fail_limit) == Some(0) {
-        diagnostics.push("loopGuard.repeatFailLimit must be a positive whole number".to_owned());
+    if preset.loop_guard.as_ref().and_then(|guard| guard.repeat_fail_limit).is_some_and(|limit| !(1..=REPEAT_FAIL_LIMIT_MAX).contains(&limit)) {
+        diagnostics.push(format!(
+            "loopGuard.repeatFailLimit must be a whole number from 1 to {REPEAT_FAIL_LIMIT_MAX}: a larger one lets a repeated 5-call failure cycle outgrow the 25 failures the loop guard remembers"
+        ));
     }
     if let Some(fields) = preset.meter.as_ref().and_then(|meter| meter.fields.as_ref()) {
         if fields.is_empty() {
@@ -522,9 +529,13 @@ pub fn preset_bytes(value: &Value) -> Vec<u8> {
     bytes
 }
 
-/// The keys of [`INERT_KEYS`] the document sets (a `null` `autoCompactTokenLimit` is set: it means no limit).
+/// The keys of [`INERT_KEYS`] the document sets. A `null` counts only for [`NULLABLE_INERT_KEY`], where it means no limit.
 pub fn inert_keys(value: &Value) -> Vec<&'static str> {
-    INERT_KEYS.iter().copied().filter(|key| key.split('.').try_fold(value, |node, part| node.get(part)).is_some()).collect()
+    INERT_KEYS
+        .iter()
+        .copied()
+        .filter(|key| key.split('.').try_fold(value, |node, part| node.get(part)).is_some_and(|set| !set.is_null() || *key == NULLABLE_INERT_KEY))
+        .collect()
 }
 
 /// The tools a `<!-- tools: … -->` line names, as written; `None` for any other line.
@@ -725,6 +736,7 @@ impl Loaded {
             shell_file_read_note: self.nearest(|preset| preset.guards.as_ref().and_then(|guards| guards.shell_file_read_note)),
             meter_enabled: self.nearest(|preset| preset.meter.as_ref().and_then(|meter| meter.enabled)),
             meter_fields: self.nearest(|preset| preset.meter.as_ref().and_then(|meter| meter.fields.clone())),
+            freedog_wording: self.chain.iter().any(|layer| layer.shipped && layer.id == FREEDOG).then_some(true),
         }
     }
 

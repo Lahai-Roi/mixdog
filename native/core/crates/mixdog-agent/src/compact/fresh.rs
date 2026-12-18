@@ -595,12 +595,13 @@ fn active_turn_continuation(messages: &[AgentMessage], relaxed: bool) -> Option<
     if !after.iter().any(existing) && !after.iter().any(activity) {
         return None;
     }
-    Some(AgentMessage::sourced(Source::ActiveTurnContinuation, active_turn_continuation_text_with(true, relaxed)))
+    Some(active_turn_continuation_message(relaxed))
 }
 
-/// The user turn that tells the model to resume a request Compact (or a thinking repair) interrupted.
-pub(crate) fn active_turn_continuation_message() -> AgentMessage {
-    AgentMessage::sourced(Source::ActiveTurnContinuation, active_turn_continuation_text(true))
+/// The user turn that tells the model to resume a request Compact (or a thinking repair) interrupted; `relaxed` for a
+/// conversation pinned to a Freedog-based preset ([`active_turn_continuation_text_with`]).
+pub(crate) fn active_turn_continuation_message(relaxed: bool) -> AgentMessage {
+    AgentMessage::sourced(Source::ActiveTurnContinuation, active_turn_continuation_text_with(true, relaxed))
 }
 
 struct Tail {

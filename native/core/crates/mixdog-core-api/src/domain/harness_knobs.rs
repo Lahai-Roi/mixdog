@@ -63,6 +63,10 @@ pub struct HarnessKnobs {
     /// `meter.fields`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub meter_fields: Option<Vec<String>>,
+    /// `Some(true)` when the preset's chain holds the shipped `freedog` layer: its neutral `shell`/`task` wording and
+    /// relaxed active-turn continuation apply. A preset on `mixdog` keeps the upstream texts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub freedog_wording: Option<bool>,
 }
 
 impl HarnessKnobs {
@@ -86,6 +90,11 @@ impl HarnessKnobs {
     /// The value written under [`HEADER_KNOBS`].
     pub fn to_header_value(&self) -> Value {
         serde_json::to_value(self).unwrap_or_else(|_| Value::Object(Map::new()))
+    }
+
+    /// The Freedog texts apply: the neutral `shell`/`task` descriptions and the relaxed active-turn continuation.
+    pub fn neutral_wording(&self) -> bool {
+        self.freedog_wording == Some(true)
     }
 
     /// The per-call subset the tools read.

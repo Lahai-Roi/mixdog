@@ -561,7 +561,7 @@ mod tests {
         assert_eq!(composer.harness_pin("anthropic-oauth", "claude-opus-5-5").await, None);
         write_harness(data.path(), &[("harness/active.json", r#"{"presetId":"freedog"}"#)]);
         let (preset, knobs) = composer.harness_pin("anthropic-oauth", "claude-opus-5-5").await.expect("pinned");
-        assert_eq!((preset.as_str(), knobs.summary_mode.as_deref()), ("freedog", Some("self")));
+        assert_eq!((preset.as_str(), knobs.delivery_shell_chars, knobs.summary_mode.as_deref()), ("freedog", Some(24_000), None));
         assert_eq!(composer.harness_pin("anthropic", "claude-sonnet-4-5").await, None);
     }
 }

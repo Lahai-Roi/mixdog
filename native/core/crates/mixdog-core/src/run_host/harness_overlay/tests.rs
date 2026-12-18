@@ -151,7 +151,8 @@ fn the_active_preset_pins_only_the_models_it_applies_to() {
     write(data.path(), &[("harness/active.json", r#"{"presetId":"freedog"}"#)]);
     assert_eq!(pin("claude-opus-5-5").as_deref(), Some("freedog"));
     let (_, knobs) = harness_pin(&LiveFiles, &plugin, data.path(), "claude-opus-5-5").expect("pinned");
-    assert_eq!((knobs.delivery_shell_chars, knobs.idle_auto_clear, knobs.repeat_fail_limit), (Some(24_000), Some(false), Some(3)));
+    assert_eq!((knobs.delivery_shell_chars, knobs.idle_auto_clear, knobs.repeat_fail_limit), (Some(24_000), None, Some(3)));
+    assert!(knobs.neutral_wording(), "the shipped freedog pin carries the Freedog wording");
     assert_eq!(pin("anthropic-oauth/claude-opus-5-5").as_deref(), Some("freedog"));
     assert_eq!(pin("gpt-6.3-astra").as_deref(), Some("freedog"));
     assert_eq!(pin("claude-sonnet-4-5"), None);

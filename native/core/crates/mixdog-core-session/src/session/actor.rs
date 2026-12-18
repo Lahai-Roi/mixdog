@@ -1776,7 +1776,7 @@ static USAGE_SAVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 
 /// `(deferred, saved)`: the usage header changes the process's sessions deferred and the meta records their debounced saves
 /// wrote, since the process started.
-#[allow(dead_code, reason = "read by tests and probes that compare the write load of two builds")]
+#[cfg(test)]
 pub(crate) fn usage_save_counts() -> (u64, u64) {
     (USAGE_DEFERRED.load(std::sync::atomic::Ordering::Relaxed), USAGE_SAVED.load(std::sync::atomic::Ordering::Relaxed))
 }

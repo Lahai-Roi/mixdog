@@ -489,6 +489,7 @@ impl Job {
             wait_hits: AtomicU32::new(0),
             survivors: false,
             notify: None,
+            delivery_chars: None,
             recovered: None,
             incarnation: None,
             state: Mutex::new(state),

@@ -72,8 +72,6 @@
   "compaction": {
     "auto": true,
     "autoCompactTokenLimit": null,
-    "idleAutoClear": false,
-    "summaryMode": "self",
     "timeoutMs": 300000
   },
   "loopGuard": {
