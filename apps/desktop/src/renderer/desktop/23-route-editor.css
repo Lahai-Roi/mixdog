@@ -1316,7 +1316,7 @@
    context window that is running out reads at a glance. The popover's own
    percentage follows the ring. */
 .session-context-indicator[data-tone="warning"] .context-usage-value {
-  stroke: var(--mx-meter-warning, var(--mx-warning));
+  stroke: #f59e0b;
 }
 .session-context-indicator[data-tone="danger"] .context-usage-value {
   stroke: var(--mx-meter-danger, var(--mx-danger));
