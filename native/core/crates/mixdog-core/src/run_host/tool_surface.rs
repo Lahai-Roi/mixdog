@@ -5,6 +5,7 @@ use std::sync::LazyLock;
 use mixdog_tools::policy::Withdrawal;
 
 use mixdog_agent::env::Clock;
+use mixdog_core_api::domain::harness_knobs::HarnessKnobs;
 use mixdog_core_api::domain::tool::StoredTool;
 use mixdog_js::{JsRegex, js_trim, locale_compare};
 use serde_json::{Map, Value, json};
@@ -745,11 +746,15 @@ impl ToolSurface<'_> {
             let name = tool_name(tool);
             !name.is_empty() && seen.insert(name)
         });
-        sorted_catalog_by_measured_usage(by_name.collect())
+        let catalog = sorted_catalog_by_measured_usage(by_name.collect());
+        match HarnessKnobs::from_session(session) {
+            Some(knobs) => catalog.into_iter().map(|tool| harness_described(tool, &knobs)).collect(),
+            None => catalog,
+        }
     }
 
     /// The mode's eager tools in `catalog`, less those the session keeps loadable.
-    fn surface_default_names(session: &Value, catalog: &[Value], mode: &str) -> Vec<String> {
+    fn surface_default_names(session: &Value, catalog: &[Value], mode: &str, bridge: bool) -> Vec<String> {
         let available: HashSet<String> = catalog.iter().map(tool_name).filter(|n| !n.is_empty()).collect();
         let defaults: &[&str] = match mode {
             "lead" => &DEFAULT_LEAD_TOOLS,
@@ -772,6 +777,13 @@ impl ToolSurface<'_> {
         // Tools a workflow switch opened stay loadable, never eager, until the prompt is rebuilt.
         let opened = clean_list(session, "workflowOpenedTools");
         names.retain(|n| !opened.contains(n));
+        // A pinned preset's eager list of the exposure narrows a Lead's eager tools; the rest stay loadable. `load_tool` is
+        // the core's own (the bridge drops it at selection).
+        if mode == "lead"
+            && let Some(eager) = HarnessKnobs::from_session(session).and_then(|knobs| if bridge { knobs.eager_bridge } else { knobs.eager_native })
+        {
+            names.retain(|n| n == "load_tool" || eager.contains(n));
+        }
         names
     }
 
@@ -907,7 +919,7 @@ impl ToolSurface<'_> {
             catalog.sort_by_key(|tool| held.get(&tool_name(tool)).copied().unwrap_or(usize::MAX));
             catalog = sorted_catalog_by_measured_usage(catalog);
         }
-        let defaults = Self::surface_default_names(session, &catalog, mode);
+        let defaults = Self::surface_default_names(session, &catalog, mode, bridge);
         let selected: HashSet<String> = Self::surface_selected_names(session, &catalog, &defaults, provider_mode, bridge).into_iter().collect();
         {
             let map = map_mut(session);
@@ -988,6 +1000,66 @@ pub(super) fn rendered_manifest(session: &Value) -> String {
         .and_then(|m| m.get("content").and_then(Value::as_str))
         .unwrap_or_default()
         .to_owned()
+}
+
+/// The sentences of the upstream `shell` description a pinned preset's rules govern instead: each runs from its opening
+/// words to the next `. `.
+const SHELL_HARNESS_DROPPED: [&str; 2] = ["Never use shell for dedicated-tool work:", "Keep output small:"];
+
+/// `shell` and `task` described for a conversation pinned with `knobs`: the shell restrictions the preset's rules replace
+/// are left out and the delivery cap the knobs set is stated. Every other tool is returned as is; applying it again changes
+/// nothing.
+fn harness_described(mut tool: Value, knobs: &HarnessKnobs) -> Value {
+    let cap = knobs.delivery_shell_chars.filter(|chars| *chars > 0).map(grouped);
+    match tool_name(&tool).as_str() {
+        "shell" => {
+            let Some(mut text) = tool.get("description").and_then(Value::as_str).map(str::to_owned) else {
+                return tool;
+            };
+            for opening in SHELL_HARNESS_DROPPED {
+                if let Some(start) = text.find(opening)
+                    && let Some(end) = text[start..].find(". ")
+                {
+                    text.replace_range(start..start + end + 2, "");
+                }
+            }
+            if let Some(cap) = cap {
+                let stated = format!("Output up to {cap} chars is delivered whole; longer output keeps its head and tail and names the full log.");
+                if !text.contains(&stated) {
+                    text = format!("{} {stated}", text.trim_end());
+                }
+            }
+            tool["description"] = json!(text);
+        }
+        "task" => {
+            const AT: &str = "Up to ";
+            if let Some(cap) = cap
+                && let Some(slot) = tool.pointer_mut("/inputSchema/properties/output/description")
+                && let Some(text) = slot.as_str()
+                && let Some(start) = text.find(AT).map(|at| at + AT.len())
+                && let Some(len) = text[start..].find(" chars")
+            {
+                let mut text = text.to_owned();
+                text.replace_range(start..start + len, &cap);
+                *slot = json!(text);
+            }
+        }
+        _ => {}
+    }
+    tool
+}
+
+/// `24000` as `24,000`.
+pub(crate) fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (at, digit) in digits.chars().enumerate() {
+        if at > 0 && (digits.len() - at).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1388,12 +1460,18 @@ mod tests {
     const LEAD_PROVIDERS: [(&str, bool); 2] = [("custom-11111111-1111-4111-8111-111111111111", true), ("anthropic", false)];
 
     fn new_lead_session(surface: &ToolSurface<'_>, provider: &str) -> Value {
+        lead_session_with(surface, provider, Value::Null)
+    }
+
+    /// [`new_lead_session`] whose header holds `extra`'s keys before the surface is applied.
+    fn lead_session_with(surface: &ToolSurface<'_>, provider: &str, extra: Value) -> Value {
         let schema = json!({ "type": "object", "properties": {} });
         let tool = |name: &str| json!({ "name": name, "description": format!("{name}."), "inputSchema": schema });
         let eager =
             ["find", "glob", "list", "grep", "code_graph", "read", "edit", "shell", "task", "agent", "ask_user", "web_search", "todo", "Skill", "load_tool"];
         let held: Vec<Value> = eager.iter().chain(GATED_LEAD_TOOLS.iter()).chain(["computer"].iter()).map(|name| tool(name)).collect();
         let mut session = json!({ "provider": provider, "model": "smoke", "toolSpec": "full", "tools": held });
+        map_mut(&mut session).extend(extra.as_object().cloned().unwrap_or_default());
         surface.apply(&mut session, "lead", &[], &ApplyOptions { provider: None, model: None, disallowed: vec!["computer".to_owned()] });
         session
     }
@@ -1453,6 +1531,65 @@ mod tests {
             expected.sort_unstable();
             assert_eq!(core, expected, "{provider}: the tools a new Lead session's request defines");
         }
+    }
+
+    /// A Lead pinned with knobs defines only its exposure's eager list (`load_tool` stays the core's, the bridge's own
+    /// stay), the rest deferred, and describes `shell` with the delivery cap; the same knobs beside no pin or a `mixdog`
+    /// pin compose today's surface.
+    #[test]
+    fn a_pinned_lead_takes_its_presets_eager_list_and_ignores_stray_knobs() {
+        let host = lead_host();
+        let surface = ToolSurface { host: &host, clock: &Fixed };
+        let knobs = json!({ "eagerNative": ["read", "shell", "task"], "eagerBridge": ["read", "grep"], "deliveryShellChars": 24000 });
+        let sorted = |mut names: Vec<String>| {
+            names.sort_unstable();
+            names
+        };
+        for (provider, bridge) in LEAD_PROVIDERS {
+            let plain = new_lead_session(&surface, provider);
+            for pin in [Value::Null, json!("mixdog")] {
+                let stray = lead_session_with(&surface, provider, json!({ "harnessPresetId": pin, "harnessKnobs": knobs }));
+                for key in ["tools", "deferredToolCatalog", "deferredDefaultTools", "deferredCallableTools"] {
+                    assert_eq!(stray[key], plain[key], "{provider} {pin}: {key}");
+                }
+            }
+            let pinned = lead_session_with(&surface, provider, json!({ "harnessPresetId": "freedog", "harnessKnobs": knobs }));
+            let expected: &[&str] = if bridge { &["call_tool", "grep", "load_tool", "read"] } else { &["load_tool", "read", "shell", "task"] };
+            assert_eq!(sorted(tool_names_of(&pinned, "tools")), expected, "{provider}");
+            assert!(surface.pool_tool_names(&pinned).iter().any(|name| name == "edit"), "{provider}: the rest stay loadable");
+            let catalog = pinned["deferredToolCatalog"].as_array().expect("catalog");
+            let shell = catalog.iter().find(|tool| tool["name"] == "shell").expect("shell");
+            assert_eq!(shell["description"], "shell. Output up to 24,000 chars is delivered whole; longer output keeps its head and tail and names the full log.");
+        }
+    }
+
+    /// The pinned wording leaves out the shell restrictions the preset's rules replace and states the delivery cap in place
+    /// of `task`'s 6,000; it is the same applied twice, and other tools and knobs without a cap keep their text.
+    #[test]
+    fn the_pinned_shell_and_task_wording_is_neutral_and_idempotent() {
+        let shell = json!({
+            "name": "shell",
+            "description": "Run programs. Never use shell for dedicated-tool work: cat→read; file changes→edit/apply_patch. Git runs here. Keep output small: status -sb; diff --stat, then -U1 -- <paths>; failed job logs only. Plain diff omits untracked files.",
+        });
+        let task = json!({
+            "name": "task",
+            "description": "Manage tasks.",
+            "inputSchema": { "type": "object", "properties": { "output": { "type": "string", "description": "read/wait only. Up to 6,000 chars shared across stdout/stderr; full logs preserved." } } },
+        });
+        let knobs = HarnessKnobs { delivery_shell_chars: Some(24_000), ..HarnessKnobs::default() };
+        let once = harness_described(shell.clone(), &knobs);
+        assert_eq!(
+            once["description"],
+            "Run programs. Git runs here. Plain diff omits untracked files. Output up to 24,000 chars is delivered whole; longer output keeps its head and tail and names the full log."
+        );
+        assert_eq!(harness_described(once.clone(), &knobs), once);
+        let described = harness_described(task.clone(), &knobs);
+        assert_eq!(described["inputSchema"]["properties"]["output"]["description"], "read/wait only. Up to 24,000 chars shared across stdout/stderr; full logs preserved.");
+        assert_eq!(harness_described(described.clone(), &knobs), described);
+        assert_eq!(harness_described(task.clone(), &HarnessKnobs::default()), task);
+        let read = json!({ "name": "read", "description": "Never use shell for dedicated-tool work: x. " });
+        assert_eq!(harness_described(read.clone(), &knobs), read);
+        assert_eq!((grouped(6000), grouped(999), grouped(1_234_567)), ("6,000".to_owned(), "999".to_owned(), "1,234,567".to_owned()));
     }
 
     /// A host whose registry lacks `git`, the tool 1.5.6 retired (`worktree` and `shell` are registered).

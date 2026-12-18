@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use mixdog_agent::compact::blob_reads::turn_cancel;
+use mixdog_core_api::domain::harness_knobs::HarnessKnobs;
 use mixdog_core_api::domain::tool::ToolIo;
 use mixdog_core_base::support::on_lane;
 use mixdog_core_config::harness;
@@ -75,8 +76,9 @@ pub trait PromptRebuild: Send + Sync + 'static {
         Ok(None)
     }
 
-    /// The harness preset a new Lead conversation on this route is pinned to; `None` composes the shipped rules.
-    async fn harness_pin(&self, _provider: &str, _model: &str) -> Option<String> {
+    /// The harness preset a new Lead conversation on this route is pinned to, with the knobs frozen with it; `None`
+    /// composes the shipped rules.
+    async fn harness_pin(&self, _provider: &str, _model: &str) -> Option<(String, HarnessKnobs)> {
         None
     }
 }
@@ -301,7 +303,7 @@ impl PromptRebuild for ComposedPrompt {
         Ok(Some(sections))
     }
 
-    async fn harness_pin(&self, _provider: &str, model: &str) -> Option<String> {
+    async fn harness_pin(&self, _provider: &str, model: &str) -> Option<(String, HarnessKnobs)> {
         let (facts, model) = (self.facts.clone(), model.to_owned());
         on_lane(self.io.interactive, &turn_cancel(), move |_lane| harness_pin(&LiveFiles, &facts.plugin_root, &facts.data_dir, &model)).await.ok().flatten()
     }
@@ -536,6 +538,21 @@ mod tests {
         assert_eq!(broken.blocks, plain.blocks, "an unusable pin composes the shipped rules");
     }
 
+    /// Knobs count only beside a non-`mixdog` pin: a stray `harnessKnobs` on an unpinned or `mixdog` Lead header composes
+    /// the unpinned prompt.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stray_knobs_beside_no_pin_or_a_mixdog_pin_compose_the_unpinned_prompt() {
+        let data = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let composer = composer(data.path());
+        let lead = |extra: Value| request(lead_header(project.path(), extra), None);
+        let plain = composer.rebuild(lead(Value::Null)).await.unwrap();
+        let knobs = serde_json::json!({ "deliveryShellChars": 24000, "eagerNative": ["read"], "meterEnabled": true });
+        for stray in [serde_json::json!({ "harnessKnobs": knobs }), serde_json::json!({ "harnessPresetId": "mixdog", "harnessKnobs": knobs })] {
+            assert_eq!(composer.rebuild(lead(stray.clone())).await.unwrap(), plain, "{stray}");
+        }
+    }
+
     /// The pin a new conversation takes follows `active.json` and the preset's `appliesTo` models.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_pin_follows_the_active_preset_and_its_models() {
@@ -543,7 +560,8 @@ mod tests {
         let composer = composer(data.path());
         assert_eq!(composer.harness_pin("anthropic-oauth", "claude-opus-5-5").await, None);
         write_harness(data.path(), &[("harness/active.json", r#"{"presetId":"freedog"}"#)]);
-        assert_eq!(composer.harness_pin("anthropic-oauth", "claude-opus-5-5").await.as_deref(), Some("freedog"));
+        let (preset, knobs) = composer.harness_pin("anthropic-oauth", "claude-opus-5-5").await.expect("pinned");
+        assert_eq!((preset.as_str(), knobs.summary_mode.as_deref()), ("freedog", Some("self")));
         assert_eq!(composer.harness_pin("anthropic", "claude-sonnet-4-5").await, None);
     }
 }

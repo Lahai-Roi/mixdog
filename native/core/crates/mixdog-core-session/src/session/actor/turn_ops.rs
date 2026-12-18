@@ -418,6 +418,10 @@ impl SessionActor {
                 return None;
             }
         }
+        // A pinned preset that turns the idle clear off does so for this conversation, over the route's `autoClear`.
+        if super::super::idle_auto_clear::idle_clear_switched_off(&self.acked.header) {
+            return None;
+        }
         let config = self.deps.compaction.route_config(&self.acked.header).auto_clear.as_ref().and_then(idle_config_of)?;
         // A stamped turn is a conversation the model sees (the stamp is written when a turn settles); a thread with none has
         // nothing to clear.

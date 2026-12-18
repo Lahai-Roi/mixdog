@@ -11,6 +11,7 @@ use std::sync::LazyLock;
 use std::sync::Mutex;
 use std::sync::PoisonError;
 
+use mixdog_core_api::domain::harness_knobs::HarnessKnobs;
 use mixdog_core_config::harness;
 use mixdog_core_config::harness::Failure;
 use mixdog_core_config::harness::HarnessFiles;
@@ -158,9 +159,10 @@ impl PromptFiles for OverlayFiles<'_> {
     }
 }
 
-/// The preset a new Lead conversation on `model` is created with: the active one when it resolves and its `appliesTo`
-/// names the Lead role and a pattern matching the model; `None` for `mixdog` and every other case.
-pub(super) fn harness_pin(files: &dyn PromptFiles, plugin_root: &Path, data_dir: &Path, model: &str) -> Option<String> {
+/// The preset a new Lead conversation on `model` is created with, and the knobs frozen with it from the same load: the
+/// active one when it resolves and its `appliesTo` names the Lead role and a pattern matching the model; `None` for
+/// `mixdog` and every other case.
+pub(super) fn harness_pin(files: &dyn PromptFiles, plugin_root: &Path, data_dir: &Path, model: &str) -> Option<(String, HarnessKnobs)> {
     let active = harness::read_active(&Via(files), data_dir);
     if let Some(failure) = &active.failure {
         warn_once(format!("{} is unusable, {} stands in: {}", harness::ACTIVE_FILE, active.preset_id, described(failure)));
@@ -182,7 +184,7 @@ pub(super) fn harness_pin(files: &dyn PromptFiles, plugin_root: &Path, data_dir:
         let pattern = js_trim(pattern).to_lowercase();
         route_pattern_matches(&pattern, &model_id) || route_pattern_matches(&pattern, &leaf)
     });
-    (applies.roles.iter().any(|role| role == "lead") && matches).then_some(active.preset_id)
+    (applies.roles.iter().any(|role| role == "lead") && matches).then(|| (active.preset_id, loaded.knobs()))
 }
 
 #[cfg(test)]

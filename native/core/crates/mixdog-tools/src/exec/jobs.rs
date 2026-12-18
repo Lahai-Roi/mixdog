@@ -795,6 +795,7 @@ mod tests {
             wait_hits: AtomicU32::new(0),
             survivors: false,
             notify: None,
+            delivery_chars: None,
             recovered: None,
             incarnation: None,
             state: Mutex::new(state),
@@ -925,10 +926,35 @@ mod tests {
         let mut cursor = std::mem::replace(&mut stream.cursor, Cursor::new(None));
         let after = read_range(&stream, &mut cursor, 0, end, true, Some("utf-8"), "log", false);
         assert_eq!((after.bytes, after.lines, &after.text), (before.bytes, before.lines, &before.text));
-        let budget = delivery_full_chars();
-        assert_eq!(fit_pieces(&[after.piece], budget), fit_pieces(&[before.piece], budget));
+        let budget = delivery_full_chars(None);
+        assert_eq!(fit_pieces(&[after.piece], budget, budget), fit_pieces(&[before.piece], budget, budget));
         let tail = stream.slice(end - FULL_READ_BYTES as u64, end);
         assert_eq!(tail.len(), FULL_READ_BYTES);
+    }
+
+    /// A job reads its output to the cap its launching conversation pinned, with no call context at read time; an unpinned job keeps
+    /// the default cap.
+    #[tokio::test]
+    async fn a_job_delivers_its_output_to_the_cap_captured_at_spawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let tasks = Arc::new(SpawnTasks::new(Arc::new(NoopPublisher), || 20_000));
+        let runtime = ExecRuntime::new(test_config(dir.path(), tasks, Arc::new(|| 20_000)));
+        let body: String = (0..1500).map(|i| format!("line {i}\n")).collect();
+        let job_with = |id: &str, delivery_chars: Option<u64>| {
+            let mut state = JobState::new(None);
+            state.detached = true;
+            assert!(!state.take_output(0, body.as_bytes(), 15_000, OUTPUT_DISK_CAP));
+            Job { delivery_chars, ..test_job(&runtime, id, dir.path(), state, false) }
+        };
+        let default = job_with("cap-default", None);
+        let pinned = job_with("cap-pinned", Some(24_000));
+        assert_eq!(default.delivery_full(), delivery_full_chars(None));
+        assert_eq!(pinned.delivery_full(), 24_000.0);
+        assert_eq!(pinned.read_output(ReadOptions::default()), format!("[stdout]\n{body}"));
+        if std::env::var_os("MIXDOG_SHELL_DELIVERY_MAX_CHARS").is_none() {
+            let cut = default.read_output(ReadOptions::default());
+            assert!(cut.contains("lines, ") && mixdog_js::utf16_len(&cut) < 3_500, "{cut}");
+        }
     }
 
     #[test]
@@ -2445,7 +2471,7 @@ mod tests {
         assert_eq!(job4.read_output(ReadOptions { tail: true, terminal: true, ..ReadOptions::default() }), "(no output)");
 
         let (queued_job, _cancel, _qlogs) =
-            runtime.start_queued("task-queued-empty".into(), "sleep 1".into(), dir.path().to_string_lossy().into_owned(), ThreadId::from("t1"), 0, None, None);
+            runtime.start_queued("task-queued-empty".into(), "sleep 1".into(), dir.path().to_string_lossy().into_owned(), ThreadId::from("t1"), 0, None, None, None);
         runtime.finish_queued_unstarted(&queued_job, ExitFacts::cancelled()).await;
         assert_eq!(queued_job.state().retained_output_bytes(), 0);
         assert_eq!(queued_job.pending_completion_output().as_deref(), Some("(no output)"));

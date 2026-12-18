@@ -124,6 +124,8 @@ pub struct CompactorConfig {
     pub max_budget_tokens: u64,
     pub context_window: u64,
     pub handoff_token_cap: Option<u64>,
+    /// The session is pinned to a harness preset: an active-turn continuation takes the relaxed tool rule.
+    pub relaxed_continuation: bool,
 }
 
 impl CompactorConfig {
@@ -133,7 +135,7 @@ impl CompactorConfig {
         let policy = CompactPolicy::resolve(&CompactSettings { auto: true, ..settings.clone() })?;
         let context_window = policy.context_window.unwrap_or(policy.boundary_tokens);
         let max_budget_tokens = 1.max((context_window as f64 / policy.token_calibration).floor() as u64);
-        let config = Self { reserve_tokens: policy.reserve_tokens, max_budget_tokens, context_window, handoff_token_cap: None };
+        let config = Self { reserve_tokens: policy.reserve_tokens, max_budget_tokens, context_window, handoff_token_cap: None, relaxed_continuation: false };
         Some((policy, config))
     }
 }
@@ -262,6 +264,7 @@ impl FreshCompactor {
             require_reduction: request.require_reduction,
             latest_user_prefix: request.latest_user_prefix.to_owned(),
             tail_reminder: request.tail_reminder.map(str::to_owned),
+            relaxed_continuation: self.config.relaxed_continuation,
         }
     }
 
@@ -334,7 +337,7 @@ impl Compactor for FreshCompactor {
             parts: self.parts.for_seated(seated),
             triggers: self.triggers.as_ref().map(|t| TriggerSeams { tool_media: t.tool_media.clone(), native_pdf: t.native_pdf }),
             summary: self.summary.as_ref().map(|summary| summary.resized(seated).unwrap_or_else(|| summary.clone())),
-            config: CompactorConfig { handoff_token_cap: self.config.handoff_token_cap, ..config },
+            config: CompactorConfig { handoff_token_cap: self.config.handoff_token_cap, relaxed_continuation: self.config.relaxed_continuation, ..config },
         }))
     }
 

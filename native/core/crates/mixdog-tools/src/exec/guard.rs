@@ -438,10 +438,14 @@ pub fn guard_shell_call(command: &str, cwd: Option<&str>, background: bool, powe
 /// [guard_shell_call] with the session's tool surface: a command the built-in tools cover whole
 /// still runs, with [`SHELL_FILE_READ_NOTE`] added when the session offers every tool that covers
 /// it. A call that runs elsewhere than the session directory (its own cwd, a leading cd) is never
-/// covered, since the tools resolve paths in the session's.
+/// covered, since the tools resolve paths in the session's. The note is left out when the conversation's harness
+/// suppresses it ([`mixdog_core_api::domain::harness_knobs::ToolKnobs::suppress_shell_file_read_note`]); the command runs as before.
 pub(crate) async fn guard_call(ctx: &ToolContext, command: &str, cwd: Option<&str>, background: bool, powershell: bool) -> Guarded {
     let mut guarded = guard_shell_call(command, cwd, background, powershell);
     let Guarded::Run { command, cwd: None, notes } = &mut guarded else { return guarded };
+    if ctx.options.harness.suppress_shell_file_read_note {
+        return guarded;
+    }
     let Some(offered) = &ctx.options.offered_tools else { return guarded };
     if let Some(calls) = super::cover::covering_tool_calls(ctx, command, powershell).await
         && calls.iter().all(|call| offered.iter().any(|name| name == call.tool))
@@ -593,6 +597,18 @@ mod tests {
                 assert!(!text.contains(line), "{command}: {line} in {text}");
             }
         }
+    }
+
+    /// A harness that suppresses the note changes nothing but the note: the command still runs, and an unpinned call keeps it.
+    #[tokio::test]
+    async fn a_suppressing_harness_leaves_out_only_the_file_read_note() {
+        let (_dir, mut ctx) = session(ALL);
+        let noted = Guarded::Run { command: "cat small.txt".to_owned(), cwd: None, notes: vec![SHELL_FILE_READ_NOTE.to_owned()] };
+        assert_eq!(guard_call(&ctx, "cat small.txt", None, false, false).await, noted);
+        ctx.options.harness.suppress_shell_file_read_note = true;
+        runs_unchanged(guard_call(&ctx, "cat small.txt", None, false, false).await, "cat small.txt");
+        ctx.options.harness.suppress_shell_file_read_note = false;
+        assert_eq!(guard_call(&ctx, "cat small.txt", None, false, false).await, noted);
     }
 
     /// Commands with a part no tool covers run with no note and no suggestion: a recursive listing (with a size column), a

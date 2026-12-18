@@ -1105,8 +1105,8 @@ mod unloading {
             })
         }
 
-        async fn harness_pin(&self, _: &str, _: &str) -> Option<String> {
-            Some("freedog".to_owned())
+        async fn harness_pin(&self, _: &str, _: &str) -> Option<(String, HarnessKnobs)> {
+            Some(("freedog".to_owned(), HarnessKnobs { delivery_shell_chars: Some(24_000), ..HarnessKnobs::default() }))
         }
     }
 
@@ -1122,9 +1122,12 @@ mod unloading {
         let host = host_with(Arc::new(Store(Mutex::new(header.clone()))), Arc::new(Pinning("rev-2")), Arc::new(PlainWorkflow));
         let seeded = host.seed(&ThreadId::from("new"), &header).await.expect("seed");
         assert_eq!(harness_keys(&seeded), [Some(json!("freedog")), Some(json!("rev-2")), Some(json!("rev-2"))]);
+        assert_eq!(seeded.get(harness::HEADER_KNOBS), Some(&json!({ "deliveryShellChars": 24000 })), "the knobs are frozen with the pin");
         let unpinned = [None, None, None];
-        assert_eq!(harness_keys(&host.seed_imported(&ThreadId::from("imported"), &header).await.expect("seed")), unpinned);
-        assert_eq!(harness_keys(&host.seed_control(&ThreadId::from("control"), &header).await.expect("seed")), unpinned);
+        let imported = host.seed_imported(&ThreadId::from("imported"), &header).await.expect("seed");
+        assert_eq!((harness_keys(&imported), imported.get(harness::HEADER_KNOBS)), (unpinned.clone(), None));
+        let control = host.seed_control(&ThreadId::from("control"), &header).await.expect("seed");
+        assert_eq!((harness_keys(&control), control.get(harness::HEADER_KNOBS)), (unpinned.clone(), None));
         for extra in [json!({ "sessionMode": "agent" }), json!({ "toolSpec": tool_spec_for_mode("readonly") })] {
             let mut other = header.clone();
             other.extend(extra.as_object().expect("extra").clone());
@@ -1164,6 +1167,7 @@ mod unloading {
         let host = host_with(Arc::new(Store(Mutex::new(header.clone()))), Arc::new(Pinning("")), Arc::new(PlainWorkflow));
         let seeded = host.seed(&ThreadId::from("new"), &header).await.expect("seed");
         assert_eq!(harness_keys(&seeded), [None, None, None]);
+        assert_eq!(seeded.get(harness::HEADER_KNOBS), None, "no knobs outlive the pin they were frozen with");
     }
 
     #[tokio::test]

@@ -67,6 +67,10 @@ const ACTIVE_TURN_CONTINUATION_HEAD: [&str; 6] = [
 const ACTIVE_TURN_CONTINUATION_TOOLS_WITH_ARCHIVE: &str =
     "Use tools only for incomplete or failed work, or to recover missing evidence from an execution archive.";
 const ACTIVE_TURN_CONTINUATION_TOOLS_WITHOUT_ARCHIVE: &str = "Use tools only for incomplete or failed work.";
+/// The tool rule of a conversation pinned to a harness preset, whose rules govern tool use.
+const RELAXED_CONTINUATION_TOOLS_WITH_ARCHIVE: &str =
+    "Use tools as the remaining work needs, including to recover missing evidence from an execution archive.";
+const RELAXED_CONTINUATION_TOOLS_WITHOUT_ARCHIVE: &str = "Use tools as the remaining work needs.";
 const ACTIVE_TURN_CONTINUATION_TAIL: [&str; 2] = ["</active-turn-continuation>", "</system-reminder>"];
 
 /// A compacted conversation ready to hand off to a fresh session (such as an ACP agent session).
@@ -264,7 +268,18 @@ pub fn handoff_lead(summary: &str) -> String {
 /// referring to recovering missing evidence from an execution archive is omitted rather than
 /// claiming access the session does not have.
 pub fn active_turn_continuation_text(archive_accessible: bool) -> String {
-    let tool_rule = if archive_accessible { ACTIVE_TURN_CONTINUATION_TOOLS_WITH_ARCHIVE } else { ACTIVE_TURN_CONTINUATION_TOOLS_WITHOUT_ARCHIVE };
+    active_turn_continuation_text_with(archive_accessible, false)
+}
+
+/// [`active_turn_continuation_text`] whose tool rule is the relaxed one when `relaxed` (a conversation pinned to a harness
+/// preset); every other line is the same.
+pub fn active_turn_continuation_text_with(archive_accessible: bool, relaxed: bool) -> String {
+    let tool_rule = match (relaxed, archive_accessible) {
+        (false, true) => ACTIVE_TURN_CONTINUATION_TOOLS_WITH_ARCHIVE,
+        (false, false) => ACTIVE_TURN_CONTINUATION_TOOLS_WITHOUT_ARCHIVE,
+        (true, true) => RELAXED_CONTINUATION_TOOLS_WITH_ARCHIVE,
+        (true, false) => RELAXED_CONTINUATION_TOOLS_WITHOUT_ARCHIVE,
+    };
     ACTIVE_TURN_CONTINUATION_HEAD.into_iter().chain([tool_rule]).chain(ACTIVE_TURN_CONTINUATION_TAIL).collect::<Vec<_>>().join("\n")
 }
 
@@ -329,6 +344,8 @@ pub struct FreshOptions {
     /// Ephemeral per-request tail reminder (`send.rs` `TailReminder`) appended on the next send,
     /// when known (`None` for manual/between-turns compaction).
     pub tail_reminder: Option<String>,
+    /// The active-turn continuation takes the relaxed tool rule ([`active_turn_continuation_text_with`]).
+    pub relaxed_continuation: bool,
 }
 
 #[derive(Debug)]
@@ -564,7 +581,7 @@ fn fresh_context_summary_message_measured(ctx: &FreshContext<'_>, old_history: &
     (make_summary_message(content), body_bytes, body_tokens)
 }
 
-fn active_turn_continuation(messages: &[AgentMessage]) -> Option<AgentMessage> {
+fn active_turn_continuation(messages: &[AgentMessage], relaxed: bool) -> Option<AgentMessage> {
     let latest = latest_actual_user_instruction_index(messages);
     let pending = pending_task_notification_indexes(messages).last().copied();
     let input = latest.max(pending)?;
@@ -578,7 +595,7 @@ fn active_turn_continuation(messages: &[AgentMessage]) -> Option<AgentMessage> {
     if !after.iter().any(existing) && !after.iter().any(activity) {
         return None;
     }
-    Some(active_turn_continuation_message())
+    Some(AgentMessage::sourced(Source::ActiveTurnContinuation, active_turn_continuation_text_with(true, relaxed)))
 }
 
 /// The user turn that tells the model to resume a request Compact (or a thinking repair) interrupted.
@@ -826,7 +843,7 @@ async fn fresh_layout(
     let extra_room_bytes = if opts.preview && replace_conversation { min_handoff_room_bytes.unwrap_or(0).saturating_sub(summary_body_bytes) } else { 0 };
     let latest_user = latest_actual_user_instruction_index(&source.live).map(|i| source.live[i].clone());
     let turn_input = latest_user.is_some() || !pending_task_notification_indexes(&source.live).is_empty();
-    let continuation = if turn_input && opts.active_turn { active_turn_continuation(&source.live) } else { None };
+    let continuation = if turn_input && opts.active_turn { active_turn_continuation(&source.live, opts.relaxed_continuation) } else { None };
     let tail_options =
         TailOptions { context_window: if opts.context_window > 0 { opts.context_window } else { budget_tokens }, preserve_conversation: !replace_conversation };
     let tail_reminder = opts.tail_reminder.as_deref();

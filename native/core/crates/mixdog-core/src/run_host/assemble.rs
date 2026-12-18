@@ -21,6 +21,7 @@ use mixdog_core_api::domain::common::AbsPath;
 use mixdog_core_api::domain::fs::FileService;
 use mixdog_core_api::domain::process::ProcessManager;
 use mixdog_core_api::domain::provider::RequestThread;
+use mixdog_core_api::domain::harness_knobs::HarnessKnobs;
 use mixdog_core_api::domain::tool::{SurfaceKind, Tool, ToolIo};
 use mixdog_core_api::ids::ThreadId;
 use mixdog_core_session::session::SessionDirectory;
@@ -1103,6 +1104,15 @@ pub trait SessionSeams: Send + Sync + 'static {
     /// `mixdog_store::paths::Paths::data_dir`.
     fn data_dir(&self) -> PathBuf;
 }
+/// The knobs the tool calls of `header`'s turn run with: its pinned preset's, none for an unpinned or `mixdog` one. An ACP
+/// agent's tools are rendered by the ACP server, whose own inline cap would cut grep rows the tool counted as shown, so
+/// grep keeps its upstream limit there.
+fn call_knobs(header: &Header) -> HarnessKnobs {
+    let knobs = HarnessKnobs::from_header(header).unwrap_or_default();
+    let acp = header.get("provider").and_then(Value::as_str).is_some_and(|provider| provider.trim().starts_with("acp-"));
+    if acp { HarnessKnobs { offload_grep_chars: None, ..knobs } } else { knobs }
+}
+
 /// What a request of a thread is made of, the same for the turn that sends it and for the rebuild a
 /// side question forks: the route's provider, the surface's tools, the merged settings and the request
 /// options the header gives.
@@ -1168,6 +1178,7 @@ impl HostRunParts {
             deadline_of: Some(mixdog_agent::tools::read_only_io_deadline()),
             notify: input.notify.clone(),
             review: None,
+            harness: call_knobs(header),
         })
     }
 
@@ -1176,6 +1187,7 @@ impl HostRunParts {
         let todo_guards = Arc::new(
             TodoGuards::new(self.services.seams.todo_view(input.thread, header), hidden)
                 .delegated(super::compaction_world::is_agent_owner(header))
+                .nudges(HarnessKnobs::from_header(header).and_then(|knobs| knobs.todo_nudges) != Some(false))
                 .with_saved(header.get("todoCheck")),
         );
         todo_guards.start_turn(!input.injected).await;
@@ -2305,6 +2317,22 @@ mod tests {
                 "limitScope": { "kind": "account" },
             })
         );
+    }
+
+    /// A call carries its pinned preset's knobs, none beside no pin or a `mixdog` one, and no grep limit on an ACP route.
+    #[test]
+    fn calls_carry_the_pinned_knobs_and_acp_routes_keep_the_grep_limit() {
+        use mixdog_core_api::domain::harness_knobs::ToolKnobs;
+        let header = |extra: Value| json!({ "provider": "anthropic" }).as_object().unwrap().clone().into_iter().chain(extra.as_object().unwrap().clone()).collect::<Header>();
+        let knobs = json!({ "offloadGrepChars": 50000, "deliveryShellChars": 24000, "shellFileReadNote": false });
+        let pinned = call_knobs(&header(json!({ "harnessPresetId": "freedog", "harnessKnobs": knobs })));
+        assert_eq!(pinned.tool_knobs(), ToolKnobs { grep_chars: Some(50_000), delivery_shell_chars: Some(24_000), suppress_shell_file_read_note: true });
+        for stray in [json!({ "harnessKnobs": knobs }), json!({ "harnessPresetId": "mixdog", "harnessKnobs": knobs })] {
+            assert_eq!(call_knobs(&header(stray)), HarnessKnobs::default());
+        }
+        let acp = call_knobs(&header(json!({ "provider": "acp-antigravity", "harnessPresetId": "freedog", "harnessKnobs": knobs })));
+        assert_eq!(acp, HarnessKnobs { offload_grep_chars: None, ..pinned.clone() });
+        assert_eq!(acp.tool_knobs().grep_chars, None);
     }
 }
 

@@ -24,6 +24,7 @@ pub mod common;
 pub mod computer;
 pub mod ext;
 pub mod fs;
+pub mod harness_knobs;
 pub mod image_overlay;
 pub mod image_supply;
 pub mod keepalive;

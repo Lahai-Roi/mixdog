@@ -7,6 +7,7 @@ use std::sync::Weak;
 use async_trait::async_trait;
 use mixdog_agent::env::Clock;
 use mixdog_core_api::CoreError;
+use mixdog_core_api::domain::harness_knobs::HarnessKnobs;
 use mixdog_core_api::domain::tool::Tool;
 use mixdog_core_api::ids::ThreadId;
 use mixdog_core_base::rooms::ids::MIXY_AGENT_ID;
@@ -1478,8 +1479,12 @@ impl LeadSurfaceHost {
         let readonly = header.get("toolSpec") == Some(&tool_spec_for_mode("readonly"));
         let pinnable =
             pin && mode != "agent" && !readonly && mixdog_core_session::session::session_options::header_profile_allowlist(header).is_none();
-        if pinnable && let Some(preset) = s.prompt.harness_pin(&provider, &model).await.filter(|preset| preset != harness::MIXDOG) {
+        if pinnable && let Some((preset, knobs)) = s.prompt.harness_pin(&provider, &model).await.filter(|(preset, _)| preset != harness::MIXDOG) {
             identified.insert(harness::HEADER_PRESET.to_owned(), json!(preset));
+            // Knobs that set nothing are upstream behaviour: no key is written for them.
+            if knobs != HarnessKnobs::default() {
+                identified.insert(harness::HEADER_KNOBS.to_owned(), knobs.to_header_value());
+            }
         }
         let mut session = Value::Object(identified.clone());
         session["tools"] = Value::Array(resolved.iter().map(|tool| session_doc(&s.pool, tool)).collect());
@@ -1520,6 +1525,14 @@ impl LeadSurfaceHost {
         let composed = s.prompt.rebuild(request).await?;
         let profile_revision = composed.profile_revision.clone();
         let harness_revision = composed.harness_revision.clone();
+        // A preset that could not serve between the pin and the composition left the shipped rules: neither its pin nor
+        // its knobs are kept, and the surface is applied to the unpinned session.
+        if harness_revision.is_empty()
+            && let Some(fields) = session.as_object_mut()
+        {
+            fields.shift_remove(harness::HEADER_PRESET);
+            fields.shift_remove(harness::HEADER_KNOBS);
+        }
         session["messages"] = Value::Array(composed.blocks.node_messages());
         // `deferredSurfaceModeForLead(mode)` of the mode the spec was made from.
         let mode = if readonly { "readonly" } else { "lead" };
@@ -1543,14 +1556,9 @@ impl LeadSurfaceHost {
         // The stamp of the profile files the prompt was composed from (`agentProfileRevision`): Mixy's own thread and a
         // bot's home thread change with their `agent.json`, `AGENT.md` and `PERSONA.md`; a coding Lead's is a constant.
         stamp_profile_revisions(&mut seeded, &profile_revision, roster);
-        // A preset that could not serve between the pin and the composition left the shipped rules: no pin is kept for it.
         if seeded.contains_key(harness::HEADER_PRESET) {
-            if harness_revision.is_empty() {
-                seeded.shift_remove(harness::HEADER_PRESET);
-            } else {
-                seeded.insert(harness::HEADER_REVISION.to_owned(), json!(harness_revision));
-                seeded.insert(harness::HEADER_APPLIED_REVISION.to_owned(), json!(harness_revision));
-            }
+            seeded.insert(harness::HEADER_REVISION.to_owned(), json!(harness_revision));
+            seeded.insert(harness::HEADER_APPLIED_REVISION.to_owned(), json!(harness_revision));
         }
         Ok(seeded)
     }

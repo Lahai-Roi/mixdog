@@ -6215,6 +6215,7 @@ impl Harness {
             deadline_of: None,
             notify: None,
             review: None,
+            harness: Default::default(),
         }
     }
 

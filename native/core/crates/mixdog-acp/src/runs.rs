@@ -15,6 +15,7 @@ use mixdog_agent::limits::MAX_OUTPUT_RESUME_PROMPT;
 use mixdog_agent::limits::REFUSAL_RECOVERY_PROMPT;
 use mixdog_agent::response::Termination;
 use mixdog_core_api::domain::common::AbsPath;
+use mixdog_core_api::domain::harness_knobs::HarnessKnobs;
 use mixdog_core_ports::ports::route_facts::AgentAskError;
 use mixdog_core_run::run_host::progress::RunProgress;
 use mixdog_core_session::session::RunOutcome;
@@ -720,6 +721,7 @@ fn clone_turn_context(base: &TurnContext, record: Option<HeaderChange>, mid_turn
         defer_final: base.defer_final.clone(),
         defer_cut_short_notice: base.defer_cut_short_notice,
         tail_reminder: base.tail_reminder.clone(),
+        relaxed_continuation: base.relaxed_continuation,
         fit: base.fit.clone(),
     }
 }
@@ -1213,7 +1215,7 @@ async fn serve_with_refusal(
         }
         let archive_accessible = session_can_read_archive(&new_session, context.calls.as_deref());
         let lead = summary.render_lead(archive_accessible);
-        let base_continuation = mixdog_agent::compact::fresh::active_turn_continuation_text(archive_accessible).to_owned();
+        let base_continuation = mixdog_agent::compact::fresh::active_turn_continuation_text_with(archive_accessible, context.relaxed_continuation);
         let continuation = match context.tail_reminder.as_deref().filter(|t| !t.is_empty()) {
             Some(tail) => format!("{base_continuation}\n\n{tail}"),
             None => base_continuation,
@@ -1931,6 +1933,7 @@ pub async fn drive(agents: &Arc<Agents>, preset: &AgentPreset, now_ms: Arc<dyn F
         defer_final,
         defer_cut_short_notice: false,
         tail_reminder,
+        relaxed_continuation: HarnessKnobs::from_header(&header).is_some(),
         fit: agents.parts.fit.clone(),
     };
     let stop = context.cancel.clone();
@@ -2158,6 +2161,7 @@ pub(crate) async fn ask_routed<'a>(
             defer_final: None,
             defer_cut_short_notice: false,
             tail_reminder: None,
+            relaxed_continuation: false,
             fit: agents.parts.fit.clone(),
         };
         let end = crate::turn::run(&session, Arc::new(surface.clone()), Ask::Prompt(blocks), context).await;

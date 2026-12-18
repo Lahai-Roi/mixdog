@@ -4,12 +4,15 @@ pub(crate) mod listing;
 mod retained;
 mod zone_names;
 
+use mixdog_core_api::domain::harness_knobs::HarnessKnobs;
 use mixdog_core_prompt::prompt::notice;
 use mixdog_core_session::session::prompt_notice::Revisions;
 use mixdog_core_session::session::reminders;
 use mixdog_core_session::session::thread_switches::mode_notice_text;
 use mixdog_store::schema::record::Header;
 use serde_json::Value;
+
+use super::tool_surface::grouped;
 
 pub use self::clock::prompt_content_text;
 pub use self::listing::AgentEntry;
@@ -134,5 +137,103 @@ pub fn build(facts: &Facts<'_>) -> Result<Reminders, String> {
     {
         push(start);
     }
+    if let Some(meter) = meter_line(header, facts.now_ms) {
+        push(meter);
+    }
     Ok(Reminders { block: parts.join("\n\n"), agent_listing: listed.map(|listed| listed.meta), revisions })
+}
+
+/// The turn meter a pinned preset with `meter.enabled` asks for: one line at the end of the user turn's reminders (never the
+/// system prefix), with each configured field the record already holds. None on an Antigravity route, whose prompt the
+/// meter would make differ on every turn, and when no field has a value.
+fn meter_line(header: &Header, now_ms: f64) -> Option<String> {
+    let knobs = HarnessKnobs::from_header(header).filter(|knobs| knobs.meter_enabled == Some(true))?;
+    let provider = header.get("provider").and_then(Value::as_str).map(str::trim).unwrap_or_default();
+    if matches!(provider, "acp-antigravity" | "acp-antigravity-cli") {
+        return None;
+    }
+    let positive = |key: &str| header.get(key).and_then(Value::as_f64).filter(|n| n.is_finite() && *n >= 1.0).map(|n| n.floor() as u64);
+    let used = positive("lastContextTokens").filter(|_| header.get("lastContextTokensStaleAfterCompact") != Some(&Value::Bool(true)));
+    let window = positive("contextWindow").or_else(|| positive("rawContextWindow"));
+    let fields = knobs.meter_fields.unwrap_or_else(|| vec!["context".to_owned(), "elapsed".to_owned()]);
+    let shown: Vec<String> = fields
+        .iter()
+        .filter_map(|field| match field.as_str() {
+            "context" => used.map(|used| match window {
+                Some(window) => format!("context {}/{} ({}%)", grouped(used), grouped(window), used.saturating_mul(100) / window),
+                None => format!("context {}", grouped(used)),
+            }),
+            "tokens" => used.map(|used| format!("tokens {}", grouped(used))),
+            "cache" => positive("lastProviderCachedPrefixTokens").map(|cached| format!("cache {}", grouped(cached))),
+            "elapsed" => positive("createdAt").map(|created| {
+                let minutes = ((now_ms - created as f64).max(0.0) / 60_000.0).floor() as u64;
+                if minutes < 60 { format!("elapsed {minutes}m") } else { format!("elapsed {}h{:02}m", minutes / 60, minutes % 60) }
+            }),
+            _ => None,
+        })
+        .collect();
+    (!shown.is_empty()).then(|| format!("[meter] {}", shown.join(" · ")))
+}
+
+#[cfg(test)]
+mod meter_tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn header(value: Value) -> Header {
+        value.as_object().cloned().unwrap_or_default()
+    }
+
+    /// The meter shows only for a pinned preset that enables it, off an Antigravity route, with the fields it names.
+    #[test]
+    fn the_meter_line_follows_the_pinned_knobs() {
+        let record = |knobs: Value, provider: &str| {
+            header(json!({
+                "provider": provider,
+                "harnessPresetId": "freedog",
+                "harnessKnobs": knobs,
+                "lastContextTokens": 50_000,
+                "contextWindow": 200_000,
+                "lastProviderCachedPrefixTokens": 40_000,
+                "createdAt": 1_000_000,
+            }))
+        };
+        let on = json!({ "meterEnabled": true, "meterFields": ["context", "cache", "elapsed"] });
+        let now = 1_000_000.0 + 75.0 * 60_000.0;
+        assert_eq!(meter_line(&record(on.clone(), "anthropic"), now).as_deref(), Some("[meter] context 50,000/200,000 (25%) · cache 40,000 · elapsed 1h15m"));
+        assert_eq!(meter_line(&record(on.clone(), "acp-antigravity"), now), None);
+        assert_eq!(meter_line(&record(json!({ "meterEnabled": false, "meterFields": ["context"] }), "anthropic"), now), None);
+        let mut stray = record(on.clone(), "anthropic");
+        stray.remove("harnessPresetId");
+        assert_eq!(meter_line(&stray, now), None);
+        assert_eq!(meter_line(&header(json!({ "provider": "anthropic" })), now), None);
+    }
+
+    /// A turn of an unpinned conversation carries the same block as before; an enabled meter is its last part.
+    #[test]
+    fn the_meter_is_the_last_reminder_and_absent_without_knobs() {
+        let facts = |header: &Header| -> Reminders {
+            build(&Facts {
+                header,
+                prior: &[],
+                prompt_text: "",
+                genuine: false,
+                current_agents: None,
+                mode_instructions: None,
+                goal: Some("<system-reminder>goal</system-reminder>"),
+                hidden_agent: false,
+                now_ms: 0.0,
+            })
+            .expect("reminders")
+        };
+        let plain = header(json!({ "provider": "anthropic", "lastContextTokens": 10 }));
+        let plain_block = facts(&plain).block;
+        let mut metered = plain.clone();
+        metered.insert("harnessPresetId".into(), json!("freedog"));
+        metered.insert("harnessKnobs".into(), json!({ "meterEnabled": true, "meterFields": ["context"] }));
+        assert_eq!(facts(&metered).block, format!("{plain_block}\n\n[meter] context 10"));
+        metered.insert("harnessKnobs".into(), json!({ "meterEnabled": false }));
+        assert_eq!(facts(&metered).block, plain_block);
+    }
 }

@@ -631,6 +631,7 @@ impl ExecRuntime {
         time_limit_ms: u64,
         review: Option<Arc<dyn TurnReviewApi>>,
         notify: Option<ToolNotify>,
+        delivery_chars: Option<u64>,
         cancel: &CancellationToken,
         spawn_limit: Option<(Duration, u64)>,
     ) -> Result<Arc<Job>, StartError> {
@@ -674,6 +675,7 @@ impl ExecRuntime {
             wait_hits: AtomicU32::new(0),
             survivors: false,
             notify,
+            delivery_chars,
             recovered: None,
             incarnation,
             state: Mutex::new(JobState::new(oem)),
@@ -699,6 +701,7 @@ impl ExecRuntime {
         time_limit_ms: u64,
         review: Option<Arc<dyn TurnReviewApi>>,
         notify: Option<ToolNotify>,
+        delivery_chars: Option<u64>,
     ) -> (Arc<Job>, CancellationToken, spill::LogWriter) {
         let [stdout_log, stderr_log] = spill::log_paths(&self.config.spill_dir, &task_id);
         let logs = spill::LogWriter::new(self.config.lanes.pty, &stdout_log, &stderr_log);
@@ -744,6 +747,7 @@ impl ExecRuntime {
             wait_hits: AtomicU32::new(0),
             survivors: false,
             notify,
+            delivery_chars,
             recovered: None,
             incarnation,
             state: Mutex::new(state),
@@ -1098,6 +1102,7 @@ impl ExecRuntime {
             wait_hits: AtomicU32::new(0),
             survivors: true,
             notify: job.notify.clone(),
+            delivery_chars: job.delivery_chars,
             recovered: None,
             incarnation,
             state: Mutex::new(JobState::new(self.config.oem)),
@@ -1351,6 +1356,7 @@ impl ExecRuntime {
             wait_hits: AtomicU32::new(0),
             survivors: false,
             notify: None,
+            delivery_chars: None,
             recovered: Some(end),
             incarnation: None,
             state: Mutex::new(state),

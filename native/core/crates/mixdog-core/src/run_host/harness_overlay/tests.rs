@@ -141,15 +141,17 @@ async fn an_overlay_composed_from_its_reads_is_the_one_read_from_the_disk() {
     assert!(lite.contains("Extra rule.") && !lite.contains(&results[0].1.0[0][..40]), "{lite}");
 }
 
-/// The active preset pins a new Lead conversation only when its `appliesTo` names the model.
+/// The active preset pins a new Lead conversation only when its `appliesTo` names the model, with the knobs it resolves to.
 #[test]
 fn the_active_preset_pins_only_the_models_it_applies_to() {
     let data = tempfile::tempdir().unwrap();
     let plugin = plugin_root();
-    let pin = |model: &str| harness_pin(&LiveFiles, &plugin, data.path(), model);
+    let pin = |model: &str| harness_pin(&LiveFiles, &plugin, data.path(), model).map(|(preset, _)| preset);
     assert_eq!(pin("claude-opus-5-5"), None, "no active.json is mixdog");
     write(data.path(), &[("harness/active.json", r#"{"presetId":"freedog"}"#)]);
     assert_eq!(pin("claude-opus-5-5").as_deref(), Some("freedog"));
+    let (_, knobs) = harness_pin(&LiveFiles, &plugin, data.path(), "claude-opus-5-5").expect("pinned");
+    assert_eq!((knobs.delivery_shell_chars, knobs.idle_auto_clear, knobs.repeat_fail_limit), (Some(24_000), Some(false), Some(3)));
     assert_eq!(pin("anthropic-oauth/claude-opus-5-5").as_deref(), Some("freedog"));
     assert_eq!(pin("gpt-6.3-astra").as_deref(), Some("freedog"));
     assert_eq!(pin("claude-sonnet-4-5"), None);

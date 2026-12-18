@@ -136,6 +136,7 @@ fn the_shipped_freedog_preset_parses_cleanly() {
     assert_eq!(preset.base, MIXDOG);
     assert_eq!(preset.rules.as_ref().and_then(|rules| rules.mode), Some(RulesMode::Replace));
     assert_eq!(inert_keys(&raw), INERT_KEYS.to_vec());
+    assert_eq!(inert_keys(&raw), ["skills", "compaction.auto", "compaction.autoCompactTokenLimit", "compaction.timeoutMs"]);
     let compaction = preset.compaction.as_ref().expect("compaction");
     assert_eq!((compaction.summary_mode, compaction.idle_auto_clear), (Some(SummaryMode::OwnModel), Some(false)));
     assert_eq!(preset.offload.as_ref().and_then(|offload| offload.preview_chars), Some(8000));
@@ -150,6 +151,55 @@ fn the_shipped_freedog_preset_parses_cleanly() {
     let loaded = load(&Disk, &Layout { upstream_rules: &rules, shipped_presets: &shipped, data_dir: Path::new("/no-data") }, FREEDOG).expect("freedog resolves");
     assert_eq!(enabled_ids(&loaded), ["shared/00-core", "shared/10-boundaries", "lead/LEAD"]);
     assert!(loaded.fallback.is_none());
+    let knobs = loaded.knobs();
+    assert_eq!(knobs.eager_native.as_ref().map(Vec::len), Some(16));
+    assert_eq!((knobs.offload_grep_chars, knobs.offload_preview_chars, knobs.delivery_shell_chars), (Some(50_000), Some(8000), Some(24_000)));
+    assert_eq!((knobs.idle_auto_clear, knobs.summary_mode.as_deref(), knobs.repeat_fail_limit), (Some(false), Some("self"), Some(3)));
+    assert_eq!((knobs.todo_nudges, knobs.shell_file_read_note, knobs.meter_enabled), (Some(false), Some(false), Some(false)));
+}
+
+#[test]
+fn inert_keys_are_dotted_and_only_the_ones_a_document_sets() {
+    assert!(inert_keys(&json!({ "tools": {}, "offload": { "grepChars": 1 }, "compaction": { "summaryMode": "self" } })).is_empty());
+    assert_eq!(inert_keys(&json!({ "compaction": { "autoCompactTokenLimit": null } })), ["compaction.autoCompactTokenLimit"]);
+    assert_eq!(inert_keys(&json!({ "skills": { "listing": "trigger" }, "compaction": { "timeoutMs": 1 } })), ["skills", "compaction.timeoutMs"]);
+}
+
+/// Each knob comes from the nearest layer that sets it: a user preset's own field over its `freedog` base's, the base's
+/// where the user preset leaves the field (or its whole section) out; `mixdog` has none.
+#[test]
+fn knobs_inherit_field_by_field_down_the_chain() {
+    let mut mem = world();
+    let roots = roots();
+    mem.put(
+        roots.1.join("freedog/preset.json"),
+        &json!({
+            "schemaVersion": 1, "id": "freedog", "label": "Freedog", "base": "mixdog",
+            "rules": { "mode": "replace" },
+            "tools": { "eager": { "native": ["shell", "read"], "bridge": ["shell"] } },
+            "offload": { "grepChars": 50000, "previewChars": 8000 },
+            "compaction": { "idleAutoClear": false, "summaryMode": "self" },
+            "guards": { "todoNudges": false, "shellFileReadNote": false }
+        })
+        .to_string(),
+    );
+    user(
+        &mut mem,
+        "lite",
+        json!({
+            "schemaVersion": 1, "id": "lite", "label": "Lite", "base": "freedog",
+            "tools": { "eager": { "native": ["read"] } },
+            "offload": { "grepChars": 20000 },
+            "compaction": { "summaryMode": "smart" },
+            "loopGuard": { "repeatFailLimit": 5 }
+        }),
+    );
+    let knobs = load(&mem, &layout(&roots), "lite").expect("lite").knobs();
+    assert_eq!((knobs.eager_native, knobs.eager_bridge), (Some(vec!["read".to_owned()]), Some(vec!["shell".to_owned()])));
+    assert_eq!((knobs.offload_grep_chars, knobs.offload_preview_chars, knobs.offload_default_chars), (Some(20_000), Some(8000), None));
+    assert_eq!((knobs.idle_auto_clear, knobs.summary_mode.as_deref(), knobs.repeat_fail_limit), (Some(false), Some("smart"), Some(5)));
+    assert_eq!((knobs.todo_nudges, knobs.shell_file_read_note, knobs.meter_enabled), (Some(false), Some(false), None));
+    assert_eq!(load(&mem, &layout(&roots), MIXDOG).expect("mixdog").knobs(), HarnessKnobs::default());
 }
 
 #[test]

@@ -702,8 +702,36 @@ async fn shared_handoff_lead_and_active_turn_continuation_match_ordinary_wording
     assert!(without_archive.contains(not_permission), "{without_archive}");
     assert!(active_turn_continuation_text(true).contains(not_permission));
     assert!(!SUMMARY_PREFIX.contains(not_permission), "the summary prefix stays byte-identical so cached prefixes hold: {SUMMARY_PREFIX}");
-}
 
+    // A pinned conversation's pass relaxes the tool rule only: every other line, the permission line included, stays.
+    use mixdog_agent::compact::fresh::active_turn_continuation_text_with;
+    let relaxed = fresh_context_compact_messages(
+        &ctx,
+        &messages,
+        100_000,
+        &FreshOptions {
+            force: true,
+            active_turn: true,
+            handoff_text: "Summary body.".into(),
+            context_window: 500_000,
+            relaxed_continuation: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let relaxed_cont =
+        relaxed.messages.iter().find(|m| m.source == Some(mixdog_agent::message::Source::ActiveTurnContinuation)).expect("relaxed active-turn continuation");
+    assert_eq!(relaxed_cont.text(), active_turn_continuation_text_with(true, true));
+    for archive in [true, false] {
+        assert_eq!(active_turn_continuation_text_with(archive, false), active_turn_continuation_text(archive));
+        let (strict, loose) = (active_turn_continuation_text(archive), active_turn_continuation_text_with(archive, true));
+        let differing: Vec<(&str, &str)> = strict.lines().zip(loose.lines()).filter(|(a, b)| a != b).collect();
+        assert_eq!(differing.len(), 1, "only the tool rule differs: {differing:?}");
+        assert!(differing[0].0.starts_with("Use tools only for") && differing[0].1.starts_with("Use tools as the remaining work needs"), "{differing:?}");
+        assert!(loose.contains(not_permission) && strict.lines().count() == loose.lines().count());
+    }
+}
 #[test]
 fn handoff_lead_preserves_trailing_whitespace_of_retained_tool_results() {
     use mixdog_agent::compact::fresh::Handoff;

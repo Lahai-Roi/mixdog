@@ -292,7 +292,7 @@ async fn the_list_adds_the_active_choice_and_each_preset() {
     assert_eq!(freedog["id"], "freedog");
     assert_eq!((freedog["shipped"].clone(), freedog["readOnly"].clone(), freedog["active"].clone()), (json!(true), json!(true), json!(false)));
     assert_eq!((freedog["base"].clone(), freedog["mode"].clone(), freedog["disabled"].clone()), (json!("mixdog"), json!("replace"), json!(["shared/25-plan"])));
-    assert_eq!(freedog["inertKeys"], json!(["tools", "skills", "offload", "delivery", "compaction", "loopGuard", "guards", "meter"]));
+    assert_eq!(freedog["inertKeys"], json!(["skills", "compaction.auto", "compaction.autoCompactTokenLimit", "compaction.timeoutMs"]));
     assert!(freedog["contentRevision"].as_str().is_some_and(|revision| revision.len() == 24));
     assert!(freedog.get("blocks").is_none() && freedog.get("problem").is_none(), "{freedog}");
     assert!(items.iter().all(|item| item.get("body").is_none() || item["group"] != "harness"));

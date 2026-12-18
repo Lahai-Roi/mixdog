@@ -1971,9 +1971,12 @@ impl Tool for GrepTool {
     async fn call(&self, ctx: &ToolContext, args: JsonValue) -> ToolOutcome {
         let output = with_broad_times(self.respond(ctx, args.clone())).await?;
         // An answer past the inline limit reaches the model as a preview, which shows none of its rows for sure; a list
-        // of files or of counts shows no row of any file.
+        // of files or of counts shows no row of any file. The limit is the conversation's pinned one, which is also the
+        // threshold its offload applies to a grep, so no row is noted for an answer the offload cuts.
+        let inline_limit =
+            ctx.options.harness.grep_chars.filter(|n| *n > 0).map_or(super::super::view::GREP_INLINE_MAX, |n| usize::try_from(n).unwrap_or(usize::MAX));
         if let (Some(response), Some(ToolPart::Text(text))) = (ctx.options.response, output.parts.first())
-            && text.encode_utf16().count() <= super::super::view::GREP_INLINE_MAX
+            && text.encode_utf16().count() <= inline_limit
             && let Ok(args) = promote_output_mode(promote_legacy_args(args, true))
             && mode_of(&args) == Mode::Content
             && !arg_bool(&args, "-o")

@@ -13,6 +13,7 @@ use mixdog_agent::compact::fresh::AttachmentSeam;
 use mixdog_agent::compact::summary_run::SummaryMode;
 use mixdog_agent::compact::triggers::ToolMediaMeter;
 use mixdog_agent::env::{Clock, Compactor};
+use mixdog_core_api::domain::harness_knobs::HarnessKnobs;
 use mixdog_core_api::ids::ThreadId;
 use mixdog_protocol::ProviderId;
 use mixdog_store::schema::record::Header;
@@ -96,6 +97,15 @@ fn summary_mode(config: Option<&Value>) -> SummaryMode {
     SummaryMode::normalize(mode, maintainer)
 }
 
+/// The summary mode of `header`'s conversation: its pinned preset's `compaction.summaryMode`, else the saved
+/// `config.compaction`'s ([`summary_mode`]).
+pub(crate) fn session_summary_mode(header: &Header, config: Option<&Value>) -> SummaryMode {
+    match HarnessKnobs::from_header(header).and_then(|knobs| knobs.summary_mode) {
+        Some(mode) => SummaryMode::normalize(Some(mode.as_str()), None),
+        None => summary_mode(config),
+    }
+}
+
 /// `positiveInt(sessionRef.compaction.conversationThresholdTokens)`.
 fn conversation_threshold(header: &Header) -> Option<u64> {
     mixdog_agent::agent_tool::scope::positive_int(header.get("compaction").and_then(|c| c.get("conversationThresholdTokens")))
@@ -113,7 +123,8 @@ impl SessionCompactors {
     /// The session's compactor; `None` when the session knows no boundary (Node has no policy).
     async fn fresh(&self, thread: &ThreadId, header: &Header, prior: &[Value], input: CompactorInput) -> Option<Arc<FreshCompactor>> {
         let session = self.session(thread, header, prior, input).await;
-        let (planned, config) = PlannedHandoff::for_session(&session)?;
+        let (planned, mut config) = PlannedHandoff::for_session(&session)?;
+        config.relaxed_continuation = HarnessKnobs::from_header(header).is_some();
         let summary = self.world.handoff(thread, header, &self.clock, planned);
         Some(Arc::new(FreshCompactor { parts: session.parts, triggers: Some(session.triggers), summary: Some(summary), config }))
     }
@@ -157,7 +168,7 @@ impl SessionCompactors {
             triggers: TriggerSeams { tool_media: facts.tool_media, native_pdf: facts.native_pdf },
             fork: Arc::new(SessionFork::new(facts.saved_request, self.clock.clone(), facts.fork_sender)),
             resolver: Arc::new(SummaryRoutes::new(facts.summary)),
-            summary_mode: summary_mode(self.world.compaction_config().as_ref()),
+            summary_mode: session_summary_mode(header, self.world.compaction_config().as_ref()),
             conversation_threshold_tokens: conversation_threshold(header),
         }
     }
@@ -430,6 +441,30 @@ mod tests {
         for (config, want) in cases {
             assert_eq!(summary_mode(config.as_ref()), want, "{config:?}");
         }
+    }
+
+    /// A conversation pinned with `compaction.summaryMode` summarizes in that mode whatever the saved config says, and its
+    /// compactor resumes a turn with the relaxed tool rule; stray knobs beside no pin or a `mixdog` one change neither.
+    #[tokio::test]
+    async fn a_pinned_conversation_takes_its_summary_mode_and_relaxed_continuation() {
+        let saved = json!({ "summaryMode": "maintainer" });
+        let with = |extra: Value| {
+            let mut header = header("openai", json!({}));
+            header.extend(extra.as_object().cloned().unwrap_or_default());
+            header
+        };
+        let knobs = json!({ "summaryMode": "self" });
+        let pinned = with(json!({ "harnessPresetId": "freedog", "harnessKnobs": knobs }));
+        assert_eq!(session_summary_mode(&pinned, Some(&saved)), SummaryMode::Session);
+        for stray in [with(json!({ "harnessKnobs": knobs })), with(json!({ "harnessPresetId": "mixdog", "harnessKnobs": knobs })), with(json!({}))] {
+            assert_eq!(session_summary_mode(&stray, Some(&saved)), SummaryMode::Maintainer);
+        }
+        let rows = Arc::new(StoredRows::new());
+        let (compactors, _) = source(Some(saved));
+        let relaxed = compactors.fresh(&thread(), &pinned, &[], input(Some(200_000), &rows)).await.unwrap();
+        assert!(relaxed.config.relaxed_continuation);
+        let plain = compactors.fresh(&thread(), &with(json!({ "harnessKnobs": knobs })), &[], input(Some(200_000), &rows)).await.unwrap();
+        assert!(!plain.config.relaxed_continuation);
     }
 
     #[tokio::test]

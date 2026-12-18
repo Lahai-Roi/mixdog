@@ -1769,6 +1769,18 @@ const RECEIPTS_SHED_EVERY: usize = 256;
 /// `saveSession`'s debounce (`store.mjs`: "debounced (150 ms) unless `opts.immediate`").
 const USAGE_SAVE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(150);
 
+/// The usage books' write load, counted always: the header changes put behind the debounce, and the meta records the
+/// debounced saves wrote of them.
+static USAGE_DEFERRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static USAGE_SAVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `(deferred, saved)`: the usage header changes the process's sessions deferred and the meta records their debounced saves
+/// wrote, since the process started.
+#[allow(dead_code, reason = "read by tests and probes that compare the write load of two builds")]
+pub(crate) fn usage_save_counts() -> (u64, u64) {
+    (USAGE_DEFERRED.load(std::sync::atomic::Ordering::Relaxed), USAGE_SAVED.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 /// How long a draft file whose removal failed first waits before it is removed again ([`SessionActor::draft_failed`]); each
 /// round that still owes a write doubles the wait, up to [`DRAFT_RETRY_MAX`].
 const DRAFT_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
@@ -3073,6 +3085,7 @@ impl SessionActor {
 
     fn defer_header(&mut self, change: Option<HeaderChange>) {
         let Some(change) = change else { return };
+        USAGE_DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let meta = Arc::new(Record::Meta(MetaRecord { op: None, change: Slot::Inline(change.clone()) }));
         self.projected.apply(&Change::Record { record: meta, display: Display::None }, None);
         let unsaved = self.usage_unsaved.get_or_insert_with(HeaderChange::default);
@@ -3102,6 +3115,7 @@ impl SessionActor {
     fn save_usage(&mut self) {
         self.usage_save_armed = false;
         if let Some(change) = self.usage_unsaved.take() {
+            USAGE_SAVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let meta = Record::Meta(MetaRecord { op: None, change: Slot::Inline(change) });
             self.accept_record(meta, Class::Normal, Display::None, Vec::new(), Vec::new());
         }

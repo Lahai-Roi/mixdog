@@ -1107,6 +1107,7 @@ impl RunParts for Parts {
                 deadline_of: None,
                 notify: input.notify.clone(),
                 review: None,
+                harness: Default::default(),
             },
             gate: Box::new(|_| Arc::new(AllowAll)),
             worktree: self.workspace.to_string_lossy().into_owned(),

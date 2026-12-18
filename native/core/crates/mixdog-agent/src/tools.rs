@@ -108,6 +108,9 @@ pub struct ToolEnv {
     pub notify: Option<ToolNotify>,
     /// The turn review the edit tools publish their per-call card diff to (`registerEditToolUiDiff`).
     pub review: Option<Arc<dyn mixdog_core_api::turn_review::TurnReviewApi>>,
+    /// The conversation's pinned harness knobs: the run's offload reads them and every call carries their per-call subset
+    /// in its options; `Default` is upstream behaviour.
+    pub harness: mixdog_core_api::domain::harness_knobs::HarnessKnobs,
 }
 
 /// Node `path.resolve(cwd, value)`: the path against `cwd`, with `.` and `..` removed and no file system consulted.
@@ -751,6 +754,7 @@ mod tests {
                 deadline_of: deadline.map(|d| Arc::new(move |_: &ToolSpec| Some(d)) as DeadlineFn),
                 notify: None,
                 review: None,
+                harness: Default::default(),
             },
             signal: crate::cancel::Cancel::from_token(&cancel),
             cancel,
@@ -1379,6 +1383,7 @@ fn tool_context(
             user_invoked: false,
             response: env.response,
             ignore_user_input_wake: env.ignore_user_input_wake,
+            harness: env.tool_env.harness.tool_knobs(),
         },
         review: env.tool_env.review.clone(),
     }
