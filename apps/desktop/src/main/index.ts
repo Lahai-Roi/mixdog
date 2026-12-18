@@ -4,6 +4,7 @@ import * as nodeModule from 'node:module';
 import { constants as osConstants, freemem, hostname, setPriority, totalmem } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setMainOutputDir } from './built-paths';
+import { createLocalRelayHost } from './local-relay-host';
 import { loginTakeoverOf } from './browser/login-takeover-snapshot';
 import { installRendererConsoleErrorTail } from './renderer-console-error-tail';
 import { inlineBootScriptHash, withInlineBootScript } from './renderer-csp';
@@ -1878,6 +1879,7 @@ function scheduleDeferredDesktopServices(window: BrowserWindow): void {
           await disposeDesktopResources();
           // The quit sequence does not run after this (quitAfterDispose), so a core this app started ends here.
           await stopLocalCore();
+          await localRelayHost.stop({ preserve: false });
           quitAfterDispose = true;
         },
         async () => {
@@ -2100,6 +2102,8 @@ async function stopLocalCore(): Promise<void> {
 
 // Windows vanish the moment a quit begins; detach, daemon stop and the
 // PostgreSQL behind it finish in this still-running main process afterwards.
+const localRelayHost = createLocalRelayHost();
+
 const quitSequence = createDesktopQuitSequence({
   windows: () => BrowserWindow.getAllWindows(),
   teardown: async () => {
@@ -2107,6 +2111,7 @@ const quitSequence = createDesktopQuitSequence({
     windowIpcDisposers.clear();
     await disposeDesktopResources();
     await stopLocalCore();
+    await localRelayHost.stop({ preserve: releaseCoreAtQuit });
   },
   // A teardown step that never settles (a detach or a stop waiting on a hung core) must not keep the quitting app, its core and
   // the single-instance lock alive: the next launch would wait on them behind a black window.
@@ -3637,6 +3642,7 @@ if (holdsSingleInstanceLock) {
   openLinkedSession(primaryActivation, process.argv);
 
   loginShellEnvironmentReady = adoptLoginShellEnvironment();
+  void localRelayHost.start().catch(() => undefined);
   startDaemonService();
 
   void app
