@@ -61,6 +61,7 @@ test('the rail runs in Basics, AI behavior, Integrations and Support sections, B
       'context',
       'work',
       'delegation',
+      'harness',
       'worktrees',
       'providers',
       'models',

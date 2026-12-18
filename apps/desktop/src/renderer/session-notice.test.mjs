@@ -139,6 +139,42 @@ test('coded transcript notice renders in Korean with Show details for raw error,
       document.querySelector('.compaction-divider[role="status"] span').textContent,
       '[Lead] 응답 모델 변경: Claude 5'
     );
+    const childSwitch = {
+      kind: 'notice',
+      id: 'n-2f',
+      tone: 'info',
+      code: 'child-route-switched',
+      params: {
+        childId: 'child-1',
+        tag: 'w1',
+        label: 'worker',
+        fromProvider: 'openai',
+        fromModel: 'gpt-5',
+        toProvider: 'xai',
+        toModel: 'grok-4',
+        phase: 'fallback',
+        dedupId: 'child-1:turn-1:fallback:openai/gpt-5>xai/grok-4',
+      },
+      text: '[w1] Response model changed: openai/gpt-5 → xai/grok-4',
+    };
+    const { modelDisplayName } = await import('./provider-display.tsx');
+    await act(async () => root.render(React.createElement(TranscriptRow, { item: childSwitch, sessionId: 'sess-1' })));
+    assert.equal(
+      document.querySelector('.compaction-divider[role="status"]').textContent,
+      `[w1] 응답 모델 변경: ${modelDisplayName('gpt-5', 'openai')} → ${modelDisplayName('grok-4', 'xai')}`
+    );
+    const childSwitchNoFrom = {
+      ...childSwitch,
+      params: { tag: 'w1', fromProvider: '', fromModel: '', toProvider: 'xai', toModel: 'grok-4' },
+    };
+    await act(async () =>
+      root.render(React.createElement(TranscriptRow, { item: childSwitchNoFrom, sessionId: 'sess-1' }))
+    );
+    assert.equal(
+      document.querySelector('.compaction-divider[role="status"]').textContent,
+      `[w1] 응답 모델 변경: ${modelDisplayName('grok-4', 'xai')}`
+    );
+
     const unknownCode = {
       kind: 'notice',
       id: 'n-3',
@@ -446,6 +482,7 @@ test('every shared session notice code renders localized Korean copy with no uni
     'provider-images-not-sent': { count: '2', model: 'gpt-5' },
     'route-switched': { from: 'Claude 5', to: 'GPT-6', reason: 'auth_required' },
     'route-recovered': { from: 'GPT-6', to: 'Claude 5' },
+    'child-route-switched': { tag: 'w1', fromProvider: 'openai', fromModel: 'gpt-5', toProvider: 'xai', toModel: 'grok-4' },
     'mcp-sign-in-started': { name: 'linear' },
     'mcp-signed-out': { name: 'linear' },
     'acp-agent-off': {},

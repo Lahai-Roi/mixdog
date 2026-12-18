@@ -1,0 +1,161 @@
+use std::path::Path;
+use std::path::PathBuf;
+
+use mixdog_core_prompt::prompt::source_files::FileReads;
+use mixdog_core_prompt::prompt::source_files::LiveFiles;
+use mixdog_rt::CancellationToken;
+use mixdog_rt::LaneToken;
+use sha2::Digest as _;
+use sha2::Sha256;
+
+use super::*;
+use crate::run_host::prompt_session::PromptPaths;
+use crate::run_host::prompt_session::SessionPromptInput;
+use crate::run_host::prompt_session::read_session_prompt_files;
+use crate::run_host::rules::LeadPart;
+use crate::run_host::rules::build_base_rules;
+use crate::run_host::rules::build_lead_role_content;
+use crate::run_host::rules::build_shared_tool_content;
+use crate::run_host::tool_surface::DEFAULT_LEAD_TOOLS;
+
+fn plugin_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../src")
+}
+
+fn write(root: &Path, files: &[(&str, &str)]) {
+    for (path, text) in files {
+        let target = root.join(path);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(target, text).unwrap();
+    }
+}
+
+/// The rule texts the overlay reaches: BP1 and the three Lead parts a coding Lead composes.
+fn rule_texts(files: &dyn PromptFiles, plugin: &Path) -> [String; 4] {
+    let omit = vec!["apply_patch".to_owned()];
+    [
+        build_base_rules(files, plugin, "anthropic", "claude-sonnet-4-5", &omit, None, false),
+        build_lead_role_content(files, plugin, true, LeadPart::Common),
+        build_lead_role_content(files, plugin, true, LeadPart::Identity),
+        build_lead_role_content(files, plugin, true, LeadPart::Coding),
+    ]
+}
+
+/// Every tool name an eager list may hold is one of the Lead's default tools; the managed loaders are not.
+#[test]
+fn the_eager_tool_names_are_the_leads_default_tools() {
+    for name in harness::EAGER_TOOL_NAMES {
+        assert!(DEFAULT_LEAD_TOOLS.contains(&name), "{name} is not a Lead default tool");
+    }
+    assert!(!harness::EAGER_TOOL_NAMES.contains(&"load_tool") && !harness::EAGER_TOOL_NAMES.contains(&"call_tool"));
+}
+
+/// The stored golden of the shipped rules the `mixdog` preset composes (BP1 and the coding Lead's parts). It changes only
+/// with the shipped rules: update it deliberately with an upstream rule change.
+#[test]
+fn mixdog_preset_stored_golden_rules_hash() {
+    let texts = rule_texts(&LiveFiles, &plugin_root());
+    let digest = Sha256::digest(texts.join("\0").as_bytes());
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(hex, "648b90d59154dbccd8edbdb1db908eb94d559b718033df917a29fa0af534aac7", "the shipped rules changed: {:?}", texts.map(|t| t.len()));
+}
+
+/// Freedog replaces `shared` and `lead`: the shipped shared rules are gone, its own are read, and the Lead parts keep
+/// the identity and the progress passage the builders extract.
+#[test]
+fn the_freedog_overlay_replaces_the_shipped_shared_and_lead_rules() {
+    let data = tempfile::tempdir().unwrap();
+    let plugin = plugin_root();
+    let overlay = OverlayFiles::new(&LiveFiles, &plugin, data.path(), harness::FREEDOG);
+    assert!(!overlay.revision().is_empty());
+    let shared = build_shared_tool_content(&overlay, &plugin, &[], None, false);
+    let upstream = build_shared_tool_content(&LiveFiles, &plugin, &[], None, false);
+    assert!(upstream.contains("# Plan") && !shared.contains("# Plan"), "{shared}");
+    assert_ne!(shared, upstream);
+    let [_, common, identity, coding] = rule_texts(&overlay, &plugin);
+    assert_eq!(identity, "You are Mixdog, a coding agent.");
+    assert!(!common.contains("Before your first tool call") && coding.contains("Never files read, per-call narration or plan repeats."), "{coding}");
+    assert!(!overlay.exists(&plugin.join("rules").join("shared").join("25-plan.md")));
+}
+
+/// A pin to a preset that cannot be resolved composes the shipped rules.
+#[test]
+fn an_unusable_pin_composes_the_shipped_rules() {
+    let data = tempfile::tempdir().unwrap();
+    let plugin = plugin_root();
+    write(data.path(), &[("harness/presets/broken/preset.json", "{ not json")]);
+    for preset in ["broken", "nope", "../rules", "mixdog"] {
+        let overlay = OverlayFiles::new(&LiveFiles, &plugin, data.path(), preset);
+        assert_eq!(rule_texts(&overlay, &plugin), rule_texts(&LiveFiles, &plugin), "{preset}");
+    }
+}
+
+/// The overlay asks its read step and its assembly the same questions: composed from the disk and from the snapshot of
+/// what the read step read, the rule texts are equal and the snapshot has no gap, for the shipped preset and for a
+/// user preset over it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_overlay_composed_from_its_reads_is_the_one_read_from_the_disk() {
+    let world = tempfile::tempdir().unwrap();
+    let data = world.path().to_path_buf();
+    write(
+        &data,
+        &[
+            (
+                "harness/presets/lite/preset.json",
+                r#"{"schemaVersion":1,"id":"lite","label":"Lite","base":"freedog","rules":{"mode":"replace","disabled":["shared/00-core"]}}"#,
+            ),
+            ("harness/presets/lite/rules/shared/20-extra.md", "<!-- tools: agent -->\n- Extra rule."),
+        ],
+    );
+    let plugin = plugin_root();
+    let tokens = mixdog_rt::testing::tokens();
+    let results = tokens
+        .interactive_io
+        .submit(&CancellationToken::new(), move |lane| {
+            let mut results = Vec::new();
+            for preset in [harness::FREEDOG, "lite"] {
+                let input = SessionPromptInput { session_id: "s1", provider: "anthropic", model: "claude-sonnet-4-5", ..Default::default() };
+                let reads = FileReads::new(lane);
+                {
+                    let overlay = OverlayFiles::new(&reads, &plugin, &data, preset);
+                    read_session_prompt_files(&input, &PromptPaths { plugin_root: &plugin, data_dir: &data, files: &overlay });
+                }
+                let snapshot = reads.snapshot();
+                let from_disk = OverlayFiles::new(&LiveFiles, &plugin, &data, preset);
+                let from_snapshot = OverlayFiles::new(&snapshot, &plugin, &data, preset);
+                let disk = (rule_texts(&from_disk, &plugin), from_disk.revision().to_owned());
+                let read = (rule_texts(&from_snapshot, &plugin), from_snapshot.revision().to_owned());
+                results.push((preset, disk, read, snapshot.gap().map(str::to_owned)));
+            }
+            results
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    for (preset, disk, read, gap) in &results {
+        assert_eq!(gap, &None, "{preset}");
+        assert_eq!(disk, read, "{preset}");
+        assert!(!disk.1.is_empty(), "{preset}");
+    }
+    let lite = &results[1].1.0[0];
+    assert!(lite.contains("Extra rule.") && !lite.contains(&results[0].1.0[0][..40]), "{lite}");
+}
+
+/// The active preset pins a new Lead conversation only when its `appliesTo` names the model.
+#[test]
+fn the_active_preset_pins_only_the_models_it_applies_to() {
+    let data = tempfile::tempdir().unwrap();
+    let plugin = plugin_root();
+    let pin = |model: &str| harness_pin(&LiveFiles, &plugin, data.path(), model);
+    assert_eq!(pin("claude-opus-5-5"), None, "no active.json is mixdog");
+    write(data.path(), &[("harness/active.json", r#"{"presetId":"freedog"}"#)]);
+    assert_eq!(pin("claude-opus-5-5").as_deref(), Some("freedog"));
+    assert_eq!(pin("anthropic-oauth/claude-opus-5-5").as_deref(), Some("freedog"));
+    assert_eq!(pin("gpt-6.3-astra").as_deref(), Some("freedog"));
+    assert_eq!(pin("claude-sonnet-4-5"), None);
+    assert_eq!(pin(""), None);
+    write(data.path(), &[("harness/active.json", r#"{"presetId":"gone"}"#)]);
+    assert_eq!(pin("claude-opus-5-5"), None, "an active preset that does not exist pins nothing");
+    write(data.path(), &[("harness/active.json", r#"{"presetId":"mixdog"}"#)]);
+    assert_eq!(pin("claude-opus-5-5"), None);
+}

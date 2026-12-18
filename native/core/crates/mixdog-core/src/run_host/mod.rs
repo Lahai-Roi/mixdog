@@ -69,6 +69,7 @@ pub mod graph_cache;
 mod grep_args;
 pub mod group_usage_tokens;
 pub mod handoff_env;
+mod harness_overlay;
 pub mod heartbeat_parts;
 pub mod hooks;
 pub mod host_seams;

@@ -113,7 +113,8 @@ export type SettingsCategory =
   | 'display'
   | 'work'
   | 'worktrees'
-  | 'delegation';
+  | 'delegation'
+  | 'harness';
 
 interface SettingsCategoryItem {
   value: SettingsCategory;
@@ -185,6 +186,13 @@ export const SETTINGS_CATEGORIES = [
   {
     value: 'delegation',
     label: 'Delegation mode',
+    group: 'AI behavior',
+    items: [],
+  },
+  // Which instruction blocks the Lead gets, saved as presets (the core's harness overlay).
+  {
+    value: 'harness',
+    label: 'Core instructions & harness presets',
     group: 'AI behavior',
     items: [],
   },

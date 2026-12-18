@@ -682,6 +682,97 @@ test('OAuthControl for acp-antigravity supports manual redirect paste, wait labe
   assert.ok(!alert?.textContent.includes("Sign-in didn't finish."));
 });
 
+const withAgyBinary = (t, binary) => {
+  ROSTERS['acp-antigravity'] = { selectedId: null, auto: true, accounts: [] };
+  t.after(() => delete ROSTERS['acp-antigravity']);
+  return { ...SETUP, oauth: [...SETUP.oauth, { id: 'acp-antigravity', name: 'Antigravity ACP', binary }] };
+};
+
+test('the Antigravity ACP build shows what is installed, pending and kept, and its controls refresh the setup', async (t) => {
+  const setup = withAgyBinary(t, {
+    external: false,
+    installedVersion: '1.6.0',
+    checkedAt: 1_700_000_000_000,
+    latestCheckedAt: 1_700_000_600_000,
+    policy: 'manual',
+    latestVersion: '1.7.0',
+    updateAvailable: '1.7.0',
+    pendingVersion: '1.7.0',
+    pendingRollback: false,
+    rollbackVersion: '1.5.9',
+    runningVersions: ['1.6.0', '1.5.9'],
+    hostsIdle: false,
+  });
+  const { mount, unmount } = await mountPanel(t, setup);
+  const calls = [];
+  window.mixdogDesktop.sections = {
+    core: async () => false,
+    snapshot: async () => ({ status: 'open', entries: [], epoch: 0 }),
+    subscribe: () => () => {},
+    call: async (method, params) => void calls.push([method, params]),
+  };
+  await unmount();
+  await mount();
+  const group = document.querySelector('.settings-agy-binary');
+  assert.equal(group.querySelector('h3').textContent, 'Antigravity CLI build');
+  assert.ok(group.textContent.includes('Version 1.6.0'));
+  assert.ok(group.textContent.includes('Version 1.7.0 switches in once Antigravity is idle'));
+  assert.ok(!group.textContent.includes('Version 1.7.0 is available'), 'a pending build is not offered again');
+  assert.ok(group.textContent.includes('Running build 1.6.0, 1.5.9'), 'every running build is named, the installed one too');
+  assert.ok(group.textContent.includes(`Last checked ${new Date(1_700_000_600_000).toLocaleString()}`), 'the latest check is shown');
+  assert.ok(!group.textContent.includes(new Date(1_700_000_000_000).toLocaleString()));
+  const policy = group.querySelector('select[aria-label="Update policy"]');
+  assert.equal(policy.value, 'manual');
+  await click(buttonIn(group, 'Install update'));
+  await click(buttonIn(group, 'Roll back to 1.5.9'));
+  await act(async () => {
+    policy.value = 'hold';
+    policy.dispatchEvent(new window.Event('change', { bubbles: true }));
+  });
+  assert.deepEqual(calls, [
+    ['account/refreshProviderSetup', { antigravityBinaryAction: 'update' }],
+    ['account/refreshProviderSetup', { antigravityBinaryAction: 'rollback' }],
+    ['account/refreshProviderSetup', { antigravityBinaryAction: 'setPolicy', antigravityBinaryPolicy: 'hold' }],
+  ]);
+});
+
+test('a held Antigravity ACP build refuses Install update until the hold is released', async (t) => {
+  const setup = withAgyBinary(t, {
+    installedVersion: '1.5.9',
+    policy: 'hold',
+    rollbackVersion: '1.6.0',
+    runningVersions: [],
+    hostsIdle: true,
+  });
+  const { mount, unmount } = await mountPanel(t, setup);
+  window.mixdogDesktop.sections = {
+    core: async () => false,
+    snapshot: async () => ({ status: 'open', entries: [], epoch: 0 }),
+    subscribe: () => () => {},
+    call: async () => undefined,
+  };
+  await unmount();
+  await mount();
+  const group = document.querySelector('.settings-agy-binary');
+  assert.ok(group.textContent.includes('Held: updates stay off until you release the hold.'));
+  assert.equal(buttonIn(group, 'Install update').disabled, true);
+  assert.equal(group.querySelector('select[aria-label="Update policy"]').value, 'hold');
+});
+
+test('an external Antigravity CLI binary is named as such, with no version and no controls', async (t) => {
+  await mountPanel(t, withAgyBinary(t, { external: true, policy: 'auto', runningVersions: [], hostsIdle: true }));
+  const group = document.querySelector('.settings-agy-binary');
+  assert.ok(group.textContent.includes('External'));
+  assert.ok(group.textContent.includes('MIXDOG_AGY_BIN'));
+  assert.ok(!group.textContent.includes('Version'));
+  assert.equal(group.querySelector('button, select'), null);
+});
+
+test('no build group is shown while the Antigravity ACP row carries no binary state', async (t) => {
+  await mountPanel(t);
+  assert.equal(document.querySelector('.settings-agy-binary'), null);
+});
+
 test('closing Antigravity ACP during startup cancels the late flow without opening a page', async (t) => {
   const begin = Promise.withResolvers();
   const cancelled = [];

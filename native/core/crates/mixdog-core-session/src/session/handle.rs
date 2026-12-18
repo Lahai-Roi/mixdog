@@ -810,7 +810,9 @@ impl SessionHandle {
                 serde_json::to_value(SnapshotParams { thread, state: &view.state, items, has_older, window: None }).expect("protocol types serialize");
             // A retrying spinner shows the wait left at this read, from the deadline the view holds.
             if let Some(spinner) = read.pointer_mut("/state/runtime/spinner") {
-                super::spinner::project_retry(spinner, super::spinner::core_now_ms());
+                let now = super::spinner::core_now_ms();
+                super::spinner::project_retry(spinner, now);
+                super::spinner::project_stream_delta(spinner, now);
             }
             super::undo::strip_read_restored_prompt(&mut read, viewer_device.as_deref());
             read

@@ -2968,6 +2968,8 @@
     "request account/getQuotaHistory /options/anchor",
     "request account/getQuotaHistory /options/view",
     "request account/getQuotaHistory /options/window",
+    "request account/refreshProviderSetup /antigravityBinaryAction",
+    "request account/refreshProviderSetup /antigravityBinaryPolicy",
     "request account/refreshProviderSetup /renewCredential",
     "request account/saveCustomProvider /input/discovery",
     "request account/saveCustomProvider /input/protocol",

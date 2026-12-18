@@ -260,6 +260,15 @@ test('the capabilities no list named reach the control thread without a session'
   }
 });
 
+test("Settings' live request of an open conversation names that thread and asks for the snapshot", async () => {
+  const { calls, lane } = recordingLane();
+  await lane.invoke('toolsStatus', ['', true], 'sess_harness');
+  assert.deepEqual(calls[0], {
+    method: 'tools/toolsStatus',
+    params: { threadId: 'sess_harness', query: '', snapshot: true },
+  });
+});
+
 test('a call whose op has no threadId names no thread', async () => {
   const { calls, lane } = recordingLane();
   await lane.invoke('listProviderModels', [{ quick: false }], undefined);

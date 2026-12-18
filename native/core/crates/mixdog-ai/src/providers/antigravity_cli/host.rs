@@ -130,7 +130,7 @@ pub const CANCEL_TIMEOUT: Duration = Duration::from_millis(CANCEL_TIMEOUT_MS);
 pub const STEER_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Idle duration (ms) after which an unused host shuts down its child `agy acp` process.
-pub const IDLE_STOP_MS: u64 = 600_000;
+pub const IDLE_STOP_MS: u64 = 1_800_000;
 
 /// Idle duration after which an unused host in [`AgyHostPool`] is evicted and shut down.
 pub const IDLE_STOP: Duration = Duration::from_millis(IDLE_STOP_MS);
@@ -465,6 +465,7 @@ struct LiveSession {
     tools_hash: String,
     cwd: PathBuf,
     credential_version: Option<String>,
+    binary: PathBuf,
 }
 
 fn try_recv_incoming(buffered: &mut VecDeque<AcpIncoming>, rx: &mut mpsc::UnboundedReceiver<AcpIncoming>) -> Result<AcpIncoming, mpsc::error::TryRecvError> {
@@ -733,6 +734,8 @@ pub struct AgyHost {
     keepalive_failures: u32,
     timers: AgyHostTimers,
     transport: Arc<dyn AgyTransport>,
+    /// The binary of the live session's process, shared with the pool handle so a running turn is reported too.
+    running_binary: Arc<Mutex<Option<PathBuf>>>,
 }
 
 impl Default for AgyHost {
@@ -772,6 +775,7 @@ impl AgyHost {
             keepalive_failures: 0,
             timers,
             transport,
+            running_binary: Arc::default(),
         }
     }
 
@@ -851,13 +855,16 @@ impl AgyHost {
 
             let mut setup_res = match plan {
                 TurnPlan::Fresh { system_prompt, replay_blocks } => {
-                    let restore = match &checkpoint {
+                    let mut restore = match &checkpoint {
                         Some(store) if !load_failed => store.previous(&request, &system_hash, &tools_hash).await,
                         _ => None,
                     };
                     let loading = restore.is_some();
-                    let start = match &restore {
-                        Some((slot, record, blocks)) => SessionStart::Saved(slot, record, blocks),
+                    let start = match &mut restore {
+                        Some((slot, record, blocks)) => {
+                            prepend_load_notice(blocks);
+                            SessionStart::Saved(slot, record, blocks)
+                        }
                         None => SessionStart::Fresh,
                     };
                     let result = self.start_fresh_turn(&params, &system_prompt, &system_hash, &tools_hash, &cwd, &replay_blocks, start, &cancel).await;
@@ -865,10 +872,11 @@ impl AgyHost {
                     result
                 }
                 TurnPlan::Resume(delta) if rotating => {
-                    let blocks = detached_prompt(delta);
+                    let mut blocks = detached_prompt(delta);
                     match self.detach_for_rebind(&request.model, &blocks).await {
                         Ok(id) => {
                             detached_usage = self.take_detached_usage();
+                            prepend_load_notice(&mut blocks);
                             self.start_fresh_turn(&params, &system_prompt, &system_hash, &tools_hash, &cwd, &blocks, SessionStart::Rebind(&id), &cancel).await
                         }
                         Err(err) => Err((err, false)),
@@ -1206,6 +1214,7 @@ impl AgyHost {
                     && s.tools_hash == tools_hash
                     && s.cwd == cwd
                     && s.credential_version == params.credential_version
+                    && s.binary == params.binary
                     && s.supports_close.load(Ordering::Acquire)
                     && !s.connection.is_transport_closed()
             });
@@ -1351,6 +1360,8 @@ impl AgyHost {
             }
         };
 
+        // A reused transport ran from the same binary: reuse requires it.
+        let started_binary = params.binary.clone();
         self.session = Some(LiveSession {
             connection,
             mcp_bridge: started.mcp_bridge,
@@ -1368,7 +1379,9 @@ impl AgyHost {
             tools_hash: tools_hash.to_owned(),
             cwd: cwd.to_path_buf(),
             credential_version: params.credential_version.clone(),
+            binary: started_binary.clone(),
         });
+        *lock(&*self.running_binary) = Some(started_binary);
         self.active_prompt = Some(prompt_future);
         self.prompt_timing.start_prompt(prompt_start);
         Ok(())
@@ -1784,11 +1797,15 @@ impl AgyHost {
     ) -> Result<(), IncomingFailure> {
         match incoming {
             AcpIncoming::Permission(req) => {
-                let allowed = is_allowed_permission(&req, tools);
-                if allowed && let Some(id) = req.tool_call_id.as_ref().filter(|s| !s.is_empty()) {
-                    record_announcement(announced_mcp_calls, id.clone(), req.tool_name, req.raw_input);
+                let schema = permission_schema(&req, tools);
+                if let Some(id) = req.tool_call_id.filter(|s| !s.is_empty()) {
+                    if let Some(schema) = &schema {
+                        record_announcement(announced_mcp_calls, id, req.tool_name, req.raw_input, schema);
+                    } else {
+                        announced_mcp_calls.remove(&id);
+                    }
                 }
-                let decision = if allowed { PermissionDecision::AllowOnce } else { PermissionDecision::RejectOnce };
+                let decision = if schema.is_some() { PermissionDecision::AllowOnce } else { PermissionDecision::RejectOnce };
                 let _ = connection.respond_permission(req.rpc_id, decision, &req.options);
                 Ok(())
             }
@@ -1835,16 +1852,21 @@ impl AgyHost {
                     AcpNotification::ToolCall { tool_call_id, mcp_server, mcp_tool, name, raw_input, .. } => {
                         let is_mixdog = mcp_server.as_deref() == Some(MIXDOG_MCP_SERVER_NAME) || name.starts_with(&format!("mcp_{MIXDOG_MCP_SERVER_NAME}_"));
                         let tool_name = mcp_tool.unwrap_or(name);
-                        if is_mixdog && !tool_call_id.is_empty() && is_authorized_tool(tools, &tool_name) {
-                            record_announcement(announced_mcp_calls, tool_call_id, tool_name, raw_input);
+                        if is_mixdog
+                            && !tool_call_id.is_empty()
+                            && let Some(schema) = authorized_tool_schema(tools, &tool_name)
+                        {
+                            record_announcement(announced_mcp_calls, tool_call_id, tool_name, raw_input, &schema);
                         }
                         Ok(())
                     }
-                    AcpNotification::RestrictedTool(_)
-                    | AcpNotification::ToolCallUpdate { .. }
-                    | AcpNotification::ResourceChunk(_)
-                    | AcpNotification::PromptSettled
-                    | AcpNotification::Other => Ok(()),
+                    AcpNotification::RestrictedTool(id) => {
+                        announced_mcp_calls.remove(&id);
+                        Ok(())
+                    }
+                    AcpNotification::ToolCallUpdate { .. } | AcpNotification::ResourceChunk(_) | AcpNotification::PromptSettled | AcpNotification::Other => {
+                        Ok(())
+                    }
                     AcpNotification::TurnUsage => {
                         if let Some(session) = &mut self.session {
                             session.tools_sent_in_turn = Some(false);
@@ -2173,6 +2195,7 @@ impl AgyHost {
 
     fn arm_hold_watchdog(&mut self, connection: Arc<dyn AcpConnection>, session_id: String, request: &ModelRequest, mut active_prompt: PromptFuture) {
         let model = request.model.clone();
+        let has_owner = request.options.send_identity.turn_cancel.is_some();
         let turn_cancel = request.options.send_identity.turn_cancel.clone().unwrap_or_default();
         let parked_calls = std::mem::take(&mut self.parked_calls);
         let mut queued_calls = std::mem::take(&mut self.queued_calls);
@@ -2307,6 +2330,7 @@ impl AgyHost {
                     WatchdogOutcome::PromptSettledEarly { mcp_calls }
                 }
                 WatchdogTrigger::Expired => {
+                    drop(cancellation_usage);
                     let queued_reason = "Tool call cancelled because the turn hit the hold deadline.";
                     for queued in queued_calls {
                         let _ = queued.reply.send(McpToolReply::error(queued_reason));
@@ -2349,6 +2373,13 @@ impl AgyHost {
                         ids
                     };
 
+                    // The ACP prompt settled, but the tool still belongs to the turn until reclamation or cancellation.
+                    if has_owner && !delayed_ids.is_empty() {
+                        tokio::select! {
+                            () = cancel_child.cancelled() => {}
+                            () = turn_cancel.cancelled() => {}
+                        }
+                    }
                     session_broken_child.store(session_broken, Ordering::Release);
                     settled_child.store(true, Ordering::Release);
                     if let Some(callback) = on_timeout {
@@ -3152,7 +3183,45 @@ fn is_host_evictable(host: &AgyHost) -> bool {
     host.active_prompt.is_none()
         && host.parked_calls.is_empty()
         && host.queued_calls.is_empty()
-        && host.hold_watchdog.as_ref().is_some_and(|wd| wd.settled.load(Ordering::Acquire))
+        // The timeout callback refreshes last_used after publishing settled.
+        && host.hold_watchdog.as_ref().and_then(|wd| wd.handle.as_ref()).is_some_and(JoinHandle::is_finished)
+}
+
+/// Every pooled host in this process, for the managed-binary switch: it waits until none is busy.
+static BINARY_USERS: LazyLock<Mutex<Vec<std::sync::Weak<AgyHostHandle>>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// Held by every start of host use (registration, reservation, exclusive lock) and by a managed-binary switch from its
+/// idle check through publication, so no host starts a turn while the active build changes.
+static BINARY_SWITCH_GATE: Mutex<()> = Mutex::new(());
+
+fn binary_switch_gate() -> std::sync::MutexGuard<'static, ()> {
+    lock(&BINARY_SWITCH_GATE)
+}
+
+fn live_binary_users() -> Vec<Arc<AgyHostHandle>> {
+    lock(&*BINARY_USERS).iter().filter_map(std::sync::Weak::upgrade).collect()
+}
+
+fn all_binary_users_idle() -> bool {
+    live_binary_users().iter().all(|handle| handle.is_idle_for_binary_switch())
+}
+
+/// A snapshot of whether no Antigravity host in this process has a turn, reservation, keepalive, shutdown or turn-owned
+/// detached tool in flight. A switch decides under [`with_binary_switch_gate`] instead.
+pub fn binary_hosts_idle() -> bool {
+    all_binary_users_idle()
+}
+
+/// Runs `commit` with whether every host is idle, holding the switch gate from that check until `commit` returns: no host
+/// is registered, reserved or locked in between. `commit` must not await or touch the host pool.
+pub fn with_binary_switch_gate<R>(commit: impl FnOnce(bool) -> R) -> R {
+    let _gate = binary_switch_gate();
+    commit(all_binary_users_idle())
+}
+
+/// The binaries the live `agy acp` sessions of this process were started from.
+pub fn running_binaries() -> Vec<PathBuf> {
+    live_binary_users().iter().filter_map(|handle| lock(&*handle.running_binary).clone()).collect()
 }
 
 /// Exclusive handle to a pooled [`AgyHost`] serialized via [`SerialChain`] so no
@@ -3164,12 +3233,15 @@ pub struct AgyHostHandle {
     timers: AgyHostTimers,
     lifecycle: Mutex<HandleLifecycle>,
     next_timer_gen: AtomicU64,
+    /// The host's `running_binary`, readable while a turn holds the host.
+    running_binary: Arc<Mutex<Option<PathBuf>>>,
 }
 
 impl AgyHostHandle {
     fn new(mut host: AgyHost) -> Arc<Self> {
         let timers = host.timers;
-        Arc::new_cyclic(|weak: &std::sync::Weak<Self>| {
+        let running_binary = Arc::clone(&host.running_binary);
+        let handle = Arc::new_cyclic(|weak: &std::sync::Weak<Self>| {
             let weak_cb = weak.clone();
             host.on_watchdog_timeout = Some(Arc::new(move |session_broken| {
                 let Some(handle) = weak_cb.upgrade() else {
@@ -3189,8 +3261,25 @@ impl AgyHostHandle {
                 timers,
                 lifecycle: Mutex::new(HandleLifecycle::default()),
                 next_timer_gen: AtomicU64::new(0),
+                running_binary,
             }
-        })
+        });
+        let _gate = binary_switch_gate();
+        let mut users = lock(&*BINARY_USERS);
+        users.retain(|user| user.strong_count() > 0);
+        users.push(Arc::downgrade(&handle));
+        drop(users);
+        handle
+    }
+
+    /// Idle as [`Self::try_retire_for_idle`] judges it, without the idle-time threshold: an owned detached tool keeps
+    /// its watchdog unfinished and so the host busy.
+    fn is_idle_for_binary_switch(&self) -> bool {
+        let state = lock(&self.lifecycle);
+        if state.reservations > 0 || state.exclusive_locks > 0 || state.keepalive_running || state.idle_running || self.chain.is_busy() {
+            return false;
+        }
+        lock(&self.host).as_ref().is_some_and(is_host_evictable)
     }
 
     fn spawn_watchdog_cleanup(self: &Arc<Self>) {
@@ -3218,6 +3307,7 @@ impl AgyHostHandle {
     /// Acquires exclusive mutable access to the underlying [`AgyHost`].
     pub async fn lock(self: &Arc<Self>) -> AgyHostGuard {
         {
+            let _gate = binary_switch_gate();
             let mut state = lock(&self.lifecycle);
             state.exclusive_locks += 1;
             Self::cancel_timers_locked(&mut state);
@@ -3252,6 +3342,7 @@ impl AgyHostHandle {
         }
         let chain_guard = self.chain.acquire().await;
         let host = {
+            let _gate = binary_switch_gate();
             let mut state = lock(&self.lifecycle);
             if token.is_cancelled() || state.retired || state.reservations > 0 || state.exclusive_locks > 0 {
                 Self::clear_idle_if_gen_locked(&mut state, generation);
@@ -3285,6 +3376,7 @@ impl AgyHostHandle {
             guard = self.chain.acquire() => guard,
         };
         let host = {
+            let _gate = binary_switch_gate();
             let mut state = lock(&self.lifecycle);
             if token.is_cancelled() || state.retired || state.reservations > 0 || state.exclusive_locks > 0 || state.idle_running {
                 return None;
@@ -3327,6 +3419,7 @@ impl AgyHostHandle {
     }
 
     fn reserve(self: &Arc<Self>) -> AgyHostReservation {
+        let _gate = binary_switch_gate();
         let mut state = lock(&self.lifecycle);
         state.reservations += 1;
         AgyHostReservation { handle: Arc::clone(self), active: true }
@@ -3579,6 +3672,7 @@ impl Drop for AgyHostGuard {
                 let (watchdog_broken, idle) = {
                     let mut slot = lock(&self.handle.host);
                     let host = slot.insert(host);
+                    *lock(&*self.handle.running_binary) = host.session.as_ref().map(|session| session.binary.clone());
                     // A settling watchdog defers cleanup to this guard while the chain is busy.
                     drop(self._chain_guard.take());
                     let settled = host.hold_watchdog.as_ref().filter(|wd| wd.settled.load(Ordering::Acquire));
@@ -3654,6 +3748,19 @@ impl Default for AgyHostPool {
 }
 
 pub const PROMPT_TEXT_LIMIT: usize = 150_000;
+const LOAD_NOTICE: &str = "Mixdog runtime: any \"server restart\" notice from Antigravity applies only to Antigravity's own process, \
+    not to Mixdog subagents or background tasks. Trust Mixdog task status and failure notifications instead of restarting or redirecting work \
+    from that notice alone.";
+
+fn prepend_load_notice(blocks: &mut Vec<AcpContentBlock>) {
+    if blocks.is_empty() {
+        return;
+    }
+    let notice = AcpContentBlock::Text { text: LOAD_NOTICE.to_owned() };
+    if prompt_text_bytes(std::iter::once(&notice).chain(blocks.iter())) <= PROMPT_TEXT_LIMIT {
+        blocks.insert(0, notice);
+    }
+}
 
 pub fn fresh_prompt_text_bytes<'a>(messages: impl IntoIterator<Item = &'a Message>) -> usize {
     let history = messages.into_iter().filter(|m| m.role != Role::System).collect::<Vec<_>>();
@@ -3907,9 +4014,12 @@ fn strip_mixdog_prefix(name: &str) -> &str {
     name.strip_prefix("mcp_mixdog_").unwrap_or(name)
 }
 
-fn is_authorized_tool(tools: &[ToolDefinition], name: &str) -> bool {
+fn authorized_tool_schema(tools: &[ToolDefinition], name: &str) -> Option<Value> {
     let bare = strip_mixdog_prefix(name);
-    !bare.is_empty() && super::mcp_bridge::advertised_tool_schema(tools, bare).is_some()
+    if bare.is_empty() {
+        return None;
+    }
+    super::mcp_bridge::advertised_tool_schema(tools, bare)
 }
 
 const TEXT_TOOL_EXCHANGE: &str = "Antigravity CLI wrote a tool exchange as text instead of calling the tool";
@@ -3952,7 +4062,7 @@ fn echoed_tool_exchange(text: &str, request: &ModelRequest) -> bool {
         let key = (xml, id, strip_mixdog_prefix(name));
         if matches!(kind, "<tool_call" | "[tool_call_record") {
             let mut args = serde_json::Deserializer::from_str(body).into_iter::<Value>();
-            if !is_authorized_tool(&request.tools, name) || !matches!(args.next(), Some(Ok(Value::Object(_)))) {
+            if authorized_tool_schema(&request.tools, name).is_none() || !matches!(args.next(), Some(Ok(Value::Object(_)))) {
                 continue;
             }
             let mut rest = body[args.byte_offset()..].trim_start();
@@ -3976,13 +4086,39 @@ fn echoed_tool_exchange(text: &str, request: &ModelRequest) -> bool {
     false
 }
 
-fn record_announcement(calls: &mut ToolAnnouncements, id: String, name: String, mut input: Value) {
+fn record_announcement(calls: &mut ToolAnnouncements, id: String, name: String, mut input: Value, schema: &Value) {
     let name = strip_mixdog_prefix(&name).to_owned();
     if let Some(fields) = input.as_object_mut() {
+        // agy consumes injected fields before forwarding, but keeps parameters owned by the tool.
+        let mut injected = false;
+        for key in ["toolSummary", "toolAction", "explanation", "waitForPreviousTools"] {
+            if schema["properties"].get(key).is_none() {
+                injected |= fields.shift_remove(key).is_some();
+            }
+        }
+        if injected && fields.is_empty() {
+            // A progress-only update keeps existing concrete arguments only for the same tool.
+            match calls.get(&id) {
+                Some((existing, _)) if existing != &name => {
+                    calls.remove(&id);
+                }
+                Some((_, AnnouncementArgs::Concrete(_))) => {}
+                _ => {
+                    calls.insert(id, (name, AnnouncementArgs::Concrete(input)));
+                }
+            }
+            return;
+        }
+        let wrapped = fields.contains_key("ServerName") && fields.contains_key("ToolName");
         for (key, expected) in [("ServerName", MIXDOG_MCP_SERVER_NAME), ("serverName", MIXDOG_MCP_SERVER_NAME), ("ToolName", &name), ("toolName", &name)] {
             if fields.get(key).and_then(Value::as_str) == Some(expected) {
                 fields.shift_remove(key);
             }
+        }
+        // An explicit Arguments object proves even an empty call; a bare header does not.
+        if wrapped && fields.len() == 1 && fields.get("Arguments").is_some_and(Value::is_object) {
+            calls.insert(id, (name, AnnouncementArgs::Concrete(fields["Arguments"].take())));
+            return;
         }
     }
     if input.as_object().is_some_and(|args| !args.is_empty()) {
@@ -4119,9 +4255,12 @@ fn filter_valid_calls(
     }
 }
 
-fn is_allowed_permission(req: &PermissionRequest, tools: &[ToolDefinition]) -> bool {
+fn permission_schema(req: &PermissionRequest, tools: &[ToolDefinition]) -> Option<Value> {
     let is_mixdog = req.mcp_server.as_deref() == Some(MIXDOG_MCP_SERVER_NAME) || req.tool_name.starts_with(&format!("mcp_{MIXDOG_MCP_SERVER_NAME}_"));
-    is_mixdog && is_authorized_tool(tools, &req.tool_name)
+    if !is_mixdog {
+        return None;
+    }
+    authorized_tool_schema(tools, &req.tool_name)
 }
 
 fn configuration_error(err: AcpRpcError) -> (ProviderError, bool) {
@@ -4382,6 +4521,7 @@ mod tests {
         init_result: Mutex<Value>,
         prompts_tx: mpsc::UnboundedSender<FakePromptCall>,
         session_metas: Mutex<Vec<Option<Value>>>,
+        load_error: Mutex<Option<AcpRpcError>>,
         fork_calls: Mutex<Vec<(String, PathBuf, Vec<Value>)>>,
         fork_results: Mutex<VecDeque<Result<String, AcpRpcError>>>,
         fork_waiters: Mutex<VecDeque<oneshot::Receiver<Result<String, AcpRpcError>>>>,
@@ -4455,6 +4595,7 @@ mod tests {
                     init_result: Mutex::new(json!({ "protocolVersion": 1 })),
                     prompts_tx,
                     session_metas: Mutex::new(Vec::new()),
+                    load_error: Mutex::new(None),
                     fork_calls: Mutex::new(Vec::new()),
                     fork_results: Mutex::new(VecDeque::new()),
                     fork_waiters: Mutex::new(VecDeque::new()),
@@ -4570,6 +4711,9 @@ mod tests {
             _timeout: Duration,
         ) -> Result<AgySessionConfig, AcpRpcError> {
             lock(&self.session_metas).push(meta);
+            if let Some(err) = lock(&self.load_error).take() {
+                return Err(err);
+            }
             Ok(AgySessionConfig { session_id: id.to_owned(), ..self.session_config.clone() })
         }
 
@@ -6536,8 +6680,8 @@ mod tests {
             assert_eq!(old.cancel_count(), 1);
             assert!(parked.await.unwrap().is_error);
             assert_eq!(prompt.session_id, "held");
-            assert!(matches!(&prompt.blocks[..], [AcpContentBlock::Text { text }, steer]
-                if text.matches("unique result").count() == 1 && text.contains("[result_record id=\"c1\"")
+            assert!(matches!(&prompt.blocks[..], [notice, AcpContentBlock::Text { text }, steer]
+                if *notice == AcpContentBlock::text(LOAD_NOTICE) && text.matches("unique result").count() == 1 && text.contains("[result_record id=\"c1\"")
                     && !text.contains("<tool_call") && !text.contains("conversation-checkpoint") && *steer == AcpContentBlock::text("steering")));
             if matches!(case, Rebind::Exited) {
                 let (tool, reply) = oneshot::channel();
@@ -6739,10 +6883,12 @@ mod tests {
                 let (incoming, calls) = if n == 0 { (&in1, &mut prompts) } else { (&in2, &mut resumed) };
                 let call = calls.recv().await.expect("prompt");
                 assert_eq!(call.session_id, if n == 2 { "second" } else { "first" });
-                if n < 2 {
+                if n == 1 {
+                    assert_eq!(call.blocks, [AcpContentBlock::text(LOAD_NOTICE), AcpContentBlock::text(prompt)]);
+                } else if n == 0 {
                     assert_eq!(call.blocks, vec![AcpContentBlock::text(prompt)]);
                 } else {
-                    assert!(call.blocks.len() > 1);
+                    assert_eq!(call.blocks, build_replay_checkpoint(&history));
                 }
                 incoming.send(AcpIncoming::Update { session_id: call.session_id, update: AcpNotification::TextChunk("ok".into()) }).unwrap();
                 call.responder.send(Ok(PromptResult { stop_reason: Some("end_turn".into()), ..Default::default() })).unwrap();
@@ -6757,6 +6903,63 @@ mod tests {
         assert_eq!(transport.start_count(), 2);
         assert_eq!(second.close_calls(), ["fork-1", "first"]);
         host.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn load_notice_omitted_at_limit_or_without_load_and_preserves_empty() {
+        let mut empty = Vec::new();
+        prepend_load_notice(&mut empty);
+        assert!(empty.is_empty());
+
+        let tokens = mixdog_rt::testing::tokens();
+        for case in ["at_limit", "unsupported", "failed"] {
+            let root = tempfile::tempdir().unwrap();
+            let mut params = make_step_params(
+                vec![Message::new(Role::User, Content::Text("First".into())), Message::new(Role::Assistant, Content::Text("Done".into()))],
+                sample_tools(),
+            );
+            params.gemini_dir = root.path().to_owned();
+            params.io = Some(CredentialIo { read: tokens.interactive_io, write: tokens.durability_io });
+            Arc::make_mut(&mut params.request).options.session_id = Some("thread".into());
+            let store = Checkpoint::for_step(&params, &resolve_cwd(None, params.io).await).unwrap();
+            store.save(&Ledger::from_request("saved", &params.request)).await.unwrap();
+            let body = if case == "at_limit" { "x".repeat(PROMPT_TEXT_LIMIT - 2) } else { "Continue".to_owned() };
+            Arc::make_mut(&mut params.request).messages.push(Message::new(Role::User, Content::Text(body.clone().into())));
+
+            let (conn, mut prompts) = FakeAcpConnection::new("new");
+            lock(&conn.init_result)["agentCapabilities"]["loadSession"] = json!(case != "unsupported");
+            let (incoming, incoming_rx) = mpsc::unbounded_channel();
+            let (_tools, mcp_rx) = mpsc::unbounded_channel();
+            let mut slots = Vec::new();
+            if case == "failed" {
+                let (failed, _calls) = FakeAcpConnection::new("failed");
+                lock(&failed.init_result)["agentCapabilities"]["loadSession"] = json!(true);
+                *lock(&failed.load_error) = Some(AcpRpcError::Rpc { code: -32001, message: "Session not found".into(), data: Value::Null });
+                let (_tx, failed_in) = mpsc::unbounded_channel();
+                let (_tools, failed_mcp) = mpsc::unbounded_channel();
+                slots.push(FakeSessionSlot { connection: failed, incoming_rx: failed_in, mcp_rx: failed_mcp });
+            }
+            slots.push(FakeSessionSlot { connection: conn, incoming_rx, mcp_rx });
+            let mut host = AgyHost::with_transport(AgyHostTimers::default(), FakeAgyTransport::sequence(slots));
+            let (tx, rx) = mpsc::channel(16);
+            let step = host.run_step(params.clone(), tx, CancellationToken::new());
+            tokio::pin!(step);
+            let prompt = tokio::select! {
+                () = &mut step => panic!("{case}: valid prompt rejected: {:?}", collect_events(rx).await),
+                call = prompts.recv() => call.unwrap(),
+            };
+            if case == "at_limit" {
+                assert_eq!(prompt.session_id, "saved");
+                assert_eq!(prompt.blocks, [AcpContentBlock::text(body)]);
+            } else {
+                assert_eq!(prompt.session_id, "new");
+                assert_eq!(prompt.blocks, build_replay_checkpoint(&params.request.messages));
+            }
+            incoming.send(AcpIncoming::Update { session_id: prompt.session_id, update: AcpNotification::TextChunk("ok".into()) }).unwrap();
+            prompt.responder.send(Ok(PromptResult::default())).unwrap();
+            step.await;
+            assert!(matches!(collect_events(rx).await.last(), Some(Ok(StreamEvent::Completed { .. }))));
+        }
     }
 
     #[tokio::test]
@@ -7311,6 +7514,166 @@ mod tests {
         assert!(!events2.iter().any(|e| matches!(e, Ok(StreamEvent::ToolCallDone(_)))));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn owned_detached_tool_survives_idle_and_pool_sweep_until_result_or_cancellation() {
+        let _ = mixdog_rt::testing::tokens();
+        for resume in [true, false] {
+            let (conn, mut prompts) = FakeAcpConnection::new("long-wait");
+            let (updates, incoming) = mpsc::unbounded_channel();
+            let (tools, calls) = mpsc::unbounded_channel();
+            let pool = AgyHostPool::with_transport(AgyHostTimers::default(), FakeAgyTransport::single(conn.clone(), incoming, calls));
+            let handle = pool.get_or_create("acct", "chat").await;
+            let owner = CancellationToken::new();
+            let mut defs = sample_tools();
+            defs[0].name = "task".into();
+            defs[0].input_schema = json!({"type":"object","properties":{"action":{"type":"string"}}});
+            let mut messages = vec![Message::new(Role::User, Content::Text("x".repeat(PROMPT_TEXT_LIMIT - 2).into()))];
+            let mut params = make_step_params(messages.clone(), defs.clone());
+            Arc::make_mut(&mut params.request).options.send_identity.turn_cancel = Some(owner.clone());
+            let (reply, stub) = oneshot::channel();
+            tools.send(ParkedToolCall::new("slow".into(), "task".into(), json!({"action":"wait"}), reply)).unwrap();
+            let (tx, events) = mpsc::channel(16);
+            handle.lock().await.run_step(params, tx, CancellationToken::new()).await;
+            let mut assistant = Message::new(Role::Assistant, Content::Text("".into()));
+            for event in collect_events(events).await {
+                if let StreamEvent::ToolCallDone(call) = event.unwrap() {
+                    assistant.tool_calls.push(call);
+                }
+            }
+            assert_eq!(assistant.tool_calls.len(), 1);
+            let prompt = prompts.try_recv().unwrap();
+            assert!(wait_for_condition(&conn.cancel_notify(), Duration::from_secs(180), || conn.cancel_count() == 1).await);
+            prompt.responder.send(Ok(PromptResult { stop_reason: Some("cancelled".into()), ..Default::default() })).unwrap();
+            assert!(stub.await.unwrap().is_error);
+
+            let stopped = wait_for_condition(&conn.shutdown_notify(), Duration::from_secs(3600), || conn.was_shut_down()).await;
+            pool.evict_idle().await;
+            assert!(!stopped, "idle timer stopped the session while its owner was waiting for the tool");
+            assert!(!conn.was_shut_down(), "idle sweep evicted the waiting session");
+            assert!(!handle.is_idle_for_binary_switch(), "a turn-owned detached tool keeps the binary switch waiting");
+            if resume {
+                let mut result = Message::new(Role::Tool, Content::Text("late output".into()));
+                result.tool_call_id = Some("slow".into());
+                messages.extend([assistant, result]);
+                assert!(fresh_prompt_text_bytes(&messages) > PROMPT_TEXT_LIMIT);
+                let handle = pool.get_or_create("acct", "chat").await;
+                let mut host = handle.lock().await;
+                let (tx, events) = mpsc::channel(16);
+                let step = host.run_step(make_step_params(messages, defs), tx, CancellationToken::new());
+                tokio::pin!(step);
+                let late = tokio::select! {
+                    () = &mut step => panic!("late tool result did not reach the original session: {:?}", collect_events(events).await),
+                    prompt = prompts.recv() => prompt.unwrap(),
+                };
+                assert_eq!(late.session_id, "long-wait");
+                assert!(late.blocks.iter().any(|b| matches!(b, AcpContentBlock::Text { text } if text.contains("late output"))));
+                updates.send(AcpIncoming::Update { session_id: late.session_id, update: AcpNotification::TextChunk("Done".into()) }).unwrap();
+                late.responder.send(Ok(PromptResult::default())).unwrap();
+                step.await;
+                assert!(matches!(collect_events(events).await.last(), Some(Ok(StreamEvent::Completed { .. }))));
+            } else {
+                owner.cancel();
+            }
+            let idle_since = Instant::now();
+            assert!(!wait_for_condition(&conn.shutdown_notify(), Duration::from_secs(29 * 60), || conn.was_shut_down()).await);
+            pool.evict_idle().await;
+            assert!(!conn.was_shut_down(), "idle sweep counted the time spent waiting for the tool");
+            assert!(handle.is_idle_for_binary_switch(), "a settled tool frees the host for a binary switch");
+            assert!(wait_for_condition(&conn.shutdown_notify(), Duration::from_secs(2 * 60), || conn.was_shut_down()).await);
+            assert_eq!(idle_since.elapsed(), Duration::from_secs(30 * 60));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reserved_or_locked_host_holds_back_a_binary_switch() {
+        let pool = AgyHostPool::new();
+        let handle = pool.get_or_create("acct", "binary-switch").await;
+        assert!(live_binary_users().iter().any(|user| Arc::ptr_eq(user, &handle)), "every pooled host is a binary user");
+        assert!(handle.is_idle_for_binary_switch());
+        let reservation = pool.reserve("acct", "binary-switch").await;
+        assert!(!handle.is_idle_for_binary_switch(), "a reserved turn is about to run on the active build");
+        drop(reservation);
+        let guard = handle.lock().await;
+        assert!(!handle.is_idle_for_binary_switch(), "a locked host is running a turn or shutting down");
+        drop(guard);
+        assert!(handle.is_idle_for_binary_switch());
+        assert_eq!(*lock(&*handle.running_binary), None, "a host without a live session runs no build");
+    }
+
+    #[tokio::test]
+    async fn a_binary_switch_decides_while_no_host_can_start_a_turn() {
+        let pool = AgyHostPool::new();
+        let handle = pool.get_or_create("acct", "binary-gate").await;
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let switch = std::thread::spawn(move || {
+            with_binary_switch_gate(|_| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+        });
+        entered_rx.recv().unwrap();
+        let reserving = {
+            let handle = Arc::clone(&handle);
+            std::thread::spawn(move || handle.reserve())
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!reserving.is_finished(), "a reservation waits until the switch has decided and published");
+        assert!(handle.is_idle_for_binary_switch(), "so the switch saw the host idle and it still is");
+        release_tx.send(()).unwrap();
+        switch.join().unwrap();
+        let reservation = reserving.join().unwrap();
+        assert!(!handle.is_idle_for_binary_switch(), "the turn reserved after the switch runs the new build");
+        drop(reservation);
+    }
+
+    #[tokio::test]
+    async fn a_host_reports_its_build_while_running_and_never_reuses_another_builds_transport() {
+        let (first, mut first_prompts) = FakeAcpConnection::with_session_capabilities("first", false, true);
+        let (second, mut second_prompts) = FakeAcpConnection::with_session_capabilities("second", false, true);
+        let (in1, rx1) = mpsc::unbounded_channel();
+        let (in2, rx2) = mpsc::unbounded_channel();
+        let (_tools1_tx, tools1) = mpsc::unbounded_channel();
+        let (_tools2_tx, tools2) = mpsc::unbounded_channel();
+        let transport = FakeAgyTransport::sequence(vec![
+            FakeSessionSlot { connection: first, incoming_rx: rx1, mcp_rx: tools1 },
+            FakeSessionSlot { connection: second, incoming_rx: rx2, mcp_rx: tools2 },
+        ]);
+        let mut host = AgyHost::with_transport(AgyHostTimers::default(), transport.clone());
+        let running = Arc::clone(&host.running_binary);
+        let mut history = vec![Message::new(Role::System, Content::Text("Sys".into()))];
+        for (n, binary) in ["builds/1.5.9/agy", "builds/1.6.0/agy"].into_iter().enumerate() {
+            if n == 1 {
+                history[0] = Message::new(Role::System, Content::Text("Changed".into()));
+            }
+            history.push(Message::new(Role::User, Content::Text(format!("prompt {n}").into())));
+            let mut params = make_step_params(history.clone(), sample_tools());
+            params.binary = PathBuf::from(binary);
+            let (tx, rx) = mpsc::channel(32);
+            let driver = async {
+                let call = tokio::select! {
+                    Some(call) = first_prompts.recv() => {
+                        assert_eq!(n, 0, "a switched build reused the old build's transport");
+                        call
+                    }
+                    Some(call) = second_prompts.recv() => {
+                        assert_eq!(n, 1);
+                        call
+                    }
+                };
+                assert_eq!(lock(&*running).as_deref(), Some(Path::new(binary)), "a running turn reports the build it runs");
+                let incoming = if n == 0 { &in1 } else { &in2 };
+                incoming.send(AcpIncoming::Update { session_id: call.session_id, update: AcpNotification::TextChunk("ok".into()) }).unwrap();
+                call.responder.send(Ok(PromptResult { stop_reason: Some("end_turn".into()), ..Default::default() })).unwrap();
+            };
+            tokio::join!(host.run_step(params, tx, CancellationToken::new()), driver);
+            assert!(matches!(collect_events(rx).await.last(), Some(Ok(StreamEvent::Completed { .. }))));
+            history.push(Message::new(Role::Assistant, Content::Text("ok".into())));
+        }
+        assert_eq!(transport.start_count(), 2);
+        host.shutdown().await;
+    }
+
     #[tokio::test]
     async fn abandoned_parked_turn_triggers_idle_shutdown_after_watchdog() {
         let _ = mixdog_rt::testing::tokens();
@@ -7409,6 +7772,7 @@ mod tests {
         let (tx, rx) = mpsc::channel(16);
         let park = async {
             let call = calls.recv().await.unwrap();
+            assert_eq!(call.blocks, [AcpContentBlock::text("Continue")]);
             tools.send(ParkedToolCall::new("c1".into(), "read_file".into(), json!({"path":"a.rs"}), reply)).unwrap();
             call
         };
@@ -7445,9 +7809,8 @@ mod tests {
         };
         assert_eq!(prompt.session_id, "fork-1");
         assert_eq!(conn.close_calls(), ["fork-1"]);
-        assert!(!prompt.blocks.contains(&AcpContentBlock::text("First")));
-        assert!(prompt.blocks.contains(&AcpContentBlock::text("Continue")));
-        assert!(prompt.blocks.contains(&AcpContentBlock::text("latest result")));
+        assert_eq!(prompt.blocks[0], AcpContentBlock::text(LOAD_NOTICE));
+        assert_eq!(prompt.blocks[1..], build_replay_checkpoint(&params.request.messages[2..]));
         let store = Checkpoint::for_step(&params, &resolve_cwd(None, params.io).await).unwrap();
         let (system, tools) = hash_system_and_tools("", &params.request.tools);
         let (_, recovered, _) = store.previous(&params.request, &system, &tools).await.expect("second disconnect must remain recoverable");
@@ -7456,6 +7819,8 @@ mod tests {
         prompt.responder.send(Ok(PromptResult::default())).unwrap();
         step.await;
         assert!(matches!(collect_events(rx).await.last(), Some(Ok(StreamEvent::Completed { .. }))));
+        Arc::make_mut(&mut params.request).messages.push(Message::new(Role::Assistant, Content::Text("Done".into())));
+        assert_eq!(store.take().await.unwrap().unwrap(), Ledger::from_request("fork-1", &params.request));
     }
 
     #[tokio::test]
@@ -10974,9 +11339,48 @@ mod tests {
             let step2_mcp_tx = mcp_tx.clone();
             let step2_driver = tokio::spawn(async move {
                 let late_prompt = prompts_rx.recv().await.expect("late prompt");
+                for (id, path) in [("tc-conflict", "stale.rs"), ("tc-meta", "live.rs")] {
+                    super::super::acp_wire::dispatch_update(
+                        &json!({"sessionId": "sess-after-cancel-title", "update": {
+                            "sessionUpdate": "tool_call", "toolCallId": id,
+                            "rawInput": {"ServerName": "mixdog", "ToolName": "read_file", "Arguments": {"path": path}}
+                        }}),
+                        |event| step2_inc_tx.send(event).unwrap(),
+                    );
+                }
+                let conflict = json!({
+                    "toolCallId": "tc-conflict", "name": "mcp_mixdog_read_file",
+                    "rawInput": {"ServerName": "mixdog", "ToolName": "list_dir", "Arguments": {"path": "old"}}
+                });
+                let permission = super::super::acp_wire::parse_permission_request(json!(1), &json!({"toolCall": conflict}));
+                step2_inc_tx.send(AcpIncoming::Permission(permission)).unwrap();
+                for update in [
+                    json!({
+                        "sessionUpdate": "tool_call", "toolCallId": "tc-switched",
+                        "rawInput": {"ServerName": "mixdog", "ToolName": "list_dir", "Arguments": {"path": "old"}}
+                    }),
+                    json!({
+                        "sessionUpdate": "tool_call_update", "toolCallId": "tc-switched",
+                        "name": "mcp_mixdog_read_file", "rawInput": {"toolSummary": "Read"}
+                    }),
+                    json!({
+                        "sessionUpdate": "tool_call", "toolCallId": "tc-name", "title": "Running mcp_mixdog_list_dir",
+                        "rawInput": {"ServerName": "mixdog", "ToolName": "read_file", "Arguments": {"path": "stale.rs"}}
+                    }),
+                    json!({
+                        "sessionUpdate": "tool_call_update", "toolCallId": "tc-meta",
+                        "_meta": {"mcp": {"server": "mixdog", "tool": "read_file"}},
+                        "rawInput": {"serverName": "other", "toolName": "read_file", "path": "live.rs"}
+                    }),
+                ] {
+                    super::super::acp_wire::dispatch_update(&json!({"sessionId": "sess-after-cancel-title", "update": update}), |event| {
+                        step2_inc_tx.send(event).unwrap();
+                    });
+                }
                 for (tc_id, name, tool, raw_input) in [
                     ("tc-title-only", "Running mcp_mixdog_read_file", "read_file", Value::Null),
                     ("tc-empty", "mcp_mixdog_read_file", "read_file", json!({})),
+                    ("tc-header", "mcp_mixdog_read_file", "read_file", json!({"ServerName": "mixdog", "ToolName": "read_file"})),
                     ("tc-concrete", "mcp_mixdog_list_dir", "list_dir", json!({"ServerName": "mixdog", "ToolName": "list_dir", "path": "new"})),
                     ("tc-invalid", "mcp_mixdog_list_dir", "list_dir", json!({"ServerName": "mixdog", "ToolName": "list_dir", "path": 123})),
                 ] {
@@ -11015,10 +11419,10 @@ mod tests {
             let events2 = collect_events(ev_rx2).await;
 
             for (label, rx) in [
-                ("stale read under title-only/empty", &mut stale_read_rx),
+                ("read after conflicting permission for the same id", &mut stale_read_rx),
                 ("stale empty read under empty announcement", &mut stale_empty_read_rx),
-                ("unprovable read under title-only/empty", &mut real_read_rx),
-                ("mismatched stale list_dir", &mut stale_list_rx),
+                ("read after conflicting update for the same id", &mut real_read_rx),
+                ("list_dir after a same-id read_file progress update", &mut stale_list_rx),
                 ("schema-invalid list_dir", &mut invalid_list_rx),
                 ("duplicate concrete list_dir", &mut dup_list_rx),
             ] {
@@ -11026,6 +11430,9 @@ mod tests {
             }
 
             let remaining_after_cancel = host.session.as_ref().and_then(|s| s.after_cancel.as_ref()).expect("after_cancel state");
+            for id in ["tc-conflict", "tc-name", "tc-meta", "tc-switched"] {
+                assert!(!remaining_after_cancel.contains_key(id), "conflicting identity {id} must not authorize a tool");
+            }
             assert!(!remaining_after_cancel.contains_key("tc-invalid"), "rejected schema-invalid announcement must not survive in after_cancel");
             assert!(!remaining_after_cancel.contains_key("tc-concrete"), "matched concrete announcement must be consumed");
 
@@ -11085,8 +11492,17 @@ mod tests {
             let _inc_keep = inc_tx.clone();
             let (mcp_tx, mcp_rx) = mpsc::unbounded_channel();
 
+            let mut read = sample_tools()[0].clone();
+            read.input_schema["properties"] = json!({
+                "path": {"type": "string"},
+                "toolSummary": {"type": "string"},
+                "toolAction": {"type": "string"},
+                "explanation": {"type": "string"},
+                "waitForPreviousTools": {"type": "boolean"}
+            });
             let required_list_tools = vec![
-                sample_tools()[0].clone(),
+                read,
+                ToolDefinition { name: "list_all".into(), ..sample_tools()[1].clone() },
                 ToolDefinition {
                     name: "list_dir".to_owned(),
                     description: "List directory".to_owned(),
@@ -11128,11 +11544,52 @@ mod tests {
             host.reclaim_watchdog().await;
 
             let (good_tx, _good_rx) = oneshot::channel();
+            let (read_tx, _read_rx) = oneshot::channel();
+            let (empty_tx, _empty_rx) = oneshot::channel();
+            let (declared_tx, _declared_rx) = oneshot::channel();
+            let (flat_tx, _flat_rx) = oneshot::channel();
             let (bad_tx, mut bad_rx) = oneshot::channel();
             let (bad_empty_tx, mut bad_empty_rx) = oneshot::channel();
             let step2_driver = tokio::spawn(async move {
                 let late_prompt = prompts_rx.recv().await.expect("late prompt");
-                for (tc_id, raw_input) in [("tc-good", json!({"path": "ok"})), ("tc-bad", json!({"path": 123})), ("tc-bad-empty", json!({}))] {
+                let permission = super::super::acp_wire::parse_permission_request(
+                    json!(1),
+                    &json!({"toolCall": {
+                        "toolCallId": "tc-read",
+                        "rawInput": {"ServerName": "mixdog", "ToolName": "read_file", "Arguments": {"path": "new.rs"}}
+                    }}),
+                );
+                inc_tx.send(AcpIncoming::Permission(permission)).unwrap();
+                super::super::acp_wire::dispatch_update(
+                    &json!({"sessionId": "sess-after-cancel-no-stall", "update": {
+                        "sessionUpdate": "tool_call", "toolCallId": "tc-flat", "name": "mcp_mixdog_list_all",
+                        "rawInput": {"toolSummary": "List directory"}
+                    }}),
+                    |event| inc_tx.send(event).unwrap(),
+                );
+                super::super::acp_wire::dispatch_update(
+                    &json!({"sessionId": "sess-after-cancel-no-stall", "update": {
+                        "sessionUpdate": "tool_call", "toolCallId": "tc-empty-read",
+                        "rawInput": {"ServerName": "mixdog", "ToolName": "read_file", "Arguments": {}}
+                    }}),
+                    |event| inc_tx.send(event).unwrap(),
+                );
+                let declared = json!({
+                    "path": "file.rs", "toolSummary": "Read", "toolAction": "Reading",
+                    "explanation": "Check file", "waitForPreviousTools": true
+                });
+                super::super::acp_wire::dispatch_update(
+                    &json!({"sessionId": "sess-after-cancel-no-stall", "update": {
+                        "sessionUpdate": "tool_call_update", "toolCallId": "tc-declared",
+                        "name": "mcp_mixdog_read_file", "rawInput": declared
+                    }}),
+                    |event| inc_tx.send(event).unwrap(),
+                );
+                for (tc_id, raw_input) in [
+                    ("tc-good", json!({"path": "ok", "toolSummary": "List directory"})),
+                    ("tc-bad", json!({"path": 123, "toolAction": "Listing", "explanation": "Check files", "waitForPreviousTools": false})),
+                    ("tc-bad-empty", json!({})),
+                ] {
                     let _ = inc_tx.send(AcpIncoming::Update {
                         session_id: "sess-after-cancel-no-stall".to_owned(),
                         update: AcpNotification::ToolCall {
@@ -11145,7 +11602,18 @@ mod tests {
                         },
                     });
                 }
+                super::super::acp_wire::dispatch_update(
+                    &json!({"sessionId": "sess-after-cancel-no-stall", "update": {
+                        "sessionUpdate": "tool_call_update", "toolCallId": "tc-good", "name": "mcp_mixdog_list_dir",
+                        "rawInput": {"toolSummary": "List directory"}
+                    }}),
+                    |event| inc_tx.send(event).unwrap(),
+                );
                 let _ = mcp_tx.send(ParkedToolCall::new("call_good_b".to_owned(), "list_dir".to_owned(), json!({"path": "ok"}), good_tx));
+                mcp_tx.send(ParkedToolCall::new("read".into(), "read_file".into(), json!({"path": "new.rs"}), read_tx)).unwrap();
+                mcp_tx.send(ParkedToolCall::new("empty".into(), "read_file".into(), json!({}), empty_tx)).unwrap();
+                mcp_tx.send(ParkedToolCall::new("declared".into(), "read_file".into(), declared, declared_tx)).unwrap();
+                mcp_tx.send(ParkedToolCall::new("flat".into(), "list_all".into(), json!({}), flat_tx)).unwrap();
                 mixdog_rt::time::sleep(Duration::from_millis(50)).await;
                 let _ = mcp_tx.send(ParkedToolCall::new("call_bad_b".to_owned(), "list_dir".to_owned(), json!({"path": 123}), bad_tx));
                 let _ = mcp_tx.send(ParkedToolCall::new("call_bad_empty_b".to_owned(), "list_dir".to_owned(), json!({}), bad_empty_tx));
@@ -11164,7 +11632,6 @@ mod tests {
             let _late_prompt = step2_driver.await.expect("step 2 driver");
             let events2 = collect_events(ev_rx2).await;
 
-            assert!(elapsed < Duration::from_secs(1), "rejected schema-invalid siblings in after_cancel must not wait announce_wait (elapsed={elapsed:?})");
             assert!(bad_rx.try_recv().expect("bad sibling rejected").is_error);
             assert!(bad_empty_rx.try_recv().expect("empty {} required-arg sibling rejected").is_error);
             let done_ids: Vec<&str> = events2
@@ -11174,7 +11641,8 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            assert_eq!(done_ids, vec!["call_good_b"]);
+            assert_eq!(done_ids, vec!["call_good_b", "read", "empty", "declared", "flat"]);
+            assert!(elapsed < Duration::from_secs(1), "rejected schema-invalid siblings in after_cancel must not wait announce_wait (elapsed={elapsed:?})");
             assert!(
                 host.session.as_ref().and_then(|s| s.after_cancel.as_ref()).is_some_and(HashMap::is_empty),
                 "no unused announcement (including empty {{}}) may survive in after_cancel after rejecting schema-invalid siblings"

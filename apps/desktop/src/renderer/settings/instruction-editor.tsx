@@ -8,7 +8,8 @@ import { registerMobileBack } from '../mobile-back';
 import { ActionButton, Group, ResourceRow } from './capability-controls';
 import type { PanelContext } from './capability-data';
 
-type InstructionGroup = 'delegation' | 'outputStyle';
+export type InstructionGroup = 'delegation' | 'outputStyle' | 'harness' | 'rule';
+type ListedGroup = 'delegation' | 'outputStyle';
 
 interface InstructionFile {
   group: InstructionGroup;
@@ -23,7 +24,7 @@ interface InstructionFile {
   revision: string;
 }
 
-const CRUMBS: Record<InstructionGroup, string> = {
+const CRUMBS: Record<ListedGroup, string> = {
   delegation: 'Delegation instructions',
   outputStyle: 'Output style instructions',
 };
@@ -55,9 +56,49 @@ export function InstructionBadges({ file }: { file?: InstructionFile }) {
   );
 }
 
+type InstructionWrite = 'saveInstructionFile' | 'resetInstructionFile';
+
+export type InstructionWriteResult<T> =
+  | { status: 'saved'; value: T | undefined }
+  | { status: 'conflict'; latest: T | undefined }
+  | { status: 'refused' };
+
+/** A save or reset made against text that changed meanwhile (the phone saved
+ *  first) is refused by the host: the latest is reloaded (and the settings
+ *  re-read, so the next write names the new revision) and returned as a
+ *  conflict, and the user told, so nothing newer is overwritten or deleted
+ *  silently. `onConflict` replaces that notice; `onRefused` may take another
+ *  refusal (true: handled); the rest show as an error toast. */
+export async function guardedInstructionWrite<T>(
+  { run, notice }: Pick<PanelContext, 'run' | 'notice'>,
+  item: { group: InstructionGroup; id: string },
+  capability: InstructionWrite,
+  args: unknown[],
+  { onRefused, onConflict }: { onRefused?(message: string): boolean; onConflict?(): void } = {}
+): Promise<InstructionWriteResult<T>> {
+  try {
+    return { status: 'saved', value: await run<T>(capability, args, 'instruction-write', true, false, 'throw') };
+  } catch (reason) {
+    const message = errorMessage(reason);
+    if (!/INSTRUCTION_FILE_CONFLICT/.test(message)) {
+      if (!onRefused?.(message)) showLocalizedErrorToast(reason, { scope: 'instruction-editor' });
+      return { status: 'refused' };
+    }
+    const latest = await run<T>('getInstructionFile', [item.group, item.id], 'instruction-reload', true, true);
+    if (onConflict) onConflict();
+    else notice(t('This text was changed elsewhere. The latest version is loaded; apply your change again.'), 'warn');
+    return { status: 'conflict', latest };
+  }
+}
+
+/** The value a write leaves the editor showing: the saved item, or the latest after a conflict. */
+export const writtenOrLatest = <T,>(result: InstructionWriteResult<T>): T | undefined =>
+  result.status === 'saved' ? result.value : result.status === 'conflict' ? result.latest : undefined;
+
 /** The editor sub-page for one group (`editor` replaces the page while open),
  *  plus what a list row needs: its file, its badges and an Edit action. */
-export function useInstructionEditor({ data, pending, run, confirm, notice }: PanelContext, group: InstructionGroup) {
+export function useInstructionEditor(context: PanelContext, group: ListedGroup) {
+  const { data, pending, confirm } = context;
   const [items, setItems] = useState<InstructionFile[]>(() => parseItems(data.instructionFiles));
   const [editing, setEditing] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
@@ -76,26 +117,8 @@ export function useInstructionEditor({ data, pending, run, confirm, notice }: Pa
     setDraft(next.body);
     setBase(next.revision);
   };
-  // A save or reset made against text that changed meanwhile (the phone saved
-  // first) is refused by the host: reload the latest and say so, so nothing
-  // newer is overwritten or deleted silently.
-  const guarded = async (
-    item: InstructionFile,
-    capability: 'saveInstructionFile' | 'resetInstructionFile',
-    args: unknown[]
-  ) => {
-    try {
-      adopt(await run<InstructionFile>(capability, args, 'instruction-write', true, false, 'throw'));
-    } catch (reason) {
-      const message = errorMessage(reason);
-      if (!/INSTRUCTION_FILE_CONFLICT/.test(message)) {
-        showLocalizedErrorToast(reason, { scope: 'instruction-editor' });
-        return;
-      }
-      adopt(await run<InstructionFile>('getInstructionFile', [item.group, item.id], 'instruction-reload', false, true));
-      notice(t('This text was changed elsewhere. The latest version is loaded; apply your change again.'), 'warn');
-    }
-  };
+  const guarded = async (item: InstructionFile, capability: InstructionWrite, args: unknown[]) =>
+    adopt(writtenOrLatest(await guardedInstructionWrite<InstructionFile>(context, item, capability, args)));
   const edit = (item: InstructionFile) => {
     setDraft(item.body);
     setBase(item.revision);

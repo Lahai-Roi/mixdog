@@ -420,6 +420,42 @@ async fn a_pushed_coded_notice_preserves_code_params_and_detail_on_the_row() {
     assert_eq!(shown["item"].pointer("/meta/detail"), Some(&json!("503 upstream unavailable")));
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_keyed_notice_pushed_twice_shows_one_display_only_row() {
+    use mixdog_store::schema::record::{Form, Record};
+    let rig = Rig::new();
+    let directory = SessionDirectory::new(rig.deps());
+    let handle = start_thread(&directory).await;
+    let notice = || {
+        json!({
+            "text": "[w1] Response model changed: anthropic-oauth/claude-opus-5-5 → openai-oauth/gpt-6.3",
+            "code": "child-route-switched",
+            "params": { "childId": "child-1", "tag": "w1", "toModel": "gpt-6.3", "dedupId": "child-1:turn-1:fallback:a>b" },
+        })
+    };
+
+    let first = call(&handle, "thread/pushNotice", notice(), "k-1").await.expect("pushed");
+    let id = first.as_str().expect("the row id").to_owned();
+    eventually_on!(&[&rig.feeds.published], || {
+        rig.feeds.frames(handle.id.as_str()).into_iter().any(|(_, method, params)| method == "item/completed" && params["item"]["id"] == json!(id)).then_some(())
+    })
+    .await;
+    let second = call(&handle, "thread/pushNotice", notice(), "k-2").await.expect("pushed again");
+    assert_eq!(second, first, "the same key names the same row");
+
+    let rows = rig.store.records(&handle.id).into_iter().filter(|(_, record)| matches!(record, Record::Item(row) if row.iid.as_str() == id)).count();
+    assert_eq!(rows, 1, "the second push stores nothing");
+    let display_only = |record: &Record| matches!(record, Record::Item(row) if row.iid.as_str() == id && row.form == Form::Display && !row.model);
+    assert!(rig.store.records(&handle.id).iter().any(|(_, record)| display_only(record)), "the notice never enters the model's history");
+    let shown = rig
+        .feeds
+        .frames(handle.id.as_str())
+        .into_iter()
+        .filter(|(_, method, params)| method == "item/completed" && params["item"]["id"] == json!(id))
+        .count();
+    assert_eq!(shown, 1, "one row is shown");
+}
+
 /// `clearSessionChangeHistory` (`integrations.mjs`): refused with Node's text while the session
 /// runs a turn, else `{turns}` of the turn review.
 #[tokio::test(start_paused = true)]

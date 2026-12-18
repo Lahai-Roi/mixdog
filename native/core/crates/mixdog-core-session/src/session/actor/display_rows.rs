@@ -127,6 +127,27 @@ impl SessionActor {
         self.notice_with(turn, text, tone, Some(&notice))
     }
 
+    /// [`Self::notice_coded`] under an id derived from `key`: a second notice of the same key, while its row is still in
+    /// the thread's window, is the first one's id and stores nothing.
+    pub(in crate::session) fn notice_coded_once(
+        &mut self,
+        key: &str,
+        text: &str,
+        tone: &str,
+        notice: mixdog_agent::env::NoticePayload,
+    ) -> Option<String> {
+        let id = keyed_notice_id(key);
+        let shown = self.projected.window.iter().any(|row| row.item.id().as_str() == id)
+            || self.projected.live.iter().any(|live| live.item.id().as_str() == id);
+        if shown {
+            return Some(id);
+        }
+        let mut row = json!({ "kind": "notice", "id": id, "text": text, "tone": tone });
+        notice_fields(&mut row, &notice);
+        self.show_stored(None, &id, row)?;
+        Some(id)
+    }
+
     pub(super) fn notice_with(&mut self, turn: Option<&TurnId>, text: &str, tone: &str, notice: Option<&mixdog_agent::env::NoticePayload>) -> Option<String> {
         let id = new_id();
         let mut row = json!({ "kind": "notice", "id": id, "text": text, "tone": tone });
@@ -142,4 +163,12 @@ impl SessionActor {
     pub(super) fn card_stands(&self, body: &Value) -> bool {
         body.pointer(CARD_ID).is_some_and(Value::is_string)
     }
+}
+
+/// The row id of a keyed notice: the same key names the same row.
+pub(in crate::session) fn keyed_notice_id(key: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut hasher);
+    format!("notice:{:016x}", hasher.finish())
 }

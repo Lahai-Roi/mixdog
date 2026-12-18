@@ -412,6 +412,9 @@ function noticeBody(item: TranscriptItem): ReactNode {
   if (coded?.switchLabel) {
     return <ModelSwitchDivider label={coded.switchLabel} note={coded.text} detail={detail} />;
   }
+  if (coded?.code === 'child-route-switched') {
+    return <ModelSwitchDivider label={coded.text} detail={detail} />;
+  }
   return (
     <div className={`notice ${tone}`} role={item.tone === 'error' ? 'alert' : 'status'}>
       {body}

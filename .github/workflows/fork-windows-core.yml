@@ -22,7 +22,7 @@ concurrency:
 jobs:
   windows-core:
     runs-on: windows-2022
-    timeout-minutes: 90
+    timeout-minutes: 180
     defaults:
       run:
         shell: bash
@@ -45,6 +45,78 @@ jobs:
           toolchain: "1.99.1"
           targets: x86_64-pc-windows-msvc
 
+      - name: Install cargo-nextest
+        uses: ./.github/actions/install-nextest
+
+      # The environment release-gate.yml's Windows core-tests leg gives the tests: a git identity and no system git
+      # configuration (the runner's sets core.autocrlf), a throwaway profile and data folders, the temporary folder beside
+      # the checkout and a folder on another volume. Only the test steps read it; the build keeps the runner's profile.
+      - name: Give the tests a profile, git and temporary folders of their own
+        run: |
+          set -euo pipefail
+          tmp_dir="$RUNNER_TEMP/tmp"
+          root="$RUNNER_TEMP/test-profile"
+          rm -rf "$root"
+          mkdir -p "$tmp_dir" /c/mixdog-other-volume
+          {
+            printf 'export TMP=%q TEMP=%q\n' "$(cygpath -w "$tmp_dir")" "$(cygpath -w "$tmp_dir")"
+            printf 'export CARGO_HOME=%q RUSTUP_HOME=%q\n' "${CARGO_HOME:-$(cygpath -w "$USERPROFILE/.cargo")}" "${RUSTUP_HOME:-$(cygpath -w "$USERPROFILE/.rustup")}"
+            for name in APPDATA LOCALAPPDATA HOME USERPROFILE MIXDOG_DESKTOP_USER_DATA MIXDOG_DATA_DIR MIXDOG_HOME MIXDOG_CONFIG_DIR MIXDOG_RUNTIME_ROOT; do
+              dir="$root/$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')"
+              mkdir -p "$dir"
+              printf 'export %s=%q\n' "$name" "$(cygpath -w "$dir")"
+            done
+            printf 'export GIT_AUTHOR_NAME=mixdog-test GIT_AUTHOR_EMAIL=mixdog-test@example.invalid\n'
+            printf 'export GIT_COMMITTER_NAME=mixdog-test GIT_COMMITTER_EMAIL=mixdog-test@example.invalid\n'
+            printf 'export GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 MIXDOG_SKIP_USER_DATA_BACKUP=1\n'
+            printf 'export MIXDOG_TEST_OTHER_VOLUME=%q\n' 'C:\mixdog-other-volume'
+          } > "$RUNNER_TEMP/test-env.sh"
+
+      # The mixdog preset must compose exactly what upstream composes (plan D1); this gate fails before any release build.
+      - name: Golden check (mixdog preset byte-identical)
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/test-env.sh"
+          for filter in 'test(/mixdog_preset_byte_identical/)' 'test(/mixdog_preset_stored_golden_rules_hash/)'; do
+            cargo nextest run --locked \
+              --manifest-path native/core/Cargo.toml \
+              --config-file native/core/.config/nextest.toml --profile ci \
+              --no-tests=fail -p mixdog-core \
+              --features mixdog-core/count-work,mixdog-core/replay-bytes,mixdog-core/test-support \
+              -E "$filter"
+          done
+
+      - name: Test the fork-touched core crates
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/test-env.sh"
+          cargo nextest run --locked \
+            --manifest-path native/core/Cargo.toml \
+            --config-file native/core/.config/nextest.toml --profile ci \
+            --no-tests=fail \
+            --features mixdog-core/count-work,mixdog-core/replay-bytes,mixdog-core/test-support,mixdog-ai/count-work,mixdog-ai/replay-bytes,mixdog-ai/test-support,mixdog-ai/virtual-clock,mixdog-core-session/crash-gates,mixdog-core-session/replay-settled,mixdog-core-session/test-support,mixdog-core-session/virtual-clock \
+            -p mixdog-agent \
+            -p mixdog-ai \
+            -p mixdog-app-protocol \
+            -p mixdog-app-protocol-params \
+            -p mixdog-app-server-daemon \
+            -p mixdog-core \
+            -p mixdog-core-config \
+            -p mixdog-core-domains \
+            -p mixdog-core-session
+
+      # mixdog-scm carries one Windows link fix the mixdog-core-session tests above exercise; its own suite has never run on a
+      # hosted Windows runner, so it reports here without holding the build.
+      - name: Test mixdog-scm (advisory)
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/test-env.sh"
+          cargo nextest run --locked \
+            --manifest-path native/core/Cargo.toml \
+            --config-file native/core/.config/nextest.toml --profile ci \
+            --no-tests=fail -p mixdog-scm
+
       - name: Build Windows core binaries
         run: |
           set -euo pipefail
@@ -57,6 +129,7 @@ jobs:
           release="native/core/target/x86_64-pc-windows-msvc/release"
           cp "$release/mixdogd.exe" "$release/mixdog-askpass.exe" out/
           cp -R native/core/crates/mixdog-office-design/assets/templates out/assets/templates
+          cp -R src/harness out/assets/harness
 
       - name: Verify binaries
         env:
@@ -80,6 +153,7 @@ jobs:
             out/mixdogd.exe
             out/mixdog-askpass.exe
             out/assets/templates
+            out/assets/harness
           if-no-files-found: error
           overwrite: true
           retention-days: 7

@@ -240,6 +240,7 @@ impl SessionActor {
                     self.prompt_shown();
                 }
                 let mut figure = None;
+                let mut fields = Vec::new();
                 if let Some(run) = self.run.as_mut() {
                     match method {
                         "item/agentMessage/delta" => run.live.text(&text, now),
@@ -249,12 +250,16 @@ impl SessionActor {
                     // `onTextDelta` / `onReasoningDelta`: the text joins the call's live figure after it is appended.
                     if matches!(method, "item/agentMessage/delta" | "item/reasoning/textDelta") {
                         figure = run.live_call.text(&text, now);
+                        fields.extend(run.stream_deltas.note(tokio::time::Instant::now(), now).into_iter().flatten());
                     }
                 }
                 let note = Note { method, params, positioned: None };
                 self.accept_view(Change::Delta { item, text }, vec![note]);
                 if let Some(figure) = figure {
-                    self.patch_spinner([("liveCall", figure)]);
+                    fields.push(("liveCall", figure));
+                }
+                if !fields.is_empty() {
+                    self.patch_spinner(fields);
                 }
             }
             ProducerMsg::ToolArgs { turn, item, preview } => self.on_tool_args(&turn, item, preview),

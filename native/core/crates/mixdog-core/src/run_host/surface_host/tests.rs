@@ -485,6 +485,29 @@ mod unloading {
         assert!(after.get("pendingCacheBreakIntent").is_some(), "{case}: the moved prefix is a migration");
     }
 
+    #[tokio::test]
+    async fn only_an_agent_keeps_its_stored_surface_mode_on_resume_and_empty_reconcile() {
+        for (owner, stored, expected) in [("agent", Some("full"), "full"), ("agent", None, "lead"), ("cli", Some("full"), "lead")] {
+            let mut header = json!({
+                "owner": owner, "provider": "openai-oauth", "model": "m", "toolSpec": "full", "tools": [entry("read"), entry("shell")],
+                "bp3EnvSplit": true, "promptBase": "rules", "promptStable": "skills",
+            })
+            .as_object()
+            .unwrap()
+            .clone();
+            if let Some(mode) = stored {
+                header.insert("deferredSurfaceMode".into(), json!(mode));
+            }
+            let host = host_with(Arc::new(Store(Mutex::new(header.clone()))), Arc::new(NoPrompt), Arc::new(PlainWorkflow));
+            let restored = host.restored(&header).await.expect("resume");
+            let (change, _) = host.empty_surface_change(&ThreadId::from("t"), &header).await.expect("empty reconcile");
+            for after in [restored, with_change(header, change)] {
+                assert_eq!(after["deferredSurfaceMode"], expected, "{owner} {stored:?}");
+                assert_eq!(names(&after, "tools").contains(&"shell".to_owned()), expected == "lead", "{owner} {stored:?}");
+            }
+        }
+    }
+
     /// An agent's conversation resumed on the route it was on keeps its exposure; the `git` its stored header holds is still
     /// traded on that resume, before any step drops it: the prompt it is sent lists `worktree` in its place.
     #[tokio::test]
@@ -837,6 +860,7 @@ mod unloading {
                 sections,
                 response_language: Value::Null,
                 profile_revision: String::new(),
+                harness_revision: String::new(),
             })
         }
     }
@@ -1000,6 +1024,7 @@ mod unloading {
                 sections,
                 response_language: Value::Null,
                 profile_revision: String::new(),
+                harness_revision: String::new(),
             })
         }
     }
@@ -1052,6 +1077,93 @@ mod unloading {
         let host = host_with(store.clone(), Arc::new(Composed("new core")), Arc::new(PlainWorkflow));
         host.reconcile(&ThreadId::from("t"), true).await.expect("a warm turn start");
         assert_eq!(store.0.lock().expect("store")["bp3CoreContext"], "old core");
+    }
+
+    /// Pins every Lead it is asked about to `freedog`, and composes a pinned header with the revision it holds; an empty
+    /// one is a preset that fell back to the shipped rules.
+    struct Pinning(&'static str);
+    #[async_trait]
+    impl PromptRebuild for Pinning {
+        async fn rebuild(&self, request: RebuildRequest) -> Result<SessionPrompt, String> {
+            let sections = OwnedSections::default();
+            let pinned = request.header.contains_key(harness::HEADER_PRESET);
+            Ok(SessionPrompt {
+                blocks: SystemBlocks {
+                    base: Some("base".into()),
+                    stable: Some("stable".into()),
+                    core: Some("new core".into()),
+                    env: Some("env".into()),
+                    ..SystemBlocks::default()
+                },
+                environment_tail: String::new(),
+                prompt_identity: json!({}),
+                prompt_settings: sections.record(),
+                sections,
+                response_language: Value::Null,
+                profile_revision: String::new(),
+                harness_revision: if pinned { self.0.into() } else { String::new() },
+            })
+        }
+
+        async fn harness_pin(&self, _: &str, _: &str) -> Option<String> {
+            Some("freedog".to_owned())
+        }
+    }
+
+    fn harness_keys(header: &Header) -> [Option<Value>; 3] {
+        [harness::HEADER_PRESET, harness::HEADER_REVISION, harness::HEADER_APPLIED_REVISION].map(|key| header.get(key).cloned())
+    }
+
+    /// Only a new interactive Lead conversation is pinned: an imported or control thread, an agent-mode Lead and a readonly
+    /// one are not.
+    #[tokio::test]
+    async fn only_a_new_lead_conversation_is_pinned_to_the_active_preset() {
+        let header = json!({ "tools": [] }).as_object().expect("header").clone();
+        let host = host_with(Arc::new(Store(Mutex::new(header.clone()))), Arc::new(Pinning("rev-2")), Arc::new(PlainWorkflow));
+        let seeded = host.seed(&ThreadId::from("new"), &header).await.expect("seed");
+        assert_eq!(harness_keys(&seeded), [Some(json!("freedog")), Some(json!("rev-2")), Some(json!("rev-2"))]);
+        let unpinned = [None, None, None];
+        assert_eq!(harness_keys(&host.seed_imported(&ThreadId::from("imported"), &header).await.expect("seed")), unpinned);
+        assert_eq!(harness_keys(&host.seed_control(&ThreadId::from("control"), &header).await.expect("seed")), unpinned);
+        for extra in [json!({ "sessionMode": "agent" }), json!({ "toolSpec": tool_spec_for_mode("readonly") })] {
+            let mut other = header.clone();
+            other.extend(extra.as_object().expect("extra").clone());
+            assert_eq!(harness_keys(&host.seed(&ThreadId::from("other"), &other).await.expect("seed")), unpinned, "{extra}");
+        }
+    }
+
+    /// A fold keeps the pin and the creation revision and records the revision it composed from; an unpinned conversation
+    /// gains no harness key.
+    #[tokio::test]
+    async fn a_pinned_conversations_fold_keeps_its_pin_and_records_the_applied_revision() {
+        let marks = json!({ "compactionFoldPending": true, "harnessPresetId": "freedog", "harnessRevision": "rev-1", "harnessAppliedRevision": "rev-1" });
+        let store = Arc::new(Store(Mutex::new(compacted(marks))));
+        let host = host_with(store.clone(), Arc::new(Pinning("rev-2")), Arc::new(PlainWorkflow));
+        host.fold_compacted(&ThreadId::from("t")).await.expect("the fold").expect("a rebuilt prompt");
+        let after = store.0.lock().expect("store").clone();
+        assert_eq!(harness_keys(&after), [Some(json!("freedog")), Some(json!("rev-1")), Some(json!("rev-2"))]);
+        assert_eq!(after["bp3CoreContext"], "new core");
+
+        let plain = Arc::new(Store(Mutex::new(compacted(json!({ "compactionFoldPending": true })))));
+        let host = host_with(plain.clone(), Arc::new(Pinning("rev-2")), Arc::new(PlainWorkflow));
+        host.fold_compacted(&ThreadId::from("t")).await.expect("the fold").expect("a rebuilt prompt");
+        assert_eq!(harness_keys(&plain.0.lock().expect("store")), [None, None, None]);
+    }
+
+    /// A pinned preset that can no longer serve composes the shipped rules: a fold then records no applied revision, the
+    /// pin and the creation revision kept, and a new conversation composed that way is not pinned.
+    #[tokio::test]
+    async fn a_preset_that_falls_back_records_no_applied_revision_and_pins_nothing() {
+        let marks = json!({ "compactionFoldPending": true, "harnessPresetId": "freedog", "harnessRevision": "rev-1", "harnessAppliedRevision": "rev-1" });
+        let store = Arc::new(Store(Mutex::new(compacted(marks))));
+        let host = host_with(store.clone(), Arc::new(Pinning("")), Arc::new(PlainWorkflow));
+        host.fold_compacted(&ThreadId::from("t")).await.expect("the fold").expect("a rebuilt prompt");
+        assert_eq!(harness_keys(&store.0.lock().expect("store")), [Some(json!("freedog")), Some(json!("rev-1")), None]);
+
+        let header = json!({ "tools": [] }).as_object().expect("header").clone();
+        let host = host_with(Arc::new(Store(Mutex::new(header.clone()))), Arc::new(Pinning("")), Arc::new(PlainWorkflow));
+        let seeded = host.seed(&ThreadId::from("new"), &header).await.expect("seed");
+        assert_eq!(harness_keys(&seeded), [None, None, None]);
     }
 
     #[tokio::test]
@@ -1113,6 +1225,7 @@ mod unloading {
                     sections,
                     response_language: Value::Null,
                     profile_revision: String::new(),
+                    harness_revision: String::new(),
                 })
             }
         }
@@ -1693,6 +1806,7 @@ mod mcp_startup {
                 sections,
                 response_language: Value::Null,
                 profile_revision: String::new(),
+                harness_revision: String::new(),
             })
         }
     }

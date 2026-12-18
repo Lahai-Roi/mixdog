@@ -356,6 +356,66 @@ fn text<'a>(header: &'a Header, key: &str) -> &'a str {
     header.get(key).and_then(Value::as_str).map_or("", mixdog_js::js_trim)
 }
 
+pub(crate) const CHILD_ROUTE_SWITCHED: &str = "child-route-switched";
+
+/// The display-only notice an agent session's committed route switch shows in the session that owns it: that session
+/// and its `thread/pushNotice` params. `switch` identifies this committed switch among the child's, and `params.dedupId`
+/// carries it, so the same switch shows once and a later switch between the same routes shows again.
+pub(crate) fn child_route_notice(
+    child: &ThreadId,
+    header: &Header,
+    turn: &mixdog_core_api::ids::TurnId,
+    switch: &str,
+    event: &mixdog_core_run::run_host::route_fallback::RouteSwitchEvent,
+) -> Option<(ThreadId, Value)> {
+    if !mixdog_store::agent_mode::is_agent_owner(header) {
+        return None;
+    }
+    let parent = [text(header, "ownerSessionId"), text(header, "parentSessionId")].into_iter().find(|id| !id.is_empty() && *id != child.as_str())?;
+    let route = |provider: &str, model: &str| match (provider.is_empty(), model.is_empty()) {
+        (_, true) => provider.to_owned(),
+        (true, false) => model.to_owned(),
+        (false, false) => format!("{provider}/{model}"),
+    };
+    let (from, to) = (route(&event.from_provider, &event.from_model), route(&event.to_provider, &event.to_model));
+    let (tag, label) = (text(header, "agentTag"), text(header, "agent"));
+    let name = if tag.is_empty() { label } else { tag };
+    let change = if from.is_empty() { to.clone() } else { format!("{from} → {to}") };
+    let shown = if name.is_empty() { format!("Response model changed: {change}") } else { format!("[{name}] Response model changed: {change}") };
+    let params = json!({
+        "childId": child.as_str(),
+        "tag": tag,
+        "label": label,
+        "fromProvider": event.from_provider,
+        "fromModel": event.from_model,
+        "toProvider": event.to_provider,
+        "toModel": event.to_model,
+        "phase": event.phase,
+        "kind": event.kind,
+        "dedupId": format!("{}:{}:{switch}", child.as_str(), turn.as_str()),
+    });
+    Some((ThreadId::from(parent), json!({ "text": shown, "level": "info", "code": CHILD_ROUTE_SWITCHED, "params": params })))
+}
+
+fn forward_child_route_notice(directory: Arc<SessionDirectory>, parent: ThreadId, mut params: Value) {
+    use mixdog_core_api::ThreadHandle;
+    let dedup = params.pointer("/params/dedupId").and_then(Value::as_str).unwrap_or_default().to_owned();
+    let op = mixdog_core_api::ids::OpId::from(format!("child-route:{}", uuid::Uuid::new_v4()));
+    params["threadId"] = json!(parent);
+    params["opId"] = json!(op);
+    let ctx = mixdog_core_api::call::CallContext::internal("child-route-notice");
+    let request = mixdog_core_api::call::CoreRequest { method: mixdog_core_api::ids::Method("thread/pushNotice"), params, op: Some(op), ctx: ctx.clone() };
+    tokio::spawn(async move {
+        let delivered = match directory.open_handle(&parent, &ctx).await {
+            Ok(handle) => handle.request(request).await.map(drop),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = delivered {
+            tracing::warn!(thread = parent.as_str(), dedup = dedup.as_str(), "[route] a subagent's route switch notice could not reach its owner: {error:?}");
+        }
+    });
+}
+
 /// The effort the route asks for: the header's own `effort` when it has the key (a `null` one asks for none), else its
 /// preset's.
 pub(super) fn route_effort(header: &Header) -> Option<&str> {
@@ -1276,8 +1336,16 @@ impl HostRunParts {
         let (ceilings, clock, directory) = (s.settings.ceilings.clone(), s.clock.clone(), s.directory.clone());
         let switch_bus = Arc::new(RouteSwitchBus::new());
         let sink_bus = switch_bus.clone();
+        let (child, child_header, child_turn, owners) = (thread.clone(), header.clone(), turn.clone(), directory.clone());
+        let (hop_id, switches) = (uuid::Uuid::new_v4().to_string(), std::sync::atomic::AtomicU64::new(0));
         let mut hop = RouteHop::new(host)
             .with_on_route_switch(move |event| {
+                let switch = format!("{hop_id}.{}", switches.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+                if let Some((parent, params)) = child_route_notice(&child, &child_header, &child_turn, &switch, &event)
+                    && let Some(directory) = owners.upgrade()
+                {
+                    forward_child_route_notice(directory, parent, params);
+                }
                 sink_bus.push(event);
             })
             .with_request_for_route(move |header| {
@@ -2237,5 +2305,67 @@ mod tests {
                 "limitScope": { "kind": "account" },
             })
         );
+    }
+}
+
+#[cfg(test)]
+mod child_route_notice_tests {
+    use mixdog_core_api::ids::TurnId;
+    use mixdog_core_run::run_host::route_fallback::RouteSwitchEvent;
+    use serde_json::json;
+
+    use super::*;
+
+    fn header(value: Value) -> Header {
+        value.as_object().unwrap().clone()
+    }
+
+    fn event(phase: &'static str, to_model: &str) -> RouteSwitchEvent {
+        RouteSwitchEvent {
+            from_provider: "anthropic-oauth".into(),
+            from_model: "claude-opus-5-5".into(),
+            to_provider: "openai-oauth".into(),
+            to_model: to_model.into(),
+            phase,
+            kind: "quota_exhausted".into(),
+            runner: "loop",
+            notice: String::new(),
+        }
+    }
+
+    #[test]
+    fn an_agent_sessions_switch_names_its_owner_and_the_switch_once() {
+        let child = ThreadId::from("child-1");
+        let turn = TurnId::from("turn-1");
+        let agent = header(json!({ "owner": "agent", "ownerSessionId": "lead-1", "parentSessionId": "mid-1", "agentTag": "w1", "agent": "worker" }));
+        let (parent, notice) = child_route_notice(&child, &agent, &turn, "h.0", &event("fallback", "gpt-6.3")).expect("forwarded");
+        assert_eq!(parent.as_str(), "lead-1");
+        assert_eq!(notice["code"], CHILD_ROUTE_SWITCHED);
+        assert_eq!(notice["text"], "[w1] Response model changed: anthropic-oauth/claude-opus-5-5 → openai-oauth/gpt-6.3");
+        let params = &notice["params"];
+        assert_eq!(
+            (&params["childId"], &params["tag"], &params["label"], &params["toModel"], &params["phase"]),
+            (&json!("child-1"), &json!("w1"), &json!("worker"), &json!("gpt-6.3"), &json!("fallback"))
+        );
+        assert!(params.as_object().unwrap().values().all(Value::is_string), "notice params are strings: {params}");
+
+        let (_, again) = child_route_notice(&child, &agent, &turn, "h.0", &event("fallback", "gpt-6.3")).expect("forwarded");
+        assert_eq!(again["params"]["dedupId"], params["dedupId"], "the same switch keeps its key");
+        let (_, repeated) = child_route_notice(&child, &agent, &turn, "h.1", &event("fallback", "gpt-6.3")).expect("forwarded");
+        assert_ne!(repeated["params"]["dedupId"], params["dedupId"], "a later switch between the same routes is its own");
+    }
+
+    #[test]
+    fn only_an_agent_session_with_another_owner_forwards() {
+        let (child, turn) = (ThreadId::from("child-1"), TurnId::from("turn-1"));
+        let lead = header(json!({ "ownerSessionId": "lead-1" }));
+        assert!(child_route_notice(&child, &lead, &turn, "h.0", &event("fallback", "m")).is_none());
+        let own = header(json!({ "owner": "agent", "ownerSessionId": "child-1" }));
+        assert!(child_route_notice(&child, &own, &turn, "h.0", &event("fallback", "m")).is_none());
+        let parent_only = header(json!({ "owner": "agent", "parentSessionId": "lead-2", "agent": "worker" }));
+        let (parent, notice) = child_route_notice(&child, &parent_only, &turn, "h.0", &event("fallback", "m")).expect("forwarded");
+        assert_eq!(parent.as_str(), "lead-2");
+        assert_eq!(notice["params"]["tag"], "");
+        assert!(notice["text"].as_str().unwrap().starts_with("[worker] "));
     }
 }

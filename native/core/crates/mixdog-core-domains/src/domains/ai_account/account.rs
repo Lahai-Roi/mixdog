@@ -10,6 +10,7 @@ use std::sync::PoisonError;
 use async_trait::async_trait;
 use mixdog_ai::accounts::ACCOUNT_PROVIDERS;
 use mixdog_ai::accounts::Account;
+use mixdog_ai::providers::antigravity_cli::binary::AgyBinaryAction;
 use mixdog_core_api::CoreError;
 use mixdog_core_api::CoreRequest;
 use mixdog_core_api::DomainService;
@@ -157,6 +158,26 @@ fn options_of(params: &Value) -> Value {
     }
 }
 
+/// The managed Antigravity CLI binary change an `account/refreshProviderSetup` makes before its setup read. A policy
+/// belongs to `setPolicy` alone: with any other action, or with no action, the request is refused.
+fn binary_action_of(params: &Value) -> Result<Option<AgyBinaryAction>, CoreError> {
+    let given = |key: &str| params.get(key).filter(|v| !v.is_null());
+    let policy = given("antigravityBinaryPolicy");
+    let Some(action) = given("antigravityBinaryAction") else {
+        return match policy {
+            Some(_) => Err(invalid("antigravityBinaryPolicy", "no policy without antigravityBinaryAction setPolicy")),
+            None => Ok(None),
+        };
+    };
+    let policy = match policy {
+        Some(value) => Some(value.as_str().ok_or_else(|| invalid("antigravityBinaryPolicy", "auto, manual or hold"))?),
+        None => None,
+    };
+    action.as_str().and_then(|action| AgyBinaryAction::parse(action, policy)).map(Some).ok_or_else(|| {
+        invalid("antigravityBinaryAction", "check, update or rollback without a policy, or setPolicy with an antigravityBinaryPolicy of auto, manual or hold")
+    })
+}
+
 fn quota_history_options(options: Value, meter_providers: &BTreeMap<String, Vec<String>>) -> Result<QuotaHistoryOptions, CoreError> {
     let mut options: QuotaHistoryOptions = serde_json::from_value(options).map_err(|e| invalid("options", &e.to_string()))?;
     options.meter_providers = meter_providers.clone();
@@ -200,6 +221,7 @@ impl AccountService {
     /// the last one pushed.
     async fn publish_sections(&self) {
         if let Ok(setup) = self.setup.get(false, false, false, false).await {
+            let setup = self.admin.with_antigravity_binary(setup).await;
             self.pushed.push(SectionName::ProviderSetup, None, setup);
         }
         for provider in ACCOUNT_PROVIDERS {
@@ -336,6 +358,9 @@ impl AccountService {
             }
             "account/refreshProviderSetup" => {
                 let flag = |k: &str| params.get(k) == Some(&Value::Bool(true));
+                if let Some(action) = binary_action_of(params)? {
+                    admin.control_antigravity_binary(action).await.map_err(into)?;
+                }
                 // The credential is renewed first, so the setup read below reports its new expiry.
                 if let Some((provider, minimum)) = renewal_of(params)? {
                     admin.renew_provider_credential(provider, minimum).await.map_err(into)?;
@@ -381,6 +406,10 @@ impl DomainService for AccountService {
                 Ok(Reply::Value(self.dispatch(method, &req.params, body_lone_units, local, &asker).await?))
             }
             m if m.starts_with("account/") => {
+                // Which `agy` build runs is this PC's to decide: a phone or an SSH forward may only read it.
+                if m == "account/refreshProviderSetup" && binary_action_of(&req.params)?.is_some() && !local {
+                    return Err(CoreError::PermissionDenied { method: m.into(), origin: req.ctx.origin });
+                }
                 let external = external_effect(method, &req.params);
                 let reply = self
                     .ops
@@ -464,6 +493,30 @@ mod section_tests {
         assert_eq!(renewal_of(&json!({ "renewCredential": "anthropic-oauth", "minimumValidityMs": 3_600_000 })).unwrap(), Some(("anthropic-oauth", 3_600_000)));
         assert!(renewal_of(&json!({ "renewCredential": "anthropic-oauth" })).is_err(), "a renewal needs its lease");
         assert!(renewal_of(&json!({ "renewCredential": "anthropic-oauth", "minimumValidityMs": -1 })).is_err());
+    }
+
+    #[test]
+    fn a_binary_action_is_one_of_the_named_changes_and_never_a_path() {
+        use mixdog_ai::providers::antigravity_cli::binary::UpdatePolicy;
+        assert_eq!(binary_action_of(&json!({ "force": true })).unwrap(), None, "a plain refresh changes no binary");
+        assert_eq!(binary_action_of(&json!({ "antigravityBinaryAction": null })).unwrap(), None);
+        assert_eq!(binary_action_of(&json!({ "antigravityBinaryAction": "update" })).unwrap(), Some(AgyBinaryAction::Update));
+        assert_eq!(
+            binary_action_of(&json!({ "antigravityBinaryAction": "setPolicy", "antigravityBinaryPolicy": "manual" })).unwrap(),
+            Some(AgyBinaryAction::SetPolicy(UpdatePolicy::Manual))
+        );
+        assert!(binary_action_of(&json!({ "antigravityBinaryAction": "setPolicy" })).is_err(), "a policy change needs its policy");
+        assert!(binary_action_of(&json!({ "antigravityBinaryAction": "C:\\tools\\agy.exe" })).is_err());
+        assert!(binary_action_of(&json!({ "antigravityBinaryAction": 1 })).is_err());
+        for action in ["check", "update", "rollback"] {
+            assert!(
+                binary_action_of(&json!({ "antigravityBinaryAction": action, "antigravityBinaryPolicy": "hold" })).is_err(),
+                "{action} takes no policy"
+            );
+        }
+        assert!(binary_action_of(&json!({ "antigravityBinaryPolicy": "auto" })).is_err(), "a policy alone is refused");
+        assert!(binary_action_of(&json!({ "antigravityBinaryAction": "setPolicy", "antigravityBinaryPolicy": 1 })).is_err());
+        assert_eq!(binary_action_of(&json!({ "antigravityBinaryAction": "check", "antigravityBinaryPolicy": null })).unwrap(), Some(AgyBinaryAction::Check));
     }
 
     #[test]

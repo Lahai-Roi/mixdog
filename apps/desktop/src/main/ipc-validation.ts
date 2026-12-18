@@ -514,7 +514,7 @@ export const CAPABILITY_ARITY = {
   listShellJobs: [0, 0],
   releaseShellJob: [1, 1],
   goalControl: [0, 1],
-  toolsStatus: [0, 1],
+  toolsStatus: [0, 2],
   getSystemShell: [0, 0],
   setSystemShell: [1, 1],
   mcpStatus: [0, 0],

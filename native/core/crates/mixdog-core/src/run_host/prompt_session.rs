@@ -267,6 +267,8 @@ pub struct SessionPrompt {
     /// `agentProfileRevision`: the stamp of the profile files the prompt was composed from; empty where no stamp is
     /// kept (an agent's own session, an invalid agent id) and until a rebuild that reads the files fills it.
     pub profile_revision: String,
+    /// The content revision of the harness preset the rules were composed from; empty without one.
+    pub harness_revision: String,
 }
 
 impl SessionPrompt {
@@ -550,6 +552,7 @@ pub fn compose_session_prompt(input: &SessionPromptInput, paths: &PromptPaths, s
         response_language: sections.response_language.clone(),
         sections,
         profile_revision: String::new(),
+        harness_revision: String::new(),
     }
 }
 

@@ -4477,6 +4477,7 @@ async fn manual_compaction_on_outside_route_consumes_intent_and_later_settings_e
                 sections,
                 response_language: Value::Null,
                 profile_revision: String::new(),
+                harness_revision: String::new(),
             })
         }
     }

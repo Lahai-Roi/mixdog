@@ -89,6 +89,16 @@ test('immediate resume validates its addressed session and turn at the desktop b
   );
 });
 
+test('toolsStatus passes a query and the snapshot flag for an addressed session; the snapshot user message stays refused', () => {
+  const request = { capability: 'toolsStatus', args: ['', true], sessionId: 'sess_harness' };
+  assert.deepEqual(requiredDesktopCapabilityRequest(request), request);
+  assert.doesNotThrow(() => requiredDesktopCapabilityRequest({ capability: 'toolsStatus', args: [] }));
+  assert.throws(
+    () => requiredDesktopCapabilityRequest({ ...request, args: ['', true, 'what would you send?'] }),
+    TypeError
+  );
+});
+
 test('a custom provider key save needs the exact custom provider id and a bounded key', () => {
   const id = 'custom-0d6f3d4e-8c55-4a43-9b3e-6a8f6c3f1b10';
   const request = { capability: 'saveCustomProviderKey', args: [id, 'sk-live-0123'] };

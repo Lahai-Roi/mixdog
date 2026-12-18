@@ -108,6 +108,8 @@ pub(super) async fn build(
         InstructionPaths {
             shipped_orchestration: inputs.paths.package_root.join("src").join("orchestration"),
             shipped_output_styles: inputs.paths.package_root.join("src").join("output-styles"),
+            shipped_rules: inputs.paths.package_root.join("src").join("rules"),
+            shipped_harness: mixdog_core_config::harness::shipped_presets_dir(&inputs.paths.package_root.join("src")),
             data_dir: inputs.paths.data_dir.clone(),
         },
         tool_modules,
