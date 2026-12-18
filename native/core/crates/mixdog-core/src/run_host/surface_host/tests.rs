@@ -1500,6 +1500,38 @@ mod unloading {
     }
 
     #[tokio::test]
+    async fn a_moved_lead_pin_survives_unload_via_applied_route_and_settles_on_turn_one() {
+        let moved = json!({
+            "provider": "openai", "model": "gpt-4o-mini",
+            "harnessPresetId": "freedog", "harnessKnobs": role_knobs().to_header_value(),
+            "harnessRevision": "rev-1", "harnessAppliedRevision": "rev-1",
+            "harnessAppliedRoute": "anthropic-oauth\0claude-opus-5-5",
+        });
+        let store = Arc::new(Store(Mutex::new(compacted(moved))));
+        let host = host_with(store.clone(), Roles::new(&[], "rev-2", false), Arc::new(PlainWorkflow));
+        host.unloaded(&ThreadId::from("t"));
+        host.reconcile(&ThreadId::from("t"), false).await.expect("turn one after unload");
+        let after = store.0.lock().expect("store").clone();
+        assert_eq!((harness_keys(&after), after.get(harness::HEADER_APPLIED_ROUTE)), ([None, None, None], None));
+
+        let compatible = json!({
+            "provider": "openai-oauth", "model": "gpt-6.3-astra",
+            "harnessPresetId": "freedog", "harnessRevision": "rev-1", "harnessAppliedRevision": "rev-1",
+            "harnessAppliedRoute": "anthropic-oauth\0claude-opus-5-5",
+        });
+        let store = Arc::new(Store(Mutex::new(compacted(compatible))));
+        let prompt = Roles::new(&[], "rev-2", true);
+        let host = host_with(store.clone(), prompt.clone(), Arc::new(PlainWorkflow));
+        host.settle_created(&ThreadId::from("t")).await.expect("compatible settle_created");
+        assert!(prompt.composed_pinned.lock().expect("composed").is_empty(), "compatible route updates route stamp without recomposing");
+        assert_eq!(store.0.lock().expect("store").get(harness::HEADER_APPLIED_ROUTE), Some(&json!("openai-oauth\0gpt-6.3-astra")));
+
+        let reopened = host_with(store.clone(), Roles::new(&[], "rev-2", false), Arc::new(PlainWorkflow));
+        reopened.reconcile(&ThreadId::from("t"), false).await.expect("turn one on settled route");
+        assert_eq!(harness_keys(&store.0.lock().expect("store"))[0], Some(json!("freedog")), "a settled route keeps its pin");
+    }
+
+    #[tokio::test]
     async fn a_seeded_thread_that_is_abandoned_leaves_nothing_in_the_host() {
         let header = json!({ "tools": [] }).as_object().expect("header").clone();
         let host = host(header);

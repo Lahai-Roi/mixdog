@@ -647,7 +647,7 @@ impl LeadSurfaceHost {
         if let Some(composed) = &prompt {
             session["messages"] = Value::Array(composed.blocks.node_messages());
         }
-        let options = ApplyOptions { provider: Some(provider), model: None, disallowed: Vec::new() };
+        let options = ApplyOptions { provider: Some(provider.clone()), model: None, disallowed: Vec::new() };
         surface.apply(&mut session, reapplied_mode(header, owner_is_agent), &standalone, &options);
         if let Some(composed) = prompt {
             // `applyInitialDeferredToolManifestToBp2(session, pool, { rebuild: true })`.
@@ -657,6 +657,9 @@ impl LeadSurfaceHost {
             session["deferredInitialRefreshPending"] = json!(true);
             if let Some(map) = session.as_object_mut() {
                 note_harness_applied(map, &composed);
+                if map.contains_key(harness::HEADER_PRESET) && !model.is_empty() {
+                    map.insert(harness::HEADER_APPLIED_ROUTE.to_owned(), json!(route_tag(&provider, &model)));
+                }
             }
             land_prompt(&mut session, composed, &model)?;
         }
@@ -708,24 +711,49 @@ impl LeadSurfaceHost {
     async fn settle_empty(&self, thread: &ThreadId, landed: bool) -> Result<(), CoreError> {
         let s = &self.sources;
         let work = self.work(thread);
-        let check_landed = landed
-            || self.pending_landed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(thread.as_str());
         loop {
+            let check_landed = landed
+                || self.pending_landed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(thread.as_str());
             let header = s.threads.header(thread).await.map_err(|error| port(thread, error))?;
             let (change, applied) = self.empty_surface_change(thread, &header, check_landed).await.map_err(|message| failed("tools", message))?;
             if change.set.is_empty() && change.unset.is_empty() {
                 self.note_applied_key(&work, applied);
-                self.pending_landed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(thread.as_str());
+                if check_landed {
+                    self.pending_landed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(thread.as_str());
+                }
                 return Ok(());
             }
-            let expect = expected(&header, &change);
+            let mut expect = expected(&header, &change);
+            for key in ["provider", "model"] {
+                expect.entry(key.to_owned()).or_insert_with(|| header.get(key).cloned().unwrap_or(Value::Null));
+            }
             // A header that moved meanwhile is read and decided again.
             if s.threads.patch_header_if(thread, expect, change.set, change.unset).await.map_err(|error| port(thread, error))?.is_none() {
                 self.note_applied_key(&work, applied);
-                self.pending_landed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(thread.as_str());
+                if check_landed {
+                    self.pending_landed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(thread.as_str());
+                }
                 return Ok(());
             }
         }
+    }
+
+    async fn record_applied_route(&self, thread: &ThreadId, header: &Header, provider: &str, model: &str) -> Result<(), CoreError> {
+        if model.is_empty() || !header.contains_key(harness::HEADER_PRESET) {
+            return Ok(());
+        }
+        let next = route_tag(provider, model);
+        if !header.get(harness::HEADER_APPLIED_ROUTE).and_then(Value::as_str).is_some_and(|was| was != next) {
+            return Ok(());
+        }
+        let mut set = Map::new();
+        set.insert(harness::HEADER_APPLIED_ROUTE.to_owned(), json!(next));
+        let mut expect = Map::new();
+        for key in ["provider", "model", harness::HEADER_PRESET, harness::HEADER_APPLIED_ROUTE] {
+            expect.insert(key.to_owned(), header.get(key).cloned().unwrap_or(Value::Null));
+        }
+        let _ = self.sources.threads.patch_header_if(thread, expect, set, Vec::new()).await.map_err(|error| port(thread, error))?;
+        Ok(())
     }
 
     /// The turn-start half of Node's reconcile for a thread that has a conversation: its settings-gated
@@ -755,7 +783,12 @@ impl LeadSurfaceHost {
         if let Some(pinned) = header.get(harness::HEADER_PRESET) {
             let Some(preset) = pinned.as_str() else { return FirstTurnPin::Kept };
             let first = owner_is_agent && !header.contains_key(harness::HEADER_APPLIED_REVISION);
-            if preset == harness::MIXDOG || !(first || landed) {
+            let route_moved = !model.is_empty()
+                && header
+                    .get(harness::HEADER_APPLIED_ROUTE)
+                    .and_then(Value::as_str)
+                    .is_some_and(|was| !was.is_empty() && was != route_tag(provider, model));
+            if preset == harness::MIXDOG || !(first || landed || route_moved) {
                 return FirstTurnPin::Kept;
             }
             return if !s.prompt.harness_applies(preset, provider, model).await {
@@ -1064,6 +1097,9 @@ impl TurnSettings for LeadSurfaceHost {
         let owner_is_agent = is_agent_owner(&Value::Object(header.clone()));
         let (provider, model) = self.seated_route(thread, &header);
         if !identity || !self.first_turn_pin(&header, owner_is_agent, identity, true, &provider, &model).await.moves() {
+            if identity {
+                self.record_applied_route(thread, &header, &provider, &model).await.map_err(described)?;
+            }
             return Ok(None);
         }
         self.settle_empty(thread, true).await.map_err(described)?;
@@ -1086,6 +1122,7 @@ impl TurnSettings for LeadSurfaceHost {
         }
         let (provider, model) = self.seated_route(thread, &header);
         if !self.first_turn_pin(&header, owner_is_agent, identity, true, &provider, &model).await.moves() {
+            self.record_applied_route(thread, &header, &provider, &model).await.map_err(described)?;
             self.pending_landed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(thread.as_str());
             return Ok(());
         }
@@ -1658,7 +1695,7 @@ impl LeadSurfaceHost {
         session["messages"] = Value::Array(composed.blocks.node_messages());
         // `deferredSurfaceModeForLead(mode)` of the mode the spec was made from.
         let mode = if readonly { "readonly" } else { "lead" };
-        let options = ApplyOptions { provider: Some(provider), model: Some(model.clone()), disallowed: Vec::new() };
+        let options = ApplyOptions { provider: Some(provider.clone()), model: Some(model.clone()), disallowed: Vec::new() };
         self.surface().apply(&mut session, mode, &extra, &options);
         // `seedToolSurface`: a fresh session (never a resumed one) is eligible for the first turn's MCP fold, which
         // re-folds a server that finished its handshake between creation and that turn.
@@ -1681,9 +1718,16 @@ impl LeadSurfaceHost {
         if seeded.contains_key(harness::HEADER_PRESET) {
             seeded.insert(harness::HEADER_REVISION.to_owned(), json!(harness_revision));
             seeded.insert(harness::HEADER_APPLIED_REVISION.to_owned(), json!(harness_revision));
+            if !model.is_empty() {
+                seeded.insert(harness::HEADER_APPLIED_ROUTE.to_owned(), json!(route_tag(&provider, &model)));
+            }
         }
         Ok(seeded)
     }
+}
+
+fn route_tag(provider: &str, model: &str) -> String {
+    format!("{provider}\0{model}")
 }
 
 /// `header` pinned to harness preset `preset` with the knobs frozen with it; knobs that set nothing are upstream behaviour
@@ -1697,7 +1741,7 @@ fn stamp_pin(header: &mut Header, preset: &str, knobs: &HarnessKnobs) {
 
 /// `header` with no harness pin left: what a pin that cannot serve its first composition leaves.
 fn unpin(header: &mut Header) {
-    for key in [harness::HEADER_PRESET, harness::HEADER_KNOBS, harness::HEADER_REVISION, harness::HEADER_APPLIED_REVISION] {
+    for key in [harness::HEADER_PRESET, harness::HEADER_KNOBS, harness::HEADER_REVISION, harness::HEADER_APPLIED_REVISION, harness::HEADER_APPLIED_ROUTE] {
         header.shift_remove(key);
     }
 }

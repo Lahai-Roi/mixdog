@@ -927,12 +927,10 @@ export function HarnessPanel(context: PanelContext) {
       live = false;
     };
   }, [run, missingKey, bodiesKey]);
-  const unreadBodies = blocks.filter(
-    (entry) =>
-      loadedBodies[entry.id] === null ||
-      (entry.id === block?.id && Boolean(blockError) && typeof loadedBodies[entry.id] !== 'string')
-  );
   const draftBlockId = currentRule ? block?.id : undefined;
+  const unreadBodies = blocks.filter(
+    (entry) => !entry.disabled && entry.id !== draftBlockId && loadedBodies[entry.id] === null
+  );
   const sections = useMemo(() => {
     if (previewTab !== 'draft') return [];
     const readBodies: Record<string, string> = {};

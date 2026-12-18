@@ -781,6 +781,28 @@ test('failed reads show what failed with a retry: the preset, the block and a pr
   await unmount();
 });
 
+test('a failed read of a disabled selected block does not flag the draft preview as unread', async () => {
+  const calls = [];
+  const run = fixtureRun(calls, {
+    getInstructionFile: (args) => {
+      if (args[0] === 'rule' && args[1] === 'my-lite/shared/25-plan') {
+        throw new Error('boom disabled');
+      }
+      return args[0] === 'harness' ? presetAnswer(args[1]) : ruleAnswer(args[1]);
+    },
+  });
+  const { host, click, unmount } = await mount({ run });
+  await click(button(host, 'Draft preview'));
+  await act(async () => {});
+  await click(treeItem(host, '25-plan'));
+  await act(async () => {});
+  assert.match(host.querySelector('.harness-pane--editor').textContent, /Could not read this block: boom disabled/);
+  const preview = host.querySelector('.harness-draft-preview');
+  assert.doesNotMatch(preview.textContent, /Could not read/);
+  assert.match(preview.textContent, /Boundaries\./);
+  await unmount();
+});
+
 test('a clone whose id was taken meanwhile asks for another name and does not adopt the other preset', async () => {
   const calls = [];
   const notices = [];

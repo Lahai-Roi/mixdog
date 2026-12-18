@@ -82,6 +82,8 @@ pub const HEADER_KNOBS: &str = harness_knobs::HEADER_KNOBS;
 pub const HEADER_REVISION: &str = "harnessRevision";
 /// The preset's content revision the conversation's prompt was last composed from.
 pub const HEADER_APPLIED_REVISION: &str = "harnessAppliedRevision";
+/// The `provider\0model` route the conversation's pinned harness was last settled for before its first turn.
+pub const HEADER_APPLIED_ROUTE: &str = "harnessAppliedRoute";
 
 pub const TOOL_MARKER_PATTERN: &str = r"^[ \t]*<!--[ \t]*tools:[ \t]*([^>]*?)[ \t]*-->[ \t]*$";
 pub const LEAD_IDENTITY_PATTERN: &str = r"^- (You are Mixdog, a coding agent\.)\n";
