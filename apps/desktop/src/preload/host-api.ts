@@ -187,6 +187,9 @@ export function createHostApi({
     checkForDesktopUpdate: () => invokeIpc(DESKTOP_IPC.checkForDesktopUpdate),
     showDesktopUpdate: (confirmed) => invokeIpc(DESKTOP_IPC.showDesktopUpdate, confirmed === true),
     previewNotificationSound: () => invokeIpc(DESKTOP_IPC.previewNotificationSound),
+    getEgoRemoteEnabled: () => invokeIpc(DESKTOP_IPC.getEgoRemoteEnabled),
+    setEgoRemoteEnabled: (enabled) => invokeIpc(DESKTOP_IPC.setEgoRemoteEnabled, enabled === true),
+    onEgoRemoteEnabledChanged: (listener) => subscribeIpc(DESKTOP_IPC.egoRemoteEnabledChanged, listener),
     getZoomFactor: () => invokeIpc(DESKTOP_IPC.getZoomFactor),
     setZoomFactor: (factor) => invokeIpc(DESKTOP_IPC.setZoomFactor, factor),
     applyTitleBarTheme: (theme, systemPreference) =>

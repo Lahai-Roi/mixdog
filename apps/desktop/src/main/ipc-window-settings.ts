@@ -16,6 +16,13 @@ interface WindowSettingsIpcOptions {
   settingsStore?: Pick<DesktopSettingsStore, 'readZoom' | 'updateZoom'>;
   /** Settings → Notifications: play the notification sound at the saved volume. */
   previewNotificationSound?: () => Promise<string>;
+  /** This PC's opt-in for a phone to use Ego Lite; absent in a server window. */
+  egoRemote?: {
+    enabled(): boolean;
+    setEnabled(enabled: boolean): Promise<boolean>;
+    /** Every change of the opt-in, wherever it came from (the on-PC pill's Stop too). */
+    subscribe(listener: (enabled: boolean) => void): () => void;
+  };
 }
 
 export function registerWindowSettingsIpc({
@@ -25,6 +32,7 @@ export function registerWindowSettingsIpc({
   invokeDesktopOperation,
   settingsStore,
   previewNotificationSound,
+  egoRemote,
 }: WindowSettingsIpcOptions): () => void {
   const applyZoom = (factor: number) => {
     window.webContents.setZoomFactor(factor);
@@ -32,6 +40,16 @@ export function registerWindowSettingsIpc({
   };
 
   handle(DESKTOP_IPC.previewNotificationSound, () => previewNotificationSound?.() ?? 'unsupported');
+  // This PC's window only; the Settings toggle follows a change made elsewhere (the pill's Stop).
+  const stopEgoRemoteWatch = egoRemote?.subscribe((enabled) => {
+    if (!window.isDestroyed()) window.webContents.send(DESKTOP_IPC.egoRemoteEnabledChanged, enabled);
+  });
+  handle(DESKTOP_IPC.getEgoRemoteEnabled, () => egoRemote?.enabled() ?? null);
+  handle(DESKTOP_IPC.setEgoRemoteEnabled, (_event, enabled) => {
+    if (!egoRemote) throw new Error("Ego Lite remote access is this PC's setting.");
+    if (typeof enabled !== 'boolean') throw new TypeError('enabled must be a boolean.');
+    return egoRemote.setEnabled(enabled);
+  });
   handle(DESKTOP_IPC.getZoomFactor, async () => {
     const factor = settingsStore
       ? await settingsStore.readZoom()
@@ -80,5 +98,9 @@ export function registerWindowSettingsIpc({
     app.quit();
   });
   // This window runs the desktop preload, which answers a quit's backup flush.
-  return joinEditorBackupFlush(window);
+  const disposeBackupFlush = joinEditorBackupFlush(window);
+  return () => {
+    stopEgoRemoteWatch?.();
+    disposeBackupFlush();
+  };
 }

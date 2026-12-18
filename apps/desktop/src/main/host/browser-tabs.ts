@@ -21,14 +21,29 @@ export interface BrowserTabsControl {
   remoteTabsWatch(on: boolean): DesktopRemoteBrowserTab[];
 }
 
-export function createBrowserTabsReporter(connection: HostConnection, control: () => BrowserTabsControl | null) {
-  const send = (tabs: DesktopRemoteBrowserTab[]): Promise<void> =>
+export function createBrowserTabsReporter(
+  connection: HostConnection,
+  control: () => BrowserTabsControl | null,
+  /** Ego Lite's tabs for a paired phone: empty unless the PC opted in; listed after the browser's own. */
+  egoTabs: () => DesktopRemoteBrowserTab[] = () => []
+) {
+  let browserTabs: DesktopRemoteBrowserTab[] = [];
+  const send = (tabs: DesktopRemoteBrowserTab[]): Promise<void> => {
+    browserTabs = tabs;
     // The copy is what makes each tab a plain JSON object for the generated `JsonValue`.
-    sendHostState(connection, { key: 'browserTabs', value: { tabs: tabs.map((tab) => ({ ...tab })) } });
+    return sendHostState(connection, {
+      key: 'browserTabs',
+      value: { tabs: [...tabs, ...egoTabs()].map((tab) => ({ ...tab })) },
+    });
+  };
   let watching = false;
   return {
     /** The browser host's `publishRemoteTabs`. */
     publish: send,
+    /** The Ego tabs changed: the list goes out again with the browser's last tabs. */
+    publishEgo(): void {
+      if (watching) void send(browserTabs).catch(() => undefined);
+    },
     start(): void {
       watching = true;
       const loaded = control();

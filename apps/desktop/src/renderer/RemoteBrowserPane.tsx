@@ -11,6 +11,7 @@ import {
 } from 'react';
 
 import type { DesktopRemoteBrowserControl } from '../shared/contract';
+import { EGO_REMOTE_HOME_TAB_ID, egoUrlAllowed, isEgoRemoteTabId } from '../shared/ego-remote';
 import { remoteBrowserDriveViewport, remoteBrowserImagePoint } from '../shared/remote-browser';
 import { useCompositionFinisher } from './remote-composition';
 import { remoteWebrtcHost } from './remote-webrtc-bridge';
@@ -353,6 +354,8 @@ type MoreActionOptions = {
   /** A host that locks the page geometry: fit it to this screen, or back to
    *  its own size, only on this explicit choice. */
   fitPage: { fitted: boolean; toggle(): void } | null;
+  /** An Ego Lite page: the in-app browser's profile import and saved logins are not its own. */
+  ego: boolean;
 };
 
 /** Stored logins for the page, refreshed whenever a page finishes loading,
@@ -372,8 +375,8 @@ function useRemoteMoreActions({
   } = useBrowserCredentials(options.api, ownerSessionId);
   // biome-ignore lint/correctness/useExhaustiveDependencies: the page's address and loading state are the triggers; the body only asks the host.
   useEffect(() => {
-    if (active && frame && !frame.loading) refreshCredentialSuggestions();
-  }, [active, frame?.url, frame?.loading, refreshCredentialSuggestions]);
+    if (active && frame && !frame.loading && !options.ego) refreshCredentialSuggestions();
+  }, [active, frame?.url, frame?.loading, refreshCredentialSuggestions, options.ego]);
   useZoomBarVisible();
   return remoteBrowserMoreActions({
     ...options,
@@ -391,6 +394,7 @@ function remoteBrowserMoreActions({
   externalUrl,
   openImport,
   fitPage,
+  ego,
 }: MoreActionOptions & {
   credentials: Pick<
     ReturnType<typeof useBrowserCredentials>,
@@ -450,7 +454,7 @@ function remoteBrowserMoreActions({
     );
     return moreActions;
   }
-  if (api?.browserProfileImportSources) {
+  if (!ego && api?.browserProfileImportSources) {
     moreActions.push({
       id: 'import-profile',
       label: t('Import from browser'),
@@ -524,6 +528,7 @@ export default function RemoteBrowserPane({
   // The page this client streams: its own tab until another is selected.
   const [streamId, setStreamId] = useState(sessionId);
   const ownerSessionId = streamId;
+  const ego = isEgoRemoteTabId(streamId);
   const addressFocused = useRef(false);
   const addressRef = useRef<HTMLInputElement | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
@@ -718,15 +723,6 @@ export default function RemoteBrowserPane({
     [api, inputQueue]
   );
 
-  const navigate = useCallback(
-    (raw: string) => {
-      const url = normalizeAddressInput(raw);
-      if (!url) return;
-      setAddress(url);
-      void control({ type: 'navigate', url });
-    },
-    [control]
-  );
   const go = (raw: string) => {
     setHistorySuggestions([]);
     if (newTab) void openTab(raw);
@@ -747,6 +743,7 @@ export default function RemoteBrowserPane({
     tabsSupported,
     selectTab,
     openTab,
+    navigateLobby,
     stripTabs,
     closeDockTab,
     addressNewTab,
@@ -762,8 +759,24 @@ export default function RemoteBrowserPane({
     setAddress,
     addressRef,
     closeDock,
-    borrowed: Boolean(onDockClose),
+    // The Ego Lite sheet is its own surface: a tab ✕ closes that Ego tab, the header ✕ leaves the sheet.
+    borrowed: Boolean(onDockClose) && !ego,
   });
+
+  const navigate = useCallback(
+    (raw: string) => {
+      const url = normalizeAddressInput(raw);
+      if (!url) return;
+      // The Ego Lite lobby is no page: its address opens a tab, which this pane then shows.
+      if (streamId === EGO_REMOTE_HOME_TAB_ID) {
+        void navigateLobby(url);
+        return;
+      }
+      setAddress(url);
+      void control({ type: 'navigate', url });
+    },
+    [control, streamId, navigateLobby]
+  );
 
   // A chat link or page card asks this session's pane for an address; the
   // host page loads it (the tap usually reveals the pane in the same press).
@@ -777,7 +790,8 @@ export default function RemoteBrowserPane({
     return onBrowserPageAddressTaken(sessionId, (request) => takeAddress.current(request));
   }, [active, sessionId]);
 
-  const { historySuggestions, setHistorySuggestions } = useHistorySuggestions(api, address, addressHasFocus);
+  // The in-app browser's history is not Ego Lite's: no suggestions for its address field.
+  const { historySuggestions, setHistorySuggestions } = useHistorySuggestions(api, address, addressHasFocus && !ego);
   // A loopback page is the PC's own and already shown here; this device's
   // browser would reach itself, so it has no "system browser" to go to.
   const externalUrl = frame?.url && frame.url !== 'about:blank' && !isLoopbackWebUrl(frame.url) ? frame.url : '';
@@ -805,6 +819,7 @@ export default function RemoteBrowserPane({
     externalUrl,
     openImport: () => setImportOpen(true),
     fitPage,
+    ego,
   });
 
   return (
@@ -836,7 +851,7 @@ export default function RemoteBrowserPane({
           historySuggestions={historySuggestions}
           go={go}
         />
-        {phone && api?.browserProfileImportSources && (
+        {phone && !ego && api?.browserProfileImportSources && (
           <button
             type="button"
             className="browser-pane-nav-button browser-pane-import-button"
@@ -880,7 +895,7 @@ export default function RemoteBrowserPane({
           title={frame?.title}
           pictureStyle={pictureStyle}
           zoom={zoom}
-          failure={failure}
+          failure={failure || (ego && frame && (!imageUrl || !egoUrlAllowed(frame.url)) ? frame.title : '')}
           actionFailure={actionFailure}
           setActionFailure={setActionFailure}
           touchDot={touchDot}

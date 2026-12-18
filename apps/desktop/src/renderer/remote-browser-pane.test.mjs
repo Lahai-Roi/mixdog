@@ -1444,6 +1444,7 @@ test('phone: a conversation browser offers no new tab and keeps its page across 
     assert.equal(selectedTabId(), 's');
     assert.equal(state.streams.at(-1)[0], 's');
     assert.equal(opened.length, 0);
+    // A conversation pane lists no tabs, and its closed ⋯ menu watches none either.
     assert.deepEqual(seen.watch, []);
   });
 });
@@ -1455,6 +1456,60 @@ test('phone: the main browser still creates tabs', async () => {
     assert.equal(opened.length, 1);
     assert.equal(selectedTabId(), 'main-browser-new');
   });
+});
+
+test('an Ego Lite frame with no address and no picture clears the page shown before it', async () => {
+  const state = fakeApi();
+  const pane = await mount({ sessionId: 'main-browser-ego-abc', active: true });
+  const ego = (overrides) => streamFrame({ sessionId: 'main-browser-ego-abc', ...overrides });
+  await act(async () => state.listener(ego()));
+  await flush();
+  assert.ok(document.querySelector('.browser-remote-content img'), 'the page is shown');
+  await act(async () =>
+    state.listener(
+      ego({ seq: 2, frameId: 'g', url: '', title: 'This page cannot be shown remotely.', image: undefined })
+    )
+  );
+  await flush();
+  assert.equal(document.querySelector('.browser-remote-content img'), null, 'the earlier pixels are gone');
+  const empty = document.querySelector('.browser-remote-empty');
+  assert.ok(empty, 'the pane shows its notice instead');
+  assert.ok(!/Connecting to desktop/.test(empty.textContent), 'the facts, not a connecting spinner');
+  await pane.unmount();
+});
+
+test('an address submitted on the Ego Lite lobby shows the tab the host created for it', async () => {
+  const state = fakeApi();
+  const control = window.mixdogDesktop.remoteBrowserControl;
+  window.mixdogDesktop.remoteBrowserControl = async (sessionId, input) => {
+    await control(sessionId, input);
+    if (sessionId === 'main-browser-ego-home' && input.type === 'navigate') {
+      return { remainingTabs: 1, tabId: 'main-browser-ego-made' };
+    }
+  };
+  tabHost([
+    { id: 'main-browser-ego-home', title: 'Ego Lite', url: '', loading: false },
+    { id: 'main-browser-ego-made', title: 'Made', url: 'https://example.com/', loading: false },
+  ]);
+  const pane = await mount({ sessionId: 'main-browser-ego-home', active: true });
+  await flush();
+  const address = document.querySelector('input[aria-label="Address bar"]');
+  await act(async () => {
+    address.focus();
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(address, 'example.com');
+    address.dispatchEvent(new window.Event('input', { bubbles: true }));
+    address.propertyChange({ propertyName: 'value', target: address });
+  });
+  await act(async () => address.form.dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true })));
+  await flush();
+  assert.deepEqual(
+    state.controls
+      .filter(({ input }) => input.type === 'navigate')
+      .map(({ sessionId, input }) => [sessionId, input.url]),
+    [['main-browser-ego-home', 'https://example.com']]
+  );
+  assert.equal(state.streams.at(-1)[0], 'main-browser-ego-made');
+  await pane.unmount();
 });
 
 const strip = (...tabs) =>
@@ -1672,19 +1727,19 @@ test('panes share one host-side tab watch that stops with the last pane', async 
   const second = await mount({ sessionId: 'main-browser-b', active: true });
   try {
     await flush();
-    assert.deepEqual(seen.watch, [true, true]);
+    assert.deepEqual(seen.watch, [true]);
     await first.unmount();
-    assert.deepEqual(seen.watch, [true, true]);
+    assert.deepEqual(seen.watch, [true]);
     await second.rerender({ sessionId: 'main-browser-b', active: false });
-    assert.deepEqual(seen.watch, [true, true, false]);
+    assert.deepEqual(seen.watch, [true, false]);
     await second.rerender({ sessionId: 'main-browser-b', active: true });
     await flush();
-    assert.deepEqual(seen.watch, [true, true, false, true]);
+    assert.deepEqual(seen.watch, [true, false, true]);
   } finally {
     await first.unmount().catch(() => {});
     await second.unmount();
   }
-  assert.deepEqual(seen.watch, [true, true, false, true, false]);
+  assert.deepEqual(seen.watch, [true, false, true, false]);
 });
 
 test('off the phone the remote pane keeps its own layout: no header row, keyboard + ⋯ in the toolbar', async () => {

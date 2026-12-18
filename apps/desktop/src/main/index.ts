@@ -170,6 +170,7 @@ import { installNativeMenu } from './menu';
 import { installDefaultContextMenu } from './context-menu';
 import { nativeT, nativeUiLanguage, refreshNativeUiLanguage } from './native-i18n';
 import { readHostWindowDisplayPreferences } from './host-display-preferences';
+import { applyEgoRemoteEnabled, createDesktopEgoRemote, createEgoRemotePreference } from './ego-remote';
 import { DesktopSettingsStore, desktopSettingsPort } from './settings-store';
 import { desktopUpdater, startAutoUpdater } from './updater';
 import {
@@ -1000,8 +1001,9 @@ const pcNotificationView = createPcNotificationView({ snapshot: () => localProto
 let notificationVolume = NOTIFICATION_VOLUME_DEFAULT;
 const playNotificationSound = async (): Promise<string> => {
   if (notificationVolume === 0) return 'suppressed:volume-muted';
-  const { notificationSoundPath, playWindowsNotificationSound, scaledNotificationSound } =
-    await import('./notification-sound');
+  const { notificationSoundPath, playWindowsNotificationSound, scaledNotificationSound } = await import(
+    './notification-sound'
+  );
   return playWindowsNotificationSound(
     scaledNotificationSound(
       notificationSoundPath({
@@ -1260,12 +1262,44 @@ if (holdsSingleInstanceLock && bundledNativeToolKinds.length > 0) {
     })
     .catch((error: unknown) => console.warn('Could not remove the superseded runtime caches:', error));
 }
+const egoRemoteListeners = new Set<(enabled: boolean) => void>();
+async function setEgoRemoteEnabled(enabled: boolean): Promise<boolean> {
+  return applyEgoRemoteEnabled(egoRemotePreference, enabled, async () => {
+    try {
+      await hostRole.host.egoRemote?.refresh();
+    } finally {
+      for (const listener of egoRemoteListeners) listener(egoRemotePreference.get());
+    }
+  });
+}
 // This PC's core adopts the Electron profile's moved files once (local core only: a server's core is not this PC's profile).
 onProtocolAttached(localProtocol, () => {
   void adoptProfileIfBehind(localProtocol, app.getPath('userData'));
 });
+// The PC user's opt-in for a paired phone to use Ego Lite (Settings → Connection); off until they turn it on.
+const egoRemotePreference = createEgoRemotePreference(join(desktopUserData, 'ego-remote.json'));
 const hostRole = createLocalHostRole({
   showScreenIndicator: async (options) => (await loadBrowserSubsystem()).showRemoteScreenIndicator(options),
+  egoRemote: (hooks) =>
+    createDesktopEgoRemote({
+      ...hooks,
+      enabled: () => egoRemotePreference.get(),
+      normalizeUrl: async (raw) => {
+        const mod = await loadBrowserSubsystem();
+        return mod.normalizePageUrl(raw, mod.browserUrlPolicyFromEnvironment({ remote: false }));
+      },
+      // The same pill as a phone's screen session; its Stop turns the opt-in off.
+      showIndicator: (onStop) => {
+        const shown = loadBrowserSubsystem().then((mod) =>
+          mod.showRemoteScreenIndicator({ deviceLabel: 'Ego Lite', onStop })
+        );
+        return { close: () => void shown.then((handle) => handle.close()).catch(() => undefined) };
+      },
+      disable: () =>
+        void setEgoRemoteEnabled(false).catch((error: unknown) =>
+          console.warn('Could not turn Ego Lite remote access off:', error)
+        ),
+    }),
   // Where this desktop keeps what the core launches for ssh (server cores, the askpass helper): sent with host/claim.
   resources: claimResources(app.isPackaged, process.resourcesPath, existsSync),
   protocol: localProtocol,
@@ -1913,6 +1947,7 @@ function disposeDesktopResources(): Promise<void> {
   stopCrashHandlerWatch = null;
   // Toasts this app still shows go with it.
   hostRole.host.closeNotifications();
+  void hostRole.host.egoRemote?.stop().catch(() => undefined);
   startupMemory.dispose();
   if (diagnosticsMemoryTimer) {
     clearInterval(diagnosticsMemoryTimer);
@@ -3416,6 +3451,18 @@ function installWindowIpc(
     // gets neither (its channels are refused by the feature gates).
     ...(local && process.platform === 'win32' ? { previewNotificationSound: playNotificationSound } : {}),
     ...(local ? { updater: desktopUpdater } : {}),
+    ...(local
+      ? {
+          egoRemote: {
+            enabled: () => egoRemotePreference.get(),
+            setEnabled: setEgoRemoteEnabled,
+            subscribe: (listener: (enabled: boolean) => void) => {
+              egoRemoteListeners.add(listener);
+              return () => void egoRemoteListeners.delete(listener);
+            },
+          },
+        }
+      : {}),
     // This PC's settings, Browser Use, Computer Use and phone access exist only
     // in this PC's window; a server window refuses them (feature gates).
     ...(windowBrowserHost

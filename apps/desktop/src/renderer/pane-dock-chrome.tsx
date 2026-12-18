@@ -248,14 +248,22 @@ function DockInlineAction({ action }: { action: DockAction }) {
 export function DockOverflowMenu({
   items,
   opener,
+  onOpenChange,
 }: {
   items: readonly DockAction[];
   /** A dedicated header button (icon, name, tooltip) instead of ⋯. */
   opener?: Pick<DockAction, 'icon' | 'label' | 'attention'> & { tooltip?: string };
+  /** The menu opened or closed. */
+  onOpenChange?(open: boolean): void;
 }) {
   const TriggerGlyph = opener?.icon ?? MoreHorizontal;
   const triggerLabel = opener?.label ?? t('More actions');
   const [open, setOpen] = useState(false);
+  const reportOpen = useRef(onOpenChange);
+  reportOpen.current = onOpenChange;
+  useEffect(() => {
+    reportOpen.current?.(open);
+  }, [open]);
   // The ⋯ item whose own items show in the menu's place (Versions, Device view…).
   const [submenuOf, setSubmenuOf] = useState<string | null>(null);
   const submenuItem = submenuOf === null ? undefined : items.find((item) => item.id === submenuOf);
@@ -463,7 +471,8 @@ export function DockHeaderRow({
   const isExpanded = onToggleExpanded ? expanded : (dockExpand?.expanded ?? expanded);
   // An expanded dock, browser or terminal fills the main panel over the chat.
   useWorkspaceCover(isExpanded);
-  const phoneSwitch = usePhoneDockSwitchActions(phone);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const phoneSwitch = usePhoneDockSwitchActions(phone, moreOpen);
   const split = splitDockActions(actions);
   const inline = split.inline;
   const menu = [...split.menu, ...phoneSwitch];
@@ -505,7 +514,7 @@ export function DockHeaderRow({
             {isExpanded ? <Minimize2 size={15} aria-hidden="true" /> : <Maximize2 size={15} aria-hidden="true" />}
           </button>
         )}
-        {menu.length > 0 && <DockOverflowMenu items={menu} />}
+        {menu.length > 0 && <DockOverflowMenu items={menu} onOpenChange={setMoreOpen} />}
         {onClose && (
           <button
             type="button"

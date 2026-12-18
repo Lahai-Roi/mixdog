@@ -12,6 +12,7 @@ import { navigationKey } from '../text-format';
 import type { PaneLeaf } from '../pane-layout';
 import { TooltipLayer } from '../TooltipLayer';
 import { BrowserApprovalHost } from '../BrowserApprovalHost';
+import { EgoRemoteHost } from '../EgoRemoteHost';
 import { RemoteScreenHost } from '../RemoteScreenHost';
 import {
   UnsavedChangesDialog,
@@ -266,6 +267,7 @@ export function AppShellOverlays({
       />
       <BrowserApprovalHost />
       <RemoteScreenHost />
+      <EgoRemoteHost />
       <TooltipLayer />
     </>
   );

@@ -2,11 +2,71 @@ import { useCallback, useEffect, useMemo, useState, type Dispatch, type SetState
 
 import type { DesktopBrowserTab, DesktopRemoteBrowserControl, DesktopRemoteBrowserTab } from '../shared/contract';
 import { MAIN_BROWSER_PAGE_PREFIX } from '../shared/contract-browser';
+import { egoRemoteAdvertised, isEgoRemoteTabId, remoteTabsForPage } from '../shared/ego-remote';
 import { normalizeAddressInput } from './browser-address';
 import { REMOTE_CONNECTION_READY_EVENT } from './use-remote-browser-stream';
 
-/** Panes watching the tab list share one host-side watch per client. */
-let tabWatchers = 0;
+/** One host-side watch per client, shared by every pane watching: the first starts it (the answer, then every push),
+ *  later ones are handed the newest list, and the last to leave stops it. */
+interface SharedTabWatch {
+  listeners: Set<(tabs: DesktopRemoteBrowserTab[]) => void>;
+  latest: DesktopRemoteBrowserTab[] | null;
+  stop(): void;
+}
+const sharedTabWatches = new WeakMap<object, SharedTabWatch>();
+
+/** Watches the host's whole tab list; returns the stop. */
+export function watchRemoteBrowserTabs(
+  api: NonNullable<typeof window.mixdogDesktop>,
+  onTabs: (tabs: DesktopRemoteBrowserTab[]) => void
+): () => void {
+  if (!api.remoteBrowserTabs || !api.onRemoteBrowserTabs) return () => {};
+  let shared = sharedTabWatches.get(api);
+  if (!shared) {
+    const created: SharedTabWatch = { listeners: new Set(), latest: null, stop: () => {} };
+    const deliver = (list: DesktopRemoteBrowserTab[]) => {
+      created.latest = list;
+      for (const listener of [...created.listeners]) listener(list);
+    };
+    const watch = () => {
+      api.remoteBrowserTabs?.(true).then(deliver, () => {});
+    };
+    const unsubscribe = api.onRemoteBrowserTabs(deliver);
+    window.addEventListener(REMOTE_CONNECTION_READY_EVENT, watch);
+    created.stop = () => {
+      unsubscribe();
+      window.removeEventListener(REMOTE_CONNECTION_READY_EVENT, watch);
+      sharedTabWatches.delete(api);
+      api.remoteBrowserTabs?.(false).catch(() => {});
+    };
+    sharedTabWatches.set(api, created);
+    shared = created;
+    watch();
+  }
+  const watching = shared;
+  watching.listeners.add(onTabs);
+  if (watching.latest) onTabs(watching.latest);
+  return () => {
+    watching.listeners.delete(onTabs);
+    if (watching.listeners.size === 0) watching.stop();
+  };
+}
+
+/** The Ego Lite lobby is in the host's tab list: this PC lets the phone use Ego Lite. Watches only while `watching`
+ *  (the ⋯ menu is open); the last answer stays between openings. */
+export function useEgoRemoteAdvertised(enabled: boolean, watching: boolean): boolean {
+  const [advertised, setAdvertised] = useState(false);
+  useEffect(() => {
+    const api = window.mixdogDesktop;
+    if (!enabled || !api?.remoteBrowserTabs || !api.onRemoteBrowserTabs) {
+      setAdvertised(false);
+      return undefined;
+    }
+    if (!watching) return undefined;
+    return watchRemoteBrowserTabs(api, (list) => setAdvertised(egoRemoteAdvertised(list)));
+  }, [enabled, watching]);
+  return advertised;
+}
 
 /** The host's sibling main-workspace tabs this pane may roam over: the watch,
  *  selection (which retargets the stream), and open/close. */
@@ -31,7 +91,10 @@ export function useRemoteBrowserTabs({
   frameTabs?: DesktopBrowserTab[];
 }) {
   const [newTab, setNewTab] = useState(false);
-  const [tabs, setTabs] = useState<DesktopRemoteBrowserTab[]>([]);
+  const [hostTabs, setTabs] = useState<DesktopRemoteBrowserTab[]>([]);
+  // An Ego Lite page roams over Ego tabs only, and no other page lists them.
+  const egoPage = isEgoRemoteTabId(sessionId);
+  const tabs = useMemo(() => remoteTabsForPage(hostTabs, sessionId), [hostTabs, sessionId]);
   // Only a main-workspace tab may roam over its siblings; a conversation's
   // dock page stays its own.
   const mainWorkspacePage = sessionId.startsWith(MAIN_BROWSER_PAGE_PREFIX);
@@ -60,28 +123,7 @@ export function useRemoteBrowserTabs({
       setTabs([]);
       return undefined;
     }
-    let live = true;
-    const watch = () => {
-      api.remoteBrowserTabs?.(true).then(
-        (list) => {
-          if (live) setTabs(list);
-        },
-        () => {}
-      );
-    };
-    const unsubscribe = api.onRemoteBrowserTabs((list) => {
-      if (live) setTabs(list);
-    });
-    tabWatchers += 1;
-    watch();
-    window.addEventListener(REMOTE_CONNECTION_READY_EVENT, watch);
-    return () => {
-      live = false;
-      unsubscribe();
-      window.removeEventListener(REMOTE_CONNECTION_READY_EVENT, watch);
-      tabWatchers -= 1;
-      if (tabWatchers === 0) api.remoteBrowserTabs?.(false).catch(() => {});
-    };
+    return watchRemoteBrowserTabs(api, setTabs);
   }, [active, api, tabsSupported]);
 
   const selectTab = useCallback(
@@ -94,12 +136,46 @@ export function useRemoteBrowserTabs({
   );
   const createSessionTab = () => sessionTabControl({ type: 'new-tab' });
   const closeSessionTab = (id: string) => sessionTabControl({ type: 'close-tab', tabId: id });
+  /** Ego Lite: a new tab of its own space (never an in-app tab), then the address in it. */
+  const openEgoTab = async (url: string) => {
+    if (!api?.remoteBrowserControl) return;
+    const known = new Set(hostTabs.map((tab) => tab.id));
+    const reply = await api.remoteBrowserControl(streamId, { type: 'new-tab' });
+    let id = (reply as { tabId?: string } | undefined)?.tabId;
+    if (!id) {
+      const list = (await api.remoteBrowserTabs?.(true)) ?? [];
+      id = list.find((tab) => isEgoRemoteTabId(tab.id) && !known.has(tab.id))?.id;
+    }
+    if (!id) return;
+    await api.remoteBrowserControl(id, { type: 'navigate', url });
+    selectTab(id);
+  };
+  /** An address submitted on the Ego Lite lobby: the host opens it in a new tab, and that tab is shown. */
+  const navigateLobby = useCallback(
+    async (url: string) => {
+      try {
+        const reply = (await api?.remoteBrowserControl?.(streamId, { type: 'navigate', url })) as
+          | { tabId?: string }
+          | undefined;
+        if (reply?.tabId) selectTab(reply.tabId);
+      } catch (error) {
+        reportFailure(error);
+      }
+    },
+    [api, streamId, selectTab, reportFailure]
+  );
   const openTab = async (raw: string) => {
     const url = normalizeAddressInput(raw);
-    if (!url || !api?.remoteBrowserOpenTab) return;
+    if (!url || (!egoPage && !api?.remoteBrowserOpenTab)) return;
     setNewTab(false);
     try {
-      const tab = await api.remoteBrowserOpenTab(url);
+      if (egoPage) {
+        await openEgoTab(url);
+        return;
+      }
+      const open = api?.remoteBrowserOpenTab;
+      if (!open) return;
+      const tab = await open(url);
       setTabs((current) => (current.some((item) => item.id === tab.id) ? current : [...current, tab]));
       selectTab(tab.id);
     } catch (error) {
@@ -134,6 +210,7 @@ export function useRemoteBrowserTabs({
     sessionTabsSupported,
     selectTab,
     openTab,
+    navigateLobby,
     closeTab,
     createSessionTab,
     closeSessionTab,

@@ -831,6 +831,12 @@ export interface DesktopApi {
   /** Desktop pet (this PC's app window only): the setting, its changes from
    *  the pet's own menu, and the followed session's state for the pet. */
   getDesktopPetConfig?(): Promise<DesktopPetConfig>;
+  /** Whether this PC lets a paired phone view and drive Ego Lite (off until the PC user turns it on); null: this window
+   *  has no such setting. */
+  getEgoRemoteEnabled?(): Promise<boolean | null>;
+  setEgoRemoteEnabled?(enabled: boolean): Promise<boolean>;
+  /** The opt-in changed (the Settings toggle, or Stop on the on-PC pill). */
+  onEgoRemoteEnabledChanged?(listener: (enabled: boolean) => void): () => void;
   setDesktopPetEnabled?(enabled: boolean): Promise<DesktopPetConfig>;
   setDesktopPetOption?(name: DesktopPetOption, value: boolean): Promise<DesktopPetConfig>;
   /** The bot's size in percent (DESKTOP_PET_SCALES). */

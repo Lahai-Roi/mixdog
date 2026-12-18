@@ -38,6 +38,7 @@ import { SshConnectDialog } from './ssh-connect-dialog';
 import { sshMessageText } from './ssh-message-text';
 import { SshCleanupDialog, SshHostSettingsDialog } from './ssh-host-dialogs';
 import { openSshHost, useSshHosts } from './ssh-hosts';
+import { EgoRemoteToggle } from './ego-remote-toggle';
 import { ReopenServerWindowsToggle } from './reopen-server-windows-toggle';
 import { errorMessage } from '../editor-pane-session-errors';
 import { emptyStateHost } from '../empty-state-host';
@@ -879,6 +880,7 @@ function ActiveConnectionPanel({ api }: { api: ConnectionPanelApi }) {
           setDialog={setDialog}
         />
       )}
+      <EgoRemoteToggle />
       {hosts.length > 0 && (
         <SavedHostsGroup
           hosts={hosts}

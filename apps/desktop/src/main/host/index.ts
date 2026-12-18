@@ -6,6 +6,9 @@
 import { screen } from 'electron';
 import type { HostClaimParams, HostClaimResources } from '../../../../../packages/protocol/src/index.ts';
 import type { DesktopRemoteBrowserStreamFrame } from '../../shared/contract';
+import { isEgoRemoteTabId } from '../../shared/ego-remote';
+import { EGO_DISABLED_MESSAGE, type EgoRemote, type EgoRemoteDeps } from '../ego-remote/remote';
+import type { BrowserRemoteMethod } from '../remote-browser-methods';
 import { createBrowserCommandHost, type BrowserCommandRunner, type BrowserInputControl } from './browser-command';
 import type { BrowserEnginePorts } from './browser-engine';
 import { serveLazyBrowserEngine } from './browser-engine-lazy';
@@ -76,6 +79,22 @@ export interface DesktopHostOptions {
   onUpdaterInstallFailed: (error: unknown) => void;
   /** The server windows the core opens, closes and focuses (`host/window/*`); absent where a host has no server windows. */
   windows?: Omit<WindowHostDeps, 'report'>;
+  /** Builds the Ego Lite remote service with the host's own frame and tab publishing; absent: no Ego pages are served. */
+  egoRemote?: (hooks: Pick<EgoRemoteDeps, 'publishFrame' | 'tabsChanged'>) => EgoRemote;
+}
+
+/** A non-tool request that names an Ego page: what an Ego Lite page answers, and nothing reaches the in-app browser. */
+async function remoteEgo(service: () => EgoRemote, method: BrowserRemoteMethod, pageId: string): Promise<unknown> {
+  switch (method) {
+    case 'release':
+      return service().release(pageId);
+    case 'credentialSuggestions':
+      return [];
+    case 'credentialFill':
+      throw new Error('Stored credentials cannot be filled into Ego Lite pages.');
+    default:
+      throw new Error('This action is not available for Ego Lite pages.');
+  }
 }
 
 export function createDesktopHost(options: DesktopHostOptions) {
@@ -111,13 +130,28 @@ export function createDesktopHost(options: DesktopHostOptions) {
   const engine = serveLazyBrowserEngine(connection, () => withBrowser((role) => role.engine), {
     transcript: options.browserEngineTranscript,
   });
+  // Ego Lite pages are answered by their own service, before and instead of the in-app browser: an Ego id never reaches
+  // `withBrowser` (and so never an in-app guest), whether or not the service is available.
+  const ego = options.egoRemote?.({
+    publishFrame: (frame) => view.publishFrame(frame),
+    tabsChanged: () => tabs.publishEgo(),
+  });
+  const egoService = (): EgoRemote => {
+    if (!ego) throw new Error(EGO_DISABLED_MESSAGE);
+    return ego;
+  };
   const commands = createBrowserCommandHost(
     connection,
     runner,
     {
       remoteBrowserControl: (sessionId, control) =>
-        withBrowser((role) => role.view.remoteBrowserControl(sessionId, control)),
-      remote: (method, args) => withBrowser((role) => role.remote(method, args)),
+        isEgoRemoteTabId(sessionId)
+          ? Promise.resolve().then(() => egoService().control(sessionId, control))
+          : withBrowser((role) => role.view.remoteBrowserControl(sessionId, control)),
+      remote: (method, args) =>
+        isEgoRemoteTabId(args[0])
+          ? Promise.resolve().then(() => remoteEgo(egoService, method, args[0] as string))
+          : withBrowser((role) => role.remote(method, args)),
     },
     engine.engineMode
   );
@@ -125,11 +159,17 @@ export function createDesktopHost(options: DesktopHostOptions) {
     connection,
     {
       remoteBrowserStream: (sessionId, streamOptions) =>
-        withBrowser((role) => role.view.remoteBrowserStream(sessionId, streamOptions)),
+        isEgoRemoteTabId(sessionId)
+          ? Promise.resolve().then(() => egoService().stream(sessionId, streamOptions))
+          : withBrowser((role) => role.view.remoteBrowserStream(sessionId, streamOptions)),
     },
     options.onBrowserViewFailed
   );
-  const tabs = createBrowserTabsReporter(connection, () => peekBrowser()?.tabs ?? null);
+  const tabs = createBrowserTabsReporter(
+    connection,
+    () => peekBrowser()?.tabs ?? null,
+    () => ego?.tabs() ?? []
+  );
   // Resolved per request: the browser is built after the host connection.
   registerBrowserLiveControlHost(connection, () => withBrowser((role) => role.liveControl));
   const pageReport = createBrowserPageReporter(connection, (sessionId) => {
@@ -182,6 +222,7 @@ export function createDesktopHost(options: DesktopHostOptions) {
     displayReportsOff = true;
     closeScreenIndicators();
     stopDisplayReports();
+    void ego?.stop().catch(() => undefined);
     if (!claimed) return;
     claimed = false;
     tabs.stop();
@@ -192,6 +233,8 @@ export function createDesktopHost(options: DesktopHostOptions) {
 
   return {
     reports,
+    /** The Ego Lite remote service (absent where the app builds none): the opt-in's `refresh` and the quit's `stop`. */
+    egoRemote: ego,
     /** Closes every toast the host still holds (at quit). */
     closeNotifications,
     /** `host/window/closed` (only for windows the core asked for) and the windowFocus report; null without `windows`. */

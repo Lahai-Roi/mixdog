@@ -1,0 +1,595 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+
+import {
+  createEgoRemote,
+  EGO_BLOCKED_MESSAGE,
+  EGO_DISABLED_MESSAGE,
+  EGO_NOT_RUNNING_MESSAGE,
+  EGO_STALE_DOCUMENT_MESSAGE,
+  egoKeyEvents,
+} from './remote.ts';
+
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** A minimal JPEG whose frame header names a 120×240 picture. */
+const JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xc0, 0, 17, 8, 0, 240, 0, 120, 3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1]);
+const JPEG_BASE64 = JPEG.toString('base64');
+
+function fixture({
+  enabled = true,
+  running = true,
+  cdpFails = {},
+  idleMs = 40,
+  pollMs = 1_000_000,
+  gated = false,
+  frameTreeGate = null,
+  stopScreencastGate = null,
+  urlFails = (raw) => raw.startsWith('chrome:'),
+} = {}) {
+  const state = { enabled, running, tabs: [{ targetId: 'T1', title: 'One', url: 'https://one.test/' }] };
+  const log = {
+    cdp: [],
+    requests: [],
+    frames: [],
+    tabsChanged: 0,
+    started: 0,
+    disposed: 0,
+    indicator: [],
+    disabled: 0,
+  };
+  let openGate = () => {};
+  const gate = new Promise((resolve) => {
+    openGate = resolve;
+  });
+  let eventListener = () => {};
+  const bridge = {
+    request: async (op, body = {}) => {
+      log.requests.push([op, body]);
+      if (op === 'status') return { spaceId: 7 };
+      if (op === 'tabs') return { tabs: state.tabs.map((tab) => ({ ...tab })) };
+      if (op === 'createTab') {
+        state.tabs.push({ targetId: `T${state.tabs.length + 1}`, title: '', url: body.url });
+        return { targetId: state.tabs.at(-1).targetId };
+      }
+      if (op === 'closeTab') {
+        state.tabs = state.tabs.filter((tab) => tab.targetId !== body.targetId);
+        return {};
+      }
+      if (op === 'cdp') {
+        log.cdp.push([body.targetId, body.method, body.params]);
+        if (cdpFails[body.method]) throw new Error('refused');
+        if (body.method === 'Page.getNavigationHistory') {
+          return { result: { currentIndex: 1, entries: [{ id: 10 }, { id: 11 }, { id: 12 }] } };
+        }
+        if (body.method === 'Page.getFrameTree') {
+          if (frameTreeGate) await frameTreeGate;
+          return { result: { frameTree: { frame: { id: 'main' } } } };
+        }
+        if (body.method === 'Page.stopScreencast' && stopScreencastGate) await stopScreencastGate;
+        return { result: {} };
+      }
+      throw new Error(`unexpected op ${op}`);
+    },
+    onEvent: (listener) => {
+      eventListener = listener;
+      return () => {};
+    },
+    onExit: () => () => {},
+    dispose: async () => void log.disposed++,
+  };
+  const remote = createEgoRemote({
+    enabled: () => state.enabled,
+    isEgoRunning: async () => state.running,
+    startBridge: async () => {
+      log.started++;
+      if (gated) await gate;
+      return bridge;
+    },
+    normalizeUrl: (raw) => {
+      if (urlFails(raw)) throw new Error('This address is not allowed.');
+      return raw;
+    },
+    publishFrame: async (frame) => void log.frames.push(frame),
+    tabsChanged: () => void log.tabsChanged++,
+    showIndicator: (onStop) => {
+      log.indicator.push('show');
+      log.onStop = onStop;
+      return { close: () => log.indicator.push('close') };
+    },
+    disable: () => void log.disabled++,
+    idleMs,
+    pollMs,
+  });
+  const emit = (targetId, method, params) => eventListener({ targetId, method, params });
+  const tabIds = () =>
+    remote
+      .tabs()
+      .filter((tab) => tab.id !== 'main-browser-ego-home')
+      .map((tab) => tab.id);
+  return { remote, state, log, emit, tabIds, openGate };
+}
+
+const OPTIONS = { maxWidth: 800, maxHeight: 600 };
+const FIT = { width: 390, height: 700, deviceScaleFactor: 3 };
+
+async function openTab(f, options = OPTIONS) {
+  await f.remote.stream('main-browser-ego-home', options);
+  const [id] = f.tabIds();
+  await f.remote.stream(id, options);
+  return id;
+}
+
+test('nothing is offered or started while the PC has not opted in', async () => {
+  const f = fixture({ enabled: false });
+  assert.deepEqual(f.remote.tabs(), []);
+  await assert.rejects(
+    f.remote.control('main-browser-ego-home', { type: 'new-tab' }),
+    new RegExp(EGO_DISABLED_MESSAGE)
+  );
+  await assert.rejects(f.remote.release('main-browser-ego-x'), new RegExp(EGO_DISABLED_MESSAGE));
+  await f.remote.stream('main-browser-ego-home', OPTIONS);
+  assert.equal(f.log.started, 0);
+  assert.equal(f.log.frames.at(-1).title, EGO_DISABLED_MESSAGE);
+});
+
+test('the lobby is listed once opted in, and tabs get opaque ids that do not carry the target id', async () => {
+  const f = fixture();
+  assert.deepEqual(
+    f.remote.tabs().map((tab) => tab.id),
+    ['main-browser-ego-home']
+  );
+  await f.remote.stream('main-browser-ego-home', OPTIONS);
+  const [id] = f.tabIds();
+  assert.match(id, /^main-browser-ego-[A-Za-z0-9_-]{12}$/u);
+  assert.ok(!id.includes('T1'));
+  const tab = f.remote.tabs().find((entry) => entry.id === id);
+  assert.deepEqual([tab.title, tab.url], ['One', 'https://one.test/']);
+  assert.ok(f.log.tabsChanged > 0);
+});
+
+test('with Ego Lite not running the phone gets a facts-only status frame and no worker is started', async () => {
+  const f = fixture({ running: false });
+  await f.remote.stream('main-browser-ego-home', OPTIONS);
+  assert.equal(f.log.started, 0);
+  const frame = f.log.frames.at(-1);
+  assert.equal(frame.title, EGO_NOT_RUNNING_MESSAGE);
+  assert.equal(frame.image, undefined);
+  assert.equal(frame.sessionId, 'main-browser-ego-home');
+  // A phone renews every couple of seconds: Ego Lite is not asked about again each time.
+  const asked = f.log.frames.length;
+  await f.remote.stream('main-browser-ego-home', OPTIONS);
+  assert.equal(f.log.started, 0);
+  assert.equal(f.log.frames.length, asked + 1);
+});
+
+test('a fitted view applies the phone viewport and every frame says so, with full geometry', async () => {
+  const f = fixture();
+  const id = await openTab(f, { ...OPTIONS, fit: FIT });
+  assert.deepEqual(
+    f.log.cdp.find(([, method]) => method === 'Emulation.setDeviceMetricsOverride'),
+    ['T1', 'Emulation.setDeviceMetricsOverride', { width: 390, height: 700, deviceScaleFactor: 3, mobile: false }]
+  );
+  const start = f.log.cdp.find(([, method]) => method === 'Page.startScreencast');
+  assert.deepEqual(start[2], { format: 'jpeg', quality: 72, maxWidth: 800, maxHeight: 600, everyNthFrame: 1 });
+  f.emit('T1', 'Page.screencastFrame', {
+    data: JPEG_BASE64,
+    sessionId: 5,
+    metadata: { deviceWidth: 390, deviceHeight: 700 },
+  });
+  const frame = f.log.frames.at(-1);
+  assert.equal(frame.sessionId, id);
+  assert.equal(frame.fitSettled, true);
+  assert.equal(frame.fitFailed, undefined);
+  assert.deepEqual([frame.width, frame.height], [120, 240]);
+  assert.deepEqual([frame.viewportWidth, frame.viewportHeight], [390, 700]);
+  assert.equal(frame.documentId, 'p1:1');
+  assert.equal(frame.image.mimeType, 'image/jpeg');
+  await flush();
+  assert.deepEqual(f.log.cdp.at(-1), ['T1', 'Page.screencastFrameAck', { sessionId: 5 }]);
+  // A renewal that omits the fit keeps the take-over and the picture running.
+  const starts = f.log.cdp.filter(([, method]) => method === 'Page.startScreencast').length;
+  await f.remote.stream(id, OPTIONS);
+  assert.equal(f.log.cdp.filter(([, method]) => method === 'Page.startScreencast').length, starts);
+});
+
+test('a fit the page refuses is reported as failed, and the frames say so', async () => {
+  const f = fixture({ cdpFails: { 'Emulation.setDeviceMetricsOverride': true } });
+  await openTab(f, { ...OPTIONS, fit: FIT });
+  assert.equal(f.log.frames.at(-1).fitFailed, true, 'a waiting phone is told at once');
+  assert.equal(f.log.frames.at(-1).image, undefined);
+  f.emit('T1', 'Page.screencastFrame', {
+    data: JPEG_BASE64,
+    sessionId: 1,
+    metadata: { deviceWidth: 800, deviceHeight: 600 },
+  });
+  const frame = f.log.frames.at(-1);
+  assert.equal(frame.fitFailed, true);
+  assert.equal(frame.fitSettled, undefined);
+});
+
+test('a watching view takes no fit and flags neither field', async () => {
+  const f = fixture();
+  await openTab(f);
+  assert.ok(!f.log.cdp.some(([, method]) => method === 'Emulation.setDeviceMetricsOverride'));
+  f.emit('T1', 'Page.screencastFrame', {
+    data: JPEG_BASE64,
+    sessionId: 1,
+    metadata: { deviceWidth: 800, deviceHeight: 600 },
+  });
+  const frame = f.log.frames.at(-1);
+  assert.equal(frame.fitSettled, undefined);
+  assert.equal(frame.fitFailed, undefined);
+});
+
+test('the document id advances on each main-frame navigation and a stale one is refused', async () => {
+  const f = fixture();
+  const id = await openTab(f);
+  const pointer = (documentId) => ({
+    type: 'pointer',
+    documentId,
+    phase: 'mousePressed',
+    x: 12,
+    y: 34,
+    button: 'left',
+    buttons: 1,
+    modifiers: 0,
+    clickCount: 1,
+  });
+  await f.remote.control(id, pointer('p1:1'));
+  assert.deepEqual(f.log.cdp.at(-1), [
+    'T1',
+    'Input.dispatchMouseEvent',
+    { type: 'mousePressed', x: 12, y: 34, button: 'left', buttons: 1, modifiers: 0, clickCount: 1 },
+  ]);
+  // A frame inside the page is not a new document.
+  f.emit('T1', 'Page.frameNavigated', { frame: { id: 'child', parentId: 'main', url: 'https://ad.test/' } });
+  await flush();
+  await f.remote.control(id, pointer('p1:1'));
+  f.emit('T1', 'Page.frameNavigated', { frame: { id: 'main', url: 'https://two.test/' } });
+  await flush();
+  await assert.rejects(f.remote.control(id, pointer('p1:1')), new RegExp(EGO_STALE_DOCUMENT_MESSAGE));
+  const sent = f.log.cdp.length;
+  await f.remote.control(id, pointer('p1:2'));
+  assert.equal(f.log.cdp.length, sent + 1);
+  f.emit('T1', 'Page.screencastFrame', {
+    data: JPEG_BASE64,
+    sessionId: 2,
+    metadata: { deviceWidth: 800, deviceHeight: 600 },
+  });
+  assert.equal(f.log.frames.at(-1).documentId, 'p1:2');
+  assert.equal(f.log.frames.at(-1).url, 'https://two.test/');
+});
+
+test('a page that is not http(s) is facts only and takes no page input until it is left', async () => {
+  const f = fixture();
+  const id = await openTab(f);
+  f.emit('T1', 'Page.frameNavigated', { frame: { id: 'main', url: 'chrome://settings/passwords' } });
+  await flush();
+  await flush();
+  const blocked = f.log.frames.at(-1);
+  assert.equal(blocked.image, undefined);
+  assert.equal(blocked.title, EGO_BLOCKED_MESSAGE);
+  assert.ok(f.log.cdp.some(([, method]) => method === 'Page.stopScreencast'));
+  // Frames that were already on the way are acknowledged and dropped, never published.
+  const published = f.log.frames.length;
+  f.emit('T1', 'Page.screencastFrame', { data: JPEG_BASE64, sessionId: 9, metadata: {} });
+  assert.equal(f.log.frames.length, published);
+  const documentId = `p1:${blocked.documentId.split(':')[1]}`;
+  await assert.rejects(
+    f.remote.control(id, { type: 'text', documentId, text: 'secret' }),
+    new RegExp(EGO_BLOCKED_MESSAGE)
+  );
+  await assert.rejects(
+    f.remote.control(id, {
+      type: 'pointer',
+      documentId,
+      phase: 'mousePressed',
+      x: 1,
+      y: 1,
+      button: 'left',
+      buttons: 1,
+      modifiers: 0,
+      clickCount: 1,
+    }),
+    new RegExp(EGO_BLOCKED_MESSAGE)
+  );
+  // Leaving it is still possible: back, and an address, are chrome rather than page input.
+  await f.remote.control(id, { type: 'back' });
+  f.emit('T1', 'Page.frameNavigated', { frame: { id: 'main', url: 'https://one.test/' } });
+  await flush();
+  await flush();
+  assert.equal(f.log.cdp.filter(([, method]) => method === 'Page.startScreencast').length, 2, 'the picture resumes');
+});
+
+test('an address the URL policy refuses, or that is not http(s), is never sent to the page', async () => {
+  const f = fixture();
+  const id = await openTab(f);
+  await assert.rejects(f.remote.control(id, { type: 'navigate', url: 'chrome://settings' }), /not allowed/);
+  const normalizedElsewhere = fixture({ urlFails: () => false });
+  const other = await openTab(normalizedElsewhere);
+  await assert.rejects(
+    normalizedElsewhere.remote.control(other, { type: 'navigate', url: 'file:///C:/secrets.txt' }),
+    /Only http and https/
+  );
+  assert.ok(!f.log.cdp.some(([, method]) => method === 'Page.navigate'));
+  assert.ok(!normalizedElsewhere.log.cdp.some(([, method]) => method === 'Page.navigate'));
+  await f.remote.control(id, { type: 'navigate', url: 'https://two.test/' });
+  assert.deepEqual(f.log.cdp.at(-1), ['T1', 'Page.navigate', { url: 'https://two.test/' }]);
+});
+
+test('back, forward, reload and stop reach the page; text, keys and IME become input events', async () => {
+  const f = fixture();
+  const id = await openTab(f);
+  await f.remote.control(id, { type: 'back' });
+  assert.deepEqual(f.log.cdp.at(-1), ['T1', 'Page.navigateToHistoryEntry', { entryId: 10 }]);
+  await f.remote.control(id, { type: 'forward' });
+  assert.deepEqual(f.log.cdp.at(-1), ['T1', 'Page.navigateToHistoryEntry', { entryId: 12 }]);
+  await f.remote.control(id, { type: 'reload' });
+  assert.equal(f.log.cdp.at(-1)[1], 'Page.reload');
+  await f.remote.control(id, { type: 'stop' });
+  assert.equal(f.log.cdp.at(-1)[1], 'Page.stopLoading');
+  const base = { documentId: 'p1:1' };
+  await f.remote.control(id, { ...base, type: 'text', text: '안녕' });
+  assert.deepEqual(f.log.cdp.at(-1), ['T1', 'Input.insertText', { text: '안녕' }]);
+  await f.remote.control(id, { ...base, type: 'composition', text: '한', selectionStart: 1, selectionEnd: 1 });
+  assert.equal(f.log.cdp.at(-1)[1], 'Input.imeSetComposition');
+  await f.remote.control(id, { ...base, type: 'composition-end', text: '한' });
+  assert.deepEqual(f.log.cdp.at(-1), ['T1', 'Input.insertText', { text: '한' }]);
+  await f.remote.control(id, { ...base, type: 'wheel', x: 5, y: 6, deltaX: 0, deltaY: 120 });
+  assert.deepEqual(f.log.cdp.at(-1), [
+    'T1',
+    'Input.dispatchMouseEvent',
+    { type: 'mouseWheel', x: 5, y: 6, deltaX: 0, deltaY: 120 },
+  ]);
+  const before = f.log.cdp.length;
+  await f.remote.control(id, { ...base, type: 'key', key: 'Enter' });
+  assert.deepEqual(
+    f.log.cdp.slice(before).map(([, , params]) => params.type),
+    ['rawKeyDown', 'char', 'keyUp']
+  );
+  assert.deepEqual(
+    egoKeyEvents('Control+a').map((event) => event.type),
+    ['rawKeyDown', 'keyUp'],
+    'a shortcut types nothing'
+  );
+  assert.throws(() => egoKeyEvents('NoSuchKey'), /unsupported key/);
+});
+
+test('new-tab opens a blank tab of the worker space and release closes one', async () => {
+  const f = fixture();
+  await f.remote.stream('main-browser-ego-home', OPTIONS);
+  const created = await f.remote.control('main-browser-ego-home', { type: 'new-tab' });
+  assert.equal(created.remainingTabs, 2);
+  assert.match(created.tabId, /^main-browser-ego-/u);
+  assert.deepEqual(f.log.requests.find(([op]) => op === 'createTab')[1], { url: 'about:blank' });
+  await f.remote.release(created.tabId);
+  assert.deepEqual(f.log.requests.at(-1), ['closeTab', { targetId: 'T2' }]);
+  assert.equal(f.tabIds().length, 1);
+  // The lobby is not a page: it cannot be driven or closed.
+  await assert.rejects(f.remote.control('main-browser-ego-home', { type: 'back' }), /Open an Ego Lite tab/);
+  await f.remote.release('main-browser-ego-home');
+  await assert.rejects(f.remote.release('main-browser-ego-nope'), /no longer available/);
+});
+
+test('the worker is ended about a minute after the last viewer stops, and a viewer cancels that', async () => {
+  const f = fixture({ idleMs: 30 });
+  const id = await openTab(f);
+  await f.remote.stream('main-browser-ego-home', null);
+  await f.remote.stream(id, null);
+  await wait(10);
+  await f.remote.stream(id, OPTIONS);
+  await wait(60);
+  assert.equal(f.log.disposed, 0, 'a returning viewer keeps it');
+  await f.remote.stream(id, null);
+  await wait(80);
+  assert.equal(f.log.disposed, 1);
+  assert.deepEqual(f.tabIds(), [], 'the launch’s tab ids are forgotten');
+});
+
+test('turning the opt-in off ends the worker and the tab list empties', async () => {
+  const f = fixture();
+  await openTab(f);
+  f.state.enabled = false;
+  await f.remote.refresh();
+  assert.equal(f.log.disposed, 1);
+  assert.deepEqual(f.remote.tabs(), []);
+});
+
+test('the on-PC indicator shows while a phone views and its Stop turns the opt-in off', async () => {
+  const f = fixture();
+  const id = await openTab(f);
+  assert.deepEqual(f.log.indicator, ['show']);
+  f.log.onStop();
+  assert.equal(f.log.disabled, 1);
+  await f.remote.stream(id, null);
+  await f.remote.stream('main-browser-ego-home', null);
+  assert.deepEqual(f.log.indicator, ['show', 'close']);
+});
+
+test('stopping releases the worker without publishing', async () => {
+  const f = fixture();
+  await openTab(f);
+  const frames = f.log.frames.length;
+  await f.remote.stop();
+  assert.equal(f.log.disposed, 1);
+  assert.equal(f.log.frames.length, frames);
+});
+
+const HOME = 'main-browser-ego-home';
+
+test('a refused page shows neither its address nor its title, in the tab list or in any frame', async () => {
+  const f = fixture();
+  const id = await openTab(f);
+  const before = f.log.frames.length;
+  f.emit('T1', 'Page.frameNavigated', { frame: { id: 'main', url: 'data:text/html,<p>secret</p>' } });
+  await flush();
+  await flush();
+  const entry = f.remote.tabs().find((tab) => tab.id === id);
+  assert.deepEqual([entry.url, entry.title], ['', EGO_BLOCKED_MESSAGE]);
+  const blocked = f.log.frames.slice(before);
+  assert.ok(blocked.length > 0);
+  for (const frame of blocked) {
+    assert.equal(frame.url, '');
+    assert.equal(frame.title, EGO_BLOCKED_MESSAGE);
+    assert.equal(frame.image, undefined);
+  }
+  assert.ok(!JSON.stringify([f.remote.tabs(), blocked]).includes('secret'));
+});
+
+test('a child frame’s same-document navigation never changes the page’s address or blocks it', async () => {
+  const f = fixture();
+  const id = await openTab(f);
+  const urlOf = () => f.remote.tabs().find((tab) => tab.id === id).url;
+  const stopped = () => f.log.cdp.filter(([, method]) => method === 'Page.stopScreencast').length;
+  // The top-level frame is learned from the page when no navigation has named it yet.
+  f.emit('T1', 'Page.navigatedWithinDocument', { frameId: 'child', url: 'chrome://settings/passwords' });
+  await flush();
+  await flush();
+  assert.ok(f.log.cdp.some(([, method]) => method === 'Page.getFrameTree'));
+  assert.equal(urlOf(), 'https://one.test/');
+  assert.equal(stopped(), 0, 'the page is not blocked');
+  f.emit('T1', 'Page.navigatedWithinDocument', { frameId: 'main', url: 'https://one.test/#top' });
+  await flush();
+  await flush();
+  assert.equal(urlOf(), 'https://one.test/#top');
+  // After a navigation names another top-level frame, the old id is a child.
+  f.emit('T1', 'Page.frameNavigated', { frame: { id: 'main2', url: 'https://two.test/' } });
+  await flush();
+  await flush();
+  f.emit('T1', 'Page.navigatedWithinDocument', { frameId: 'main', url: 'chrome://settings' });
+  await flush();
+  await flush();
+  assert.equal(urlOf(), 'https://two.test/');
+  assert.equal(stopped(), 0);
+});
+
+test('turning the opt-in off while a launch is in flight ends that worker without installing it', async () => {
+  const f = fixture({ gated: true });
+  const attempt = assert.rejects(f.remote.stream(HOME, OPTIONS), new RegExp(EGO_DISABLED_MESSAGE));
+  await flush();
+  assert.equal(f.log.started, 1);
+  f.state.enabled = false;
+  await f.remote.refresh();
+  f.openGate();
+  await attempt;
+  assert.equal(f.log.disposed, 1, 'the late worker is ended');
+  assert.ok(!f.log.requests.some(([op]) => op === 'status'), 'it was never used');
+  assert.deepEqual(f.remote.tabs(), []);
+});
+
+test('a quick disable then enable leaves exactly one worker: the stale launch is ended, the new one kept', async () => {
+  const f = fixture({ gated: true });
+  const stale = assert.rejects(f.remote.stream(HOME, OPTIONS), new RegExp(EGO_DISABLED_MESSAGE));
+  await flush();
+  f.state.enabled = false;
+  await f.remote.refresh();
+  f.state.enabled = true;
+  const fresh = f.remote.stream(HOME, OPTIONS);
+  await flush();
+  assert.equal(f.log.started, 2, 'the new request launches its own worker');
+  f.openGate();
+  await stale;
+  await fresh;
+  assert.equal(f.log.disposed, 1, 'only the stale launch was ended');
+  assert.equal(f.log.requests.filter(([op]) => op === 'status').length, 1);
+  assert.equal(f.tabIds().length, 1);
+});
+
+test('closing the last viewed tab on the PC ends the indicator, the polling and then the worker', async () => {
+  const f = fixture({ pollMs: 15, idleMs: 30 });
+  await openTab(f);
+  await f.remote.stream(HOME, null);
+  assert.deepEqual(f.log.indicator, ['show']);
+  f.state.tabs = [];
+  await wait(70);
+  assert.deepEqual(f.log.indicator, ['show', 'close']);
+  await wait(90);
+  assert.equal(f.log.disposed, 1);
+});
+
+test('a screencast that fails to start is started again by the next identical renewal', async () => {
+  const cdpFails = { 'Page.startScreencast': true };
+  const f = fixture({ cdpFails });
+  await f.remote.stream(HOME, OPTIONS);
+  const [id] = f.tabIds();
+  await assert.rejects(f.remote.stream(id, OPTIONS), /refused/);
+  delete cdpFails['Page.startScreencast'];
+  await f.remote.stream(id, OPTIONS);
+  assert.equal(f.log.cdp.filter(([, method]) => method === 'Page.startScreencast').length, 2);
+  const before = f.log.frames.length;
+  f.emit('T1', 'Page.screencastFrame', { data: JPEG_BASE64, sessionId: 1, metadata: {} });
+  assert.equal(f.log.frames.length, before + 1, 'the picture flows');
+  assert.equal(f.log.frames.at(-1).image.mimeType, 'image/jpeg');
+});
+
+test('a blocked page’s title is never stored or leaked when navigating back to HTTPS', async () => {
+  const f = fixture({ pollMs: 15 });
+  const id = await openTab(f);
+  f.state.tabs = [{ targetId: 'T1', title: 'Secret Local File', url: 'file:///C:/secret.txt' }];
+  await wait(40);
+  const blockedEntry = f.remote.tabs().find((tab) => tab.id === id);
+  assert.deepEqual([blockedEntry.url, blockedEntry.title], ['', EGO_BLOCKED_MESSAGE]);
+  const before = f.log.frames.length;
+  f.emit('T1', 'Page.frameNavigated', { frame: { id: 'main', url: 'https://safe.test/' } });
+  await flush();
+  await flush();
+  const safeEntry = f.remote.tabs().find((tab) => tab.id === id);
+  assert.equal(safeEntry.url, 'https://safe.test/');
+  assert.equal(safeEntry.title, '', 'blocked title must not carry over to the new HTTPS page');
+  f.emit('T1', 'Page.screencastFrame', { data: JPEG_BASE64, sessionId: 2, metadata: {} });
+  const emitted = f.log.frames.slice(before);
+  assert.ok(emitted.length > 0);
+  assert.ok(!JSON.stringify([safeEntry, emitted]).includes('Secret Local File'));
+});
+
+test('a slow Page.getFrameTree lookup from an earlier navigation never overrides a newer blocked navigation', async () => {
+  let resolveTree = () => {};
+  const frameTreeGate = new Promise((resolve) => {
+    resolveTree = resolve;
+  });
+  const f = fixture({ frameTreeGate });
+  const id = await openTab(f);
+  const startsBefore = f.log.cdp.filter(([, method]) => method === 'Page.startScreencast').length;
+  // mainFrameId is unknown yet: this same-document navigation awaits Page.getFrameTree.
+  f.emit('T1', 'Page.navigatedWithinDocument', { frameId: 'main', url: 'https://one.test/#stale' });
+  await flush();
+  // A newer top-level navigation to a blocked page arrives while Page.getFrameTree is still in flight.
+  f.emit('T1', 'Page.frameNavigated', { frame: { id: 'main', url: 'chrome://settings' } });
+  await flush();
+  await flush();
+  assert.equal(f.remote.tabs().find((tab) => tab.id === id).url, '');
+  // Resolving the stale Page.getFrameTree must not apply https://one.test/#stale or restart screencast.
+  resolveTree();
+  await flush();
+  await flush();
+  const entry = f.remote.tabs().find((tab) => tab.id === id);
+  assert.deepEqual([entry.url, entry.title], ['', EGO_BLOCKED_MESSAGE]);
+  assert.equal(
+    f.log.cdp.filter(([, method]) => method === 'Page.startScreencast').length,
+    startsBefore,
+    'stale same-document lookup must not restart screencast'
+  );
+});
+
+test('consecutive blocked navigations while stopScreencast is in flight still publish a clearing frame', async () => {
+  let resolveStop = () => {};
+  const stopScreencastGate = new Promise((resolve) => {
+    resolveStop = resolve;
+  });
+  const f = fixture({ stopScreencastGate });
+  await openTab(f);
+  const before = f.log.frames.length;
+  f.emit('T1', 'Page.frameNavigated', { frame: { id: 'main', url: 'chrome://settings' } });
+  await flush();
+  // A second blocked navigation arrives before Page.stopScreencast completes.
+  f.emit('T1', 'Page.frameNavigated', { frame: { id: 'main', url: 'file:///C:/secret.txt' } });
+  await flush();
+  resolveStop();
+  await flush();
+  await flush();
+  const cleared = f.log.frames.slice(before);
+  assert.ok(cleared.length > 0, 'a clearing frame must still be published');
+  assert.deepEqual([cleared.at(-1).url, cleared.at(-1).title, cleared.at(-1).image], ['', EGO_BLOCKED_MESSAGE, undefined]);
+});

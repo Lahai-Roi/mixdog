@@ -1,0 +1,774 @@
+/**
+ * Ego Lite's tabs for a paired phone, through the host's own live-view path: the worker-owned TaskSpace's pages become
+ * opaque `main-browser-ego-*` tabs, each streamed as JPEG frames and driven by the phone's human input. Electron-free:
+ * the worker, the preference, the URL policy and the frame/tab publishing are injected.
+ */
+import { randomBytes } from 'node:crypto';
+
+import type {
+  DesktopBrowserTabControlResult,
+  DesktopRemoteBrowserControl,
+  DesktopRemoteBrowserStreamFrame,
+  DesktopRemoteBrowserStreamOptions,
+  DesktopRemoteBrowserTab,
+} from '../../shared/contract';
+import {
+  EGO_REMOTE_HOME_TAB_ID,
+  EGO_REMOTE_TAB_PREFIX,
+  egoUrlAllowed,
+  isEgoRemoteTabId,
+} from '../../shared/ego-remote';
+import { jpegSize } from './jpeg-size';
+import type { EgoWorkerBridge, EgoWorkerEvent } from './worker-bridge';
+
+export const EGO_DISABLED_MESSAGE = 'Ego Lite remote access is turned off on this PC.';
+export const EGO_NOT_RUNNING_MESSAGE = 'Ego Lite is not running on this PC.';
+export const EGO_UNAVAILABLE_MESSAGE = 'Ego Lite could not be reached on this PC.';
+export const EGO_BLOCKED_MESSAGE = 'This page cannot be shown remotely.';
+export const EGO_STALE_DOCUMENT_MESSAGE = 'Browser page changed; input was not sent.';
+export const EGO_LOBBY_MESSAGE = 'Ego Lite is ready. Open a tab to start.';
+export const EGO_IDLE_MS = 60_000;
+const POLL_MS = 2_000;
+const NOT_RUNNING_RETRY_MS = 5_000;
+const LOBBY_TITLE = 'Ego Lite';
+
+export interface EgoRemoteDeps {
+  /** The PC user's opt-in; off by default. */
+  enabled(): boolean;
+  /** Whether Ego Lite itself is running: the phone never launches it. */
+  isEgoRunning(): Promise<boolean>;
+  startBridge(): Promise<EgoWorkerBridge>;
+  /** The existing http(s)-only URL policy; throws a refusal. */
+  normalizeUrl(raw: string): string | Promise<string>;
+  publishFrame(frame: DesktopRemoteBrowserStreamFrame): Promise<void>;
+  /** The Ego tabs changed (`tabs()` is the new list). */
+  tabsChanged(): void;
+  /** The on-PC indicator while a phone views Ego Lite; `onStop` ends the viewing. */
+  showIndicator?(onStop: () => void): { close(): void };
+  /** The PC-side Stop: turns the opt-in off. */
+  disable(): void;
+  idleMs?: number;
+  pollMs?: number;
+}
+
+type FitState = 'none' | 'settled' | 'failed';
+
+interface View {
+  options: DesktopRemoteBrowserStreamOptions;
+  fit: FitState;
+  screencast: boolean;
+}
+
+interface EgoTab {
+  id: string;
+  targetId: string;
+  url: string;
+  title: string;
+  loading: boolean;
+  canGoBack: boolean;
+  canGoForward: boolean;
+  documentSeq: number;
+  navSeq: number;
+  /** The top-level frame's id, once known: only its navigations are the page's address. */
+  mainFrameId: string | null;
+  blocked: boolean;
+  frameSeq: number;
+  viewport: { width: number; height: number };
+  view: View | null;
+}
+
+class EgoUnavailableError extends Error {}
+
+function sameStream(a: DesktopRemoteBrowserStreamOptions, b: DesktopRemoteBrowserStreamOptions): boolean {
+  return a.maxWidth === b.maxWidth && a.maxHeight === b.maxHeight;
+}
+
+function sameFit(a: DesktopRemoteBrowserStreamOptions['fit'], b: DesktopRemoteBrowserStreamOptions['fit']): boolean {
+  if (!a || !b) return !a && !b;
+  return a.width === b.width && a.height === b.height && a.deviceScaleFactor === b.deviceScaleFactor;
+}
+
+const KEYS: Record<string, { key: string; code: string; keyCode: number; text?: string }> = {
+  enter: { key: 'Enter', code: 'Enter', keyCode: 13, text: '\r' },
+  tab: { key: 'Tab', code: 'Tab', keyCode: 9 },
+  escape: { key: 'Escape', code: 'Escape', keyCode: 27 },
+  backspace: { key: 'Backspace', code: 'Backspace', keyCode: 8 },
+  delete: { key: 'Delete', code: 'Delete', keyCode: 46 },
+  arrowup: { key: 'ArrowUp', code: 'ArrowUp', keyCode: 38 },
+  arrowdown: { key: 'ArrowDown', code: 'ArrowDown', keyCode: 40 },
+  arrowleft: { key: 'ArrowLeft', code: 'ArrowLeft', keyCode: 37 },
+  arrowright: { key: 'ArrowRight', code: 'ArrowRight', keyCode: 39 },
+  pageup: { key: 'PageUp', code: 'PageUp', keyCode: 33 },
+  pagedown: { key: 'PageDown', code: 'PageDown', keyCode: 34 },
+  home: { key: 'Home', code: 'Home', keyCode: 36 },
+  end: { key: 'End', code: 'End', keyCode: 35 },
+  space: { key: ' ', code: 'Space', keyCode: 32, text: ' ' },
+};
+const MODIFIER_BITS: Record<string, number> = { alt: 1, control: 2, ctrl: 2, meta: 4, command: 4, cmd: 4, shift: 8 };
+
+/** CDP key events for one phone key press ("Enter", "Control+a", "a"). */
+export function egoKeyEvents(raw: string): Array<Record<string, unknown>> {
+  const parts = raw.split('+');
+  const name = parts.pop() || '+';
+  let modifiers = 0;
+  for (const part of parts) modifiers |= MODIFIER_BITS[part.trim().toLowerCase()] ?? 0;
+  const named = KEYS[name.toLowerCase()];
+  if (!named && [...name].length !== 1) throw new Error(`unsupported key "${raw}"`);
+  const character = [...name].length === 1 ? name : '';
+  const spec = named ?? {
+    key: character,
+    code: /^[a-z]$/iu.test(character)
+      ? `Key${character.toUpperCase()}`
+      : /^[0-9]$/u.test(character)
+        ? `Digit${character}`
+        : '',
+    keyCode: /^[a-z0-9]$/iu.test(character) ? character.toUpperCase().charCodeAt(0) : 0,
+    text: character,
+  };
+  const base = {
+    key: spec.key,
+    code: spec.code,
+    windowsVirtualKeyCode: spec.keyCode,
+    nativeVirtualKeyCode: spec.keyCode,
+    modifiers,
+  };
+  const types = spec.text && (modifiers & ~MODIFIER_BITS.shift) === 0;
+  return [
+    { ...base, type: 'rawKeyDown' },
+    ...(types ? [{ ...base, type: 'char', text: spec.text }] : []),
+    { ...base, type: 'keyUp' },
+  ];
+}
+
+export function createEgoRemote(deps: EgoRemoteDeps) {
+  const idleMs = deps.idleMs ?? EGO_IDLE_MS;
+  const pollMs = deps.pollMs ?? POLL_MS;
+  const tabs = new Map<string, EgoTab>();
+  let bridge: EgoWorkerBridge | null = null;
+  let starting: Promise<EgoWorkerBridge> | null = null;
+  let unsubscribe: Array<() => void> = [];
+  let lobby: { options: DesktopRemoteBrowserStreamOptions } | null = null;
+  let unavailable: { message: string; at: number } | null = null;
+  let idleTimer: NodeJS.Timeout | null = null;
+  let pollTimer: NodeJS.Timeout | null = null;
+  let indicator: { close(): void } | null = null;
+  let syncing: Promise<void> | null = null;
+  /** Bumped by every shutdown: a launch that began before one never installs its worker. */
+  let epoch = 0;
+
+  const listed = (): DesktopRemoteBrowserTab[] =>
+    deps.enabled()
+      ? [
+          { id: EGO_REMOTE_HOME_TAB_ID, title: LOBBY_TITLE, url: '', loading: false },
+          ...[...tabs.values()].map(({ id, title, url, loading, blocked }) =>
+            // A refused page is facts only: its address (a data: payload, a local path) and title are not sent.
+            blocked ? { id, title: EGO_BLOCKED_MESSAGE, url: '', loading } : { id, title, url, loading }
+          ),
+        ]
+      : [];
+
+  const viewerCount = (): number => (lobby ? 1 : 0) + [...tabs.values()].filter((tab) => tab.view).length;
+
+  function frameOf(tab: EgoTab, extra: Partial<DesktopRemoteBrowserStreamFrame> = {}): DesktopRemoteBrowserStreamFrame {
+    tab.frameSeq += 1;
+    return {
+      frameId: `${tab.id}:${tab.frameSeq}`,
+      sessionId: tab.id,
+      seq: tab.frameSeq,
+      documentId: `p1:${tab.documentSeq}`,
+      url: tab.blocked ? '' : tab.url,
+      title: tab.blocked ? EGO_BLOCKED_MESSAGE : tab.title,
+      loading: tab.loading,
+      canGoBack: tab.canGoBack,
+      canGoForward: tab.canGoForward,
+      width: tab.viewport.width,
+      height: tab.viewport.height,
+      viewportWidth: tab.viewport.width,
+      viewportHeight: tab.viewport.height,
+      ...(tab.view?.fit === 'settled' ? { fitSettled: true as const } : {}),
+      ...(tab.view?.fit === 'failed' ? { fitFailed: true as const } : {}),
+      ...extra,
+    };
+  }
+
+  const statusFrame = (sessionId: string, title: string): DesktopRemoteBrowserStreamFrame => ({
+    frameId: `${sessionId}:status`,
+    sessionId,
+    seq: 0,
+    documentId: 'p1:1',
+    url: '',
+    title,
+    loading: false,
+    canGoBack: false,
+    canGoForward: false,
+    width: 0,
+    height: 0,
+    viewportWidth: 0,
+    viewportHeight: 0,
+    // Nothing here is fitted: a phone waiting for its fit stops waiting and shows the message.
+    fitFailed: true,
+  });
+
+  const publish = (frame: DesktopRemoteBrowserStreamFrame): void =>
+    void deps.publishFrame(frame).catch(() => undefined);
+
+  function updateIndicator(): void {
+    if (viewerCount() > 0 && !indicator && deps.showIndicator) {
+      indicator = deps.showIndicator(() => deps.disable());
+    } else if (viewerCount() === 0 && indicator) {
+      indicator.close();
+      indicator = null;
+    }
+  }
+
+  function clearTimers(): void {
+    if (idleTimer) clearTimeout(idleTimer);
+    if (pollTimer) clearInterval(pollTimer);
+    idleTimer = null;
+    pollTimer = null;
+  }
+
+  /** Ends the worker and forgets its tabs (their ids belong to this launch). */
+  async function shutdown(): Promise<void> {
+    epoch += 1;
+    clearTimers();
+    for (const off of unsubscribe) off();
+    unsubscribe = [];
+    const current = bridge;
+    bridge = null;
+    starting = null;
+    tabs.clear();
+    lobby = null;
+    updateIndicator();
+    await current?.dispose().catch(() => undefined);
+  }
+
+  function viewersChanged(): void {
+    updateIndicator();
+    if (viewerCount() > 0) {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = null;
+    } else if (bridge && !idleTimer) {
+      if (pollTimer) clearInterval(pollTimer);
+      pollTimer = null;
+      idleTimer = setTimeout(() => {
+        idleTimer = null;
+        void shutdown().then(() => deps.tabsChanged());
+      }, idleMs);
+      idleTimer.unref?.();
+    }
+  }
+
+  /** The worker ended or Ego Lite went away: every viewer is told, in facts. */
+  async function lost(message: string): Promise<void> {
+    const viewed = [...tabs.values()].filter((tab) => tab.view).map((tab) => tab.id);
+    const lobbyViewed = lobby !== null;
+    await shutdown();
+    for (const id of viewed) publish(statusFrame(id, message));
+    if (lobbyViewed) publish(statusFrame(EGO_REMOTE_HOME_TAB_ID, message));
+    deps.tabsChanged();
+  }
+
+  async function launch(): Promise<EgoWorkerBridge> {
+    const mine = epoch;
+    const cancelled = (): boolean => mine !== epoch || !deps.enabled();
+    if (!(await deps.isEgoRunning())) throw new EgoUnavailableError(EGO_NOT_RUNNING_MESSAGE);
+    if (cancelled()) throw new Error(EGO_DISABLED_MESSAGE);
+    let started: EgoWorkerBridge;
+    try {
+      started = await deps.startBridge();
+    } catch {
+      throw new EgoUnavailableError(EGO_UNAVAILABLE_MESSAGE);
+    }
+    if (cancelled()) {
+      await started.dispose().catch(() => undefined);
+      throw new Error(EGO_DISABLED_MESSAGE);
+    }
+    try {
+      await started.request('status');
+    } catch (error) {
+      await started.dispose().catch(() => undefined);
+      throw new EgoUnavailableError(
+        (error as Error).message === 'ego_unavailable' ? EGO_NOT_RUNNING_MESSAGE : EGO_UNAVAILABLE_MESSAGE
+      );
+    }
+    if (cancelled()) {
+      await started.dispose().catch(() => undefined);
+      throw new Error(EGO_DISABLED_MESSAGE);
+    }
+    unsubscribe = [
+      started.onEvent((event) => onEvent(event)),
+      started.onExit(() => {
+        if (bridge === started) void lost(EGO_UNAVAILABLE_MESSAGE);
+      }),
+    ];
+    bridge = started;
+    return started;
+  }
+
+  async function ensureBridge(): Promise<EgoWorkerBridge> {
+    if (!deps.enabled()) throw new Error(EGO_DISABLED_MESSAGE);
+    if (bridge) return bridge;
+    // A phone renews its view every couple of seconds: a PC where Ego Lite is down is not asked again each time.
+    if (unavailable && Date.now() - unavailable.at < NOT_RUNNING_RETRY_MS) {
+      throw new EgoUnavailableError(unavailable.message);
+    }
+    if (starting) return starting;
+    const attempt: Promise<EgoWorkerBridge> = launch()
+      .then((started) => {
+        unavailable = null;
+        return started;
+      })
+      .catch((error: unknown) => {
+        if (error instanceof EgoUnavailableError) unavailable = { message: error.message, at: Date.now() };
+        throw error;
+      })
+      .finally(() => {
+        // A shutdown already replaced this attempt: it must not clear a newer one.
+        if (starting === attempt) starting = null;
+      });
+    starting = attempt;
+    return attempt;
+  }
+
+  async function call(op: string, body: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
+    const current = await ensureBridge();
+    try {
+      return await current.request(op, body);
+    } catch (error) {
+      if ((error as Error).message === 'ego_unavailable') {
+        await lost(EGO_NOT_RUNNING_MESSAGE);
+        throw new EgoUnavailableError(EGO_NOT_RUNNING_MESSAGE);
+      }
+      // The tab left the worker's TaskSpace: forget it.
+      if ((error as Error).message === 'target_not_in_space' && current === bridge) void sync().catch(() => undefined);
+      throw error;
+    }
+  }
+
+  const cdp = async (tab: EgoTab, method: string, params: Record<string, unknown> = {}): Promise<unknown> =>
+    (await call('cdp', { targetId: tab.targetId, method, params })).result;
+
+  const mint = (): string => `${EGO_REMOTE_TAB_PREFIX}${randomBytes(9).toString('base64url')}`;
+
+  async function refreshHistory(tab: EgoTab): Promise<void> {
+    try {
+      const history = (await cdp(tab, 'Page.getNavigationHistory')) as { currentIndex?: number; entries?: unknown[] };
+      const index = Number(history?.currentIndex);
+      const count = Array.isArray(history?.entries) ? history.entries.length : 0;
+      tab.canGoBack = index > 0;
+      tab.canGoForward = index >= 0 && index < count - 1;
+    } catch {
+      // The page is gone or busy: the next navigation asks again.
+    }
+  }
+
+  async function mainFrameIdOf(tab: EgoTab): Promise<string | null> {
+    try {
+      const tree = (await cdp(tab, 'Page.getFrameTree')) as { frameTree?: { frame?: { id?: unknown } } };
+      const id = tree?.frameTree?.frame?.id;
+      return typeof id === 'string' ? id : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function startScreencast(tab: EgoTab): Promise<void> {
+    const view = tab.view;
+    if (!view || view.screencast || tab.blocked) return;
+    view.screencast = true;
+    const { maxWidth, maxHeight } = view.options;
+    try {
+      await cdp(tab, 'Page.startScreencast', { format: 'jpeg', quality: 72, maxWidth, maxHeight, everyNthFrame: 1 });
+    } catch (error) {
+      // Not running: the next renewal starts it again.
+      view.screencast = false;
+      throw error;
+    }
+  }
+
+  async function stopScreencast(tab: EgoTab): Promise<void> {
+    if (!tab.view?.screencast) return;
+    tab.view.screencast = false;
+    await cdp(tab, 'Page.stopScreencast').catch(() => undefined);
+  }
+
+  /** A main-frame address arrived: a refused one stops the picture and leaves facts only. */
+  async function applyUrl(tab: EgoTab, url: string): Promise<void> {
+    tab.navSeq += 1;
+    tab.url = url;
+    const blocked = !egoUrlAllowed(url);
+    if (blocked || blocked !== tab.blocked) tab.title = '';
+    if (blocked === tab.blocked) return;
+    tab.blocked = blocked;
+    if (!tab.view) return;
+    if (blocked) {
+      await stopScreencast(tab);
+      if (tabs.get(tab.id) === tab && tab.view && tab.blocked) publish(frameOf(tab));
+    } else {
+      await startScreencast(tab).catch(() => undefined);
+    }
+  }
+
+  function onEvent({ targetId, method, params }: EgoWorkerEvent): void {
+    const tab = [...tabs.values()].find((candidate) => candidate.targetId === targetId);
+    if (!tab) return;
+    if (method === 'Page.screencastFrame') {
+      const data = typeof params.data === 'string' ? params.data : '';
+      const ack = () =>
+        void cdp(tab, 'Page.screencastFrameAck', { sessionId: params.sessionId }).catch(() => undefined);
+      if (!tab.view?.screencast || tab.blocked || !data) {
+        ack();
+        return;
+      }
+      const metadata = (params.metadata ?? {}) as { deviceWidth?: number; deviceHeight?: number };
+      const fitted = tab.view.options.fit;
+      const size = jpegSize(data);
+      const viewportWidth = Number(metadata.deviceWidth) || fitted?.width || size?.width || 1;
+      const viewportHeight = Number(metadata.deviceHeight) || fitted?.height || size?.height || 1;
+      tab.viewport = { width: size?.width ?? viewportWidth, height: size?.height ?? viewportHeight };
+      publish({
+        ...frameOf(tab, { image: { mimeType: 'image/jpeg', data } }),
+        viewportWidth,
+        viewportHeight,
+      });
+      ack();
+      return;
+    }
+    if (method === 'Page.frameNavigated') {
+      const frame = (params.frame ?? {}) as { id?: string; parentId?: string; url?: string };
+      if (frame.parentId) return;
+      tab.mainFrameId = typeof frame.id === 'string' ? frame.id : tab.mainFrameId;
+      tab.documentSeq += 1;
+      void applyUrl(tab, String(frame.url ?? '')).then(() => {
+        deps.tabsChanged();
+        return refreshHistory(tab);
+      });
+      return;
+    }
+    if (method === 'Page.navigatedWithinDocument') {
+      const frameId = typeof params.frameId === 'string' ? params.frameId : '';
+      const documentSeq = tab.documentSeq;
+      const navSeq = tab.navSeq;
+      void (async () => {
+        // A child frame's same-document navigation is not the page's address.
+        if (!tab.mainFrameId) {
+          const resolved = await mainFrameIdOf(tab);
+          if (tabs.get(tab.id) !== tab || tab.documentSeq !== documentSeq || tab.navSeq !== navSeq) return;
+          tab.mainFrameId = resolved;
+        }
+        if (tabs.get(tab.id) !== tab || tab.documentSeq !== documentSeq || tab.navSeq !== navSeq) return;
+        if (!frameId || frameId !== tab.mainFrameId) return;
+        await applyUrl(tab, String(params.url ?? tab.url));
+        if (tabs.get(tab.id) !== tab) return;
+        deps.tabsChanged();
+        await refreshHistory(tab);
+      })().catch(() => undefined);
+      return;
+    }
+    if (method === 'Page.frameStartedLoading' || method === 'Page.frameStoppedLoading') {
+      tab.loading = method === 'Page.frameStartedLoading';
+      if (!tab.loading) void refreshHistory(tab);
+    }
+  }
+
+  /** Reconciles the worker's tab list with the minted tabs; a change is announced. */
+  function sync(): Promise<void> {
+    syncing ??= (async () => {
+      let changed = false;
+      let gone = false;
+      const result = (await call('tabs')).tabs as Array<{ targetId: string; title: string; url: string }>;
+      const seen = new Set<string>();
+      for (const entry of result) {
+        seen.add(entry.targetId);
+        let tab = [...tabs.values()].find((candidate) => candidate.targetId === entry.targetId);
+        if (!tab) {
+          tab = {
+            id: mint(),
+            targetId: entry.targetId,
+            url: '',
+            title: '',
+            loading: false,
+            canGoBack: false,
+            canGoForward: false,
+            documentSeq: 1,
+            navSeq: 0,
+            mainFrameId: null,
+            blocked: false,
+            frameSeq: 0,
+            viewport: { width: 0, height: 0 },
+            view: null,
+          };
+          tabs.set(tab.id, tab);
+          changed = true;
+          await applyUrl(tab, entry.url);
+        }
+        if (tab.url !== entry.url) {
+          changed = true;
+          await applyUrl(tab, entry.url);
+        }
+        const nextTitle = tab.blocked || !egoUrlAllowed(entry.url) ? '' : entry.title;
+        if (tab.title !== nextTitle) {
+          tab.title = nextTitle;
+          changed = true;
+        }
+      }
+      for (const [id, tab] of [...tabs]) {
+        if (seen.has(tab.targetId)) continue;
+        tabs.delete(id);
+        changed = true;
+        gone = true;
+      }
+      // The last viewed tab may be the one that went: the indicator, polling and idle timer follow the viewers.
+      if (gone) viewersChanged();
+      if (changed) deps.tabsChanged();
+    })().finally(() => {
+      syncing = null;
+    });
+    return syncing;
+  }
+
+  function startPolling(): void {
+    if (pollTimer || !bridge) return;
+    pollTimer = setInterval(() => void sync().catch(() => undefined), pollMs);
+    pollTimer.unref?.();
+  }
+
+  async function applyFit(tab: EgoTab, view: View, options: DesktopRemoteBrowserStreamOptions): Promise<void> {
+    if (options.fit === undefined) return;
+    if (options.fit === null) {
+      await cdp(tab, 'Emulation.clearDeviceMetricsOverride').catch(() => undefined);
+      view.fit = 'none';
+      return;
+    }
+    const { width, height, deviceScaleFactor } = options.fit;
+    try {
+      await cdp(tab, 'Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor, mobile: false });
+      view.fit = 'settled';
+    } catch {
+      view.fit = 'failed';
+    }
+  }
+
+  async function startTabView(tab: EgoTab, options: DesktopRemoteBrowserStreamOptions): Promise<void> {
+    const previous = tab.view;
+    // A renewal omitting `fit` keeps the take-over; only a changed size or fit restarts the picture.
+    if (
+      previous &&
+      sameStream(previous.options, options) &&
+      (options.fit === undefined || sameFit(previous.options.fit, options.fit))
+    ) {
+      // A picture that failed to start is started again by the renewal.
+      await startScreencast(tab);
+      return;
+    }
+    if (previous) await stopScreencast(tab);
+    const view: View = {
+      options: { ...options, fit: options.fit === undefined ? previous?.options.fit : options.fit },
+      fit: previous?.fit ?? 'none',
+      screencast: false,
+    };
+    tab.view = view;
+    await applyFit(tab, view, options);
+    viewersChanged();
+    startPolling();
+    if (tab.blocked) publish(frameOf(tab));
+    else await startScreencast(tab);
+    if (view.fit === 'failed') publish(frameOf(tab));
+  }
+
+  async function startLobby(options: DesktopRemoteBrowserStreamOptions): Promise<void> {
+    const renewal = lobby !== null && bridge !== null;
+    lobby = { options };
+    if (renewal) return;
+    await ensureBridge();
+    await sync();
+    startPolling();
+    viewersChanged();
+    publish(statusFrame(EGO_REMOTE_HOME_TAB_ID, EGO_LOBBY_MESSAGE));
+  }
+
+  function stopView(tabId: string): void {
+    if (tabId === EGO_REMOTE_HOME_TAB_ID) {
+      lobby = null;
+    } else {
+      const tab = tabs.get(tabId);
+      if (!tab?.view) return;
+      void stopScreencast(tab);
+      void cdp(tab, 'Emulation.clearDeviceMetricsOverride').catch(() => undefined);
+      tab.view = null;
+    }
+    viewersChanged();
+  }
+
+  function requireTab(tabId: string): EgoTab {
+    const tab = tabs.get(tabId);
+    if (!tab) throw new Error('Ego Lite tab is no longer available.');
+    return tab;
+  }
+
+  async function createTab(url: string): Promise<EgoTab> {
+    const { targetId } = (await call('createTab', { url })) as { targetId: string };
+    await sync();
+    const tab = [...tabs.values()].find((candidate) => candidate.targetId === targetId);
+    if (!tab) throw new Error('Ego Lite tab is no longer available.');
+    return tab;
+  }
+
+  async function navigate(tab: EgoTab, raw: string): Promise<void> {
+    const url = await deps.normalizeUrl(raw);
+    if (!/^https?:\/\//iu.test(url)) throw new Error('Only http and https addresses can be opened.');
+    await cdp(tab, 'Page.navigate', { url });
+  }
+
+  async function moveInHistory(tab: EgoTab, step: -1 | 1): Promise<void> {
+    const history = (await cdp(tab, 'Page.getNavigationHistory')) as {
+      currentIndex: number;
+      entries: Array<{ id: number }>;
+    };
+    const entry = history.entries[history.currentIndex + step];
+    if (entry) await cdp(tab, 'Page.navigateToHistoryEntry', { entryId: entry.id });
+  }
+
+  async function page(tab: EgoTab, control: DesktopRemoteBrowserControl): Promise<void> {
+    if (!('documentId' in control)) return;
+    if (control.documentId !== `p1:${tab.documentSeq}`) throw new Error(EGO_STALE_DOCUMENT_MESSAGE);
+    if (tab.blocked) throw new Error(EGO_BLOCKED_MESSAGE);
+    switch (control.type) {
+      case 'pointer':
+        await cdp(tab, 'Input.dispatchMouseEvent', {
+          type: control.phase,
+          x: control.x,
+          y: control.y,
+          button: control.button,
+          buttons: control.buttons,
+          modifiers: control.modifiers,
+          clickCount: control.clickCount,
+        });
+        return;
+      case 'wheel':
+        await cdp(tab, 'Input.dispatchMouseEvent', {
+          type: 'mouseWheel',
+          x: control.x,
+          y: control.y,
+          deltaX: control.deltaX,
+          deltaY: control.deltaY,
+        });
+        return;
+      case 'text':
+        await cdp(tab, 'Input.insertText', { text: control.text });
+        return;
+      case 'key':
+        for (const event of egoKeyEvents(control.key)) await cdp(tab, 'Input.dispatchKeyEvent', event);
+        return;
+      case 'composition':
+        await cdp(tab, 'Input.imeSetComposition', {
+          text: control.text,
+          selectionStart: control.selectionStart,
+          selectionEnd: control.selectionEnd,
+        });
+        return;
+      case 'composition-end':
+        if (control.text) await cdp(tab, 'Input.insertText', { text: control.text });
+        else await cdp(tab, 'Input.imeSetComposition', { text: '', selectionStart: 0, selectionEnd: 0 });
+        return;
+      default:
+        throw new Error('This input is not supported for Ego Lite.');
+    }
+  }
+
+  return {
+    /** Ego tabs for the phone's tab strip: nothing while the PC has not opted in. */
+    tabs: listed,
+    /** Start or renew (options) or stop (null) a tab's live view. */
+    stream: (tabId: string, options: DesktopRemoteBrowserStreamOptions | null): Promise<void> => {
+      if (!isEgoRemoteTabId(tabId)) return Promise.reject(new Error('Not an Ego Lite page.'));
+      if (!options) {
+        stopView(tabId);
+        return Promise.resolve();
+      }
+      return (async () => {
+        if (!deps.enabled()) {
+          publish(statusFrame(tabId, EGO_DISABLED_MESSAGE));
+          return;
+        }
+        try {
+          if (tabId === EGO_REMOTE_HOME_TAB_ID) {
+            await startLobby(options);
+          } else {
+            await ensureBridge();
+            if (!tabs.size) await sync();
+            await startTabView(requireTab(tabId), options);
+          }
+        } catch (error) {
+          if (!(error instanceof EgoUnavailableError)) throw error;
+          publish(statusFrame(tabId, error.message));
+        }
+      })();
+    },
+    /** A phone's input on an Ego tab (`new-tab` also on the lobby). */
+    control: (
+      tabId: string,
+      control: DesktopRemoteBrowserControl
+    ): Promise<DesktopBrowserTabControlResult | undefined> =>
+      (async () => {
+        if (!deps.enabled()) throw new Error(EGO_DISABLED_MESSAGE);
+        if (control.type === 'viewport') return;
+        if (control.type === 'new-tab') {
+          const created = await createTab('about:blank');
+          return { remainingTabs: tabs.size, tabId: created.id };
+        }
+        if (tabId === EGO_REMOTE_HOME_TAB_ID) {
+          if (control.type !== 'navigate') throw new Error('Open an Ego Lite tab first.');
+          const url = await deps.normalizeUrl(control.url);
+          if (!/^https?:\/\//iu.test(url)) throw new Error('Only http and https addresses can be opened.');
+          const created = await createTab(url);
+          return { remainingTabs: tabs.size, tabId: created.id };
+        }
+        await ensureBridge();
+        const tab = requireTab(tabId);
+        switch (control.type) {
+          case 'navigate':
+            await navigate(tab, control.url);
+            return;
+          case 'back':
+            await moveInHistory(tab, -1);
+            return;
+          case 'forward':
+            await moveInHistory(tab, 1);
+            return;
+          case 'reload':
+            await cdp(tab, 'Page.reload');
+            return;
+          case 'stop':
+            await cdp(tab, 'Page.stopLoading');
+            return;
+          case 'select-tab':
+          case 'close-tab':
+            throw new Error('Ego Lite tabs are selected and closed by their page id.');
+          default:
+            await page(tab, control);
+        }
+      })(),
+    /** Closes a tab (`release`). */
+    release: (tabId: string): Promise<void> =>
+      (async () => {
+        if (!deps.enabled()) throw new Error(EGO_DISABLED_MESSAGE);
+        if (tabId === EGO_REMOTE_HOME_TAB_ID) return;
+        const tab = requireTab(tabId);
+        stopView(tabId);
+        await call('closeTab', { targetId: tab.targetId });
+        tabs.delete(tabId);
+        deps.tabsChanged();
+      })(),
+    /** The opt-in changed: turning it off ends the worker at once and drops the tabs. */
+    refresh: async (): Promise<void> => {
+      if (!deps.enabled()) await shutdown();
+      deps.tabsChanged();
+    },
+    /** The host connection closed or the app quits. */
+    stop: (): Promise<void> => shutdown(),
+  };
+}
+
+export type EgoRemote = ReturnType<typeof createEgoRemote>;

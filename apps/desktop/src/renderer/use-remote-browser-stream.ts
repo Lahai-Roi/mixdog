@@ -5,6 +5,7 @@ import type {
   DesktopRemoteBrowserStreamOptions,
   DesktopRemoteBrowserViewport,
 } from '../shared/contract';
+import { isEgoRemoteTabId } from '../shared/ego-remote';
 import { remoteBrowserDriveViewport } from '../shared/remote-browser';
 import { browserTakeoverPending, onBrowserTakeoverChange } from './browser-takeover-input';
 import type { RemoteInputFrame } from './remote-browser-input-client';
@@ -221,6 +222,13 @@ export function useRemoteBrowserStream({
       // viewer's stream, or a frame still in flight): such frames are
       // acknowledged, not shown.
       if (!next.image || (awaited && next.fitSettled !== true)) {
+        // An Ego Lite frame with no address and no picture is facts only (a refused page, a status): the page
+        // shown before it must not stay on screen.
+        if (!next.image && next.url === '' && isEgoRemoteTabId(ownerSessionId)) {
+          imageToken += 1;
+          imageSize.current = null;
+          setImageUrl('');
+        }
         api.remoteBrowserStreamAck?.(ownerSessionId, next.seq);
         return;
       }

@@ -5,6 +5,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 
 import type { DesktopApi, DesktopRemoteBrowserControl } from '../shared/contract';
+import { isEgoRemoteTabId } from '../shared/ego-remote';
 import type { RemoteWebrtcPageInput, RemoteWebrtcResize } from '../shared/remote-webrtc';
 import { devInfo } from './dev-console';
 import type { createRemoteBrowserInputQueue } from './remote-browser-input';
@@ -91,8 +92,9 @@ export function useRemoteWebrtc({
   dropRef.current = dropInput;
   const failureRef = useRef(failure);
   failureRef.current = failure;
-  // The host locks the page geometry whether or not this device can take video.
-  const geometryLocked = remoteWebrtcHost(api);
+  // The host locks the page geometry whether or not this device can take video. An Ego Lite page has no video: its
+  // JPEG frames and relay input stay the only path, so no offer is made for it.
+  const geometryLocked = remoteWebrtcHost(api) && !isEgoRemoteTabId(sessionId);
   const enabled = active && geometryLocked && typeof RTCPeerConnection === 'function';
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: refs are stable; the viewer follows the host, page and queue.

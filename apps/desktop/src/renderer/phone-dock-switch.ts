@@ -1,7 +1,9 @@
-import { Monitor } from 'lucide-react';
+import { Globe, Monitor } from 'lucide-react';
 import { startTransition, useMemo, useSyncExternalStore } from 'react';
 
+import { openEgoRemote } from './ego-remote-request';
 import { t } from './i18n';
+import { useEgoRemoteAdvertised } from './use-remote-browser-tabs';
 import type { DockAction } from './pane-dock-chrome';
 import { openRemoteScreen, remoteScreenAvailable } from './remote-screen-request';
 
@@ -57,14 +59,29 @@ export function phoneDockScreenAction(available: boolean, separatorBefore: boole
     : null;
 }
 
-/** The switch items as ⋯ menu actions (empty off the phone sheet). */
-export function usePhoneDockSwitchActions(enabled: boolean): DockAction[] {
+/** The ⋯ item beside it: Ego Lite's tabs, when this PC lets the phone use it. */
+export function phoneDockEgoAction(available: boolean, separatorBefore: boolean): DockAction | null {
+  return available
+    ? {
+        id: 'switch-ego-lite',
+        label: t('Ego Lite'),
+        icon: Globe,
+        separatorBefore,
+        onSelect: () => startTransition(openEgoRemote),
+      }
+    : null;
+}
+
+/** The switch items as ⋯ menu actions (empty off the phone sheet). `menuOpen`: the ⋯ menu is showing, the only time
+ *  the host's tab list is watched (to learn whether Ego Lite is offered). */
+export function usePhoneDockSwitchActions(enabled: boolean, menuOpen = false): DockAction[] {
   const current = useSyncExternalStore(
     subscribe,
     () => items,
     () => items
   );
   const screenAvailable = enabled && remoteScreenAvailable(window.mixdogDesktop, true);
+  const egoAvailable = useEgoRemoteAdvertised(enabled, menuOpen);
   return useMemo(() => {
     if (!enabled) return [];
     const switches: DockAction[] = current.map((item, index) => ({
@@ -79,6 +96,7 @@ export function usePhoneDockSwitchActions(enabled: boolean): DockAction[] {
       onSelect: () => startTransition(() => select(item.id)),
     }));
     const screen = phoneDockScreenAction(screenAvailable, current.length === 0);
-    return screen ? [...switches, screen] : switches;
-  }, [current, enabled, screenAvailable]);
+    const ego = phoneDockEgoAction(egoAvailable, current.length === 0 && !screen);
+    return [...switches, ...(screen ? [screen] : []), ...(ego ? [ego] : [])];
+  }, [current, enabled, screenAvailable, egoAvailable]);
 }

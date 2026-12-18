@@ -417,6 +417,8 @@ export interface DesktopRemoteBrowserViewport {
 /** Reply to a `close-tab` control: the session's tabs left once the host finished closing. */
 export interface DesktopBrowserTabControlResult {
   remainingTabs: number;
+  /** An Ego Lite `new-tab`: the page id of the tab it opened. */
+  tabId?: string;
 }
 
 export type DesktopRemoteBrowserControl =

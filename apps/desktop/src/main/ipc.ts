@@ -1,12 +1,4 @@
-import type {
-  App,
-  BrowserWindow,
-  Dialog,
-  IpcMain,
-  IpcMainEvent,
-  IpcMainInvokeEvent,
-  Shell,
-} from 'electron';
+import type { App, BrowserWindow, Dialog, IpcMain, IpcMainEvent, IpcMainInvokeEvent, Shell } from 'electron';
 
 import { DESKTOP_IPC } from '../shared/contract';
 import { ipcErrorEnvelope } from '../shared/coded-error';
@@ -64,6 +56,12 @@ interface DesktopIpcDependencies {
   settingsStore?: Pick<DesktopSettingsStore, 'readZoom' | 'updateZoom'>;
   /** Settings → Notifications: play the notification sound at the saved volume. */
   previewNotificationSound?: () => Promise<string>;
+  /** Settings → Connection: this PC's opt-in for a phone to use Ego Lite (this PC's window only). */
+  egoRemote?: {
+    enabled(): boolean;
+    setEnabled(enabled: boolean): Promise<boolean>;
+    subscribe(listener: (enabled: boolean) => void): () => void;
+  };
   /** Browser Use pane: local profile import without renderer-visible secrets. */
   browserHost?: BrowserIpcHost;
   /** Login takeovers' sign-in windows (this PC's window only). */
@@ -283,6 +281,7 @@ export function registerDesktopIpc(
     shell,
     settingsStore,
     previewNotificationSound,
+    egoRemote,
     browserHost,
     browserLogin,
     decideBrowserApproval,
@@ -383,6 +382,7 @@ export function registerDesktopIpc(
     invokeDesktopOperation,
     settingsStore,
     previewNotificationSound,
+    egoRemote,
   });
   const disposeHostExtrasIpc = registerHostExtrasIpc({
     handle,

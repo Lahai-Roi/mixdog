@@ -785,6 +785,170 @@ test('a phone gesture runs end to end through the host channel, in order, off th
   );
 });
 
+/** An Ego Lite service stand-in that records what the host asks of it; the browser must never be touched for its pages. */
+function egoHost(overrides = {}) {
+  const ego = [];
+  const state = { tabs: [{ id: 'main-browser-ego-home', title: 'Ego Lite', url: '', loading: false }] };
+  const service = {
+    tabs: () => state.tabs,
+    stream: async (id, options) => void ego.push(['stream', id, options]),
+    control: async (id, control) => {
+      ego.push(['control', id, control]);
+      return { remainingTabs: 1, tabId: 'main-browser-ego-new' };
+    },
+    release: async (id) => void ego.push(['release', id]),
+    refresh: async () => {},
+    stop: async () => void ego.push(['stop']),
+  };
+  let hooks = null;
+  const touched = { browser: 0 };
+  const built = build({
+    browser: () => {
+      touched.browser += 1;
+      throw new Error('the in-app browser must not be reached');
+    },
+    egoRemote: (given) => {
+      hooks = given;
+      return service;
+    },
+    ...overrides,
+  });
+  return { ...built, ego, state, touched, hooks: () => hooks };
+}
+
+test('an Ego Lite page is answered by its own service and never reaches the in-app browser', async () => {
+  const { wire, ego, touched } = egoHost();
+  const gesture = {
+    type: 'pointer',
+    documentId: 'p1:2',
+    phase: 'mousePressed',
+    x: 1,
+    y: 2,
+    button: 'left',
+    buttons: 1,
+    modifiers: 0,
+    clickCount: 1,
+  };
+  const reply = await wire.call('host/browser/command', {
+    action: 'input',
+    threadId: 'main-browser-ego-abc',
+    input: gesture,
+  });
+  assert.equal(reply.tabId, 'main-browser-ego-new');
+  await wire.call('host/browser/command', {
+    action: 'input',
+    threadId: 'main-browser-ego-home',
+    input: { type: 'new-tab' },
+  });
+  await wire.call('host/browser/command', { action: 'release', input: { id: 'main-browser-ego-abc' } });
+  assert.deepEqual(
+    ego.map(([kind, id]) => [kind, id]),
+    [
+      ['control', 'main-browser-ego-abc'],
+      ['control', 'main-browser-ego-home'],
+      ['release', 'main-browser-ego-abc'],
+    ]
+  );
+  wire.push('host/browser/viewFrames', {
+    tabId: 'main-browser-ego-abc',
+    streamId: 3,
+    on: true,
+    request: { maxWidth: 800, maxHeight: 600 },
+  });
+  await flush();
+  assert.deepEqual(ego.at(-1), ['stream', 'main-browser-ego-abc', { maxWidth: 800, maxHeight: 600 }]);
+  wire.push('host/browser/viewFrames', { tabId: 'main-browser-ego-abc', streamId: 3, on: false });
+  await flush();
+  assert.deepEqual(ego.at(-1), ['stream', 'main-browser-ego-abc', null]);
+  assert.equal(touched.browser, 0, 'no Ego page reached the in-app browser');
+});
+
+// A refused request rejects; its text goes through the native redaction policy, so only the refusal itself is checked.
+test('Ego Lite pages have no stored credentials: suggestions are empty and a fill is refused', async () => {
+  const { wire, ego, touched } = egoHost();
+  assert.deepEqual(
+    await wire.call('host/browser/command', { action: 'credentialSuggestions', threadId: 'main-browser-ego-abc' }),
+    []
+  );
+  await assert.rejects(
+    wire.call('host/browser/command', {
+      action: 'credentialFill',
+      threadId: 'main-browser-ego-abc',
+      input: { credentialId: 'a'.repeat(24) },
+    })
+  );
+  assert.deepEqual(ego, []);
+  assert.equal(touched.browser, 0);
+});
+
+test('without an Ego Lite service an Ego page is refused, not handed to the in-app browser', async () => {
+  let browserTouched = 0;
+  const { wire } = build({
+    browser: () => {
+      browserTouched += 1;
+      throw new Error('the in-app browser must not be reached');
+    },
+  });
+  await assert.rejects(
+    wire.call('host/browser/command', {
+      action: 'input',
+      threadId: 'main-browser-ego-abc',
+      input: { type: 'back' },
+    })
+  );
+  await assert.rejects(wire.call('host/browser/command', { action: 'release', input: { id: 'main-browser-ego-abc' } }));
+  wire.push('host/browser/viewFrames', {
+    tabId: 'main-browser-ego-abc',
+    streamId: 1,
+    on: true,
+    request: { maxWidth: 800, maxHeight: 600 },
+  });
+  await flush();
+  assert.equal(browserTouched, 0);
+});
+
+test('the tab list merges the Ego tabs after the browser tabs, again on a change, and drops them when none are offered', async () => {
+  const { wire, host, hooks, state } = egoHost({
+    browserLoaded: () => ({
+      tabs: {
+        remoteTabsWatch: () => [{ id: 'main-browser-1', title: 'T', url: 'https://a.test/', loading: false }],
+      },
+      runner: { begin() {}, ready() {}, inactive() {}, end() {} },
+    }),
+  });
+  const service = hooks();
+  const tabsSent = () =>
+    wire.sent.requests.filter(([method, params]) => method === 'host/state/set' && params.key === 'browserTabs');
+  const lastIds = () =>
+    tabsSent()
+      .at(-1)[1]
+      .value.tabs.map((entry) => entry.id);
+  await host.claim();
+  assert.deepEqual(lastIds(), ['main-browser-1', 'main-browser-ego-home']);
+  state.tabs.push({ id: 'main-browser-ego-abc', title: 'A', url: 'https://a.test/', loading: false });
+  service.tabsChanged();
+  await flush();
+  assert.deepEqual(
+    lastIds(),
+    ['main-browser-1', 'main-browser-ego-home', 'main-browser-ego-abc'],
+    'an Ego change sends the whole list again'
+  );
+  state.tabs = [];
+  service.tabsChanged();
+  await flush();
+  assert.deepEqual(lastIds(), ['main-browser-1'], 'the Ego tabs are dropped when none are offered');
+});
+
+test('Ego frames go out through the host frame path, and the service stops with the connection', async () => {
+  const { wire, ego, hooks } = egoHost();
+  await hooks().publishFrame({ sessionId: 'main-browser-ego-abc', width: 10, height: 10, title: 'status' });
+  assert.equal(wire.sent.notifications.at(-1)[0], 'host/browser/frame');
+  assert.equal(wire.sent.notifications.at(-1)[1].tabId, 'main-browser-ego-abc');
+  wire.close();
+  await flush();
+  assert.deepEqual(ego.at(-1), ['stop']);
+});
+
 test('the pill snapshot carries cleanupState, so an idle one neither stops nor sticks', () => {
   const source = createComputerPillSource(() => 5);
   assert.equal(source.snapshot().cleanupState, 'ready');

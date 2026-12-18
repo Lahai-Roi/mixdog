@@ -23,7 +23,7 @@ type Phase =
 
 /** The visible area above the soft keyboard (iOS keeps the layout viewport
  *  full height), so the keyboard bar docks right over the keyboard. */
-function useVisibleViewportStyle(): CSSProperties | undefined {
+export function useVisibleViewportStyle(): CSSProperties | undefined {
   const [box, setBox] = useState<{ top: number; height: number } | null>(null);
   useEffect(() => {
     const viewport = window.visualViewport;
