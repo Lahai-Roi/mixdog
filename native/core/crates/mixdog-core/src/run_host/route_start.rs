@@ -152,6 +152,15 @@ impl TurnSettings for TurnStart {
         self.settings.reconcile(thread, conversation).await
     }
 
+    /// The landed route is the preflight's: the held pick and switches were applied at the turn start already.
+    async fn settle_landed(&self, thread: &ThreadId) -> Result<Option<Header>, String> {
+        self.settings.settle_landed(thread).await
+    }
+
+    async fn settle_created(&self, thread: &ThreadId) -> Result<(), String> {
+        self.settings.settle_created(thread).await
+    }
+
     async fn refresh_mcp(&self, thread: &ThreadId) -> Result<(), String> {
         self.settings.refresh_mcp(thread).await
     }
@@ -243,6 +252,38 @@ mod tests {
         };
         assert_eq!(refused.reconcile(&thread, false).await.expect_err("refused"), "held pick refused");
         assert_eq!(*order.lock().unwrap(), ["route"]);
+    }
+
+    /// A preflight that moved the thread composes it again through its settings alone: the held pick and switches the turn
+    /// start applied are not applied twice.
+    #[tokio::test]
+    async fn a_landed_route_is_composed_by_the_settings_alone() {
+        struct Landed(Arc<Mutex<Vec<&'static str>>>);
+
+        #[async_trait]
+        impl TurnSettings for Landed {
+            async fn reconcile(&self, _: &ThreadId, _: bool) -> Result<Header, String> {
+                self.0.lock().unwrap().push("settings");
+                Ok(Header::new())
+            }
+
+            async fn settle_landed(&self, _: &ThreadId) -> Result<Option<Header>, String> {
+                self.0.lock().unwrap().push("landed");
+                Ok(Some(Header::from_iter([("landed".to_owned(), Value::Bool(true))])))
+            }
+        }
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let thread = ThreadId::from("t1");
+        let start = TurnStart {
+            route: Arc::new(Steps(order.clone(), Ok(()))),
+            switches: Arc::new(Steps(order.clone(), Ok(()))),
+            settings: Arc::new(Landed(order.clone())),
+        };
+        let landed = start.settle_landed(&thread).await.expect("landed").expect("composed again");
+        assert_eq!(landed["landed"], true);
+        assert_eq!(*order.lock().unwrap(), ["landed"]);
+        let plain = TurnStart { route: Arc::new(Steps(order.clone(), Ok(()))), switches: Arc::new(Steps(order.clone(), Ok(()))), settings: Arc::new(Steps(order, Ok(()))) };
+        assert_eq!(plain.settle_landed(&thread).await.expect("landed"), None, "a host that composes nothing");
     }
 
     /// A cell left unbound refuses with a text and is named by the startup check; it binds once.

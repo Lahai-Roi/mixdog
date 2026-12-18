@@ -282,6 +282,8 @@ pub struct LeadSurfaceHost {
     mcp_state: std::sync::Mutex<HashMap<String, McpFoldState>>,
     /// Thread id to the reconciles under way for it ([`Work`]), while any is. Locked before `applied` and `mcp_state`.
     working: std::sync::Mutex<HashMap<String, Working>>,
+    /// Empty threads moved onto another route whose harness eligibility still needs settling before their first turn.
+    pending_landed: std::sync::Mutex<HashSet<String>>,
 }
 
 #[derive(Default)]
@@ -435,6 +437,7 @@ impl LeadSurfaceHost {
             mcp_state: std::sync::Mutex::default(),
             creating: std::sync::Mutex::default(),
             working: std::sync::Mutex::default(),
+            pending_landed: std::sync::Mutex::default(),
         })
     }
 
@@ -539,7 +542,8 @@ impl LeadSurfaceHost {
         Ok(denied)
     }
 
-    async fn empty_surface_change(&self, thread: &ThreadId, header: &Header) -> Result<(HeaderChange, Option<Applied>), String> {
+    /// `landed`: a preflight has just moved the empty thread to the route its first turn starts on, after it was composed.
+    async fn empty_surface_change(&self, thread: &ThreadId, header: &Header, landed: bool) -> Result<(HeaderChange, Option<Applied>), String> {
         let s = &self.sources;
         let mut session = Value::Object(header.clone());
         // `stageConnectorAvailability` first, on the session as it was (Node's order in `reconcileSession`).
@@ -550,6 +554,15 @@ impl LeadSurfaceHost {
         let owner_is_agent = is_agent_owner(&session);
         let identity = header.get("promptIdentity").filter(|identity| identity.is_object());
         let (provider, model) = self.seated_route(thread, header);
+        // The pin was decided on the route the thread was created with; the route its first turn starts on may have moved
+        // since. A pin its preset does not serve there is withdrawn before anything is composed, and a delegated agent its
+        // creation route left unpinned takes the pin its role is given there.
+        let pin = self.first_turn_pin(header, owner_is_agent, identity.is_some(), landed, &provider, &model).await;
+        let mut composed_header = header.clone();
+        pin.apply(&mut composed_header);
+        if let Some(map) = session.as_object_mut() {
+            pin.apply(map);
+        }
         // `activeWorkflowContext(config)`: the workflow the config makes active, not the session's.
         let target = s.workflow.target(header, "", None).await.map_err(String::from)?;
         let denied = self.live_denied(header, &target.summary).await?;
@@ -577,12 +590,14 @@ impl LeadSurfaceHost {
         let feature_denied = s.feature_denied.denied(Some(header)).await?;
         let gates = self.gates(&feature_denied);
         let recheck = truthy(header.get("promptSettingsRecheck"));
+        // A surface that has to land is composed at once: its sections would only be read to be discarded.
+        let direct = pin.settles() || recheck || self.applied_to(thread).is_none();
         let mut prompt = None;
         let mut pending_request = None;
         let settings = if identity.is_some() {
             let git_context = git_feature_on(&feature_denied);
             let request = RebuildRequest {
-                header: header.clone(),
+                header: composed_header,
                 target: target.clone(),
                 denied: rule_omissions(header, &denied),
                 allow: allowed.clone(),
@@ -590,7 +605,8 @@ impl LeadSurfaceHost {
                 model: model.clone(),
                 git_context,
             };
-            if let Some(sections) = s.prompt.sections(&request).await? {
+            let sections = if direct { None } else { s.prompt.sections(&request).await? };
+            if let Some(sections) = sections {
                 pending_request = Some(request);
                 sections.record().get("revision").and_then(Value::as_str).unwrap_or_default().to_owned()
             } else {
@@ -604,11 +620,29 @@ impl LeadSurfaceHost {
         };
         // `reconcileSession`: a surface already brought to these gates and these prompt settings stays.
         let key = Applied { gates, settings };
-        if self.applied_to(thread).as_ref() == Some(&key) && !recheck {
+        // A composition that settles the pin always lands.
+        if self.applied_to(thread).as_ref() == Some(&key) && !recheck && !pin.settles() {
             return Ok((connectors_only, None));
         }
         if let Some(request) = pending_request {
             prompt = Some(s.prompt.rebuild(request).await?);
+        }
+        if pin.settles()
+            && let Some(composed) = &prompt
+            && let Some(map) = session.as_object_mut()
+        {
+            // A pin that composed nothing of its preset leaves no pin and no knobs, before the knobs shape the tool surface.
+            if composed.harness_revision.is_empty() {
+                unpin(map);
+            } else if !map.contains_key(harness::HEADER_REVISION) {
+                map.insert(harness::HEADER_REVISION.to_owned(), json!(composed.harness_revision));
+            }
+        }
+        // A withdrawn pin leaves `shell` and `task` as registered: entries stored while it held may carry its wording.
+        if HarnessKnobs::from_header(header).is_some_and(|knobs| knobs.neutral_wording())
+            && !HarnessKnobs::from_session(&session).is_some_and(|knobs| knobs.neutral_wording())
+        {
+            surface.registered_wording(&mut session);
         }
         if let Some(composed) = &prompt {
             session["messages"] = Value::Array(composed.blocks.node_messages());
@@ -670,21 +704,25 @@ impl LeadSurfaceHost {
 
     /// ``reconcileSession`` over an empty thread: its settings, tool surface and prompt rebuilt from the
     /// settings as they stand and written back (retried when the header moved meanwhile). The caller
-    /// has decided the thread is empty and idle.
-    async fn settle_empty(&self, thread: &ThreadId) -> Result<(), CoreError> {
+    /// has decided the thread is empty and idle; `landed` as [`Self::empty_surface_change`] takes it.
+    async fn settle_empty(&self, thread: &ThreadId, landed: bool) -> Result<(), CoreError> {
         let s = &self.sources;
         let work = self.work(thread);
+        let check_landed = landed
+            || self.pending_landed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(thread.as_str());
         loop {
             let header = s.threads.header(thread).await.map_err(|error| port(thread, error))?;
-            let (change, applied) = self.empty_surface_change(thread, &header).await.map_err(|message| failed("tools", message))?;
+            let (change, applied) = self.empty_surface_change(thread, &header, check_landed).await.map_err(|message| failed("tools", message))?;
             if change.set.is_empty() && change.unset.is_empty() {
                 self.note_applied_key(&work, applied);
+                self.pending_landed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(thread.as_str());
                 return Ok(());
             }
             let expect = expected(&header, &change);
             // A header that moved meanwhile is read and decided again.
             if s.threads.patch_header_if(thread, expect, change.set, change.unset).await.map_err(|error| port(thread, error))?.is_none() {
                 self.note_applied_key(&work, applied);
+                self.pending_landed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(thread.as_str());
                 return Ok(());
             }
         }
@@ -705,6 +743,41 @@ impl LeadSurfaceHost {
         }
         let route = self.sources.routes.route(thread);
         (clean(route.get("provider")), clean(route.get("model")))
+    }
+
+    /// What an empty thread's composition on `provider`/`model`, the route its first turn starts on, does to its harness pin.
+    /// A pin is weighed at a delegated agent's first composition (no [`harness::HEADER_APPLIED_REVISION`] yet) and, for any
+    /// owner, once a preflight `landed` the thread on another route: it is withdrawn where its preset does not serve the
+    /// model, never by what the active choice says now. A delegated agent left unpinned takes the preset its role is given
+    /// on the route at its first composition (no `promptSettings` yet) or once landed; a Lead is never pinned here.
+    async fn first_turn_pin(&self, header: &Header, owner_is_agent: bool, identity: bool, landed: bool, provider: &str, model: &str) -> FirstTurnPin {
+        let s = &self.sources;
+        if let Some(pinned) = header.get(harness::HEADER_PRESET) {
+            let Some(preset) = pinned.as_str() else { return FirstTurnPin::Kept };
+            let first = owner_is_agent && !header.contains_key(harness::HEADER_APPLIED_REVISION);
+            if preset == harness::MIXDOG || !(first || landed) {
+                return FirstTurnPin::Kept;
+            }
+            return if !s.prompt.harness_applies(preset, provider, model).await {
+                FirstTurnPin::Withdrawn
+            } else if first {
+                FirstTurnPin::Composed
+            } else {
+                FirstTurnPin::Kept
+            };
+        }
+        if !owner_is_agent || !identity || !(landed || !header.contains_key("promptSettings")) {
+            return FirstTurnPin::Kept;
+        }
+        let agent = clean(header.get("agent"));
+        let hidden = (s.hidden_agent)(Some(agent.as_str()).filter(|agent| !agent.is_empty()));
+        if !pinnable_agent(&agent, hidden, header.get("toolSpec")) {
+            return FirstTurnPin::Kept;
+        }
+        match s.prompt.harness_pin(provider, model, &agent).await.filter(|(preset, _, _)| preset != harness::MIXDOG) {
+            Some((preset, knobs, revision)) => FirstTurnPin::Taken { preset, knobs, revision },
+            None => FirstTurnPin::Kept,
+        }
     }
 
     fn surface(&self) -> ToolSurface<'_> {
@@ -920,7 +993,7 @@ impl SurfaceHost for LeadSurfaceHost {
         if has_conversation_messages(&messages) {
             return Ok(());
         }
-        self.settle_empty(thread).await?;
+        self.settle_empty(thread, false).await?;
         self.refresh_empty_mcp_surface(thread).await
     }
 }
@@ -949,7 +1022,7 @@ impl TurnSettings for LeadSurfaceHost {
         let gates = self.gates(&s.feature_denied.denied(Some(&header)).await?);
         let identity = header.get("promptIdentity").is_some_and(Value::is_object);
         if !conversation && identity {
-            self.settle_empty(thread).await.map_err(described)?;
+            self.settle_empty(thread, false).await.map_err(described)?;
             return self.fold_mcp_surface(thread).await.map_err(described);
         }
         // A conversation with a prompt identity compares the prompt settings as they stand now with what its prompt
@@ -979,6 +1052,44 @@ impl TurnSettings for LeadSurfaceHost {
         }
         self.note_applied(&work, key);
         self.fold_mcp_surface(thread).await.map_err(described)
+    }
+
+    /// An empty thread a preflight moved to another route after its first composition: composed again for the route it
+    /// landed on where its harness pin does not hold there ([`LeadSurfaceHost::first_turn_pin`]), its header then. `None`
+    /// when the pin stands as it is, and for a thread without a prompt identity.
+    async fn settle_landed(&self, thread: &ThreadId) -> Result<Option<Header>, String> {
+        let described = |error: CoreError| format!("{error:?}");
+        let header = self.sources.threads.header(thread).await.map_err(|error| port(thread, error)).map_err(described)?;
+        let identity = header.get("promptIdentity").is_some_and(Value::is_object);
+        let owner_is_agent = is_agent_owner(&Value::Object(header.clone()));
+        let (provider, model) = self.seated_route(thread, &header);
+        if !identity || !self.first_turn_pin(&header, owner_is_agent, identity, true, &provider, &model).await.moves() {
+            return Ok(None);
+        }
+        self.settle_empty(thread, true).await.map_err(described)?;
+        self.fold_mcp_surface(thread).await.map_err(described).map(Some)
+    }
+
+    async fn settle_created(&self, thread: &ThreadId) -> Result<(), String> {
+        let described = |error: CoreError| format!("{error:?}");
+        self.pending_landed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(thread.as_str().to_owned());
+        let header = self.sources.threads.header(thread).await.map_err(|error| port(thread, error)).map_err(described)?;
+        let identity = header.get("promptIdentity").is_some_and(Value::is_object);
+        let owner_is_agent = is_agent_owner(&Value::Object(header.clone()));
+        if !identity {
+            self.pending_landed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(thread.as_str());
+            return Ok(());
+        }
+        // Uncomposed delegated agents settle their first-turn pin at Turn 1 reconcile without stalling spawn on MCP connect.
+        if owner_is_agent && !header.contains_key("promptSettings") {
+            return Ok(());
+        }
+        let (provider, model) = self.seated_route(thread, &header);
+        if !self.first_turn_pin(&header, owner_is_agent, identity, true, &provider, &model).await.moves() {
+            self.pending_landed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(thread.as_str());
+            return Ok(());
+        }
+        self.settle_empty(thread, true).await.map_err(described)
     }
 
     /// `refreshDeferredMcpToolCatalog(session)` at a request boundary, a tool call or a `load_tool`.
@@ -1340,7 +1451,7 @@ impl EmptyToolSurface for LeadSurfaceHost {
         if !header.get("promptIdentity").is_some_and(Value::is_object) {
             return Ok(false);
         }
-        self.settle_empty(thread).await.map_err(described)?;
+        self.settle_empty(thread, false).await.map_err(described)?;
         self.refresh_empty_mcp_surface(thread).await.map_err(described)?;
         Ok(true)
     }
@@ -1381,8 +1492,9 @@ impl NewThreadTools for LeadSurfaceHost {
         let cwd = self.cwd_of(header);
         let model = clean(header.get("model"));
         let agent = clean(header.get("agent"));
+        let hidden = (s.hidden_agent)(Some(agent.as_str()).filter(|agent| !agent.is_empty()));
         // `honoredSchemaAllowlist`: an agent-owned session honors one only for a hidden agent.
-        let honored = header.get("schemaAllowedTools").is_some_and(Value::is_array) && (s.hidden_agent)(Some(agent.as_str()).filter(|agent| !agent.is_empty()));
+        let honored = header.get("schemaAllowedTools").is_some_and(Value::is_array) && hidden;
         let allowed = honored.then(|| strings(header.get("schemaAllowedTools")));
         // `skills`: a session offered no tool (a tool-free hidden role) collects none (`schemaAllowedTools?.length === 0`).
         let skills_listed = if allowed.as_ref().is_some_and(Vec::is_empty) { false } else { s.skills.any_for(&cwd).await? };
@@ -1402,6 +1514,16 @@ impl NewThreadTools for LeadSurfaceHost {
         );
         let docs: Vec<Value> = resolved.iter().map(|tool| session_doc(&s.pool, tool)).collect();
         let mut seeded = header.clone();
+        // A delegated agent is pinned to the preset the active choice gives its role, on the route it is created with
+        // ([`pinnable_agent`]). Its prompt is composed at its first turn (`empty_surface_change`), which weighs the pin again
+        // on the route that turn starts on.
+        if pinnable_agent(&agent, hidden, Some(&spec))
+            && let Some((preset, knobs, revision)) =
+                s.prompt.harness_pin(&clean(header.get("provider")), &model, &agent).await.filter(|(preset, _, _)| preset != harness::MIXDOG)
+        {
+            stamp_pin(&mut seeded, &preset, &knobs);
+            seeded.insert(harness::HEADER_REVISION.to_owned(), json!(revision));
+        }
         seeded.insert("toolSpec".to_owned(), spec);
         seeded.insert("tools".to_owned(), Value::Array(finalize_docs(docs, allowed.as_deref(), &denied, Some(&self.agent_defs))));
         seeded.insert("disallowedTools".to_owned(), json!(denied));
@@ -1432,6 +1554,7 @@ impl NewThreadTools for LeadSurfaceHost {
         }
         self.applied.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(thread.as_str());
         self.mcp_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(thread.as_str());
+        self.pending_landed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(thread.as_str());
     }
 }
 
@@ -1479,12 +1602,11 @@ impl LeadSurfaceHost {
         let readonly = header.get("toolSpec") == Some(&tool_spec_for_mode("readonly"));
         let pinnable =
             pin && mode != "agent" && !readonly && mixdog_core_session::session::session_options::header_profile_allowlist(header).is_none();
-        if pinnable && let Some((preset, knobs)) = s.prompt.harness_pin(&provider, &model).await.filter(|(preset, _)| preset != harness::MIXDOG) {
-            identified.insert(harness::HEADER_PRESET.to_owned(), json!(preset));
-            // Knobs that set nothing are upstream behaviour: no key is written for them.
-            if knobs != HarnessKnobs::default() {
-                identified.insert(harness::HEADER_KNOBS.to_owned(), knobs.to_header_value());
-            }
+        if pinnable
+            && let Some((preset, knobs, _)) =
+                s.prompt.harness_pin(&provider, &model, harness::LEAD_ROLE).await.filter(|(preset, _, _)| preset != harness::MIXDOG)
+        {
+            stamp_pin(&mut identified, &preset, &knobs);
         }
         let mut session = Value::Object(identified.clone());
         session["tools"] = Value::Array(resolved.iter().map(|tool| session_doc(&s.pool, tool)).collect());
@@ -1562,6 +1684,64 @@ impl LeadSurfaceHost {
         }
         Ok(seeded)
     }
+}
+
+/// `header` pinned to harness preset `preset` with the knobs frozen with it; knobs that set nothing are upstream behaviour
+/// and write no key.
+fn stamp_pin(header: &mut Header, preset: &str, knobs: &HarnessKnobs) {
+    header.insert(harness::HEADER_PRESET.to_owned(), json!(preset));
+    if *knobs != HarnessKnobs::default() {
+        header.insert(harness::HEADER_KNOBS.to_owned(), knobs.to_header_value());
+    }
+}
+
+/// `header` with no harness pin left: what a pin that cannot serve its first composition leaves.
+fn unpin(header: &mut Header) {
+    for key in [harness::HEADER_PRESET, harness::HEADER_KNOBS, harness::HEADER_REVISION, harness::HEADER_APPLIED_REVISION] {
+        header.shift_remove(key);
+    }
+}
+
+/// What an empty thread's composition does to its harness pin ([`LeadSurfaceHost::first_turn_pin`]).
+enum FirstTurnPin {
+    /// The pin, or its absence, stays as it is.
+    Kept,
+    /// A delegated agent's pin is composed for the first time on a route its preset serves.
+    Composed,
+    /// The pin's preset does not serve the route: no pin is left.
+    Withdrawn,
+    /// A delegated agent takes the preset its role is given on the route, with the knobs and revision of that load.
+    Taken { preset: String, knobs: HarnessKnobs, revision: String },
+}
+
+impl FirstTurnPin {
+    /// The composition settles the pin: it always lands, composed at once.
+    fn settles(&self) -> bool {
+        !matches!(self, Self::Kept)
+    }
+
+    /// The pin changes: it is withdrawn or taken.
+    fn moves(&self) -> bool {
+        matches!(self, Self::Withdrawn | Self::Taken { .. })
+    }
+
+    /// `header` with the pin as this leaves it.
+    fn apply(&self, header: &mut Header) {
+        match self {
+            Self::Withdrawn => unpin(header),
+            Self::Taken { preset, knobs, revision } => {
+                stamp_pin(header, preset, knobs);
+                header.insert(harness::HEADER_REVISION.to_owned(), json!(revision));
+            }
+            Self::Kept | Self::Composed => {}
+        }
+    }
+}
+
+/// Whether delegated agent `agent` (`hidden`, with tool spec `spec`) is pinned to a harness preset: a hidden agent and a
+/// tool-free one are the engine's own and keep the shipped rules, and an agent's header never takes the Lead's role.
+fn pinnable_agent(agent: &str, hidden: bool, spec: Option<&Value>) -> bool {
+    !agent.is_empty() && !agent.eq_ignore_ascii_case(harness::LEAD_ROLE) && !hidden && !matches!(spec, Some(Value::Array(tags)) if tags.is_empty())
 }
 
 /// A conversation pinned to a harness preset records the preset content its prompt was last composed from; a prompt that

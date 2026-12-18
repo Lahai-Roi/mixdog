@@ -245,6 +245,8 @@ export interface DesktopAgentPoolRow extends Readonly<Record<string, unknown>> {
   stallWarnMs?: number | null;
   startedAt: number | string | null;
   turnStartedAt: number | string | null;
+  /** The start of the latest turn, kept after settle when the pool clears `turnStartedAt`. */
+  lastTurnStartedAt?: number | string | null;
   createdAt: number | string | null;
   updatedAt: number | string | null;
   idleSince?: number | string | null;

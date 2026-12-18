@@ -13,6 +13,7 @@ use std::sync::PoisonError;
 
 use mixdog_core_api::domain::harness_knobs::HarnessKnobs;
 use mixdog_core_config::harness;
+use mixdog_core_config::harness::AppliesTo;
 use mixdog_core_config::harness::Failure;
 use mixdog_core_config::harness::HarnessFiles;
 use mixdog_core_config::harness::Layout;
@@ -159,32 +160,56 @@ impl PromptFiles for OverlayFiles<'_> {
     }
 }
 
-/// The preset a new Lead conversation on `model` is created with, and the knobs frozen with it from the same load: the
-/// active one when it resolves and its `appliesTo` names the Lead role and a pattern matching the model; `None` for
-/// `mixdog` and every other case.
-pub(super) fn harness_pin(files: &dyn PromptFiles, plugin_root: &Path, data_dir: &Path, model: &str) -> Option<(String, HarnessKnobs)> {
+/// Whether a pattern of `applies.models` matches `model`, its full id or its leaf, ignoring case.
+fn model_matches(applies: &AppliesTo, model: &str) -> bool {
+    let model_id = js_trim(model).to_lowercase();
+    let leaf = model_id.rsplit('/').next().unwrap_or_default().to_owned();
+    applies.models.iter().any(|pattern| {
+        let pattern = js_trim(pattern).to_lowercase();
+        route_pattern_matches(&pattern, &model_id) || route_pattern_matches(&pattern, &leaf)
+    })
+}
+
+/// The preset a new conversation of `role` on `model` is created with, with the knobs and the content revision of the
+/// same load: the preset the active choice gives the role when it resolves and its `appliesTo` takes the role
+/// ([`harness::role_matches`]) and has a pattern matching the model; `None` for `mixdog` and every other case. A preset
+/// that cannot be used is `None`, never another preset in its place.
+pub(super) fn harness_pin(files: &dyn PromptFiles, plugin_root: &Path, data_dir: &Path, role: &str, model: &str) -> Option<(String, HarnessKnobs, String)> {
     let active = harness::read_active(&Via(files), data_dir);
     if let Some(failure) = &active.failure {
         warn_once(format!("{} is unusable, {} stands in: {}", harness::ACTIVE_FILE, active.preset_id, described(failure)));
     }
-    if active.preset_id == harness::MIXDOG {
+    let (preset, explicit) = active.preset_for_role(role);
+    if preset == harness::MIXDOG {
         return None;
     }
-    let loaded = match load(files, plugin_root, data_dir, &active.preset_id) {
+    let loaded = match load(files, plugin_root, data_dir, preset) {
         Ok(loaded) => loaded,
         Err(failure) => {
-            warn_once(format!("active preset {} cannot be used, new conversations take mixdog: {}", active.preset_id, described(&failure)));
+            warn_once(format!("preset {preset} cannot be used, new {role} conversations take mixdog: {}", described(&failure)));
             return None;
         }
     };
     let applies = loaded.applies_to();
-    let model_id = js_trim(model).to_lowercase();
-    let leaf = model_id.rsplit('/').next().unwrap_or_default().to_owned();
-    let matches = applies.models.iter().any(|pattern| {
-        let pattern = js_trim(pattern).to_lowercase();
-        route_pattern_matches(&pattern, &model_id) || route_pattern_matches(&pattern, &leaf)
-    });
-    (applies.roles.iter().any(|role| role == "lead") && matches).then(|| (active.preset_id, loaded.knobs()))
+    if harness::role_matches(&applies, role, explicit) && model_matches(&applies, model) {
+        let knobs = loaded.knobs();
+        Some((preset.to_owned(), knobs, loaded.content_revision))
+    } else {
+        None
+    }
+}
+
+/// Whether preset `preset`, pinned already, applies to `model`: what an empty thread asks of the route its first turn starts
+/// on. The preset is read as a composition reads it, its last good copy standing in, so the `appliesTo` weighed is the one
+/// that would be composed. A preset that cannot be used applies to none.
+pub(super) fn harness_applies(files: &dyn PromptFiles, plugin_root: &Path, data_dir: &Path, preset: &str, model: &str) -> bool {
+    match load(files, plugin_root, data_dir, preset) {
+        Ok(loaded) => model_matches(&loaded.applies_to(), model),
+        Err(failure) => {
+            warn_once(format!("preset {preset} cannot be used, the session takes mixdog: {}", described(&failure)));
+            false
+        }
+    }
 }
 
 #[cfg(test)]

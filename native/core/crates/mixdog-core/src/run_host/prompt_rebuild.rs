@@ -28,6 +28,7 @@ use mixdog_store::schema::record::Header;
 use serde_json::Value;
 
 use super::harness_overlay::OverlayFiles;
+use super::harness_overlay::harness_applies;
 use super::harness_overlay::harness_pin;
 use super::prewarm::ComposeJob;
 use super::prewarm::PromptFacts;
@@ -76,10 +77,16 @@ pub trait PromptRebuild: Send + Sync + 'static {
         Ok(None)
     }
 
-    /// The harness preset a new Lead conversation on this route is pinned to, with the knobs frozen with it; `None`
-    /// composes the shipped rules.
-    async fn harness_pin(&self, _provider: &str, _model: &str) -> Option<(String, HarnessKnobs)> {
+    /// The harness preset a new conversation of `role` (the Lead's [`harness::LEAD_ROLE`] or a delegated agent's id) on this
+    /// route is pinned to, with the knobs frozen with it and the preset's content revision; `None` composes the shipped rules.
+    async fn harness_pin(&self, _provider: &str, _model: &str, _role: &str) -> Option<(String, HarnessKnobs, String)> {
         None
+    }
+
+    /// Whether the pinned preset `preset` applies to this route's model: a thread's first turn may start on another route
+    /// than the one its pin was decided on.
+    async fn harness_applies(&self, _preset: &str, _provider: &str, _model: &str) -> bool {
+        true
     }
 }
 
@@ -303,9 +310,16 @@ impl PromptRebuild for ComposedPrompt {
         Ok(Some(sections))
     }
 
-    async fn harness_pin(&self, _provider: &str, model: &str) -> Option<(String, HarnessKnobs)> {
-        let (facts, model) = (self.facts.clone(), model.to_owned());
-        on_lane(self.io.interactive, &turn_cancel(), move |_lane| harness_pin(&LiveFiles, &facts.plugin_root, &facts.data_dir, &model)).await.ok().flatten()
+    async fn harness_pin(&self, _provider: &str, model: &str, role: &str) -> Option<(String, HarnessKnobs, String)> {
+        let (facts, model, role) = (self.facts.clone(), model.to_owned(), role.to_owned());
+        on_lane(self.io.interactive, &turn_cancel(), move |_lane| harness_pin(&LiveFiles, &facts.plugin_root, &facts.data_dir, &role, &model)).await.ok().flatten()
+    }
+
+    async fn harness_applies(&self, preset: &str, _provider: &str, model: &str) -> bool {
+        let (facts, preset, model) = (self.facts.clone(), preset.to_owned(), model.to_owned());
+        on_lane(self.io.interactive, &turn_cancel(), move |_lane| harness_applies(&LiveFiles, &facts.plugin_root, &facts.data_dir, &preset, &model))
+            .await
+            .unwrap_or(false)
     }
 }
 
@@ -558,10 +572,73 @@ mod tests {
     async fn the_pin_follows_the_active_preset_and_its_models() {
         let data = tempfile::tempdir().unwrap();
         let composer = composer(data.path());
-        assert_eq!(composer.harness_pin("anthropic-oauth", "claude-opus-5-5").await, None);
+        assert_eq!(composer.harness_pin("anthropic-oauth", "claude-opus-5-5", harness::LEAD_ROLE).await, None);
         write_harness(data.path(), &[("harness/active.json", r#"{"presetId":"freedog"}"#)]);
-        let (preset, knobs) = composer.harness_pin("anthropic-oauth", "claude-opus-5-5").await.expect("pinned");
+        let (preset, knobs, revision) = composer.harness_pin("anthropic-oauth", "claude-opus-5-5", harness::LEAD_ROLE).await.expect("pinned");
         assert_eq!((preset.as_str(), knobs.delivery_shell_chars, knobs.summary_mode.as_deref()), ("freedog", Some(24_000), None));
-        assert_eq!(composer.harness_pin("anthropic", "claude-sonnet-4-5").await, None);
+        assert_eq!(revision.len(), 24);
+        assert_eq!(composer.harness_pin("anthropic", "claude-sonnet-4-5", harness::LEAD_ROLE).await, None);
+        assert_eq!(composer.harness_pin("anthropic-oauth", "claude-opus-5-5", "worker").await, None, "a default preset stays Lead-only");
+        assert!(composer.harness_applies("freedog", "anthropic-oauth", "claude-opus-5-5").await);
+        assert!(!composer.harness_applies("freedog", "anthropic", "claude-sonnet-4-5").await);
+        assert!(!composer.harness_applies("gone", "anthropic-oauth", "claude-opus-5-5").await, "a preset that cannot be used applies to no route");
+    }
+
+    /// A delegated worker's header in `cwd` pinned to `preset`, as `seed_agent` leaves it.
+    fn pinned_worker(cwd: &Path, preset: &str) -> Header {
+        worker_header(cwd, serde_json::json!({ "harnessPresetId": preset }))
+    }
+
+    /// The Freedog shared rule marked for the Lead alone.
+    const LEAD_MARKED_RULE: &str = "Deliver results in the conversation";
+
+    /// D1 for a delegated agent: an unpinned worker, the same worker pinned to `mixdog` and the unpinned worker while
+    /// `active.json` gives the worker role freedog compose the same prompt with no harness revision. A freedog pin changes
+    /// only the rules (BP1): the rest of the prompt, the shipped agent role rules among it, stays the worker's, and the
+    /// preset's Lead-marked rule never reaches it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mixdog_preset_byte_identical_for_a_delegated_agent() {
+        let data = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let composer = composer(data.path());
+        let plain = composer.rebuild(request(worker_header(project.path(), Value::Null), None)).await.unwrap();
+        let pinned = composer.rebuild(request(pinned_worker(project.path(), "mixdog"), None)).await.unwrap();
+        assert_eq!(plain, pinned);
+        write_harness(data.path(), &[("harness/active.json", r#"{"presetId":"freedog","roleOverrides":{"worker":"freedog"}}"#)]);
+        let unpinned = composer.rebuild(request(worker_header(project.path(), Value::Null), None)).await.unwrap();
+        assert_eq!(plain, unpinned);
+        assert_eq!(plain.harness_revision, "");
+        let freedog = composer.rebuild(request(pinned_worker(project.path(), "freedog"), None)).await.unwrap();
+        assert_eq!(freedog.harness_revision.len(), 24);
+        assert_ne!(freedog.blocks.base, plain.blocks.base, "the shared rules are the preset's");
+        assert_eq!((&freedog.blocks.stable, &freedog.blocks.core), (&plain.blocks.stable, &plain.blocks.core), "the rest of the worker's prompt is its own");
+        let base = freedog.blocks.base.clone().unwrap_or_default();
+        assert!(base.contains("# Runtime") && !base.contains(LEAD_MARKED_RULE), "{base}");
+        let lead = composer.rebuild(request(lead_header(project.path(), serde_json::json!({ "harnessPresetId": "freedog" })), None)).await.unwrap();
+        assert!(lead.blocks.base.clone().unwrap_or_default().contains(LEAD_MARKED_RULE), "the Lead keeps it");
+    }
+
+    /// A preset's own `routes` rule marked for the Lead reaches a pinned Lead and never a pinned worker.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_presets_lead_marked_route_rule_never_reaches_a_worker() {
+        let data = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let composer = composer(data.path());
+        write_harness(
+            data.path(),
+            &[
+                (
+                    "harness/presets/lite/preset.json",
+                    r#"{"schemaVersion":1,"id":"lite","label":"Lite","base":"freedog","appliesTo":{"roles":["lead","@assigned"],"models":["*"]}}"#,
+                ),
+                ("harness/presets/lite/rules/routes/50-lead-route.md", "<!-- tools: lead -->\n- Lead route marker line.\n\n- Shared route marker line."),
+            ],
+        );
+        let worker = composer.rebuild(request(pinned_worker(project.path(), "lite"), None)).await.unwrap();
+        assert_eq!(worker.harness_revision.len(), 24, "the preset is usable");
+        let worker_base = worker.blocks.base.clone().unwrap_or_default();
+        assert!(worker_base.contains("Shared route marker line.") && !worker_base.contains("Lead route marker line."), "{worker_base}");
+        let lead = composer.rebuild(request(lead_header(project.path(), serde_json::json!({ "harnessPresetId": "lite" })), None)).await.unwrap();
+        assert!(lead.blocks.base.clone().unwrap_or_default().contains("Lead route marker line."));
     }
 }

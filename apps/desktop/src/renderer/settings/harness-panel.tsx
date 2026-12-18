@@ -1,37 +1,53 @@
 import { Lock } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
-import type { DesktopSessionSummary, SessionSnapshot } from '../../shared/contract';
+import type { DesktopAgentPoolRow, DesktopSessionSummary, SessionSnapshot } from '../../shared/contract';
 import { isSshConnectionWindow } from '../desktop-connection';
 import { errorMessage } from '../editor-pane-session-errors';
 import { t } from '../i18n';
 import { OpenSelect } from '../OpenSelect';
 import { record } from '../record-utils';
 import { isRemoteHostRenderer } from '../remote-ui-projection';
+import { useSidebarReferences } from '../sidebar-reference-cache';
+import { useStableEvent } from '../use-stable-event';
+import { agentRosterOf, DEFAULT_AGENT_IDS } from '../workflows-agent-rows';
 import { ActionButton, CompactSwitch, Group, ListEmpty } from './capability-controls';
 import { count, sectionError, sectionLoaded, type PanelContext } from './capability-data';
 import {
+  type Assignment,
+  type AssignmentEdits,
   checkRuleBody,
   type DiffLine,
   draftSections,
+  editDefault,
+  editedAssignment,
+  editRole,
   type HarnessActive,
   type HarnessBlock,
   type HarnessPin,
   type HarnessPreset,
   type HarnessRule,
   harnessPin,
+  INHERITED,
   LEAD_IDENTITY,
+  LEAD_ROLE,
   lineDiff,
+  MIXDOG_PRESET,
   parseHarnessActive,
   parseHarnessListing,
   parseHarnessPreset,
   parseHarnessRule,
   parseRequestSnapshot,
+  presetAppliesToRole,
   presetIdFor,
+  prunedRoleOverrides,
+  rebaseEdits,
   type RequestSnapshotView,
   type RuleProblem,
   revisionDrift,
   ruleIdFor,
+  savedAssignment,
+  settledEdits,
 } from './harness-contract';
 import { guardedInstructionWrite, writtenOrLatest } from './instruction-editor';
 import './harness-panel.css';
@@ -45,9 +61,12 @@ type LiveState =
   | { state: 'error'; error: string };
 type ReadError = { id: string; error: string };
 
-const LEAD_ROLE = 'lead';
-const MIXDOG_PRESET = 'mixdog';
 const SESSION_LIMIT = 40;
+const AGENT_REFERENCE_KEYS = ['agents'] as const;
+const INHERIT = '__inherit__';
+const NO_BLOCKS: HarnessBlock[] = [];
+const NO_BODIES: Record<string, string | null> = {};
+const NO_DIFF: DiffLine[] = [];
 
 const shortRevision = (revision?: string) => (revision ? revision.slice(0, 8) : '—');
 
@@ -78,15 +97,50 @@ function refusalText(message: string): string | null {
   return null;
 }
 
+interface SessionChoice {
+  id: string;
+  title: string;
+  /** The role whose prompt the session runs: `lead`, or the delegated agent's role id. */
+  role: string;
+  provider?: string;
+  model?: string;
+}
+
 /** Lead conversations, newest first: the ones a preset can apply to. */
-function conversations(sessions: readonly DesktopSessionSummary[]): DesktopSessionSummary[] {
+function conversations(sessions: readonly DesktopSessionSummary[]): SessionChoice[] {
   return sessions
     .filter(
       (session) =>
         !session.archived && !session.agentSession && !session.agentHome && !session.agentRoom && !session.sessionMode
     )
     .sort((left, right) => (right.activityAt ?? right.updatedAt) - (left.activityAt ?? left.updatedAt))
-    .slice(0, SESSION_LIMIT);
+    .slice(0, SESSION_LIMIT)
+    .map((session) => ({
+      id: session.id,
+      title: session.title || session.id,
+      role: LEAD_ROLE,
+      provider: session.provider,
+      model: session.model,
+    }));
+}
+
+/** Delegated agents the core has loaded, one per session: their next request can be read on this PC. */
+function agentSessions(rows: readonly DesktopAgentPoolRow[]): SessionChoice[] {
+  const seen = new Set<string>();
+  const choices: SessionChoice[] = [];
+  for (const row of rows) {
+    const role = String(row.agent || '');
+    if (!row.sessionId || !role || role === LEAD_ROLE || seen.has(row.sessionId)) continue;
+    seen.add(row.sessionId);
+    choices.push({
+      id: row.sessionId,
+      title: String(row.title || row.tag || row.sessionId),
+      role,
+      provider: row.provider ?? undefined,
+      model: row.model ?? undefined,
+    });
+  }
+  return choices.slice(0, SESSION_LIMIT);
 }
 
 const keyed = <T,>(items: readonly T[]) => items.map((item, position) => ({ item, key: String(position) }));
@@ -199,15 +253,17 @@ interface SessionInfo {
   state?: SessionSnapshot;
 }
 
-function ContextCard({
+const ContextCard = memo(function ContextCard({
   sessions,
   sessionId,
   info,
+  roleLabel,
   onChoose,
 }: {
-  sessions: readonly DesktopSessionSummary[];
+  sessions: readonly SessionChoice[];
   sessionId: string;
   info?: SessionInfo;
+  roleLabel(role: string): string;
   onChoose(id: string): void;
 }) {
   const session = sessions.find((entry) => entry.id === sessionId);
@@ -217,7 +273,7 @@ function ContextCard({
   const pin = harnessPin(state);
   const fields: ReadonlyArray<readonly [string, string]> = [
     [t('Workflow'), String(workflow.name || workflow.id || '—')],
-    [t('Role'), LEAD_ROLE],
+    [t('Role'), session?.role ?? LEAD_ROLE],
     [t('Provider'), String(state.sessionProvider || session?.provider || '—')],
     [t('Model'), String(state.sessionModel || session?.model || '—')],
     [t('Delegation mode'), String(state.orchestrationMode || '—')],
@@ -233,7 +289,10 @@ function ContextCard({
             className="settings-select harness-session-select"
             ariaLabel={t('Conversation')}
             value={sessionId}
-            options={sessions.map((entry) => ({ value: entry.id, label: entry.title || entry.id }))}
+            options={sessions.map((entry) => ({
+              value: entry.id,
+              label: entry.role === LEAD_ROLE ? entry.title : `${entry.title} · ${roleLabel(entry.role)}`,
+            }))}
             onChange={onChoose}
           />
         ) : (
@@ -253,7 +312,7 @@ function ContextCard({
       )}
     </div>
   );
-}
+});
 
 function ReadFailure({ text, onRetry, label }: { text: string; onRetry(): void; label?: string }) {
   return (
@@ -264,7 +323,7 @@ function ReadFailure({ text, onRetry, label }: { text: string; onRetry(): void; 
   );
 }
 
-function LivePreview({
+const LivePreview = memo(function LivePreview({
   available,
   sessionId,
   live,
@@ -371,10 +430,162 @@ function LivePreview({
       )}
     </div>
   );
+});
+
+interface RoleRow {
+  id: string;
+  label: string;
+  /** False for a saved role the workflow roster no longer lists: kept so its override is neither lost nor hidden. */
+  listed: boolean;
 }
+
+/** Why a saved pick does not take effect. `subject` words the default row apart from a role row. */
+function assignmentWarning(target: HarnessPreset | undefined, id: string, subject: 'default' | 'role'): string {
+  const preset = target?.label ?? id;
+  if (!target || target.problem === 'missing') {
+    return subject === 'default'
+      ? t('{{preset}} is not installed; new conversations run on Mixdog default.', { preset })
+      : t('{{preset}} is not installed; this role runs on Mixdog default.', { preset });
+  }
+  if (target.problem) {
+    return subject === 'default'
+      ? t('{{preset}} cannot be used as saved; new conversations run on Mixdog default until it is fixed.', { preset })
+      : t('{{preset}} cannot be used as saved; this role runs on Mixdog default until it is fixed.', { preset });
+  }
+  return subject === 'default'
+    ? t('{{preset}} does not list the Lead; the Lead runs on Mixdog default.', { preset })
+    : t('{{preset}} does not list this role; it runs on Mixdog default.', { preset });
+}
+
+// The core refuses a preset with any problem, so none is offered; a saved one stays shown with its warning.
+const usable = (entry: HarnessPreset) => !entry.problem;
+
+const RoleAssignment = memo(function RoleAssignment({
+  presets,
+  roles,
+  assignment,
+  dirty,
+  busy,
+  waiting,
+  onDefault,
+  onRole,
+  onClearRoles,
+  onRevert,
+  onSave,
+}: {
+  presets: readonly HarnessPreset[];
+  roles: readonly RoleRow[];
+  assignment: Assignment;
+  dirty: boolean;
+  busy: boolean;
+  /** A saved assignment the listing has not caught up with yet. */
+  waiting: boolean;
+  onDefault(presetId: string): void;
+  /** `presetId` is `INHERITED` to drop the role's override. */
+  onRole(role: string, presetId: string): void;
+  onClearRoles(): void;
+  onRevert(): void;
+  onSave(): void;
+}) {
+  const byId = new Map(presets.map((entry) => [entry.id, entry]));
+  const labelOf = (id: string) => byId.get(id)?.label ?? id;
+  const mixdogLabel = labelOf(MIXDOG_PRESET);
+  const defaultPreset = byId.get(assignment.presetId);
+  const defaultOptions = presets
+    .filter((entry) => usable(entry) && presetAppliesToRole(entry, LEAD_ROLE, false))
+    .map((entry) => ({ value: entry.id, label: entry.label }));
+  const defaultShown = defaultOptions.some((option) => option.value === assignment.presetId);
+  if (!defaultShown) {
+    defaultOptions.push({
+      value: assignment.presetId,
+      label: t('{{preset}} (does not apply)', { preset: labelOf(assignment.presetId) }),
+    });
+  }
+  const defaultWarning = defaultShown ? '' : assignmentWarning(defaultPreset, assignment.presetId, 'default');
+  return (
+    <section className="harness-pane harness-assign" aria-label={t('Role assignment')}>
+      <h4 className="harness-subtitle">{t('Role assignment')}</h4>
+      <p className="harness-note">
+        {t(
+          'Each role follows the default preset unless you give it its own. Changes apply from new conversations and newly started agents.'
+        )}
+      </p>
+      <div className="harness-assign-rows">
+        <div className="harness-assign-row">
+          <span className="harness-assign-role">{t('Default preset')}</span>
+          <OpenSelect
+            className="settings-select harness-assign-select"
+            ariaLabel={t('Default preset')}
+            value={assignment.presetId}
+            disabled={busy}
+            options={defaultOptions}
+            onChange={onDefault}
+          />
+          {defaultWarning && <p className="harness-note harness-note--warn harness-assign-warn">{defaultWarning}</p>}
+        </div>
+        {roles.map((role) => {
+          const chosen = assignment.overrides[role.id];
+          const inherited =
+            defaultPreset && usable(defaultPreset) && presetAppliesToRole(defaultPreset, role.id, false)
+              ? defaultPreset.label
+              : mixdogLabel;
+          const options = [
+            { value: INHERIT, label: t('Inherit default ({{preset}})', { preset: inherited }) },
+            { value: MIXDOG_PRESET, label: mixdogLabel },
+            ...presets
+              .filter(
+                (entry) => entry.id !== MIXDOG_PRESET && usable(entry) && presetAppliesToRole(entry, role.id, true)
+              )
+              .map((entry) => ({ value: entry.id, label: entry.label })),
+          ];
+          const shown = !chosen || options.some((option) => option.value === chosen);
+          if (!shown) {
+            options.push({ value: chosen, label: t('{{preset}} (does not apply)', { preset: labelOf(chosen) }) });
+          }
+          const warning = shown ? '' : assignmentWarning(byId.get(chosen), chosen, 'role');
+          return (
+            <div key={role.id} className="harness-assign-row">
+              <span className="harness-assign-role">
+                <span>{role.label}</span>
+                {role.label.toLowerCase() !== role.id && <code>{role.id}</code>}
+                {!role.listed && <span className="harness-tag">{t('Not in the current roster')}</span>}
+              </span>
+              <OpenSelect
+                className="settings-select harness-assign-select"
+                ariaLabel={t('Preset for {{role}}', { role: role.label })}
+                value={chosen ?? INHERIT}
+                disabled={busy}
+                options={options}
+                onChange={(value) => onRole(role.id, value === INHERIT ? INHERITED : value)}
+              />
+              {warning && <p className="harness-note harness-note--warn harness-assign-warn">{warning}</p>}
+            </div>
+          );
+        })}
+      </div>
+      <p className="harness-note">
+        {t('A preset steers only the roles and models it lists; elsewhere Mixdog default runs.')}
+      </p>
+      <div className="instruction-foot harness-assign-foot">
+        <ActionButton disabled={busy || !Object.keys(assignment.overrides).length} onClick={onClearRoles}>
+          {t('Clear role overrides')}
+        </ActionButton>
+        <div className="instruction-foot-actions">
+          <ActionButton disabled={busy || !dirty} onClick={onRevert}>
+            {t('Revert')}
+          </ActionButton>
+          <ActionButton primary disabled={busy || !dirty || waiting} onClick={onSave}>
+            {t('Save assignment')}
+          </ActionButton>
+        </div>
+      </div>
+    </section>
+  );
+});
 
 export function HarnessPanel(context: PanelContext) {
   const { api, data, pending, run, confirm, notice } = context;
+  const shown = context.active !== false;
   const listing = useMemo(() => parseHarnessListing(data.instructionFiles), [data.instructionFiles]);
   const loaded = sectionLoaded(data, 'instructionFiles');
   const loadError = sectionError(data, 'instructionFiles');
@@ -395,6 +606,64 @@ export function HarnessPanel(context: PanelContext) {
     if (activeSeen && !seenCurrent) setActiveSeen(undefined);
   }, [activeSeen, seenCurrent]);
   const isActive = (entry: HarnessPreset) => (active ? entry.id === active.presetId : entry.active);
+  // A write answered but the listing has not caught up: a further write would name a revision it does not show yet.
+  const savePending = Boolean(seenCurrent && activeSeen?.saved);
+
+  // An older core answers without `roleOverrides`: one active preset, set by Activate.
+  const savedOverrides = active?.roleOverrides;
+  const supportsRoles = savedOverrides !== undefined;
+  const saved = useMemo(() => savedAssignment(active), [active]);
+  const [rawEdits, setEdits] = useState<AssignmentEdits>();
+  const edits = useMemo(() => (rawEdits ? rebaseEdits(rawEdits, saved).edits : undefined), [rawEdits, saved]);
+  useEffect(() => {
+    if (rawEdits !== edits) setEdits(edits);
+  }, [rawEdits, edits]);
+  const assignment = useMemo(() => editedAssignment(saved, edits), [saved, edits]);
+  const changeDefault = useCallback(
+    (presetId: string) => setEdits((current) => settledEdits(editDefault(current, saved, presetId), saved)),
+    [saved]
+  );
+  const changeRole = useCallback(
+    (role: string, presetId: string) =>
+      setEdits((current) => settledEdits(editRole(current, saved, role, presetId), saved)),
+    [saved]
+  );
+  const clearRoles = useCallback(
+    () =>
+      setEdits((current) => {
+        let next = current;
+        for (const role of Object.keys(editedAssignment(saved, current).overrides)) {
+          next = editRole(next, saved, role, INHERITED);
+        }
+        return settledEdits(next, saved);
+      }),
+    [saved]
+  );
+  const revertAssignment = useCallback(() => setEdits(undefined), []);
+
+  const { values: references } = useSidebarReferences(api, AGENT_REFERENCE_KEYS, supportsRoles && shown, false);
+  // The workflow's delegation roles, as the Workflows page lists them: no bots, no route-only shared services.
+  const roster = useMemo(
+    () =>
+      agentRosterOf(references.agents).filter(
+        (agent) => !agent.contact && !DEFAULT_AGENT_IDS.has(agent.id) && agent.id !== LEAD_ROLE
+      ),
+    [references.agents]
+  );
+  const roleLabel = useCallback(
+    (role: string) => (role === LEAD_ROLE ? t('Lead') : (roster.find((agent) => agent.id === role)?.label ?? role)),
+    [roster]
+  );
+  const roleRows = useMemo(() => {
+    const rows: RoleRow[] = [
+      { id: LEAD_ROLE, label: t('Lead'), listed: true },
+      ...roster.map((agent) => ({ id: agent.id, label: agent.label, listed: true })),
+    ];
+    for (const id of new Set([...Object.keys(saved.overrides), ...Object.keys(assignment.overrides)])) {
+      if (!rows.some((row) => row.id === id)) rows.push({ id, label: id, listed: false });
+    }
+    return rows;
+  }, [roster, saved, assignment]);
 
   const [chosenPreset, setChosenPreset] = useState('');
   const selected =
@@ -430,11 +699,19 @@ export function HarnessPanel(context: PanelContext) {
       live = false;
     };
   }, [run, detailKey]);
-  const preset = selected
-    ? { ...(detail?.id === selectedId ? detail : selected), active: isActive(selected) }
-    : undefined;
+  const activePresetId = active?.presetId;
+  const preset = useMemo(
+    () =>
+      selected
+        ? {
+            ...(detail?.id === selected.id ? detail : selected),
+            active: activePresetId === undefined ? selected.active : selected.id === activePresetId,
+          }
+        : undefined,
+    [selected, detail, activePresetId]
+  );
   const blocksKnown = Boolean(preset?.blocks);
-  const blocks = preset?.blocks ?? [];
+  const blocks = preset?.blocks ?? NO_BLOCKS;
   const presetError = detailError?.id === selectedId ? detailError.error : '';
 
   const [blockId, setBlockId] = useState('');
@@ -481,6 +758,10 @@ export function HarnessPanel(context: PanelContext) {
   const currentRule = rule?.id === ruleId ? rule : undefined;
   const blockError = ruleError?.id === ruleId ? ruleError.error : '';
   const dirty = Boolean(currentRule && draft !== currentRule.body);
+  // An unsaved draft keeps its preset in the editor when the default changes here or elsewhere.
+  useEffect(() => {
+    if (dirty && !chosenPreset && selectedId) setChosenPreset(selectedId);
+  }, [dirty, chosenPreset, selectedId]);
   const ruleRef = useRef(rule);
   ruleRef.current = rule;
   const draftRef = useRef(draft);
@@ -516,24 +797,43 @@ export function HarnessPanel(context: PanelContext) {
     if (!edited) setDraft(next.body);
   };
 
-  const [sessions, setSessions] = useState<DesktopSessionSummary[]>([]);
+  const liveAvailable = Boolean(api.invokeCapability) && !isRemoteHostRenderer() && !isSshConnectionWindow();
+  const [leadSessions, setLeadSessions] = useState<SessionChoice[]>([]);
+  const [loadedAgents, setLoadedAgents] = useState<SessionChoice[]>([]);
   const [sessionId, setSessionId] = useState('');
   const [sessionInfo, setSessionInfo] = useState<SessionInfo>();
+  // Read again each time the page is shown: Settings stays mounted while closed, and sessions come and go meanwhile.
   useEffect(() => {
+    if (!shown) return undefined;
     let live = true;
     void api
       .listSessions?.()
       .then((list) => {
-        if (!live) return;
-        const open = conversations(list ?? []);
-        setSessions(open);
-        setSessionId((current) => (open.some((entry) => entry.id === current) ? current : (open[0]?.id ?? '')));
+        if (live) setLeadSessions(conversations(list ?? []));
       })
       .catch(() => {});
     return () => {
       live = false;
     };
-  }, [api]);
+  }, [api, shown]);
+  // Agent sessions are offered only where their live request can be read: the local core, never a remote surface.
+  useEffect(() => {
+    if (!shown || !liveAvailable || !api.listAgentPool) return undefined;
+    let live = true;
+    api.listAgentPool().then(
+      (rows) => {
+        if (live) setLoadedAgents(agentSessions(rows ?? []));
+      },
+      () => {}
+    );
+    return () => {
+      live = false;
+    };
+  }, [api, liveAvailable, shown]);
+  const sessions = useMemo(() => [...leadSessions, ...loadedAgents], [leadSessions, loadedAgents]);
+  useEffect(() => {
+    setSessionId((current) => (sessions.some((entry) => entry.id === current) ? current : (sessions[0]?.id ?? '')));
+  }, [sessions]);
   useEffect(() => {
     setSessionInfo(undefined);
     if (!sessionId || !api.invokeCapability) return undefined;
@@ -551,7 +851,6 @@ export function HarnessPanel(context: PanelContext) {
     };
   }, [api, sessionId]);
 
-  const liveAvailable = Boolean(api.invokeCapability) && !isRemoteHostRenderer() && !isSshConnectionWindow();
   const [previewTab, setPreviewTab] = useState<PreviewTab>(liveAvailable ? 'live' : 'draft');
   const [live, setLive] = useState<LiveState>({ state: 'idle' });
   const liveRequest = useRef(0);
@@ -575,6 +874,11 @@ export function HarnessPanel(context: PanelContext) {
   useEffect(() => {
     if (previewTab === 'live') void loadLive();
   }, [previewTab, loadLive]);
+  const refreshLive = useCallback(() => void loadLive(), [loadLive]);
+  const chooseSession = useCallback((id: string) => {
+    setLive({ state: 'idle' });
+    setSessionId(id);
+  }, []);
 
   // A body that could not be read is `null`: left out of the preview and named, never shown as empty text.
   const [bodies, setBodies] = useState<{ key: string; values: Record<string, string | null> }>({
@@ -582,8 +886,13 @@ export function HarnessPanel(context: PanelContext) {
     values: {},
   });
   const bodiesKey = preset ? `${preset.id}\0${preset.contentRevision}` : '';
-  const loadedBodies = bodies.key === bodiesKey ? bodies.values : {};
-  const missingBodies = previewTab === 'draft' ? blocks.filter((entry) => !(entry.id in loadedBodies)) : [];
+  const loadedBodies = bodies.key === bodiesKey ? bodies.values : NO_BODIES;
+  // The edited block is loaded by the editor (and shows its draft) and a disabled one is left out, so neither is read here.
+  const editorOwnsBlock = block && !blockError ? block.id : currentRule?.blockId;
+  const missingBodies =
+    previewTab === 'draft'
+      ? blocks.filter((entry) => !entry.disabled && entry.id !== editorOwnsBlock && !(entry.id in loadedBodies))
+      : [];
   const missingKey = missingBodies.map((entry) => entry.id).join('\n');
   useEffect(() => {
     if (!missingKey || !bodiesKey) return undefined;
@@ -618,10 +927,26 @@ export function HarnessPanel(context: PanelContext) {
       live = false;
     };
   }, [run, missingKey, bodiesKey]);
-  const unreadBodies = blocks.filter((entry) => loadedBodies[entry.id] === null);
-  const readBodies: Record<string, string> = {};
-  for (const [id, body] of Object.entries(loadedBodies)) if (typeof body === 'string') readBodies[id] = body;
-  if (currentRule && block) readBodies[block.id] = draft;
+  const unreadBodies = blocks.filter(
+    (entry) =>
+      loadedBodies[entry.id] === null ||
+      (entry.id === block?.id && Boolean(blockError) && typeof loadedBodies[entry.id] !== 'string')
+  );
+  const draftBlockId = currentRule ? block?.id : undefined;
+  const sections = useMemo(() => {
+    if (previewTab !== 'draft') return [];
+    const readBodies: Record<string, string> = {};
+    for (const [id, body] of Object.entries(loadedBodies)) if (typeof body === 'string') readBodies[id] = body;
+    if (draftBlockId) readBodies[draftBlockId] = draft;
+    return draftSections(blocks, readBodies);
+  }, [previewTab, loadedBodies, draftBlockId, draft, blocks]);
+  const compareLines = useMemo(
+    () =>
+      editorTab === 'compare' && currentRule
+        ? lineDiff(compareBase === 'saved' ? currentRule.body : currentRule.defaultBody, draft)
+        : NO_DIFF,
+    [editorTab, compareBase, currentRule, draft]
+  );
   const retryBodies = () =>
     setBodies((previous) => ({
       key: previous.key,
@@ -727,6 +1052,48 @@ export function HarnessPanel(context: PanelContext) {
     const { from, source } = listingNow.current;
     if (next) setActiveSeen({ from, source, value: next, saved: result.status === 'saved' });
   };
+  const saveAssignment = useStableEvent(async () => {
+    if (!edits) return;
+    // A new default would carry the editor to it: an implicitly shown preset stays put.
+    if (!chosenPreset && selectedId) setChosenPreset(selectedId);
+    const result = await write<unknown>(
+      { group: 'harness', id: 'active' },
+      [
+        {
+          group: 'harness',
+          id: 'active',
+          presetId: assignment.presetId,
+          roleOverrides: prunedRoleOverrides(assignment.overrides),
+          expectedRevision: active?.revision ?? '',
+        },
+      ],
+      () => {}
+    );
+    const next = parseHarnessActive(writtenOrLatest(result));
+    const { from, source } = listingNow.current;
+    if (next) setActiveSeen({ from, source, value: next, saved: result.status === 'saved' });
+    if (result.status === 'saved') {
+      setEdits(undefined);
+      return;
+    }
+    if (result.status !== 'conflict') return;
+    const { edits: rebased, clashes } = next
+      ? rebaseEdits(edits, savedAssignment(next))
+      : { edits, clashes: { presetId: false, roles: [] } };
+    setEdits(rebased);
+    const fields = [...(clashes.presetId ? [t('Default preset')] : []), ...clashes.roles.map(roleLabel)];
+    notice(
+      fields.length
+        ? t(
+            'The role assignment was changed elsewhere, also for {{fields}}; those now show the latest. Your other changes are kept: save again to apply them.',
+            { fields: fields.join(', ') }
+          )
+        : t(
+            'The role assignment was changed elsewhere. Your changes are kept on top of the latest: save again to apply them.'
+          ),
+      'warn'
+    );
+  });
   const toggleBlock = async (enabled: boolean) => {
     if (!preset || !block) return;
     const toggled = ruleId;
@@ -800,12 +1167,32 @@ export function HarnessPanel(context: PanelContext) {
   const blocked = Boolean(check?.errors.length);
   const refreshing = ruleRefresh?.id === ruleId ? ruleRefresh : undefined;
   const stale = Boolean(refreshing);
-  const sections = draftSections(blocks, readBodies);
   const loadingBodies = previewTab === 'draft' && missingBodies.length > 0;
+
+  const assignedRoles =
+    supportsRoles && preset
+      ? roleRows.filter((row) => savedOverrides?.[row.id] === preset.id).map((row) => row.label)
+      : [];
 
   return (
     <div className="harness-panel">
+      {supportsRoles && (
+        <RoleAssignment
+          presets={listing.presets}
+          roles={roleRows}
+          assignment={assignment}
+          dirty={Boolean(edits)}
+          busy={busy}
+          waiting={savePending}
+          onDefault={changeDefault}
+          onRole={changeRole}
+          onClearRoles={clearRoles}
+          onRevert={revertAssignment}
+          onSave={saveAssignment}
+        />
+      )}
       <div className="harness-topbar">
+        <h4 className="harness-subtitle">{t('Preset editor')}</h4>
         <div className="harness-topbar-row">
           <OpenSelect
             className="settings-select harness-preset-select"
@@ -814,7 +1201,11 @@ export function HarnessPanel(context: PanelContext) {
             disabled={busy}
             options={listing.presets.map((entry) => ({
               value: entry.id,
-              label: isActive(entry) ? t('{{preset}} (in use)', { preset: entry.label }) : entry.label,
+              label: !isActive(entry)
+                ? entry.label
+                : supportsRoles
+                  ? t('{{preset}} (default)', { preset: entry.label })
+                  : t('{{preset}} (in use)', { preset: entry.label }),
             }))}
             onChange={selectPreset}
           />
@@ -825,20 +1216,29 @@ export function HarnessPanel(context: PanelContext) {
             <ActionButton disabled={busy || !preset || preset.readOnly} onClick={rename}>
               {t('Rename')}
             </ActionButton>
-            <ActionButton
-              primary
-              disabled={busy || !preset || preset.active || preset.problem === 'missing' || Boolean(activeSeen?.saved)}
-              onClick={() => void activate()}
-            >
-              {preset?.active ? t('In use') : t('Activate')}
-            </ActionButton>
+            {!supportsRoles && (
+              <ActionButton
+                primary
+                disabled={busy || !preset || preset.active || preset.problem === 'missing' || savePending}
+                onClick={() => void activate()}
+              >
+                {preset?.active ? t('In use') : t('Activate')}
+              </ActionButton>
+            )}
           </div>
         </div>
         <p className="harness-badge">
-          {t(
-            'Switching presets applies from new conversations · edits to the same preset apply at the next compaction or new session'
-          )}
+          {supportsRoles
+            ? t(
+                'Role assignment applies from new conversations and newly started agents · edits to a preset apply at the next compaction or new session'
+              )
+            : t(
+                'Switching presets applies from new conversations · edits to the same preset apply at the next compaction or new session'
+              )}
         </p>
+        {assignedRoles.length > 0 && (
+          <p className="harness-note">{t('Assigned to {{roles}}', { roles: assignedRoles.join(', ') })}</p>
+        )}
         {preset?.readOnly && (
           <p className="harness-note">{t('Shipped presets are read-only. Clone one to edit it.')}</p>
         )}
@@ -872,10 +1272,8 @@ export function HarnessPanel(context: PanelContext) {
         sessions={sessions}
         sessionId={sessionId}
         info={sessionInfo}
-        onChoose={(id) => {
-          setLive({ state: 'idle' });
-          setSessionId(id);
-        }}
+        roleLabel={roleLabel}
+        onChoose={chooseSession}
       />
 
       <div className="harness-main">
@@ -976,9 +1374,7 @@ export function HarnessPanel(context: PanelContext) {
                       onChange={(value) => setCompareBase(value === 'saved' ? 'saved' : 'default')}
                     />
                   </div>
-                  <DiffView
-                    lines={lineDiff(compareBase === 'saved' ? currentRule.body : currentRule.defaultBody, draft)}
-                  />
+                  <DiffView lines={compareLines} />
                 </>
               )}
               {check?.errors.map((problem) => (
@@ -1049,7 +1445,7 @@ export function HarnessPanel(context: PanelContext) {
             live={live}
             presets={listing.presets}
             selected={preset}
-            onRefresh={() => void loadLive()}
+            onRefresh={refreshLive}
           />
         ) : (
           <div className="harness-draft-preview">

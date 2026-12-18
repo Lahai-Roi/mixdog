@@ -2,6 +2,8 @@
 //! domain's lanes. A file is found in a listing, never by joining an id the caller sent to a folder, and nothing is
 //! deleted: a replaced or reset file moves under `<data>/harness/archive/<time>-<op>/`.
 
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -132,11 +134,15 @@ fn default_body(files: &dyn HarnessFiles, loaded: &Loaded, block: &harness::Bloc
 }
 
 fn active_item(files: &dyn HarnessFiles, paths: &InstructionPaths) -> Value {
-    let active = harness::read_active(files, &paths.data_dir);
+    active_item_of(&harness::read_active(files, &paths.data_dir))
+}
+
+fn active_item_of(active: &harness::Active) -> Value {
     let mut item = Map::new();
     item.insert("group".into(), json!("harness"));
     item.insert("id".into(), json!(ACTIVE_ID));
     item.insert("presetId".into(), json!(active.preset_id));
+    item.insert("roleOverrides".into(), json!(active.role_overrides));
     item.insert("revision".into(), json!(active.revision()));
     if let Some(failure) = &active.failure {
         item.insert("problem".into(), json!(failure.problem));
@@ -171,7 +177,7 @@ fn blocks_of(files: &dyn HarnessFiles, loaded: &Loaded) -> Vec<Value> {
 }
 
 /// A preset's item: what `list` shows, with its blocks for `get`.
-fn preset_item(files: &dyn HarnessFiles, paths: &InstructionPaths, active: &str, id: &str, with_blocks: bool) -> Value {
+fn preset_item(files: &dyn HarnessFiles, paths: &InstructionPaths, active: &harness::Active, id: &str, with_blocks: bool) -> Value {
     let shipped = harness::is_shipped(id);
     let raw = primary_dir(files, paths, id).and_then(|dir| files.read(&dir.join(PRESET_FILE)));
     let mut item = Map::new();
@@ -190,7 +196,9 @@ fn preset_item(files: &dyn HarnessFiles, paths: &InstructionPaths, active: &str,
     item.insert("label".into(), json!(label));
     item.insert("shipped".into(), json!(shipped));
     item.insert("readOnly".into(), json!(shipped));
-    item.insert("active".into(), json!(active == id));
+    item.insert("active".into(), json!(active.preset_id == id));
+    let active_roles: Vec<&str> = active.role_overrides.iter().filter(|(_, preset)| preset.as_str() == id).map(|(role, _)| role.as_str()).collect();
+    item.insert("activeRoles".into(), json!(active_roles));
     let failure = match &loaded {
         Ok(loaded) => loaded.fallback.clone(),
         Err(failure) => Some(failure.clone()),
@@ -237,7 +245,7 @@ fn harness_state(files: &dyn HarnessFiles, paths: &InstructionPaths, id: &str) -
     if !harness::valid_preset_id(id) || !known {
         return Err(bad_argument(format!("harness preset \"{id}\" does not exist")));
     }
-    let active = harness::read_active(files, &paths.data_dir).preset_id;
+    let active = harness::read_active(files, &paths.data_dir);
     Ok(preset_item(files, paths, &active, id, true))
 }
 
@@ -283,8 +291,8 @@ pub(super) fn get<P: ReadProof>(lane: &P, paths: &InstructionPaths, group: &str,
 /// The `harness` items of `listInstructionFiles`: the active choice, the shipped presets, then the user's by id.
 pub(super) fn list<P: ReadProof>(lane: &P, paths: &InstructionPaths) -> Vec<Value> {
     let files = Disk(lane);
-    let active = harness::read_active(&files, &paths.data_dir).preset_id;
-    let mut items = vec![active_item(&files, paths)];
+    let active = harness::read_active(&files, &paths.data_dir);
+    let mut items = vec![active_item_of(&active)];
     for id in harness::SHIPPED_PRESETS.iter().map(|id| (*id).to_owned()).chain(harness::user_preset_ids(&files, &paths.data_dir)) {
         items.push(preset_item(&files, paths, &active, &id, false));
     }
@@ -600,7 +608,7 @@ pub(super) fn save_harness(lane: &InLane<DurabilityIo>, paths: &InstructionPaths
     let files = Disk(lane);
     let expected = input.get("expectedRevision");
     if id == ACTIVE_ID {
-        return activate(lane, &files, paths, &js_string(&input["presetId"]), expected);
+        return activate(lane, &files, paths, input, expected);
     }
     if !harness::valid_preset_id(id) {
         return Err(bad_argument(format!("\"{id}\" is not a preset id: lowercase letters, digits and '-', at most 32")));
@@ -620,22 +628,65 @@ pub(super) fn save_harness(lane: &InLane<DurabilityIo>, paths: &InstructionPaths
     }
 }
 
-fn activate(lane: &InLane<DurabilityIo>, files: &dyn HarnessFiles, paths: &InstructionPaths, target: &str, expected: Option<&Value>) -> Result<(), CoreError> {
-    if !(harness::is_shipped(target) || harness::user_preset_id(target)) {
+fn activate(lane: &InLane<DurabilityIo>, files: &dyn HarnessFiles, paths: &InstructionPaths, input: &Value, expected: Option<&Value>) -> Result<(), CoreError> {
+    let target = js_string(&input["presetId"]);
+    if !(harness::is_shipped(&target) || harness::user_preset_id(&target)) {
         return Err(bad_argument(format!("\"{target}\" is not a preset id")));
     }
+    let requested = requested_overrides(input)?;
     exclusive(paths, || {
         InstructionsService::assert_current(expected, &active_item(files, paths), ACTIVE_ID)?;
-        if target != MIXDOG {
-            let loaded = harness::load(files, &layout(paths), target).map_err(|failure| unusable(target, &failure))?;
-            if let Some(failure) = &loaded.fallback {
-                return Err(refused(INVARIANT, format!("preset \"{target}\" has invalid files ({}); fix them first", failure.diagnostics.join("; "))));
-            }
+        let overrides = match requested {
+            Some(overrides) => overrides,
+            None => harness::read_active(files, &paths.data_dir).role_overrides,
+        };
+        let mut targets: BTreeSet<&str> = overrides.values().map(String::as_str).collect();
+        targets.insert(target.as_str());
+        for preset in targets {
+            ensure_usable(files, paths, preset)?;
         }
-        let bytes = harness::active_bytes(target);
+        let bytes = harness::active_selection_bytes(&target, &overrides);
         put(lane, &harness::active_file(&paths.data_dir), &bytes)?;
         put(lane, &harness::lkg_root(&paths.data_dir).join(harness::ACTIVE_FILE), &bytes)
     })
+}
+
+/// The `roleOverrides` an activation names, each role a canonical agent id and each target a preset id; `None` when the
+/// request has none, so the stored ones stand. An empty object clears them.
+fn requested_overrides(input: &Value) -> Result<Option<BTreeMap<String, String>>, CoreError> {
+    let Some(value) = input.get("roleOverrides") else {
+        return Ok(None);
+    };
+    let Some(object) = value.as_object() else {
+        return Err(bad_argument("roleOverrides must be an object of role id to preset id".into()));
+    };
+    let mut overrides = BTreeMap::new();
+    for (role, preset) in object {
+        if !harness::validate_role_override_key(role) {
+            return Err(bad_argument(format!("roleOverrides: \"{role}\" is not a role id")));
+        }
+        let Some(preset) = preset.as_str() else {
+            return Err(bad_argument(format!("roleOverrides.{role} must be a preset id")));
+        };
+        if !(harness::is_shipped(preset) || harness::user_preset_id(preset)) {
+            return Err(bad_argument(format!("roleOverrides.{role}: \"{preset}\" is not a preset id")));
+        }
+        overrides.insert(role.clone(), preset.to_owned());
+    }
+    Ok(Some(overrides))
+}
+
+/// `target` exists as a preset of its own files that validate: `mixdog` always, any other from its primary files and not
+/// from a last-known-good copy.
+fn ensure_usable(files: &dyn HarnessFiles, paths: &InstructionPaths, target: &str) -> Result<(), CoreError> {
+    if target == MIXDOG {
+        return Ok(());
+    }
+    let loaded = harness::load(files, &layout(paths), target).map_err(|failure| unusable(target, &failure))?;
+    match &loaded.fallback {
+        Some(failure) => Err(refused(INVARIANT, format!("preset \"{target}\" has invalid files ({}); fix them first", failure.diagnostics.join("; ")))),
+        None => Ok(()),
+    }
 }
 
 /// A new user preset from `cloneFrom`: its files are taken from the source as it validated, the new preset is validated
@@ -718,7 +769,7 @@ fn patch_preset(
         let Some(dir) = harness::user_preset_dir(files, &paths.data_dir, id) else {
             return Err(bad_argument(format!("preset \"{id}\" does not exist")));
         };
-        let active = harness::read_active(files, &paths.data_dir).preset_id;
+        let active = harness::read_active(files, &paths.data_dir);
         InstructionsService::assert_current(expected, &preset_item(files, paths, &active, id, false), id)?;
         let file = dir.join(PRESET_FILE);
         let mut raw = files
@@ -789,9 +840,10 @@ pub(super) fn reset(lane: &InLane<DurabilityIo>, paths: &InstructionPaths, group
         let Some(dir) = harness::user_preset_dir(&files, &paths.data_dir, id) else {
             return Err(bad_argument(format!("harness preset \"{id}\" does not exist")));
         };
-        let active = harness::read_active(&files, &paths.data_dir).preset_id;
-        if active == id {
-            return Err(refused(ACTIVE, format!("preset \"{id}\" is active; activate another preset first")));
+        let active = harness::read_active(&files, &paths.data_dir);
+        if active.referenced_presets().contains(id) {
+            let why = if active.preset_id == id { "active".to_owned() } else { "named by a role override".to_owned() };
+            return Err(refused(ACTIVE, format!("preset \"{id}\" is {why}; activate another preset or clear the override first")));
         }
         InstructionsService::assert_current(expected, &preset_item(&files, paths, &active, id, false), id)?;
         let mut archive = Archive::new(lane, &paths.data_dir, op, "reset-harness");

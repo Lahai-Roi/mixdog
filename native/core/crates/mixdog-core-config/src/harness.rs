@@ -13,6 +13,8 @@ use std::sync::LazyLock;
 
 use mixdog_core_api::domain::harness_knobs;
 use mixdog_core_api::domain::harness_knobs::HarnessKnobs;
+
+use crate::config::agent_routes::agent_editor_id;
 use mixdog_js::JsRegex;
 use mixdog_js::js_trim;
 use serde::Deserialize;
@@ -63,7 +65,12 @@ pub const EAGER_TOOL_NAMES: [&str; 17] = [
     "todo",
     "Skill",
 ];
-pub const APPLIES_TO_ROLES: [&str; 1] = ["lead"];
+/// The Lead's role id.
+pub const LEAD_ROLE: &str = "lead";
+/// In `appliesTo.roles`: any delegated or custom role that was explicitly given the preset through a role override.
+pub const ASSIGNED_ROLE: &str = "@assigned";
+/// Roles of the engine itself, which no preset steers and no role override may name.
+const INTERNAL_ROLES: [&str; 2] = ["maintainer", "explore"];
 pub const SKILL_LISTINGS: [&str; 2] = ["trigger", "description"];
 pub const METER_FIELDS: [&str; 4] = ["context", "tokens", "cache", "elapsed"];
 
@@ -435,7 +442,12 @@ pub fn validate_preset(preset: &Preset, dir_id: &str) -> Vec<String> {
         diagnostics.push(format!("base \"{}\" must be one of {}", preset.base, if dir_id == FREEDOG { MIXDOG } else { "mixdog, freedog" }));
     }
     if let Some(applies) = &preset.applies_to {
-        known_names(&applies.roles, &APPLIES_TO_ROLES, "appliesTo.roles", &mut diagnostics);
+        for role in &applies.roles {
+            if role != ASSIGNED_ROLE && !validate_role_override_key(role) {
+                diagnostics.push(format!("appliesTo.roles: unknown name \"{role}\""));
+            }
+        }
+        names_once(&applies.roles, "appliesTo.roles", &mut diagnostics);
         for model in &applies.models {
             if model.is_empty() || model.chars().count() > MODEL_PATTERN_MAX_CHARS || model.chars().any(|c| c.is_whitespace() || c.is_control()) {
                 diagnostics.push(format!("appliesTo.models: \"{model}\" is not a model pattern"));
@@ -982,27 +994,60 @@ pub fn content_revision(mode: &str, blocks: &[Block], bodies: &BTreeMap<String, 
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ActiveFile {
     preset_id: String,
+    #[serde(default)]
+    role_overrides: BTreeMap<String, String>,
 }
 
-fn parse_active(bytes: &[u8]) -> Result<String, Vec<String>> {
+fn preset_id_ok(id: &str) -> bool {
+    is_shipped(id) || user_preset_id(id)
+}
+
+/// Whether `role` is a canonical agent id a role override may name: `lead` or an agent id that equals its own editor id
+/// (no case, space, underscore or alias folding), never a traversal or an internal-only role.
+pub fn validate_role_override_key(role: &str) -> bool {
+    !role.is_empty() && !role.contains("..") && !INTERNAL_ROLES.contains(&role) && agent_editor_id(role) == role
+}
+
+/// The preset and role overrides an `active.json` names; every named preset id and role key must be valid.
+pub fn parse_active_selection(bytes: &[u8]) -> Result<(String, BTreeMap<String, String>), Vec<String>> {
     let value = decode_document(bytes, ACTIVE_FILE)?;
     let active: ActiveFile = serde_json::from_value(value).map_err(|error| vec![format!("{ACTIVE_FILE}: {error}")])?;
-    if is_shipped(&active.preset_id) || user_preset_id(&active.preset_id) {
-        Ok(active.preset_id)
-    } else {
-        Err(vec![format!("{ACTIVE_FILE}: \"{}\" is not a preset id", active.preset_id)])
+    let mut problems = Vec::new();
+    if !preset_id_ok(&active.preset_id) {
+        problems.push(format!("{ACTIVE_FILE}: \"{}\" is not a preset id", active.preset_id));
     }
+    for (role, target) in &active.role_overrides {
+        if !validate_role_override_key(role) {
+            problems.push(format!("{ACTIVE_FILE}: roleOverrides: \"{role}\" is not a role id"));
+        }
+        if !preset_id_ok(target) {
+            problems.push(format!("{ACTIVE_FILE}: roleOverrides.{role}: \"{target}\" is not a preset id"));
+        }
+    }
+    if problems.is_empty() { Ok((active.preset_id, active.role_overrides)) } else { Err(problems) }
 }
 
-/// The bytes of an `active.json` naming `preset_id`.
+/// The bytes of an `active.json` naming `preset_id` and, when there are any, the presets `role_overrides` give single roles.
+pub fn active_selection_bytes(preset_id: &str, role_overrides: &BTreeMap<String, String>) -> Vec<u8> {
+    let mut document = serde_json::json!({ "presetId": preset_id });
+    if !role_overrides.is_empty() {
+        document["roleOverrides"] = serde_json::json!(role_overrides);
+    }
+    preset_bytes(&document)
+}
+
+/// The bytes of an `active.json` naming `preset_id` alone.
 pub fn active_bytes(preset_id: &str) -> Vec<u8> {
-    preset_bytes(&serde_json::json!({ "presetId": preset_id }))
+    active_selection_bytes(preset_id, &BTreeMap::new())
 }
 
-/// The active choice: the preset new conversations are created with when its `appliesTo` matches.
+/// The active choice: the preset new conversations are created with when its `appliesTo` matches, and the presets
+/// single roles take instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Active {
     pub preset_id: String,
+    /// Role id to preset id; empty when every role follows `preset_id`.
+    pub role_overrides: BTreeMap<String, String>,
     /// The bytes of `active.json`, `None` when there is none.
     pub raw: Option<Vec<u8>>,
     /// Set when `active.json` is malformed: the last-known-good choice (else `mixdog`) stands in.
@@ -1013,18 +1058,40 @@ impl Active {
     pub fn revision(&self) -> String {
         active_revision(self.raw.as_deref(), self.failure.as_ref().map_or("", |failure| failure.problem))
     }
+
+    /// The preset `role` takes, and whether `role_overrides` names it (an explicit choice) rather than `preset_id`.
+    pub fn preset_for_role(&self, role: &str) -> (&str, bool) {
+        match self.role_overrides.get(role) {
+            Some(preset) => (preset.as_str(), true),
+            None => (self.preset_id.as_str(), false),
+        }
+    }
+
+    /// `preset_id` and every preset a role override names.
+    pub fn referenced_presets(&self) -> BTreeSet<&str> {
+        std::iter::once(self.preset_id.as_str()).chain(self.role_overrides.values().map(String::as_str)).collect()
+    }
 }
 
-/// `active.json`, its last-known-good copy when it is malformed, else `mixdog`.
+/// Whether a preset's `appliesTo.roles` takes `role`: it lists it, or `role` is a delegated role that was explicitly given
+/// the preset and the list holds [`ASSIGNED_ROLE`]. A default (not overridden) preset therefore stays Lead-only.
+pub fn role_matches(applies: &AppliesTo, role: &str, explicit_override: bool) -> bool {
+    applies.roles.iter().any(|listed| listed == role) || (explicit_override && role != LEAD_ROLE && applies.roles.iter().any(|listed| listed == ASSIGNED_ROLE))
+}
+
+/// `active.json`, its last-known-good copy (preset and role overrides together) when it is malformed, else `mixdog`.
 pub fn read_active(files: &dyn HarnessFiles, data_dir: &Path) -> Active {
     let Some(raw) = files.read(&active_file(data_dir)) else {
-        return Active { preset_id: MIXDOG.to_owned(), raw: None, failure: None };
+        return Active { preset_id: MIXDOG.to_owned(), role_overrides: BTreeMap::new(), raw: None, failure: None };
     };
-    match parse_active(&raw) {
-        Ok(preset_id) => Active { preset_id, raw: Some(raw), failure: None },
+    match parse_active_selection(&raw) {
+        Ok((preset_id, role_overrides)) => Active { preset_id, role_overrides, raw: Some(raw), failure: None },
         Err(diagnostics) => {
-            let fallback = files.read(&lkg_root(data_dir).join(ACTIVE_FILE)).and_then(|bytes| parse_active(&bytes).ok());
-            Active { preset_id: fallback.unwrap_or_else(|| MIXDOG.to_owned()), raw: Some(raw), failure: Some(Failure::invalid(diagnostics)) }
+            let (preset_id, role_overrides) = files
+                .read(&lkg_root(data_dir).join(ACTIVE_FILE))
+                .and_then(|bytes| parse_active_selection(&bytes).ok())
+                .unwrap_or_else(|| (MIXDOG.to_owned(), BTreeMap::new()));
+            Active { preset_id, role_overrides, raw: Some(raw), failure: Some(Failure::invalid(diagnostics)) }
         }
     }
 }

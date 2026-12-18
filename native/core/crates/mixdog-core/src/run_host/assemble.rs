@@ -1453,7 +1453,8 @@ impl HostRunParts {
 
     /// [`Self::next_request`] as `nextMainRequest` returns it (`side-question.mjs:64-99`): the tools taken through
     /// `snapshotProviderRequestTools` (the request boundary's [`boundary_tools`]), and `user_message` appended to the
-    /// transcript. `None` where `nextMainRequest` is null.
+    /// transcript. `None` where `nextMainRequest` is null, except that a delegated agent's session is rebuilt too: the local
+    /// diagnostic snapshot reads any loaded conversation.
     pub async fn snapshot_request(
         &self,
         thread: &ThreadId,
@@ -1462,7 +1463,7 @@ impl HostRunParts {
         loaded: (Vec<(mixdog_core_api::ids::ItemId, Value)>, u64),
         user_message: Option<&str>,
     ) -> Option<(Arc<dyn mixdog_core_api::domain::provider::ProviderAdapter>, mixdog_core_api::domain::provider::ModelRequest)> {
-        self.rebuild_request(thread, header, surface, loaded, user_message, Owners::Main).await
+        self.rebuild_request(thread, header, surface, loaded, user_message, Owners::Any).await
     }
 
     pub(crate) fn rebuildable_header(header: &Header, owners: Owners) -> bool {
@@ -1734,13 +1735,24 @@ impl RunParts for HostRunParts {
     async fn start_on_ready_route(&self, thread: &ThreadId) {
         let Some(header) = self.live_header(thread) else { return };
         let Some(host) = self.services.seams.hop_host(thread, &header).filter(|host| host.session().is_some()) else { return };
-        if let Err(error) = RouteHop::new(host).start_on_ready_route().await {
-            tracing::warn!(thread = thread.as_str(), "[route] the new session stays on the route it was created on: {error}");
+        match RouteHop::new(host).start_on_ready_route().await {
+            // The thread was composed for the route it was created on; the one it moved to may not keep its harness pin.
+            Ok(true) => {
+                if let Err(error) = self.services.turn_settings.settle_created(thread).await {
+                    tracing::warn!(thread = thread.as_str(), "[route] the new session is not composed for the route it moved to: {error}");
+                }
+            }
+            Ok(false) => {}
+            Err(error) => tracing::warn!(thread = thread.as_str(), "[route] the new session stays on the route it was created on: {error}"),
         }
     }
 
     async fn reconcile_turn(&self, thread: &ThreadId, admitted: Header, conversation: bool) -> Result<Header, TurnError> {
         self.services.turn_settings.reconcile_admitted(thread, conversation, admitted.get("pendingRoute")).await.map_err(refuse)
+    }
+
+    async fn settle_landed(&self, thread: &ThreadId, header: Header) -> Result<Header, TurnError> {
+        Ok(self.services.turn_settings.settle_landed(thread).await.map_err(refuse)?.unwrap_or(header))
     }
 
     async fn refresh_mcp(&self, thread: &ThreadId) -> Result<(), TurnError> {

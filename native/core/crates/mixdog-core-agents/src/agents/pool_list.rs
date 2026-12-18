@@ -462,6 +462,13 @@ fn active_turn_started(row: &Row, working: bool) -> Value {
     if stamp_ms(turn) > stamp_ms(Some(&settled_at(row))) { or_null(&[turn]) } else { Value::Null }
 }
 
+/// A settled outcome's last turn start, so its duration can be shown: the stored `turnStartedAt` (`turn`) when it is not
+/// later than the outcome's settle identity (`settled`), else null. `turnStartedAt` itself stays the live turn's only.
+fn last_turn_started(turn: Option<&Value>, settled: f64) -> Value {
+    let started = stamp_ms(turn);
+    if started <= 0.0 || started > settled { Value::Null } else { or_null(&[turn]) }
+}
+
 type Headers = HashMap<String, Option<Row>>;
 
 struct Assembly<'a> {
@@ -470,6 +477,8 @@ struct Assembly<'a> {
     headers: &'a Headers,
     live: &'a dyn PoolLive,
     fixes: Vec<SettleFix>,
+    /// The stored `turnStartedAt` of each fix's row, in `fixes`' order: the stored identity decides the last turn start.
+    fix_starts: Vec<Value>,
     settled_before_work: HashMap<String, f64>,
 }
 
@@ -499,6 +508,7 @@ impl Assembly<'_> {
             .unwrap_or_else(|| iso(self.now).map_or_else(|| json_number(self.now), Value::String));
         let turns = row.get("startedTurns").and_then(Value::as_u64).unwrap_or(0);
         self.fixes.push(SettleFix { session_id: session_id.to_owned(), turns, candidate: candidate.clone() });
+        self.fix_starts.push(row.get("turnStartedAt").cloned().unwrap_or(Value::Null));
         candidate
     }
 
@@ -620,14 +630,19 @@ impl Assembly<'_> {
         out.insert("createdAt".into(), or_null(&[row.get("createdAt"), session_get("createdAt")]));
         out.insert("updatedAt".into(), or_null(&[row.get("updatedAt"), session_get("updatedAt")]));
         let fallback = or_null(&[row.get("updatedAt"), session_get("updatedAt")]);
-        if outcome {
+        // Only a settled outcome has a last turn: an orphaned worker (`unknown`) and an unconfirmed cancel show none.
+        let last_turn = if outcome {
             let identity = self.settle_candidate(&session_id, row, fallback);
+            let last_turn = last_turn_started(row.get("turnStartedAt"), stamp_ms(Some(&identity)));
             out.insert("idleSince".into(), identity.clone());
             out.insert("settledAt".into(), identity);
+            last_turn
         } else {
             out.insert("idleSince".into(), idle_since(row, working, fallback));
             out.insert("settledAt".into(), Value::Null);
-        }
+            Value::Null
+        };
+        out.insert("lastTurnStartedAt".into(), last_turn);
         out.insert("reapAt".into(), or_null(&[row.get("reapAt")]));
         out.insert("cwd".into(), text_or_null(clean_value(first_truthy(&[row.get("cwd"), session_get("cwd")]))));
         out.insert("clientHostPid".into(), pid(first_truthy(&[row.get("clientHostPid"), session_get("clientHostPid")])));
@@ -798,15 +813,20 @@ impl AgentPool {
             headers.insert(id.clone(), header);
         }
         let running = self.live.running();
-        let (mut rows, fixes, settled_before_work) = self.assemble(&child_rows, agent_index.as_ref(), lead_index.as_ref(), &running, &headers)?;
+        let (mut rows, fixes, fix_starts, settled_before_work) =
+            self.assemble(&child_rows, agent_index.as_ref(), lead_index.as_ref(), &running, &headers)?;
         if !fixes.is_empty() {
-            let fixed: HashMap<String, Value> = fixes.iter().map(|fix| fix.session_id.clone()).zip(self.store.settle_identities(&fixes).await).collect();
+            let identities = self.store.settle_identities(&fixes).await;
+            let fixed: HashMap<String, (Value, Value)> =
+                fixes.iter().map(|fix| fix.session_id.clone()).zip(identities.into_iter().zip(fix_starts)).collect();
             for row in rows.iter_mut().filter_map(Value::as_object_mut) {
-                if let Some(identity) = fixed.get(&clean_value(row.get("sessionId"))) {
+                if let Some((identity, started)) = fixed.get(&clean_value(row.get("sessionId"))) {
                     row.insert("settledAt".into(), identity.clone());
                     if !identity.is_null() {
                         row.insert("idleSince".into(), identity.clone());
                     }
+                    // The last turn is the one the stored identity settled, which may differ from the listed candidate.
+                    row.insert("lastTurnStartedAt".into(), last_turn_started(Some(started), stamp_ms(Some(identity))));
                 }
             }
         }
@@ -821,7 +841,7 @@ impl AgentPool {
         lead_index: Option<&Value>,
         running: &HashSet<String>,
         headers: &Headers,
-    ) -> Result<(Vec<Value>, Vec<SettleFix>, HashMap<String, f64>), PoolError> {
+    ) -> Result<(Vec<Value>, Vec<SettleFix>, Vec<Value>, HashMap<String, f64>), PoolError> {
         let now = self.live.now();
         let mut by_id: HashMap<String, &Value> = HashMap::new();
         for row in child_rows {
@@ -856,7 +876,7 @@ impl AgentPool {
             }
             tombstone_blocks(&work, find_tombstone(&work, &tombstones))
         };
-        let mut pass = Assembly { now, running, headers, live: &*self.live, fixes: Vec::new(), settled_before_work: HashMap::new() };
+        let mut pass = Assembly { now, running, headers, live: &*self.live, fixes: Vec::new(), fix_starts: Vec::new(), settled_before_work: HashMap::new() };
         let mut by_session = Row::new();
         for row in child_rows.iter().filter(|row| !is_reaped(&clean_value(get(row, "sessionId")))) {
             if let Some(projected) = pass.project_child(row) {
@@ -874,7 +894,7 @@ impl AgentPool {
         pass.prune_orphans(&mut by_session, &live_leads);
         let mut rows: Vec<Value> = by_session.into_iter().map(|(_, row)| row).collect();
         sort_by_start_then_tag(&mut rows);
-        Ok((rows, pass.fixes, pass.settled_before_work))
+        Ok((rows, pass.fixes, pass.fix_starts, pass.settled_before_work))
     }
 
     /// `withLiveTodo`, `withLiveUsage`, `withLedgerToken` and `withTurnProgress`, in Node's order.

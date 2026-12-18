@@ -709,3 +709,71 @@ test('AgentsPanel shows model · steps · elapsed while active and model · work
   assert.equal(done.elapsed, '5m ago');
   assert.equal(done.seps, 2);
 });
+
+test("a finished agent's worked time reads the pool's kept lastTurnStartedAt before startedAt, and it never marks the row active", async (t) => {
+  const { AgentsPanel } = await import('./island-agent-list.tsx');
+  const { islandAgentRows } = await import('./agent-activity-model.ts');
+  const { root, document } = mount(t);
+  const baseNow = Date.now();
+  const emptyUsage = {
+    agentTokens: null,
+    cacheHitRate: null,
+    costUsd: null,
+    costFloor: false,
+    agentsFloor: false,
+    agentRowTokens: new Map(),
+    agentRowFloors: new Set(),
+  };
+  const pool = [
+    lead,
+    worker('kept-turn', {
+      startedAt: baseNow - 900_000,
+      turnStartedAt: null,
+      lastTurnStartedAt: iso(baseNow - 130_000),
+      settledAt: iso(baseNow - 10_000),
+      idleSince: iso(baseNow - 10_000),
+    }),
+  ];
+  await act(async () =>
+    root.render(
+      React.createElement(AgentsPanel, {
+        sessionId: 'lead-a',
+        agents: islandAgentRows(pool, 'lead-a'),
+        shellKeys: null,
+        usage: emptyUsage,
+        onClose() {},
+      })
+    )
+  );
+  const status = document.querySelector('.agent-pool-row[data-agent-tag="kept-turn"] .agent-activity-status');
+  assert.equal(status.querySelector('.agent-row-worked')?.textContent, '2:00');
+  assert.notEqual(status.querySelector('.agent-activity-elapsed')?.dataset.state, 'running');
+
+  // A reused agent whose turn ended in the millisecond it began worked for no time, not since its spawn.
+  const instant = iso(baseNow - 10_000);
+  const instantPool = [
+    lead,
+    worker('instant-turn', {
+      startedAt: baseNow - 900_000,
+      turnStartedAt: null,
+      lastTurnStartedAt: instant,
+      settledAt: instant,
+      idleSince: instant,
+    }),
+  ];
+  await act(async () =>
+    root.render(
+      React.createElement(AgentsPanel, {
+        sessionId: 'lead-a',
+        agents: islandAgentRows(instantPool, 'lead-a'),
+        shellKeys: null,
+        usage: emptyUsage,
+        onClose() {},
+      })
+    )
+  );
+  const instantRow = document.querySelector('.agent-pool-row[data-agent-tag="instant-turn"]');
+  assert.ok(instantRow);
+  assert.equal(instantRow.querySelector('.agent-row-worked'), null);
+  assert.doesNotMatch(instantRow.textContent, /14:5\d/);
+});

@@ -48,14 +48,17 @@ function rememberTurnStart(ownerSessionId: string, agent: DesktopAgentPoolRow): 
   }
 }
 
-/** How long a finished agent ran: prefers the turn's start (direct or remembered while active) and falls back to `startedAt` when the pool cleared `turnStartedAt` on settle. */
+/** How long a finished agent ran: prefers the turn's start (direct, the pool's kept `lastTurnStartedAt`, or remembered
+ *  while active) and falls back to `startedAt`. */
 function workedMs(ownerSessionId: string, agent: DesktopAgentPoolRow, end: number): number {
   const key = turnStartKey(ownerSessionId, agent);
   const remembered = key ? lastTurnStarts.get(key) ?? 0 : 0;
   const direct = timeMs(agent.turnStartedAt);
+  const kept = timeMs(agent.lastTurnStartedAt);
   const start =
-    (direct && end > direct ? direct : 0) ||
-    (remembered && end > remembered ? remembered : 0) ||
+    (direct && end >= direct ? direct : 0) ||
+    (kept && end >= kept ? kept : 0) ||
+    (remembered && end >= remembered ? remembered : 0) ||
     timeMs(agent.startedAt);
   return start && end > start ? end - start : 0;
 }

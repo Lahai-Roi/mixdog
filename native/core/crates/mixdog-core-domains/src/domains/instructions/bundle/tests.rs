@@ -831,3 +831,158 @@ async fn concurrent_edit_during_rollback_is_preserved() {
     assert!(warnings.iter().any(|warning| warning.contains("modified concurrently")), "{warnings:?}");
     assert!(!target.data.path().join("output-styles/mine.md").exists());
 }
+
+const ROLE_ACTIVE: &str = "{\"presetId\":\"my-lite\",\"roleOverrides\":{\"lead\":\"freedog\",\"reviewer\":\"my-lite\"}}";
+
+fn with_active(bundle: &Value, text: &str) -> Value {
+    let mut changed = bundle.clone();
+    changed["sections"]["harness"]["files"]["harness/active.json"] = json!(text);
+    changed
+}
+
+fn changes_of(preview: &Value, id: &str) -> Value {
+    preview["preview"]["sections"].as_array().unwrap().iter().find(|section| section["id"] == id).unwrap()["changes"].clone()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_role_only_change_is_previewed_applied_and_converges() {
+    let mut source = source().await;
+    let exported = source.export().await;
+    let bundle = with_active(&exported["bundle"], ROLE_ACTIVE);
+    let mut target = source_like().await;
+    let before = std::fs::read(target.data.path().join("harness/active.json")).unwrap();
+
+    let preview = target.preview(&bundle).await;
+    assert_eq!(status_of(&preview, "harness").0, "change");
+    assert_eq!(
+        changes_of(&preview, "harness"),
+        json!([{ "key": "harness/active.json", "before": "my-lite", "after": { "presetId": "my-lite", "roleOverrides": { "lead": "freedog", "reviewer": "my-lite" } } }])
+    );
+    assert_eq!(std::fs::read(target.data.path().join("harness/active.json")).unwrap(), before, "a preview writes nothing");
+
+    let result = target.apply_as(&bundle, Some(json!(["harness"])), None, Origin::Local).await.unwrap();
+    assert_eq!(result["applied"], json!(["harness"]));
+    let want = json!({ "presetId": "my-lite", "roleOverrides": { "lead": "freedog", "reviewer": "my-lite" } });
+    for rel in ["harness/active.json", "harness/lkg/active.json"] {
+        let stored: Value = serde_json::from_slice(&std::fs::read(target.data.path().join(rel)).unwrap()).unwrap();
+        assert_eq!(stored, want, "{rel}");
+    }
+    let archive = target.data.path().join(result["archive"].as_str().unwrap());
+    assert!(std::fs::read_to_string(archive.join("files/harness/active.json")).unwrap().contains("my-lite"), "the replaced selection is archived");
+    assert_eq!(status_of(&target.preview(&bundle).await, "harness").0, "same");
+    let restored = target.export().await;
+    let files = restored["bundle"]["sections"]["harness"]["files"].as_object().unwrap();
+    assert_eq!(serde_json::from_str::<Value>(files["harness/active.json"].as_str().unwrap()).unwrap(), want);
+
+    let legacy = with_active(&exported["bundle"], "{\"presetId\":\"my-lite\"}");
+    let back = target.preview(&legacy).await;
+    assert_eq!(status_of(&back, "harness").0, "change", "a legacy active.json is a whole selection: it clears the overrides");
+    assert_eq!(changes_of(&back, "harness")[0]["after"], json!("my-lite"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn role_overrides_naming_bad_roles_or_unknown_presets_make_the_harness_section_invalid() {
+    let mut source = source().await;
+    let exported = source.export().await;
+    let mut target = rig(json!({ "defaultsVersion": 3 })).await;
+    for text in [
+        "{\"presetId\":\"my-lite\",\"roleOverrides\":{\"Worker\":\"freedog\"}}",
+        "{\"presetId\":\"my-lite\",\"roleOverrides\":{\"../x\":\"freedog\"}}",
+        "{\"presetId\":\"my-lite\",\"roleOverrides\":{\"@assigned\":\"freedog\"}}",
+        "{\"presetId\":\"my-lite\",\"roleOverrides\":{\"reviewer\":\"absent-preset\"}}",
+        "{\"presetId\":\"my-lite\",\"roleOverrides\":{\"reviewer\":\"con\"}}",
+        "{\"presetId\":\"my-lite\",\"roleOverrides\":{\"reviewer\":5}}",
+        "{\"presetId\":\"my-lite\",\"roleOverrides\":null}",
+        "{\"presetId\":\"my-lite\",\"other\":1}",
+    ] {
+        let (status, reason) = status_of(&target.preview(&with_active(&exported["bundle"], text)).await, "harness");
+        assert_eq!(status, "invalid", "{text}: {reason:?}");
+        assert!(reason.is_some_and(|reason| !reason.is_empty()), "{text}");
+    }
+    assert!(!target.data.path().join("harness/active.json").exists());
+    let ok = target.preview(&with_active(&exported["bundle"], ROLE_ACTIVE)).await;
+    assert_eq!(status_of(&ok, "harness").0, "change", "a role may take a shipped preset or one the bundle brings");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_keeps_a_preset_a_role_override_selected_meanwhile() {
+    let concurrent = "{\"presetId\":\"mixdog\",\"roleOverrides\":{\"reviewer\":\"my-lite\"}}";
+    let (target, warnings) = rollback_after_concurrent_selection(concurrent, concurrent).await;
+    assert!(warnings.iter().any(|warning| warning.contains("activated concurrently")), "{warnings:?}");
+    assert!(target.data.path().join("harness/presets/my-lite/preset.json").exists(), "the preset a role selects stays");
+    assert_eq!(std::fs::read_to_string(target.data.path().join("harness/active.json")).unwrap(), concurrent);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_keeps_a_preset_selected_through_the_last_good_copy_of_a_malformed_active_file() {
+    let selected = "{\"presetId\":\"mixdog\",\"roleOverrides\":{\"reviewer\":\"my-lite\"}}";
+    let (target, warnings) = rollback_after_concurrent_selection("{ not json", selected).await;
+    assert!(warnings.iter().any(|warning| warning.contains("activated concurrently")), "{warnings:?}");
+    assert!(target.data.path().join("harness/presets/my-lite/preset.json").exists(), "runtime still serves the preset from the last good copy");
+    assert_eq!(std::fs::read_to_string(target.data.path().join("harness/active.json")).unwrap(), "{ not json");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_removes_the_imported_preset_when_the_malformed_active_file_has_no_last_good_selection_of_it() {
+    let (target, warnings) = rollback_after_concurrent_selection("{ not json", "{\"presetId\":\"mixdog\"}").await;
+    assert!(!warnings.iter().any(|warning| warning.contains("activated concurrently")), "{warnings:?}");
+    assert!(!target.data.path().join("harness/presets/my-lite").exists());
+}
+
+/// Imports the source's harness section into an empty install, then replaces `active.json` and its last good copy as a
+/// concurrent save would, and rolls the import back. Returns the install and the rollback's warnings.
+async fn rollback_after_concurrent_selection(active: &str, lkg: &str) -> (Rig, Vec<String>) {
+    let mut source = source().await;
+    let exported = source.export().await;
+    let target = rig(json!({ "defaultsVersion": 3 })).await;
+    let paths = InstructionPaths {
+        shipped_orchestration: std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../src/orchestration"),
+        shipped_output_styles: std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../src/output-styles"),
+        shipped_rules: std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../src/rules"),
+        shipped_harness: harness::shipped_presets_dir(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../src")),
+        data_dir: target.data.path().to_owned(),
+    };
+    let tokens = mixdog_rt::testing::tokens();
+    let plans = on_lane(tokens.interactive_io, &tokio_util::sync::CancellationToken::new(), {
+        let paths = paths.clone();
+        let doc = target.config.full();
+        let bundle = exported["bundle"].clone();
+        move |lane| {
+            let parsed = parse_bundle(&bundle).unwrap();
+            plan_all(lane, &paths, &doc, &parsed, false)
+        }
+    })
+    .await
+    .unwrap();
+    let work: Vec<Plan> = plans.into_iter().filter(|plan| plan.id == "harness" && plan.status == cfg::Status::Change).collect();
+    assert_eq!(work.len(), 1);
+    let outcome = on_lane(tokens.durability_io, &tokio_util::sync::CancellationToken::new(), {
+        let paths = paths.clone();
+        move |lane| exclusive(&paths, || apply_files(lane, &paths, "op", &work, b"{}", Vec::new(), true))
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(outcome.ready_all);
+
+    std::fs::write(target.data.path().join("harness/active.json"), active).unwrap();
+    std::fs::write(target.data.path().join("harness/lkg/active.json"), lkg).unwrap();
+    let pending = outcome.pending.unwrap();
+    let archive_name = outcome.archive;
+    let steps = outcome.journal;
+    let staging_dirs = outcome.staging_dirs;
+    let warnings = on_lane(tokens.durability_io, &tokio_util::sync::CancellationToken::new(), move |lane| {
+        exclusive(&paths, || finalize_rollback(lane, &paths.data_dir, &archive_name, pending, steps, &staging_dirs))
+    })
+    .await
+    .unwrap();
+    (target, warnings)
+}
+
+/// An install in the state `source()` leaves its harness files in, with nothing else of it.
+async fn source_like() -> Rig {
+    let mut rig = rig(json!({ "defaultsVersion": 3 })).await;
+    rig.save(json!({ "group": "harness", "id": "my-lite", "cloneFrom": "mixdog", "label": "Lite" })).await.unwrap();
+    rig.save(json!({ "group": "harness", "id": "active", "presetId": "my-lite" })).await.unwrap();
+    rig
+}

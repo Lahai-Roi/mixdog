@@ -146,11 +146,12 @@ async fn an_overlay_composed_from_its_reads_is_the_one_read_from_the_disk() {
 fn the_active_preset_pins_only_the_models_it_applies_to() {
     let data = tempfile::tempdir().unwrap();
     let plugin = plugin_root();
-    let pin = |model: &str| harness_pin(&LiveFiles, &plugin, data.path(), model).map(|(preset, _)| preset);
+    let pin = |model: &str| harness_pin(&LiveFiles, &plugin, data.path(), harness::LEAD_ROLE, model).map(|(preset, _, _)| preset);
     assert_eq!(pin("claude-opus-5-5"), None, "no active.json is mixdog");
     write(data.path(), &[("harness/active.json", r#"{"presetId":"freedog"}"#)]);
     assert_eq!(pin("claude-opus-5-5").as_deref(), Some("freedog"));
-    let (_, knobs) = harness_pin(&LiveFiles, &plugin, data.path(), "claude-opus-5-5").expect("pinned");
+    let (_, knobs, revision) = harness_pin(&LiveFiles, &plugin, data.path(), harness::LEAD_ROLE, "claude-opus-5-5").expect("pinned");
+    assert_eq!(revision, OverlayFiles::new(&LiveFiles, &plugin, data.path(), harness::FREEDOG).revision(), "the revision of the same preset");
     assert_eq!((knobs.delivery_shell_chars, knobs.idle_auto_clear, knobs.repeat_fail_limit), (Some(24_000), None, Some(3)));
     assert!(knobs.neutral_wording(), "the shipped freedog pin carries the Freedog wording");
     assert_eq!(pin("anthropic-oauth/claude-opus-5-5").as_deref(), Some("freedog"));
@@ -161,4 +162,58 @@ fn the_active_preset_pins_only_the_models_it_applies_to() {
     assert_eq!(pin("claude-opus-5-5"), None, "an active preset that does not exist pins nothing");
     write(data.path(), &[("harness/active.json", r#"{"presetId":"mixdog"}"#)]);
     assert_eq!(pin("claude-opus-5-5"), None);
+}
+
+/// A role takes the preset its override names, else the active one, and the preset must take the role: a default (not
+/// overridden) preset stays the Lead's, an explicit override reaches a delegated role through `@assigned`, an override to
+/// `mixdog` is mixdog whatever the active preset, and a role the model does not match falls back to mixdog, never to
+/// another preset.
+#[test]
+fn a_roles_pin_follows_its_override_and_the_presets_roles() {
+    let data = tempfile::tempdir().unwrap();
+    let plugin = plugin_root();
+    let pin = |role: &str, model: &str| harness_pin(&LiveFiles, &plugin, data.path(), role, model).map(|(preset, _, _)| preset);
+    let opus = "claude-opus-5-5";
+    // Legacy `active.json` (no overrides): freedog is the Lead's alone.
+    write(data.path(), &[("harness/active.json", r#"{"presetId":"freedog"}"#)]);
+    assert_eq!(pin(harness::LEAD_ROLE, opus).as_deref(), Some("freedog"));
+    for role in ["worker", "heavy-worker", "reviewer", "my-custom-role"] {
+        assert_eq!(pin(role, opus), None, "{role}: a default preset does not reach a delegated role");
+    }
+    write(
+        data.path(),
+        &[
+            (
+                "harness/active.json",
+                r#"{"presetId":"freedog","roleOverrides":{"heavy-worker":"freedog","reviewer":"mixdog","my-custom-role":"freedog","lead":"mixdog"}}"#,
+            ),
+            (
+                "harness/presets/leadonly/preset.json",
+                r#"{"schemaVersion":1,"id":"leadonly","label":"Lead only","base":"freedog","appliesTo":{"roles":["lead"],"models":["*"]}}"#,
+            ),
+        ],
+    );
+    assert_eq!(pin("heavy-worker", opus).as_deref(), Some("freedog"), "an explicit override reaches the role through @assigned");
+    assert_eq!(pin("my-custom-role", opus).as_deref(), Some("freedog"), "a custom role too");
+    assert_eq!(pin("reviewer", opus), None, "an override to mixdog is mixdog");
+    assert_eq!(pin(harness::LEAD_ROLE, opus), None, "the Lead's own override to mixdog wins over the active preset");
+    assert_eq!(pin("worker", opus), None, "a role with no override keeps the default, which is the Lead's alone");
+    assert_eq!(pin("heavy-worker", "claude-sonnet-4-5"), None, "a model the preset does not name is mixdog");
+    let (_, knobs, _) = harness_pin(&LiveFiles, &plugin, data.path(), "heavy-worker", opus).expect("pinned");
+    assert!(knobs.neutral_wording() && knobs.eager_native.is_some(), "the worker freezes the preset's knobs");
+    // A preset whose roles do not take `@assigned` reaches no delegated role, even explicitly; nothing stands in for it.
+    write(data.path(), &[("harness/active.json", r#"{"presetId":"freedog","roleOverrides":{"heavy-worker":"leadonly","worker":"gone"}}"#)]);
+    assert_eq!(pin("heavy-worker", opus), None);
+    assert_eq!(pin("worker", opus), None, "an override to a preset that cannot be used is mixdog, not the active preset");
+    assert_eq!(pin(harness::LEAD_ROLE, opus).as_deref(), Some("freedog"));
+}
+
+/// The first composition of a delegated agent asks whether its pinned preset applies to the route it starts on.
+#[test]
+fn a_pinned_preset_applies_only_to_the_models_it_names() {
+    let data = tempfile::tempdir().unwrap();
+    let plugin = plugin_root();
+    assert!(harness_applies(&LiveFiles, &plugin, data.path(), harness::FREEDOG, "anthropic-oauth/claude-opus-5-5"));
+    assert!(!harness_applies(&LiveFiles, &plugin, data.path(), harness::FREEDOG, "claude-sonnet-4-5"));
+    assert!(!harness_applies(&LiveFiles, &plugin, data.path(), "gone", "claude-opus-5-5"));
 }

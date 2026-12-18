@@ -390,6 +390,89 @@ async fn a_settled_outcome_keeps_the_identity_first_listed_until_new_work_settle
     assert_eq!(stale.0, json!(iso(NOW).unwrap()));
 }
 
+/// A settled worker keeps showing when its last turn began (`lastTurnStartedAt`), so its duration can be shown, while
+/// `turnStartedAt` stays the live turn's alone; a working row and a start later than the settle show none.
+#[tokio::test]
+async fn a_settled_worker_shows_its_last_turn_start_and_no_live_turn() {
+    let mut done = worker("s_done", "done", "completed");
+    done["turnStartedAt"] = json!(NOW - 9_000.0);
+    done["finishedAt"] = json!(NOW - 2_000.0);
+    let mut failed = worker("s_failed", "failed", "failed");
+    failed["turnStartedAt"] = json!(NOW - 8_000.0);
+    failed["finishedAt"] = json!(NOW - 3_000.0);
+    let mut busy = worker("s_busy", "busy", "running");
+    busy["turnStartedAt"] = json!(NOW - 500.0);
+    let mut never = worker("s_never", "never", "completed");
+    never["finishedAt"] = json!(NOW - 1_000.0);
+    let mut rig = Rig::default();
+    rig.workers = vec![done, failed, busy, never];
+    rig.running.insert("s_busy".into());
+    let rows = list(rig).await;
+    let by_tag = |tag: &str| rows.iter().find(|row| row["tag"] == tag).unwrap().clone();
+    let shown = |tag: &str| {
+        let row = by_tag(tag);
+        (row["turnStartedAt"].clone(), row["lastTurnStartedAt"].clone())
+    };
+    assert_eq!(shown("done"), (Value::Null, json!(NOW - 9_000.0)));
+    assert_eq!(shown("failed"), (Value::Null, json!(NOW - 8_000.0)));
+    assert_eq!(shown("busy"), (json!(NOW - 500.0), Value::Null));
+    assert_eq!(shown("never"), (Value::Null, Value::Null));
+    assert!(number(&by_tag("done")["settledAt"]) >= NOW - 9_000.0, "the duration runs from the start to the settle");
+}
+
+/// Only a settled outcome shows a last turn start: a declared run nothing runs any more (`unknown`) and a cancel not yet
+/// confirmed (`cancel-unconfirmed`) show none, whatever settle stamps their rows hold.
+#[tokio::test]
+async fn a_worker_with_no_settled_outcome_shows_no_last_turn_start() {
+    let mut orphan = worker("s_orphan", "orphan", "running");
+    orphan["turnStartedAt"] = json!(NOW - 9_000.0);
+    orphan["finishedAt"] = json!(NOW - 2_000.0);
+    orphan["updatedAt"] = json!(NOW - 1_000.0);
+    let mut unconfirmed = worker("s_unconfirmed", "unconfirmed", "cancel-unconfirmed");
+    unconfirmed["turnStartedAt"] = json!(NOW - 9_000.0);
+    unconfirmed["cancelledAt"] = json!(NOW - 1_000.0);
+    unconfirmed["updatedAt"] = json!(NOW - 1_000.0);
+    let mut rig = Rig::default();
+    rig.workers = vec![orphan, unconfirmed];
+    let rows = list(rig).await;
+    let by_tag = |tag: &str| rows.iter().find(|row| row["tag"] == tag).unwrap().clone();
+    let orphan = by_tag("orphan");
+    assert_eq!(orphan["status"], "unknown");
+    assert_eq!((&orphan["turnStartedAt"], &orphan["lastTurnStartedAt"], &orphan["settledAt"]), (&Value::Null, &Value::Null, &Value::Null));
+    let unconfirmed = by_tag("unconfirmed");
+    assert_eq!(unconfirmed["status"], "cancel-unconfirmed");
+    assert_eq!(
+        (&unconfirmed["turnStartedAt"], &unconfirmed["lastTurnStartedAt"], &unconfirmed["settledAt"]),
+        (&Value::Null, &Value::Null, &Value::Null)
+    );
+}
+
+/// The last turn start is weighed against the settle identity the store keeps, not the one this listing proposed: a start
+/// later than the proposal but not than the stored identity (a clock skewed ahead) shows, and one later than the stored
+/// identity shows none.
+#[tokio::test]
+async fn the_last_turn_start_is_weighed_against_the_stored_settle_identity() {
+    let listed = |stamps: Value, stored: Value| {
+        let mut row = worker("s1", "a1", "completed");
+        for (key, value) in stamps.as_object().unwrap() {
+            row[key] = value.clone();
+        }
+        let settled = Arc::new(Mutex::new(HashMap::from([("s1".to_owned(), (1_u64, stored))])));
+        let rig = Rig { workers: vec![row], settled, ..Rig::default() };
+        async move {
+            let rows = list(rig).await;
+            (rows[0]["settledAt"].clone(), rows[0]["lastTurnStartedAt"].clone())
+        }
+    };
+    // The turn began after the listing's clock (the proposal is the listing's own time), before the stored identity.
+    let ahead = listed(json!({ "startedTurns": 1, "turnStartedAt": NOW + 5_000.0 }), json!(NOW + 6_000.0)).await;
+    assert_eq!(ahead, (json!(NOW + 6_000.0), json!(NOW + 5_000.0)));
+    // The proposal (its finish) is after the start, the stored identity before it.
+    let behind =
+        listed(json!({ "startedTurns": 1, "turnStartedAt": NOW - 3_000.0, "finishedAt": NOW - 1_000.0 }), json!(NOW - 8_000.0)).await;
+    assert_eq!(behind, (json!(NOW - 8_000.0), Value::Null));
+}
+
 #[tokio::test]
 async fn active_turn_keeps_its_origin_across_later_asks_and_replaces_only_settled_turn_stamps() {
     let mut active = worker("s_active", "active", "running");

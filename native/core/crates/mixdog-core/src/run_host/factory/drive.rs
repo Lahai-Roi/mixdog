@@ -247,6 +247,11 @@ fn apply_header_change(header: &mut mixdog_store::schema::record::Header, change
     header.extend(change.set);
 }
 
+/// Whether headers `a` and `b` name the same provider and model.
+fn same_route(a: &mixdog_store::schema::record::Header, b: &mixdog_store::schema::record::Header) -> bool {
+    ["provider", "model"].iter().all(|key| a.get(*key) == b.get(*key))
+}
+
 /// A turn of the loop begins on `header`: the agent is told, and the session leaves it once its header no longer names
 /// the agent's own session (one that stayed would be resumed later without the turns the loop ran meanwhile). A change
 /// the store could not write is held by the session and written ahead of every record this turn stores; `Err(())` only
@@ -642,7 +647,8 @@ async fn prepare_drive(
     let injected = is_injected(&input_body);
     // Node's `await reconcileTurnSettings()` of the turn preparation: a gate that moved since the last turn
     // reaches this one through the header, before the request is assembled.
-    let header = match parts.reconcile_turn(&thread, header, mixdog_core_session::session::thread_settings::has_conversation_messages(&prior)).await {
+    let conversation = mixdog_core_session::session::thread_settings::has_conversation_messages(&prior);
+    let header = match parts.reconcile_turn(&thread, header, conversation).await {
         Ok(header) => header,
         Err(error) => return Err(RunOutcome::Failed(error)),
     };
@@ -723,7 +729,15 @@ async fn prepare_drive(
             let Some(agents) = outside.clone() else {
                 return Err(failed("the selected route requires an outside agent host", Value::Null));
             };
-            let mut next_header = next_header;
+            // An empty thread composed at the turn start for the route it left is composed again for the one it landed on.
+            let mut next_header = if !conversation && !same_route(&header, &next_header) {
+                match parts.settle_landed(&thread, next_header).await {
+                    Ok(settled) => settled,
+                    Err(error) => return Err(RunOutcome::Failed(error)),
+                }
+            } else {
+                next_header
+            };
             if leave_old_agent {
                 let closing = port.closing();
                 match leave_agent(agents.as_ref(), &thread, &header, &closing, &handover).await {
@@ -738,7 +752,20 @@ async fn prepare_drive(
             post_switch_notice(&port, notice).await;
             Start::Outside(agents, next_header)
         }
-        Ok(super::PreflightTurn::Loop(landed)) => Start::Loop { header, preflight: Some(*landed), agent_refusal: None },
+        Ok(super::PreflightTurn::Loop(mut landed)) => {
+            if landed.landed && !conversation {
+                let moved = std::mem::take(&mut landed.header);
+                landed.header = match parts.settle_landed(&thread, moved).await {
+                    Ok(settled) => settled,
+                    Err(error) => {
+                        let closing = port.closing();
+                        flush_buffered_switches(Some(&landed.switch_bus), &closing).await;
+                        return Err(RunOutcome::Failed(error));
+                    }
+                };
+            }
+            Start::Loop { header, preflight: Some(*landed), agent_refusal: None }
+        }
         Ok(super::PreflightTurn::Continue) => {
             let agents = outside.clone().filter(|agents| agents.serves(&header));
             let agent_refusal = agents.as_ref().and_then(|agents| agents.refusal(&header));

@@ -244,7 +244,8 @@ fn route_rules_apply(meta: &[(String, String)], provider: &str, model: &str) -> 
     models.is_empty() || models.iter().any(|p| route_pattern_matches(p, &model_id) || route_pattern_matches(p, leaf))
 }
 
-/// `buildRouteRulesContent`: the `rules/routes/*.md` files bound to this provider and model.
+/// `buildRouteRulesContent`: the `rules/routes/*.md` files bound to this provider and model. A block marked for the Lead
+/// stays out of an agent's rules, as in the shared ones (the shipped routes carry no such marker; a preset's may).
 pub fn build_route_rules_content(
     files: &dyn PromptFiles,
     plugin_root: &Path,
@@ -252,6 +253,7 @@ pub fn build_route_rules_content(
     model: &str,
     omit_tools: &[String],
     allow_tools: Option<&[String]>,
+    owner_is_agent: bool,
 ) -> String {
     let dir = plugin_root.join("rules").join("routes");
     let mut parts = Vec::new();
@@ -265,7 +267,7 @@ pub fn build_route_rules_content(
             parts.push(body);
         }
     }
-    omit_tool_routes(&parts.join("\n"), omit_tools, allow_tools, false)
+    omit_tool_routes(&parts.join("\n"), omit_tools, allow_tools, owner_is_agent)
 }
 
 /// `_buildBaseRules` (BP1): the shared tool policy, then this route's rules.
@@ -280,7 +282,7 @@ pub fn build_base_rules(
 ) -> String {
     [
         build_shared_tool_content(files, plugin_root, omit_tools, allow_tools, owner_is_agent),
-        build_route_rules_content(files, plugin_root, provider, model, omit_tools, allow_tools),
+        build_route_rules_content(files, plugin_root, provider, model, omit_tools, allow_tools, owner_is_agent),
     ]
     .into_iter()
     .filter(|s| !s.is_empty())

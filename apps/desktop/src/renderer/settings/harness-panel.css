@@ -117,6 +117,51 @@
   font-family: var(--mx-font-mono, monospace);
   font-size: var(--mx-font-meta);
 }
+.harness-topbar .harness-subtitle,
+.harness-assign .harness-subtitle {
+  margin: 0;
+}
+.harness-assign {
+  display: grid;
+  gap: 10px;
+}
+.harness-assign-rows {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+.harness-assign-row {
+  display: grid;
+  grid-template-columns: minmax(120px, 220px) minmax(0, 1fr);
+  align-items: center;
+  gap: 4px 12px;
+  min-width: 0;
+}
+.harness-assign-role {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 6px;
+  min-width: 0;
+  font-size: var(--mx-font-ui);
+  overflow-wrap: anywhere;
+}
+.harness-assign-role code {
+  color: var(--mx-text-muted);
+  font-family: var(--mx-font-mono, monospace);
+  font-size: var(--mx-font-meta);
+}
+.harness-panel .harness-assign-select.mx-select-root {
+  width: 100%;
+  min-width: 0;
+  max-width: 360px;
+}
+.harness-assign-warn {
+  grid-column: 2;
+}
+.harness-assign-foot {
+  margin-top: 0;
+}
 .harness-main {
   display: grid;
   grid-template-columns: minmax(180px, 220px) minmax(0, 1fr);
@@ -390,11 +435,16 @@
 }
 
 @container (max-width: 560px) {
-  .harness-main {
+  .harness-main,
+  .harness-assign-row {
     grid-template-columns: minmax(0, 1fr);
   }
+  .harness-assign-warn {
+    grid-column: auto;
+  }
   .harness-panel .harness-preset-select.mx-select-root,
-  .harness-panel .harness-session-select.mx-select-root {
+  .harness-panel .harness-session-select.mx-select-root,
+  .harness-panel .harness-assign-select.mx-select-root {
     flex-basis: 100%;
     width: 100%;
     max-width: none;

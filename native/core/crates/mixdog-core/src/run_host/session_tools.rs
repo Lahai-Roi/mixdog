@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use mixdog_core_api::domain::approval::ActionKind;
+use mixdog_core_api::domain::harness_knobs::HarnessKnobs;
 use mixdog_core_api::domain::tool::{Freeform, StoredTool, Tool, ToolContext, ToolOutcome, ToolSpec};
 use mixdog_js::{JsRegex, js_trim};
 use mixdog_mcp::McpHub;
@@ -21,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::agent_variants::{VariantError, check_pool};
 use super::assemble::SessionTools;
-use super::tool_surface::{ROUTE_TOOL_ORDER, bind_edit_dialect, filter_model_edit_tool_names, fixed_surface_mode, holds_edit_tool};
+use super::tool_surface::{ROUTE_TOOL_ORDER, bind_edit_dialect, filter_model_edit_tool_names, fixed_surface_mode, harness_described, holds_edit_tool};
 
 type Tools = Vec<Arc<dyn Tool>>;
 
@@ -253,6 +254,67 @@ impl Tool for EditDialect {
     }
 }
 
+/// A tool sent under the definitions of a session pinned to a Freedog-based preset ([`harness_described`]), run as itself.
+struct HarnessWorded {
+    spec: ToolSpec,
+    agent: Option<ToolSpec>,
+    inner: Arc<dyn Tool>,
+}
+
+#[async_trait]
+impl Tool for HarnessWorded {
+    fn spec(&self) -> &ToolSpec {
+        &self.spec
+    }
+
+    fn agent_spec(&self) -> Option<&ToolSpec> {
+        self.agent.as_ref()
+    }
+
+    fn freeform(&self) -> Option<&Freeform> {
+        self.inner.freeform()
+    }
+
+    fn runnable(&self) -> bool {
+        self.inner.runnable()
+    }
+
+    fn outbound_kind(&self, args: &Value) -> Option<ActionKind> {
+        self.inner.outbound_kind(args)
+    }
+
+    fn bot_outbound_kind(&self, args: &Value) -> Option<ActionKind> {
+        self.inner.bot_outbound_kind(args)
+    }
+
+    async fn call(&self, ctx: &ToolContext, args: Value) -> ToolOutcome {
+        self.inner.call(ctx, args).await
+    }
+}
+
+/// `tool` as a session whose knobs carry the Freedog wording sends it: the wording its stored catalog holds
+/// ([`harness_described`]), so the request and the catalog describe it alike. A tool the wording leaves as it is is
+/// returned as it is.
+fn harness_worded(tool: Arc<dyn Tool>, knobs: &HarnessKnobs) -> Arc<dyn Tool> {
+    // Only `shell` and `task` have a pinned wording: every other tool skips building its doc.
+    let worded = |spec: &ToolSpec| matches!(js_trim(&spec.name), "shell" | "task");
+    if !worded(tool.spec()) && !tool.agent_spec().is_some_and(worded) {
+        return tool;
+    }
+    let reword = |spec: &ToolSpec| {
+        let doc = harness_described(json!({ "name": spec.name, "description": spec.description, "inputSchema": spec.input_schema }), knobs);
+        let description = doc.get("description").and_then(Value::as_str).map_or_else(|| spec.description.clone(), str::to_owned);
+        let input_schema = doc.get("inputSchema").cloned().unwrap_or(Value::Null);
+        (description != spec.description || input_schema != spec.input_schema).then(|| ToolSpec { description, input_schema, ..spec.clone() })
+    };
+    let spec = reword(tool.spec());
+    let agent = tool.agent_spec().and_then(reword);
+    if spec.is_none() && agent.is_none() {
+        return tool;
+    }
+    Arc::new(HarnessWorded { spec: spec.unwrap_or_else(|| tool.spec().clone()), agent: agent.or_else(|| tool.agent_spec().cloned()), inner: tool })
+}
+
 /// `tool` as `model`'s session holds it: itself, or its dialect-bound twin when a definition of it has the token
 /// (`held`: the session holds that edit tool).
 fn bound_to_model(tool: Arc<dyn Tool>, model: &str, held: bool) -> Arc<dyn Tool> {
@@ -386,6 +448,7 @@ impl SessionToolBuilder {
         let fixed = fixed_surface_mode(header.get("deferredProviderMode"), header.get("toolExposureMode"));
         let held_edit = holds_edit_tool(header, model);
         let excluded: HashSet<&str> = surface.route_excluded.iter().map(|(name, _)| name.as_str()).collect();
+        let worded = HarnessKnobs::from_header(header).filter(HarnessKnobs::neutral_wording);
         // First occurrence wins across resolved -> bridge -> standalone, matching `.chain().find()`.
         let mut live_by_name: HashMap<&str, &Arc<dyn Tool>> = HashMap::with_capacity(resolved.len() + bridge.len() + standalone.len());
         for tool in resolved.iter().chain(&bridge).chain(&standalone) {
@@ -417,6 +480,10 @@ impl SessionToolBuilder {
                     return Some(if fixed { retained } else { bound_to_model(retained, model, held_edit) });
                 }
                 live.map(|tool| bound_to_model(tool, model, held_edit))
+            })
+            .map(|tool| match &worded {
+                Some(knobs) => harness_worded(tool, knobs),
+                None => tool,
             })
             .collect();
         let builtins = tools.iter().map(name).filter(|n| is_builtin(n)).map(str::to_owned).collect();
@@ -751,5 +818,64 @@ mod tests {
         let denied = header(json!({ "tools": [{ "name": "shell" }, { "name": "edit" }], "disallowedTools": ["edit", "apply_patch", "write"] }));
         assert!(!holds_edit_tool(&denied, "claude-opus-4-6"), "a held tool the session denies is not held");
         assert!(holds_edit_tool(&header(json!({ "tools": [], "deferredToolCatalog": [{ "name": "apply_patch" }] })), "gpt-5"));
+    }
+
+    struct NoServers;
+    impl SessionMcp for NoServers {
+        fn tools(&self, _: Option<&str>, _: &Path) -> Tools {
+            Vec::new()
+        }
+    }
+
+    struct NoSkills;
+    #[async_trait]
+    impl SkillsListed for NoSkills {
+        async fn any_for(&self, _: &Path) -> Result<bool, String> {
+            Ok(false)
+        }
+    }
+
+    /// The request of a session pinned to a Freedog-based preset sends `shell` and `task` in the wording its stored catalog
+    /// holds, to the Lead and to a delegated agent alike (`task`'s agent text included); an unpinned or `mixdog`-pinned
+    /// session, and every other tool, is sent the registered text.
+    #[tokio::test]
+    async fn a_pinned_session_is_sent_the_neutral_shell_and_task_wording() {
+        let shell_text = "Run programs. Never use shell for dedicated-tool work: cat→read. Git runs here.";
+        let shell: Arc<dyn Tool> = Arc::new(Stub(ToolSpec { description: shell_text.into(), ..spec_of("shell") }));
+        let output = |cap: &str| format!("read/wait only. Up to {cap} chars shared across stdout/stderr; full logs preserved.");
+        let schema = json!({ "type": "object", "properties": { "output": { "type": "string", "description": output("6,000") } } });
+        let task: Arc<dyn Tool> = Arc::new(Agented(ToolSpec { input_schema: schema, ..spec_of("task") }));
+        let builder = SessionToolBuilder::new(vec![shell, task, stub("read")], Arc::new(NoServers), Arc::new(NoSkills)).expect("the pool");
+        let surface = SessionSurface { active_tools: ["shell", "task", "read"].map(String::from).to_vec(), ..SessionSurface::default() };
+        let knobs = json!({ "deliveryShellChars": 24000, "freedogWording": true });
+        let worded_shell = "Run programs. Git runs here. Output up to 24,000 chars is delivered whole; longer output keeps its head and tail and names the full log.";
+        for (header, worded) in [
+            (json!({}), false),
+            (json!({ "harnessKnobs": knobs }), false),
+            (json!({ "harnessPresetId": "mixdog", "harnessKnobs": knobs }), false),
+            (json!({ "harnessPresetId": "freedog", "harnessKnobs": knobs }), true),
+        ] {
+            let tools = builder.tools(header.as_object().expect("header"), &surface).await.expect("the tools").tools;
+            let of = |name: &str| tools.iter().find(|tool| tool.spec().name == name).cloned().expect("listed");
+            assert_eq!(of("shell").spec().description, if worded { worded_shell } else { shell_text }, "{header}");
+            let cap = if worded { "24,000" } else { "6,000" };
+            for spec in [of("task").spec().clone(), of("task").agent_spec().cloned().expect("the agent's task")] {
+                assert_eq!(spec.input_schema["properties"]["output"]["description"], json!(output(cap)), "{header}");
+            }
+            assert_eq!(of("read").spec(), &spec_of("read"), "{header}");
+        }
+    }
+
+    /// A tool the pinned wording does not cover is handed back as the same tool, never rebuilt; `shell` and `task` are
+    /// reworded.
+    #[test]
+    fn the_pinned_wording_hands_back_every_other_tool_as_it_is() {
+        let knobs = HarnessKnobs { delivery_shell_chars: Some(24_000), freedog_wording: Some(true), ..HarnessKnobs::default() };
+        for name in ["read", "edit", "worktree", "mcp__unity__scene"] {
+            let tool = stub(name);
+            assert!(Arc::ptr_eq(&harness_worded(tool.clone(), &knobs), &tool), "{name}");
+        }
+        let shell: Arc<dyn Tool> = Arc::new(Stub(ToolSpec { description: "Run programs. Never use shell for dedicated-tool work: cat→read.".into(), ..spec_of("shell") }));
+        assert!(!Arc::ptr_eq(&harness_worded(shell.clone(), &knobs), &shell), "shell is reworded");
     }
 }

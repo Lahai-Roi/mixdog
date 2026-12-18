@@ -60,6 +60,19 @@ pub trait TurnSettings: Send + Sync + 'static {
         self.reconcile(thread, conversation).await
     }
 
+    /// An empty thread a preflight has just moved to another route, after its first composition: the thread's header once it
+    /// is composed for the route it landed on where its harness pin does not hold there; `None` when nothing moved. A host
+    /// that composes no prompt composes nothing.
+    async fn settle_landed(&self, _thread: &ThreadId) -> Result<Option<Header>, String> {
+        Ok(None)
+    }
+
+    /// A newly created empty thread moved onto a ready route before its first turn: updates its prompt/pin without
+    /// consuming the initial Turn-1 MCP fold (`deferredInitialRefreshPending`), and retains a pending check on failure.
+    async fn settle_created(&self, _thread: &ThreadId) -> Result<(), String> {
+        Ok(())
+    }
+
     /// `refreshDeferredMcpToolCatalog(session)`: the thread's MCP catalog follows the live registry. A host
     /// with no MCP catalog has nothing to refresh.
     async fn refresh_mcp(&self, _thread: &ThreadId) -> Result<(), String> {
@@ -110,6 +123,14 @@ impl TurnSettings for LateTurnSettings {
 
     async fn reconcile(&self, thread: &ThreadId, conversation: bool) -> Result<Header, String> {
         self.host()?.reconcile(thread, conversation).await
+    }
+
+    async fn settle_landed(&self, thread: &ThreadId) -> Result<Option<Header>, String> {
+        self.host()?.settle_landed(thread).await
+    }
+
+    async fn settle_created(&self, thread: &ThreadId) -> Result<(), String> {
+        self.host()?.settle_created(thread).await
     }
 
     async fn refresh_mcp(&self, thread: &ThreadId) -> Result<(), String> {

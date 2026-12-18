@@ -286,6 +286,7 @@ async fn the_list_adds_the_active_choice_and_each_preset() {
     assert_eq!(items.len(), 8 + 3);
     let harness: Vec<&Value> = items.iter().filter(|item| item["group"] == "harness").collect();
     assert_eq!((harness[0]["id"].clone(), harness[0]["presetId"].clone()), (json!("active"), json!("mixdog")));
+    assert_eq!(harness[0]["roleOverrides"], json!({}), "the capability signal is there even with no override");
     let mixdog = harness[1];
     assert_eq!((mixdog["id"].clone(), mixdog["label"].clone(), mixdog["mode"].clone(), mixdog["active"].clone()), (json!("mixdog"), json!("Mixdog 기본"), json!("none"), json!(true)));
     let freedog = harness[2];
@@ -410,7 +411,7 @@ async fn a_preset_patch_keeps_the_other_keys_and_validates_the_result() {
     let protected = rig.save(json!({ "group": "harness", "id": "lite", "preset": { "rules": { "disabled": ["lead/LEAD"] } } })).await.unwrap_err();
     assert_eq!(code_of(protected), "HARNESS_INVARIANT");
     let models = rig.save(json!({ "group": "harness", "id": "lite", "preset": { "appliesTo": { "models": ["claude-opus-5*"] } } })).await.unwrap();
-    assert_eq!(models["appliesTo"], json!({ "roles": ["lead"], "models": ["claude-opus-5*"] }), "a partial appliesTo keeps its roles");
+    assert_eq!(models["appliesTo"], json!({ "roles": ["lead", "@assigned"], "models": ["claude-opus-5*"] }), "a partial appliesTo keeps its roles");
     assert_eq!(models["disabled"], json!(["shared/00-core", "shared/25-plan"]));
     assert!(rig.save(json!({ "group": "harness", "id": "lite", "preset": { "tools": {} } })).await.is_err());
     assert!(rig.archived().iter().any(|path| path == "presets/lite/preset.json"));
@@ -484,7 +485,7 @@ async fn a_patch_starts_from_the_inherited_sections() {
     assert!(inherited.get("problem").is_none(), "{inherited}");
 
     let models = rig.save(json!({ "group": "harness", "id": "lite", "preset": { "appliesTo": { "models": ["claude-opus-5*"] } } })).await.unwrap();
-    assert_eq!(models["appliesTo"], json!({ "roles": ["lead"], "models": ["claude-opus-5*"] }));
+    assert_eq!(models["appliesTo"], json!({ "roles": ["lead", "@assigned"], "models": ["claude-opus-5*"] }));
     let disabled = rig.save(json!({ "group": "harness", "id": "lite", "preset": { "rules": { "disabled": ["shared/00-core"] } } })).await.unwrap();
     assert_eq!((disabled["mode"].clone(), disabled["disabled"].clone()), (json!("replace"), json!(["shared/00-core", "shared/25-plan"])));
     let stored: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
@@ -551,6 +552,99 @@ async fn reserved_ids_are_never_active() {
         assert_eq!(active["presetId"], "mixdog", "{reserved}");
         assert!(active.get("problem").is_some(), "{active}");
     }
+}
+
+fn stored_active(rig: &Rig, rel: &str) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(rig.data.path().join(rel)).unwrap()).unwrap()
+}
+
+/// A caller that sends no `roleOverrides` keeps the stored ones; an empty object clears them; both files are published
+/// together and the listing shows which roles each preset serves.
+#[tokio::test]
+async fn a_legacy_activation_keeps_role_overrides_and_an_empty_object_clears_them() {
+    let mut rig = rig().await;
+    rig.save(json!({ "group": "harness", "id": "my-lite", "cloneFrom": "freedog", "label": "My Lite" })).await.unwrap();
+    let saved = rig
+        .save(json!({ "group": "harness", "id": "active", "presetId": "mixdog", "roleOverrides": { "reviewer": "my-lite", "lead": "freedog" } }))
+        .await
+        .unwrap();
+    assert_eq!((saved["presetId"].clone(), saved["roleOverrides"].clone()), (json!("mixdog"), json!({ "lead": "freedog", "reviewer": "my-lite" })));
+    let want = json!({ "presetId": "mixdog", "roleOverrides": { "lead": "freedog", "reviewer": "my-lite" } });
+    assert_eq!(stored_active(&rig, "harness/active.json"), want);
+    assert_eq!(stored_active(&rig, "harness/lkg/active.json"), want);
+
+    let items = rig.call("instructions/listInstructionFiles", json!({})).await.unwrap();
+    let roles_of = |id: &str| items.as_array().unwrap().iter().find(|item| item["group"] == "harness" && item["id"] == id).unwrap()["activeRoles"].clone();
+    assert_eq!((roles_of("freedog"), roles_of("my-lite"), roles_of("mixdog")), (json!(["lead"]), json!(["reviewer"]), json!([])));
+
+    let legacy = rig.save(json!({ "group": "harness", "id": "active", "presetId": "freedog" })).await.unwrap();
+    assert_eq!((legacy["presetId"].clone(), legacy["roleOverrides"].clone()), (json!("freedog"), json!({ "lead": "freedog", "reviewer": "my-lite" })));
+    assert_eq!(stored_active(&rig, "harness/active.json")["roleOverrides"], json!({ "lead": "freedog", "reviewer": "my-lite" }));
+
+    let cleared = rig.save(json!({ "group": "harness", "id": "active", "presetId": "freedog", "roleOverrides": {} })).await.unwrap();
+    assert_eq!(cleared["roleOverrides"], json!({}));
+    assert_eq!(stored_active(&rig, "harness/active.json"), json!({ "presetId": "freedog" }));
+    assert_eq!(stored_active(&rig, "harness/lkg/active.json"), json!({ "presetId": "freedog" }));
+}
+
+/// A role key that is not a canonical agent id, a target that is not a usable preset and a `roleOverrides` that is not an
+/// object are refused whole; a preset that only its last good copy serves is no target.
+#[tokio::test]
+async fn role_overrides_naming_bad_roles_or_unusable_presets_are_refused() {
+    let mut rig = rig().await;
+    for overrides in [
+        json!({ "Worker": "freedog" }),
+        json!({ "../x": "freedog" }),
+        json!({ "a b": "freedog" }),
+        json!({ "": "freedog" }),
+        json!({ "@assigned": "freedog" }),
+        json!({ "maintainer": "freedog" }),
+        json!({ "worker": "nope" }),
+        json!({ "worker": "../x" }),
+        json!({ "worker": 7 }),
+        json!([]),
+        json!(null),
+    ] {
+        let refused = rig.save(json!({ "group": "harness", "id": "active", "presetId": "freedog", "roleOverrides": overrides.clone() })).await;
+        assert!(refused.is_err(), "{overrides}");
+    }
+    assert!(!rig.data.path().join("harness/active.json").exists(), "a refused write leaves no file");
+
+    rig.save(json!({ "group": "harness", "id": "my-lite", "cloneFrom": "freedog" })).await.unwrap();
+    rig.save(json!({ "group": "harness", "id": "active", "presetId": "mixdog", "roleOverrides": { "reviewer": "my-lite" } })).await.unwrap();
+    let before = std::fs::read(rig.data.path().join("harness/active.json")).unwrap();
+    std::fs::write(rig.data.path().join("harness/presets/my-lite/preset.json"), "{ broken").unwrap();
+    let kept = rig.save(json!({ "group": "harness", "id": "active", "presetId": "freedog" })).await.unwrap_err();
+    assert_eq!(code_of(kept), "HARNESS_INVARIANT", "the kept override names a preset only its last good copy serves");
+    let named = rig.save(json!({ "group": "harness", "id": "active", "presetId": "freedog", "roleOverrides": { "worker": "my-lite" } })).await.unwrap_err();
+    assert_eq!(code_of(named), "HARNESS_INVARIANT");
+    assert_eq!(std::fs::read(rig.data.path().join("harness/active.json")).unwrap(), before);
+    let cleared = rig.save(json!({ "group": "harness", "id": "active", "presetId": "freedog", "roleOverrides": {} })).await.unwrap();
+    assert_eq!(cleared["roleOverrides"], json!({}));
+}
+
+/// A preset a role override names cannot be reset, as the active one cannot; resetting `active` drops the overrides with
+/// it, archiving both files.
+#[tokio::test]
+async fn a_preset_named_by_a_role_override_cannot_be_reset() {
+    let mut rig = rig().await;
+    rig.save(json!({ "group": "harness", "id": "my-lite", "cloneFrom": "freedog" })).await.unwrap();
+    rig.save(json!({ "group": "harness", "id": "active", "presetId": "mixdog", "roleOverrides": { "reviewer": "my-lite" } })).await.unwrap();
+    assert_eq!(code_of(rig.reset("harness", "my-lite", None).await.unwrap_err()), "HARNESS_PRESET_ACTIVE");
+    assert!(rig.data.path().join("harness/presets/my-lite").exists());
+
+    rig.save(json!({ "group": "harness", "id": "active", "presetId": "mixdog", "roleOverrides": {} })).await.unwrap();
+    rig.save(json!({ "group": "harness", "id": "other", "cloneFrom": "freedog" })).await.unwrap();
+    rig.save(json!({ "group": "harness", "id": "active", "presetId": "freedog", "roleOverrides": { "worker": "other" } })).await.unwrap();
+    assert_eq!(code_of(rig.reset("harness", "other", None).await.unwrap_err()), "HARNESS_PRESET_ACTIVE");
+    assert_eq!(rig.reset("harness", "my-lite", None).await.unwrap(), json!({ "group": "harness", "id": "my-lite", "archived": true }));
+
+    let back = rig.reset("harness", "active", None).await.unwrap();
+    assert_eq!((back["presetId"].clone(), back["roleOverrides"].clone()), (json!("mixdog"), json!({})));
+    assert!(!rig.data.path().join("harness/active.json").exists());
+    let archived = rig.archived();
+    assert!(archived.iter().any(|path| path == "active.json") && archived.iter().any(|path| path == "lkg/active.json"), "{archived:?}");
+    assert_eq!(rig.reset("harness", "other", None).await.unwrap(), json!({ "group": "harness", "id": "other", "archived": true }));
 }
 
 /// Activation waits for the harness folder's lock, which a preset reset holds too.

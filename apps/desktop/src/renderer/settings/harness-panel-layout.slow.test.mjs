@@ -24,9 +24,11 @@ const MOUNT = `
   import { SettingsView } from "./settings/SettingsView";
 
   const LIST = [
-    { group: "harness", id: "active", presetId: "my-lite", revision: "act-1" },
+    { group: "harness", id: "active", presetId: "my-lite", revision: "act-1",
+      roleOverrides: { "a-custom-role-with-a-rather-long-identifier": "freedog", lead: "gone" } },
     { group: "harness", id: "mixdog", label: "Mixdog default", shipped: true, readOnly: true, mode: "none", revision: "m-1", contentRevision: "mc-1" },
-    { group: "harness", id: "freedog", label: "Freedog", shipped: true, readOnly: true, mode: "replace", revision: "f-1", contentRevision: "fc-1" },
+    { group: "harness", id: "freedog", label: "Freedog", shipped: true, readOnly: true, mode: "replace", revision: "f-1", contentRevision: "fc-1",
+      appliesTo: { roles: ["lead", "@assigned"], models: ["*"] } },
     { group: "harness", id: "my-lite", label: "My Lite with a rather long preset name", base: "freedog", mode: "replace",
       disabled: ["shared/25-plan"], inertKeys: ["tools", "skills", "offload", "compaction", "loopGuard", "meter"],
       revision: "ml-1", contentRevision: "mlc-1" },
@@ -148,7 +150,7 @@ const measure = (page) =>
     const body = document.querySelector('.mixdog-settings__body');
     const outside = [
       ...document.querySelectorAll(
-        '.harness-panel :is(.harness-topbar, .harness-badge, .harness-context, .harness-context-fields, .harness-pane, .harness-tabs, .mx-select-root, .settings-action, textarea, .harness-tree-item, .harness-pre, .harness-strip)'
+        '.harness-panel :is(.harness-topbar, .harness-badge, .harness-context, .harness-context-fields, .harness-pane, .harness-tabs, .mx-select-root, .settings-action, textarea, .harness-tree-item, .harness-pre, .harness-strip, .harness-assign-row, .harness-assign-role, .harness-assign-warn)'
       ),
     ]
       .filter((node) => {
@@ -165,6 +167,9 @@ const measure = (page) =>
       bodyOverflow: body.scrollWidth - body.clientWidth,
       tree: box('.harness-pane--tree').toJSON(),
       editor: box('.harness-pane--editor').toJSON(),
+      roleName: box('.harness-assign-row:nth-child(2) .harness-assign-role').toJSON(),
+      roleSelect: box('.harness-assign-row:nth-child(2) .harness-assign-select').toJSON(),
+      roleWarnings: document.querySelectorAll('.harness-assign-warn').length,
     };
   });
 
@@ -176,6 +181,8 @@ test('desktop width: the block tree and the editor sit side by side and the page
   assert.ok(layout.bodyOverflow <= 1, `horizontal overflow ${layout.bodyOverflow}px`);
   assert.ok(layout.tree.right <= layout.editor.left + 0.5, 'tree left of the editor');
   assert.ok(Math.abs(layout.tree.top - layout.editor.top) < 1, 'tree and editor share a top line');
+  assert.ok(layout.roleName.right <= layout.roleSelect.left + 0.5, 'a role name sits left of its preset');
+  assert.equal(layout.roleWarnings, 1, 'a missing preset assigned to a role is named');
   await page.close();
 });
 
@@ -187,5 +194,6 @@ test('phone width: the panes stack in one column inside the screen', async () =>
   assert.ok(layout.bodyOverflow <= 1, `horizontal overflow ${layout.bodyOverflow}px`);
   assert.ok(layout.tree.bottom <= layout.editor.top + 0.5, 'editor below the tree');
   assert.ok(layout.editor.right <= 412 && layout.editor.left >= 0);
+  assert.ok(layout.roleName.bottom <= layout.roleSelect.top + 0.5, 'a role preset stacks below its name');
   await page.close();
 });

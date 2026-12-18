@@ -567,20 +567,32 @@ impl ToolSurface<'_> {
         true
     }
 
-    /// The stored entries of [`REFRESHED_WITH_RETIREMENT`] replaced by the registered definitions (the agent's for an agent-owned
-    /// session, its edit dialect bound) where their description changed; whether any was.
+    /// The stored entries of [`REFRESHED_WITH_RETIREMENT`] replaced by the registered definitions where their description
+    /// changed; whether any was.
     fn refresh_retirement_texts(&self, session: &mut Value) -> bool {
+        self.refresh_registered(session, &REFRESHED_WITH_RETIREMENT, &["description"])
+    }
+
+    /// The stored `shell` and `task` entries replaced by the registered definitions: what a session holds once a pin whose
+    /// wording ([`harness_described`]) entries stored under it may carry is withdrawn. Whether any changed.
+    pub(super) fn registered_wording(&self, session: &mut Value) -> bool {
+        self.refresh_registered(session, &["shell", "task"], &["description", "inputSchema"])
+    }
+
+    /// The stored entries of `names` replaced by the registered definitions (the agent's for an agent-owned session, its edit
+    /// dialect bound) where one of their `fields` differs; whether any was.
+    fn refresh_registered(&self, session: &mut Value, names: &[&str], fields: &[&str]) -> bool {
         let agent_owned = super::route_surface::is_agent_owner(session);
         let model = clean(session.get("model"));
         let held = session.as_object().is_some_and(|map| holds_edit_tool(map, &model));
-        let current: Vec<Value> = REFRESHED_WITH_RETIREMENT.iter().filter_map(|name| self.host.definition(name, agent_owned)).collect();
+        let current: Vec<Value> = names.iter().filter_map(|name| self.host.definition(name, agent_owned)).collect();
         let current = filter_model_edit_tools(&current, &model, held);
         let mut changed = false;
         for key in ENTRY_KEYS {
             let Some(Value::Array(items)) = session.get_mut(key) else { continue };
             for item in items.iter_mut().filter(|item| StoredTool::decode(item).publisher().is_none()) {
                 if let Some(fresh) = current.iter().find(|tool| tool_name(tool) == tool_name(item))
-                    && fresh.get("description") != item.get("description")
+                    && fields.iter().any(|field| fresh.get(*field) != item.get(*field))
                 {
                     *item = fresh.clone();
                     changed = true;
@@ -777,11 +789,10 @@ impl ToolSurface<'_> {
         // Tools a workflow switch opened stay loadable, never eager, until the prompt is rebuilt.
         let opened = clean_list(session, "workflowOpenedTools");
         names.retain(|n| !opened.contains(n));
-        // A pinned preset's eager list of the exposure narrows a Lead's eager tools; the rest stay loadable. `load_tool` is
-        // the core's own (the bridge drops it at selection).
-        if mode == "lead"
-            && let Some(eager) = HarnessKnobs::from_session(session).and_then(|knobs| if bridge { knobs.eager_bridge } else { knobs.eager_native })
-        {
+        // A pinned preset's eager list of the exposure narrows the eager tools the session's owner and mode already give it,
+        // a delegated agent's as a Lead's; it never adds one. The rest stay loadable. `load_tool` is the core's own (the
+        // bridge drops it at selection).
+        if let Some(eager) = HarnessKnobs::from_session(session).and_then(|knobs| if bridge { knobs.eager_bridge } else { knobs.eager_native }) {
             names.retain(|n| n == "load_tool" || eager.contains(n));
         }
         names
@@ -1010,7 +1021,7 @@ const SHELL_HARNESS_DROPPED: [&str; 2] = ["Never use shell for dedicated-tool wo
 /// shell restrictions the preset's rules replace
 /// are left out and the delivery cap the knobs set is stated. Every other tool is returned as is; applying it again changes
 /// nothing.
-fn harness_described(mut tool: Value, knobs: &HarnessKnobs) -> Value {
+pub(super) fn harness_described(mut tool: Value, knobs: &HarnessKnobs) -> Value {
     let cap = knobs.delivery_shell_chars.filter(|chars| *chars > 0).map(grouped);
     match tool_name(&tool).as_str() {
         "shell" => {
@@ -1564,6 +1575,36 @@ mod tests {
             let on_mixdog = json!({ "deliveryShellChars": 24000, "meterEnabled": true });
             let user = lead_session_with(&surface, provider, json!({ "harnessPresetId": "mine", "harnessKnobs": on_mixdog }));
             assert_eq!(shell_of(&user), shell_of(&plain), "{provider}");
+        }
+    }
+
+    /// A pin narrows the eager tools of every surface mode, a delegated agent's `full` or `readonly` one as a Lead's, to
+    /// those its list names: never one the mode does not give, whatever the list holds.
+    #[test]
+    fn a_pinned_surface_of_any_mode_only_narrows_its_own_defaults() {
+        let host = lead_host();
+        let surface = ToolSurface { host: &host, clock: &Fixed };
+        let schema = json!({ "type": "object", "properties": {} });
+        let tool = |name: &str| json!({ "name": name, "description": format!("{name}."), "inputSchema": schema });
+        let held: Vec<Value> = ["find", "glob", "grep", "read", "edit", "shell", "task", "agent", "load_tool"].iter().map(|name| tool(name)).collect();
+        let knobs = json!({ "eagerNative": ["read", "edit", "shell", "agent"], "eagerBridge": ["read", "edit", "shell", "agent"] });
+        for (provider, _) in LEAD_PROVIDERS {
+            for mode in ["readonly", "full", "lead"] {
+                let defaults_with = |extra: Value| {
+                    let mut session = json!({ "provider": provider, "model": "smoke", "toolSpec": "full", "tools": held });
+                    map_mut(&mut session).extend(extra.as_object().cloned().unwrap_or_default());
+                    surface.apply(&mut session, mode, &[], &ApplyOptions::default());
+                    clean_list(&session, "deferredDefaultTools")
+                };
+                let own = defaults_with(Value::Null);
+                let pinned = defaults_with(json!({ "harnessPresetId": "freedog", "harnessKnobs": knobs }));
+                assert!(pinned.iter().all(|name| own.contains(name)), "{provider} {mode}: {pinned:?} within {own:?}");
+                assert!(pinned.iter().all(|name| name == "load_tool" || ["read", "edit", "shell", "agent"].contains(&name.as_str())), "{provider} {mode}: {pinned:?}");
+                assert!(!pinned.contains(&"grep".to_owned()) && own.contains(&"grep".to_owned()), "{provider} {mode}: a default the list leaves out is narrowed away");
+                if mode == "readonly" {
+                    assert!(!pinned.iter().any(|name| ["edit", "shell", "agent"].contains(&name.as_str())), "{provider}: a read-only surface gains no writer");
+                }
+            }
         }
     }
 

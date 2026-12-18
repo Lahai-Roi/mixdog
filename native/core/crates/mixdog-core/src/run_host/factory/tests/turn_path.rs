@@ -1049,6 +1049,100 @@ async fn cancelled_preflight_and_forwarder_still_emit_persisted_route_switch_sta
     assert_eq!(stages2[0]["toProvider"], "anthropic-oauth");
 }
 
+/// A preflight that moves an empty thread to another route has the host compose it for the route it landed on before the
+/// turn is handed over (`RunParts::settle_landed`, given the landed header); a preflight that leaves the route composes
+/// nothing more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_preflight_that_moves_an_empty_thread_has_it_composed_for_the_landed_route() {
+    struct Agent;
+    #[async_trait]
+    impl OutsideAgents for Agent {
+        fn serves(&self, _: &mixdog_store::schema::record::Header) -> bool {
+            true
+        }
+        fn prompts(&self, _: &Value) -> bool {
+            true
+        }
+        async fn run(&self, _: OutsideTurn) -> RunOutcome {
+            RunOutcome::Interrupted
+        }
+        async fn unrun(&self, _: &ThreadId, _: &str) {}
+        fn loop_turn(&self, _: &ThreadId, _: &mixdog_store::schema::record::Header) -> Option<mixdog_store::schema::record::HeaderChange> {
+            None
+        }
+    }
+
+    struct Landing {
+        moves: bool,
+        landed: Mutex<Vec<Value>>,
+    }
+    #[async_trait]
+    impl crate::run_host::factory::RunParts for Landing {
+        async fn assemble(&self, _: crate::run_host::factory::AssembleInput<'_>) -> Result<crate::run_host::factory::Assembled, TurnError> {
+            unreachable!("the turn is handed to the outside agent")
+        }
+        fn outside_agents(&self) -> Option<Arc<dyn OutsideAgents>> {
+            Some(Arc::new(Agent))
+        }
+        async fn reconcile_turn(
+            &self,
+            _: &ThreadId,
+            header: mixdog_store::schema::record::Header,
+            _: bool,
+        ) -> Result<mixdog_store::schema::record::Header, TurnError> {
+            Ok(header)
+        }
+        async fn preflight_turn(
+            &self,
+            _: &ThreadId,
+            _: &mixdog_core_api::ids::TurnId,
+            header: &mixdog_store::schema::record::Header,
+            _: &tokio_util::sync::CancellationToken,
+        ) -> Result<crate::run_host::factory::PreflightTurn, TurnError> {
+            let mut next = header.clone();
+            if self.moves {
+                next.insert("model".to_owned(), json!("landed-model"));
+            }
+            Ok(crate::run_host::factory::PreflightTurn::Outside { header: next, notice: None, switch_events: Vec::new(), leave_old_agent: false })
+        }
+        async fn settle_landed(
+            &self,
+            _: &ThreadId,
+            header: mixdog_store::schema::record::Header,
+        ) -> Result<mixdog_store::schema::record::Header, TurnError> {
+            lock(&self.landed).push(header.get("model").cloned().unwrap_or(Value::Null));
+            Ok(header)
+        }
+    }
+
+    for moves in [true, false] {
+        let parts = Arc::new(Landing { moves, landed: Mutex::new(Vec::new()) });
+        let rig = Rig::new();
+        let mut deps = rig.deps_parts(rig.store.clone());
+        deps.runs = Arc::new(RunHostFactory::new(
+            mixdog_services::task_reports::runtime_state::RuntimeLiveness::new(),
+            mixdog_tools::web::NativeSearchUsageSinks::new(),
+            parts.clone(),
+        ));
+        let directory = SessionDirectory::new(Arc::new(deps));
+        let reply = directory
+            .request(request("thread/start", json!({ "opId": "op-start", "kind": "task", "projectPath": "/ws" }), "op-start"))
+            .await
+            .expect("thread/start");
+        let Reply::Subscribe(subscribe) = reply else { panic!("thread/start subscribes") };
+        let id = ThreadId::from(subscribe.result["thread"]["id"].as_str().expect("thread id"));
+        let handle = directory.handle(&id).expect("loaded");
+        handle
+            .request(request("turn/start", json!({ "threadId": id, "opId": "op-landed", "input": { "prompt": "go" } }), "op-landed"))
+            .await
+            .expect("turn/start");
+        let completed = || rig.feeds.frames(id.as_str()).into_iter().any(|(_, method, _)| method == "turn/completed").then_some(());
+        eventually_on_awaiting(|| format!("the turn ended (moves {moves})"), &[handle.stepped()], completed).await;
+        let expected = if moves { vec![json!("landed-model")] } else { Vec::new() };
+        assert_eq!(*lock(&parts.landed), expected, "moves {moves}");
+    }
+}
+
 /// Regression for Finding 1: if cancellation fires and `spawn_forwarder` closes `shown_rx` and exits BEFORE a
 /// committed mid-turn hop calls `RouteSwitchBus::push(...)`, the bus retains the event in its fallback buffer and
 /// `drive_turn` flushes it via `port.closing()` after joining the forwarder.

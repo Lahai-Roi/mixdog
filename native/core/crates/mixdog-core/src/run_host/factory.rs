@@ -306,6 +306,17 @@ pub trait RunParts: Send + Sync + 'static {
         Ok(PreflightTurn::Continue)
     }
 
+    /// An empty thread [`Self::preflight_turn`] moved to another route, after the turn start composed it: `header` (the
+    /// landed one) as the turn is built from it once the thread is composed for that route where its harness pin does not
+    /// hold there. A host that composes no prompt keeps it.
+    async fn settle_landed(
+        &self,
+        _thread: &ThreadId,
+        header: mixdog_store::schema::record::Header,
+    ) -> Result<mixdog_store::schema::record::Header, TurnError> {
+        Ok(header)
+    }
+
     /// Assembles a loop turn directly from a [`PreflightLoop`] decision without rescanning fallbacks.
     async fn assemble_preflight(&self, input: AssembleInput<'_>, _preflight: PreflightLoop) -> Result<Assembled, TurnError> {
         self.assemble(input).await

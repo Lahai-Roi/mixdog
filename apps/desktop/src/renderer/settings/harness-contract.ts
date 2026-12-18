@@ -26,6 +26,8 @@ export interface HarnessPreset {
   contentRevision: string;
   problem?: string;
   diagnostics: string[];
+  /** Roles a role override gives this preset; absent on a core without role overrides. */
+  activeRoles?: string[];
   /** Present on a `getInstructionFile('harness', id)` answer only. */
   blocks?: HarnessBlock[];
 }
@@ -34,6 +36,8 @@ export interface HarnessActive {
   group: 'harness';
   id: 'active';
   presetId: string;
+  /** Role id → preset id. Absent on a core without role overrides; `{}` when every role follows `presetId`. */
+  roleOverrides?: Record<string, string>;
   revision: string;
   problem?: string;
 }
@@ -109,6 +113,7 @@ export function parseHarnessPreset(value: unknown): HarnessPreset | undefined {
     problem: optionalStr(raw.problem),
     diagnostics: strings(raw.diagnostics),
   };
+  if (Array.isArray(raw.activeRoles)) preset.activeRoles = strings(raw.activeRoles);
   if (Array.isArray(raw.blocks)) {
     preset.blocks = raw.blocks.map(parseHarnessBlock).filter((block): block is HarnessBlock => Boolean(block));
   }
@@ -118,12 +123,143 @@ export function parseHarnessPreset(value: unknown): HarnessPreset | undefined {
 export function parseHarnessActive(value: unknown): HarnessActive | undefined {
   const raw = object(value);
   if (raw?.group !== 'harness' || raw.id !== 'active') return undefined;
-  return {
+  const active: HarnessActive = {
     group: 'harness',
     id: 'active',
-    presetId: str(raw.presetId) || 'mixdog',
+    presetId: str(raw.presetId) || MIXDOG_PRESET,
     revision: str(raw.revision),
     problem: optionalStr(raw.problem),
+  };
+  const overrides = object(raw.roleOverrides);
+  if (overrides) {
+    active.roleOverrides = Object.fromEntries(
+      Object.entries(overrides).filter((entry): entry is [string, string] => Boolean(entry[0]) && Boolean(str(entry[1])))
+    );
+  }
+  return active;
+}
+
+export const LEAD_ROLE = 'lead';
+export const MIXDOG_PRESET = 'mixdog';
+const ASSIGNED_ROLE = '@assigned';
+
+const LEAD_ONLY: readonly string[] = [LEAD_ROLE];
+const presetRoleSets = new WeakMap<object, ReadonlySet<string>>();
+
+/** The roles a preset's `appliesTo` lists; a preset that names none is Lead-only, as the core defaults it. */
+function presetRoles(preset: Pick<HarnessPreset, 'appliesTo'>): ReadonlySet<string> {
+  let roles = presetRoleSets.get(preset.appliesTo);
+  if (!roles) {
+    const listed = preset.appliesTo.roles;
+    roles = new Set(Array.isArray(listed) ? strings(listed) : LEAD_ONLY);
+    presetRoleSets.set(preset.appliesTo, roles);
+  }
+  return roles;
+}
+
+/** Whether `preset` steers `role` (harness.rs `role_matches`): the role is listed, or a delegated role was given the
+ *  preset by its own override and the list holds `@assigned`. Mixdog default steers every role. Models still
+ *  filter on top of this. */
+export function presetAppliesToRole(preset: HarnessPreset, role: string, explicit: boolean): boolean {
+  if (preset.id === MIXDOG_PRESET) return true;
+  const roles = presetRoles(preset);
+  return roles.has(role) || (explicit && role !== LEAD_ROLE && roles.has(ASSIGNED_ROLE));
+}
+
+/** The overrides to save: roles left to inherit are dropped, not stored. */
+export function prunedRoleOverrides(overrides: Readonly<Record<string, string | undefined>>): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(overrides).filter((entry): entry is [string, string] => Boolean(entry[0] && entry[1]))
+  );
+}
+
+/** A role's value with no override: it follows the default preset. */
+export const INHERITED = '';
+
+export interface Assignment {
+  presetId: string;
+  overrides: Readonly<Record<string, string>>;
+}
+
+/** One edited field: the value picked, and the saved value it replaced. */
+export interface AssignmentField {
+  to: string;
+  from: string;
+}
+
+/** Local edits over the saved assignment. Each keeps the value it replaced, so a rebase onto a newer save can tell
+ *  a field another device changed from one only edited here. */
+export interface AssignmentEdits {
+  presetId?: AssignmentField;
+  roles: Readonly<Record<string, AssignmentField>>;
+}
+
+export function savedAssignment(active: HarnessActive | undefined): Assignment {
+  return { presetId: active?.presetId ?? MIXDOG_PRESET, overrides: active?.roleOverrides ?? {} };
+}
+
+export function editedAssignment(saved: Assignment, edits: AssignmentEdits | undefined): Assignment {
+  if (!edits) return saved;
+  const overrides = { ...saved.overrides };
+  for (const [role, { to }] of Object.entries(edits.roles)) {
+    if (to === INHERITED) delete overrides[role];
+    else overrides[role] = to;
+  }
+  return { presetId: edits.presetId?.to ?? saved.presetId, overrides };
+}
+
+const savedRole = (saved: Assignment, role: string) => saved.overrides[role] ?? INHERITED;
+
+/** `edits` without the fields that already match `saved`; undefined when none is left. */
+export function settledEdits(edits: AssignmentEdits | undefined, saved: Assignment): AssignmentEdits | undefined {
+  if (!edits) return undefined;
+  const presetId = edits.presetId && edits.presetId.to !== saved.presetId ? edits.presetId : undefined;
+  const roles = Object.fromEntries(
+    Object.entries(edits.roles).filter(([role, field]) => field.to !== savedRole(saved, role))
+  );
+  if (!presetId && !Object.keys(roles).length) return undefined;
+  const unchanged = presetId === edits.presetId && Object.keys(roles).length === Object.keys(edits.roles).length;
+  return unchanged ? edits : { presetId, roles };
+}
+
+export function editDefault(edits: AssignmentEdits | undefined, saved: Assignment, to: string): AssignmentEdits {
+  return { roles: edits?.roles ?? {}, presetId: { to, from: edits?.presetId?.from ?? saved.presetId } };
+}
+
+/** `to` is a preset id, or `INHERITED` to drop the role's override. */
+export function editRole(
+  edits: AssignmentEdits | undefined,
+  saved: Assignment,
+  role: string,
+  to: string
+): AssignmentEdits {
+  const from = edits?.roles[role]?.from ?? savedRole(saved, role);
+  return { presetId: edits?.presetId, roles: { ...edits?.roles, [role]: { to, from } } };
+}
+
+export interface AssignmentRebase {
+  edits?: AssignmentEdits;
+  /** Fields another device changed to something else: their edits are dropped for the latest value. */
+  clashes: { presetId: boolean; roles: string[] };
+}
+
+/** `edits` moved onto `latest`: a field `latest` changed since it was edited takes the latest value; every other edit
+ *  stays, so another device's changes to the fields left alone here are kept. */
+export function rebaseEdits(edits: AssignmentEdits | undefined, latest: Assignment): AssignmentRebase {
+  const changed = (field: AssignmentField, now: string) => now !== field.from && now !== field.to;
+  const keep = (field: AssignmentField, now: string) => now === field.from;
+  const presetClash = Boolean(edits?.presetId && changed(edits.presetId, latest.presetId));
+  const roleEntries = Object.entries(edits?.roles ?? {});
+  const presetId = edits?.presetId && keep(edits.presetId, latest.presetId) ? edits.presetId : undefined;
+  const keptRoles = roleEntries.filter(([role, field]) => keep(field, savedRole(latest, role)));
+  const unchanged = Boolean(edits) && presetId === edits?.presetId && keptRoles.length === roleEntries.length;
+  const next = unchanged ? edits : { presetId, roles: Object.fromEntries(keptRoles) };
+  return {
+    edits: settledEdits(next, latest),
+    clashes: {
+      presetId: presetClash,
+      roles: roleEntries.filter(([role, field]) => changed(field, savedRole(latest, role))).map(([role]) => role),
+    },
   };
 }
 

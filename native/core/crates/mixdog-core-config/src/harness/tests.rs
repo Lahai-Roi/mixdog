@@ -147,6 +147,9 @@ fn the_shipped_freedog_preset_parses_cleanly() {
     let eager = preset.tools.as_ref().and_then(|tools| tools.eager.clone()).expect("eager");
     assert_eq!((eager.native.as_ref().map(Vec::len), eager.bridge.as_ref().map(Vec::len)), (Some(16), Some(16)));
     assert!(preset.applies_to.as_ref().is_some_and(|applies| applies.models.iter().any(|model| model == "gemini-4-carbon*")));
+    let applies = preset.applies_to.as_ref().expect("appliesTo");
+    assert_eq!(applies.roles, ["lead", ASSIGNED_ROLE]);
+    assert!(role_matches(applies, "lead", false) && !role_matches(applies, "worker", false) && role_matches(applies, "worker", true));
     let rules = plugin.join("rules");
     let shipped = shipped_presets_dir(&plugin);
     let loaded = load(&Disk, &Layout { upstream_rules: &rules, shipped_presets: &shipped, data_dir: Path::new("/no-data") }, FREEDOG).expect("freedog resolves");
@@ -371,12 +374,128 @@ fn the_active_choice_falls_back_to_its_last_good_copy_then_mixdog() {
     let data = Path::new("/data");
     assert_eq!(read_active(&mem, data).preset_id, MIXDOG);
     mem.put(active_file(data), &String::from_utf8(active_bytes("freedog")).expect("utf8"));
-    assert_eq!(read_active(&mem, data), Active { preset_id: FREEDOG.to_owned(), raw: Some(active_bytes("freedog")), failure: None });
+    assert_eq!(
+        read_active(&mem, data),
+        Active { preset_id: FREEDOG.to_owned(), role_overrides: BTreeMap::new(), raw: Some(active_bytes("freedog")), failure: None }
+    );
     mem.put(active_file(data), "{\"presetId\":\"../x\"}");
     let broken = read_active(&mem, data);
     assert_eq!((broken.preset_id.as_str(), broken.failure.as_ref().map(|failure| failure.problem)), (MIXDOG, Some("invalid")));
     mem.put(lkg_root(data).join(ACTIVE_FILE), "{\"presetId\":\"freedog\"}");
     assert_eq!(read_active(&mem, data).preset_id, FREEDOG);
+}
+
+fn overrides(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+    pairs.iter().map(|(role, preset)| ((*role).to_owned(), (*preset).to_owned())).collect()
+}
+
+#[test]
+fn a_plain_active_file_has_no_role_overrides_and_serializes_without_them() {
+    assert_eq!(active_bytes("freedog"), active_selection_bytes("freedog", &BTreeMap::new()));
+    let text = String::from_utf8(active_bytes("freedog")).expect("utf8");
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&text).expect("json"), json!({ "presetId": "freedog" }));
+    assert!(!text.contains("roleOverrides"));
+    assert_eq!(parse_active_selection(text.as_bytes()), Ok((FREEDOG.to_owned(), BTreeMap::new())));
+}
+
+#[test]
+fn role_overrides_round_trip_and_belong_to_one_selection() {
+    let chosen = overrides(&[("heavy-worker", "freedog"), ("lead", "freedog"), ("reviewer", "my-lite")]);
+    let bytes = active_selection_bytes(MIXDOG, &chosen);
+    let value: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+    assert_eq!(value, json!({ "presetId": "mixdog", "roleOverrides": { "heavy-worker": "freedog", "lead": "freedog", "reviewer": "my-lite" } }));
+    assert_eq!(parse_active_selection(&bytes), Ok((MIXDOG.to_owned(), chosen.clone())));
+    let mut mem = Mem::default();
+    let data = Path::new("/data");
+    mem.put(active_file(data), &String::from_utf8(bytes.clone()).expect("utf8"));
+    let active = read_active(&mem, data);
+    assert_eq!((active.preset_id.as_str(), &active.role_overrides, active.failure.is_none()), (MIXDOG, &chosen, true));
+    assert_eq!(active.preset_for_role("reviewer"), ("my-lite", true));
+    assert_eq!(active.preset_for_role("lead"), (FREEDOG, true));
+    assert_eq!(active.preset_for_role("worker"), (MIXDOG, false));
+    assert_eq!(active.referenced_presets().into_iter().collect::<Vec<_>>(), ["freedog", "mixdog", "my-lite"]);
+    let default_only = Active { preset_id: FREEDOG.to_owned(), role_overrides: BTreeMap::new(), raw: None, failure: None };
+    assert_eq!(default_only.preset_for_role("lead"), (FREEDOG, false));
+    assert_eq!(default_only.referenced_presets().into_iter().collect::<Vec<_>>(), ["freedog"]);
+}
+
+#[test]
+fn a_malformed_active_file_falls_back_to_the_whole_last_good_selection() {
+    let mut mem = Mem::default();
+    let data = Path::new("/data");
+    let chosen = overrides(&[("reviewer", "freedog")]);
+    mem.put(lkg_root(data).join(ACTIVE_FILE), &String::from_utf8(active_selection_bytes("my-lite", &chosen)).expect("utf8"));
+    for broken in ["{ not json", "{\"presetId\":\"freedog\",\"roleOverrides\":{\"../x\":\"freedog\"}}", "{\"presetId\":\"freedog\",\"extra\":1}"] {
+        mem.put(active_file(data), broken);
+        let active = read_active(&mem, data);
+        assert_eq!((active.preset_id.as_str(), &active.role_overrides), ("my-lite", &chosen), "{broken}");
+        assert_eq!(active.failure.as_ref().map(|failure| failure.problem), Some("invalid"), "{broken}");
+    }
+    mem.put(lkg_root(data).join(ACTIVE_FILE), "{ not json");
+    let active = read_active(&mem, data);
+    assert_eq!((active.preset_id.as_str(), active.role_overrides.is_empty()), (MIXDOG, true));
+}
+
+#[test]
+fn role_override_keys_are_canonical_agent_ids_and_never_folded() {
+    for role in ["lead", "worker", "heavy-worker", "front-worker", "reviewer", "custom-x", "a.b", "a1"] {
+        assert!(validate_role_override_key(role), "{role}");
+    }
+    for role in ["", " ", "Lead", "Worker", "my agent", "a_b", "-bad", "../x", "a/b", "a\\b", "a..b", "..", "@assigned", "memory", "maint", "maintainer", "explore"] {
+        assert!(!validate_role_override_key(role), "{role:?}");
+    }
+}
+
+#[test]
+fn an_active_file_with_a_bad_role_key_target_or_unknown_field_is_refused() {
+    let refuse = |text: &str| parse_active_selection(text.as_bytes()).unwrap_err().join("\n");
+    assert!(refuse("{\"presetId\":\"mixdog\",\"roleOverrides\":{\"Worker\":\"freedog\"}}").contains("\"Worker\" is not a role id"));
+    assert!(refuse("{\"presetId\":\"mixdog\",\"roleOverrides\":{\"../x\":\"freedog\"}}").contains("is not a role id"));
+    assert!(refuse("{\"presetId\":\"mixdog\",\"roleOverrides\":{\"worker\":\"../x\"}}").contains("roleOverrides.worker: \"../x\" is not a preset id"));
+    assert!(refuse("{\"presetId\":\"mixdog\",\"roleOverrides\":{\"worker\":\"Bad\"}}").contains("is not a preset id"));
+    assert!(refuse("{\"presetId\":\"mixdog\",\"roleOverrides\":null}").contains("invalid type"));
+    assert!(refuse("{\"presetId\":\"mixdog\",\"roleOverrides\":[]}").contains("invalid type"));
+    assert!(refuse("{\"presetId\":\"mixdog\",\"other\":1}").contains("unknown field"));
+    assert!(refuse("{\"roleOverrides\":{}}").contains("presetId"));
+    assert!(refuse("{\"presetId\":\"archive\"}").contains("is not a preset id"));
+    assert_eq!(parse_active_selection(b"{\"presetId\":\"mixdog\",\"roleOverrides\":{}}"), Ok((MIXDOG.to_owned(), BTreeMap::new())));
+}
+
+#[test]
+fn applies_to_roles_take_lead_the_assigned_marker_and_canonical_agent_ids() {
+    let with = |roles: serde_json::Value| {
+        let doc = json!({ "schemaVersion": 1, "id": "x", "label": "X", "base": "mixdog", "appliesTo": { "roles": roles } });
+        preset_from_value(&doc, "x").map_err(|diagnostics| diagnostics.join("\n"))
+    };
+    assert!(with(json!(["lead", "@assigned"])).is_ok());
+    assert!(with(json!(["worker", "custom-x", "@assigned"])).is_ok());
+    assert!(with(json!([])).is_ok());
+    for roles in [json!(["Lead"]), json!(["../x"]), json!([""]), json!(["maintainer"]), json!(["a_b"]), json!(["@other"]), json!(["worker", "worker"]), json!(["@assigned", "@assigned"])] {
+        assert!(with(roles.clone()).is_err(), "{roles}");
+    }
+    assert!(with(json!(["Lead"])).unwrap_err().contains("appliesTo.roles: unknown name \"Lead\""));
+    assert!(with(json!(["worker", "worker"])).unwrap_err().contains("listed twice"));
+}
+
+#[test]
+fn assigned_roles_match_only_an_explicit_override_and_never_widen_lead() {
+    let applies = |roles: &[&str]| AppliesTo { roles: roles.iter().map(|role| (*role).to_owned()).collect(), models: vec!["*".to_owned()] };
+    let freedog = applies(&["lead", ASSIGNED_ROLE]);
+    assert!(role_matches(&freedog, "lead", false));
+    assert!(role_matches(&freedog, "lead", true));
+    assert!(!role_matches(&freedog, "worker", false), "a legacy default stays Lead-only");
+    assert!(role_matches(&freedog, "worker", true));
+    assert!(role_matches(&freedog, "my-custom", true));
+    let lead_only = applies(&["lead"]);
+    assert!(role_matches(&lead_only, "lead", false));
+    assert!(!role_matches(&lead_only, "worker", true));
+    let named = applies(&["reviewer"]);
+    assert!(role_matches(&named, "reviewer", false));
+    assert!(!role_matches(&named, "worker", true));
+    let assigned_only = applies(&[ASSIGNED_ROLE]);
+    assert!(!role_matches(&assigned_only, "lead", true), "lead is matched by name only");
+    assert!(role_matches(&assigned_only, "worker", true));
+    assert!(!role_matches(&AppliesTo::default(), "worker", true));
 }
 
 #[test]

@@ -9,6 +9,7 @@
 //! the import replaced.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
 use mixdog_core_api::CoreError;
@@ -77,6 +78,7 @@ pub(super) struct Host {
 }
 
 type Files = BTreeMap<String, String>;
+type Selection = (String, BTreeMap<String, String>);
 type Doc = Map<String, Value>;
 
 // the disk
@@ -313,20 +315,23 @@ fn classify(section: &str, rel: &str) -> Result<File, String> {
     }
 }
 
-fn active_target(text: &str) -> Result<String, String> {
-    let value = harness::decode_document(text.as_bytes(), "active.json").map_err(|diagnostics| diagnostics.join("; "))?;
-    let id = value
-        .as_object()
-        .filter(|object| object.len() == 1)
-        .and_then(|object| object.get("presetId"))
-        .and_then(Value::as_str)
-        .ok_or_else(|| "active.json must hold only presetId".to_owned())?;
-    if harness::is_shipped(id) || (harness::user_preset_id(id) && safe_segment(id)) {
-        Ok(id.to_owned())
-    } else {
-        Err(format!("\"{id}\" is not a preset id"))
+/// The preset `active.json` names and the presets it gives single roles: a bundle's `active.json` is one whole selection,
+/// `{ "presetId": ... }` alone being one with no role overrides.
+fn active_selection(text: &str) -> Result<Selection, String> {
+    let (preset, overrides) = harness::parse_active_selection(text.as_bytes()).map_err(|diagnostics| diagnostics.join("; "))?;
+    for id in std::iter::once(&preset).chain(overrides.values()) {
+        if !harness::is_shipped(id) && !safe_segment(id) {
+            return Err(format!("\"{id}\" is not a preset id"));
+        }
     }
+    Ok((preset, overrides))
 }
+
+/// A selection as a change shows it: the preset id alone when no role has an override.
+fn selection_json(selection: &Selection) -> Value {
+    if selection.1.is_empty() { json!(selection.0) } else { json!({ "presetId": selection.0, "roleOverrides": selection.1 }) }
+}
+
 fn validate(rel: &str, text: &str, file: &File) -> Result<(), String> {
     let at = |why: String| format!("files.{rel}: {why}");
     if text.len() > FILE_MAX_BYTES {
@@ -346,7 +351,7 @@ fn validate(rel: &str, text: &str, file: &File) -> Result<(), String> {
             }
         }
         File::Active => {
-            active_target(text).map_err(at)?;
+            active_selection(text).map_err(at)?;
         }
         File::Preset(id) => {
             harness::parse_preset(text.as_bytes(), id).map_err(|diagnostics| at(diagnostics.join("; ")))?;
@@ -418,8 +423,8 @@ struct Plan {
     config: cfg::SectionPlan,
     files: Vec<FileWrite>,
     presets: Vec<PresetWrite>,
-    /// The preset `active.json` is to name.
-    active: Option<String>,
+    /// The selection `active.json` is to hold.
+    active: Option<Selection>,
 }
 
 impl Plan {
@@ -465,10 +470,10 @@ fn activatable<P: ReadProof>(lane: &P, paths: &InstructionPaths, target: &str, b
 fn plan_harness<P: ReadProof>(lane: &P, paths: &InstructionPaths, plan: &mut Plan, items: Vec<Item>, local: &Files) -> Result<(), String> {
     let data = &paths.data_dir;
     let mut presets: BTreeMap<String, Files> = BTreeMap::new();
-    let mut active: Option<String> = None;
+    let mut active: Option<Selection> = None;
     for item in items {
         match &item.file {
-            File::Active => active = Some(active_target(&item.text)?),
+            File::Active => active = Some(active_selection(&item.text)?),
             file => {
                 let id = file.preset().unwrap_or_default().to_owned();
                 let sub = item.rel.strip_prefix(&format!("harness/presets/{id}/")).unwrap_or_default().to_owned();
@@ -508,18 +513,21 @@ fn plan_harness<P: ReadProof>(lane: &P, paths: &InstructionPaths, plan: &mut Pla
         }
         plan.presets.push(PresetWrite { id: id.clone(), files: files.iter().map(|(sub, text)| (sub.clone(), text.clone().into_bytes())).collect() });
     }
-    if let Some(target) = active {
-        if !activatable(lane, paths, &target, &presets) {
-            return Err(format!("harness/active.json: preset \"{target}\" cannot be activated"));
+    if let Some(selection) = active {
+        let referenced: BTreeSet<&str> = std::iter::once(selection.0.as_str()).chain(selection.1.values().map(String::as_str)).collect();
+        for target in referenced {
+            if !activatable(lane, paths, target, &presets) {
+                return Err(format!("harness/active.json: preset \"{target}\" cannot be activated"));
+            }
         }
         let current = harness::read_active(&disk, data);
-        if current.failure.is_some() || current.raw.is_none() || current.preset_id != target {
+        if current.failure.is_some() || current.raw.is_none() || current.preset_id != selection.0 || current.role_overrides != selection.1 {
             plan.changes.push(cfg::Change {
                 key: "harness/active.json".into(),
-                before: current.raw.is_some().then(|| json!(current.preset_id)),
-                after: Some(json!(target)),
+                before: current.raw.is_some().then(|| selection_json(&(current.preset_id.clone(), current.role_overrides.clone()))),
+                after: Some(selection_json(&selection)),
             });
-            plan.active = Some(target);
+            plan.active = Some(selection);
         }
     }
     Ok(())
@@ -789,8 +797,8 @@ fn write_files(
         state.journal.push(step);
         sync_lkg(lane, &Disk(lane), paths, &preset.id, archive)?;
     }
-    if let Some(target) = &plan.active {
-        let bytes = harness::active_bytes(target);
+    if let Some((target, overrides)) = &plan.active {
+        let bytes = harness::active_selection_bytes(target, overrides);
         let expected = bytes_digest(&bytes);
         for active_path in [harness::active_file(data), lkg_root.join(harness::ACTIVE_FILE)] {
             let archived = archive.keep_to(&active_path)?;
@@ -843,15 +851,17 @@ fn cleanup_paths(lane: &InLane<DurabilityIo>, paths: &[PathBuf], label: &str, wa
     }
 }
 
-fn preset_is_active(lane: &InLane<DurabilityIo>, data_dir: &Path, preset_id: &str) -> Result<bool, String> {
+/// Whether the selection runtime reads from `active.json` (its last-known-good copy when it is malformed) names
+/// `preset_id`, as the default or for any role. A file that exists but cannot be read cannot be verified: that is an error.
+fn preset_is_selected(lane: &InLane<DurabilityIo>, data_dir: &Path, preset_id: &str) -> Result<bool, String> {
     match mixdog_fsio::read(lane, &harness::active_file(data_dir)) {
-        Ok(bytes) => {
-            let text = std::str::from_utf8(&bytes).map_err(|error| error.to_string())?;
-            Ok(active_target(text).is_ok_and(|active| active == preset_id))
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.to_string()),
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.to_string()),
     }
+    let active = harness::read_active(&Disk(lane), data_dir);
+    let selected = active.referenced_presets().contains(preset_id);
+    Ok(selected)
 }
 
 fn rollback_steps(
@@ -920,7 +930,7 @@ fn rollback_steps(
                 Err(error) => warnings.push(format!("rollback {}: {}", dir.display(), text_of(&error))),
             },
             UndoStep::RemovePreset { preset_id, dir, expected, lkg_dir, lkg_backup } => match if check_concurrent_activation {
-                preset_is_active(lane, data_dir, &preset_id)
+                preset_is_selected(lane, data_dir, &preset_id)
             } else {
                 Ok(false)
             } {

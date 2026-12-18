@@ -116,6 +116,7 @@ jobs:
             -p mixdog-app-protocol-params \
             -p mixdog-app-server-daemon \
             -p mixdog-core \
+            -p mixdog-core-agents \
             -p mixdog-core-api \
             -p mixdog-core-config \
             -p mixdog-core-domains \

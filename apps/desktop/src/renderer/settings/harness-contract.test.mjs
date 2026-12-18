@@ -4,15 +4,25 @@ import test from 'node:test';
 const {
   checkRuleBody,
   draftSections,
+  editDefault,
+  editedAssignment,
+  editRole,
   harnessPin,
+  INHERITED,
   lineDiff,
   markerTools,
+  parseHarnessActive,
   parseHarnessListing,
   parseHarnessPreset,
   parseHarnessRule,
   parseRequestSnapshot,
+  presetAppliesToRole,
   presetIdFor,
+  prunedRoleOverrides,
+  rebaseEdits,
   revisionDrift,
+  savedAssignment,
+  settledEdits,
 } = await import('./harness-contract.ts');
 
 const LIST = [
@@ -63,6 +73,72 @@ test('the listing keeps only harness items, marks the active preset, and is empt
   assert.deepEqual(parseHarnessListing(LIST.slice(0, 1)), { active: undefined, presets: [] });
   assert.deepEqual(parseHarnessListing(undefined), { active: undefined, presets: [] });
   assert.deepEqual(parseHarnessListing({ error: 'boom' }), { active: undefined, presets: [] });
+});
+
+test('role overrides parse only on a core that reports them; preset items carry their assigned roles', () => {
+  const legacy = parseHarnessActive({ group: 'harness', id: 'active', presetId: 'freedog', revision: 'a' });
+  assert.equal('roleOverrides' in legacy, false, 'an older core leaves the field out');
+  const none = parseHarnessActive({ group: 'harness', id: 'active', presetId: 'freedog', roleOverrides: {} });
+  assert.deepEqual(none.roleOverrides, {});
+  const some = parseHarnessActive({
+    group: 'harness',
+    id: 'active',
+    presetId: 'freedog',
+    roleOverrides: { worker: 'my-lite', reviewer: '', 'custom-role': 'freedog', bad: 3 },
+  });
+  assert.deepEqual(some.roleOverrides, { worker: 'my-lite', 'custom-role': 'freedog' });
+  assert.deepEqual(parseHarnessPreset({ ...LIST[2], activeRoles: ['worker', 7] }).activeRoles, ['worker']);
+  assert.equal('activeRoles' in parseHarnessPreset(LIST[2]), false);
+});
+
+test('a preset steers a role it lists; @assigned takes delegated roles only by explicit override; mixdog takes all', () => {
+  const preset = (roles) => parseHarnessPreset({ group: 'harness', id: 'p', ...(roles && { appliesTo: { roles } }) });
+  const assigned = preset(['lead', '@assigned']);
+  assert.equal(presetAppliesToRole(assigned, 'lead', false), true);
+  assert.equal(presetAppliesToRole(assigned, 'worker', false), false, 'a default preset stays Lead-only');
+  assert.equal(presetAppliesToRole(assigned, 'worker', true), true);
+  assert.equal(presetAppliesToRole(preset(['@assigned']), 'lead', true), false, '@assigned never takes the Lead');
+  const listed = preset(['lead', 'reviewer']);
+  assert.equal(presetAppliesToRole(listed, 'reviewer', false), true);
+  assert.equal(presetAppliesToRole(listed, 'worker', true), false);
+  assert.equal(presetAppliesToRole(preset(), 'lead', false), true, 'no roles listed is Lead-only');
+  assert.equal(presetAppliesToRole(preset(), 'worker', true), false);
+  const mixdog = parseHarnessPreset({ group: 'harness', id: 'mixdog', appliesTo: { roles: [] } });
+  assert.equal(presetAppliesToRole(mixdog, 'worker', false), true);
+  assert.deepEqual(prunedRoleOverrides({ worker: 'freedog', reviewer: '', lead: undefined }), { worker: 'freedog' });
+  const broken = parseHarnessPreset({ group: 'harness', id: 'broken', appliesTo: { roles: ['lead'] } });
+  assert.equal(presetAppliesToRole(broken, 'lead', false), true);
+  assert.equal(presetAppliesToRole(broken, 'lead', false), true, 'the cached role set answers again');
+});
+
+test('assignment edits record what they replaced, settle away when they match, and rebase onto a newer save', () => {
+  const saved = savedAssignment(
+    parseHarnessActive({ group: 'harness', id: 'active', presetId: 'freedog', roleOverrides: { reviewer: 'my-lite' } })
+  );
+  assert.deepEqual(savedAssignment(undefined), { presetId: 'mixdog', overrides: {} });
+  let edits = editRole(undefined, saved, 'worker', 'freedog');
+  edits = editRole(edits, saved, 'reviewer', INHERITED);
+  edits = editRole(edits, saved, 'lead', 'my-lite');
+  edits = editDefault(edits, saved, 'my-lite');
+  assert.deepEqual(edits.roles.reviewer, { to: INHERITED, from: 'my-lite' });
+  assert.deepEqual(editedAssignment(saved, edits), {
+    presetId: 'my-lite',
+    overrides: { worker: 'freedog', lead: 'my-lite' },
+  });
+  assert.equal(settledEdits(editRole(undefined, saved, 'reviewer', 'my-lite'), saved), undefined, 'no-op edit');
+  assert.equal(settledEdits(editDefault(undefined, saved, 'freedog'), saved), undefined);
+  assert.equal(editRole(edits, saved, 'worker', 'my-lite').roles.worker.from, INHERITED, 'the first replaced value stays');
+
+  // Another device set the Lead to Freedog, the default to Mixdog, and dropped the reviewer override meanwhile.
+  const latest = { presetId: 'mixdog', overrides: { lead: 'freedog' } };
+  const { edits: rebased, clashes } = rebaseEdits(edits, latest);
+  assert.deepEqual(clashes, { presetId: true, roles: ['lead'] });
+  assert.deepEqual(editedAssignment(latest, rebased), {
+    presetId: 'mixdog',
+    overrides: { lead: 'freedog', worker: 'freedog' },
+  });
+  assert.deepEqual(Object.keys(rebased.roles), ['worker'], 'a field both sides agree on is settled, not a clash');
+  assert.deepEqual(rebaseEdits(undefined, latest), { edits: undefined, clashes: { presetId: false, roles: [] } });
 });
 
 test('a preset answer carries its blocks; malformed entries are dropped, fields default safely', () => {
