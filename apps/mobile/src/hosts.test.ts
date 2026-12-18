@@ -137,6 +137,38 @@ test('presence: one lookup per relay, keyed by host, unknown when the relay cann
   assert.equal(old.size, 0, 'a relay without the lookup says nothing');
 });
 
+test('priority presence does not wait on a stalled secondary relay and streams updates when it settles', async () => {
+  const desk = `https://a.example/d/${DEVICE}/`;
+  const laptop = `https://b.example/d/${OTHER}/`;
+  let book = rememberHost(emptyHostBook(), { url: laptop, deviceId: OTHER }, 1, 'Laptop');
+  book = rememberHost(book, { url: desk, deviceId: DEVICE }, 2, 'Desk');
+  let releaseSecondary!: (response: Response) => void;
+  const secondaryPending = new Promise<Response>((resolve) => {
+    releaseSecondary = resolve;
+  });
+  const updates: Array<Array<[string, boolean]>> = [];
+  const doFetch = (async (url: string) => {
+    if (url.startsWith('https://b.example')) return secondaryPending;
+    return new Response(JSON.stringify({ online: { [DEVICE]: false } }), { status: 200 });
+  }) as unknown as typeof fetch;
+
+  const target = await launchTarget(book, (priorityUrl) =>
+    fetchHostPresence(book.hosts, doFetch, {
+      priorityUrl,
+      onUpdate: (map) => updates.push([...map]),
+    })
+  );
+  assert.equal(target, '', 'returns as soon as the priority origin reports offline');
+  assert.deepEqual(updates, [[[desk, false]]]);
+
+  releaseSecondary(new Response(JSON.stringify({ online: { [OTHER]: true } }), { status: 200 }));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(updates.at(-1)?.sort(), [
+    [desk, false],
+    [laptop, true],
+  ]);
+});
+
 test('the first screen offers the QR scanner and the code only, with no link field', () => {
   const html = readFileSync(new URL('./index.html', import.meta.url), 'utf8');
   const ui = readFileSync(new URL('./pairing-ui.ts', import.meta.url), 'utf8');

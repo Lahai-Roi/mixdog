@@ -41,11 +41,6 @@ if (launchApplication) {
   // Inside the phone apps a stray `<a download>` is dropped by the WebView:
   // route it to the native save bridge instead.
   if (nativeAppInfo()) void import('./native-download-hook').then((hook) => hook.installNativeDownloadHook(document));
-  if (remoteBrowser) {
-    void import('./markdown-body-loader')
-      .then((module) => module.preloadMarkdownBody())
-      .catch(() => undefined);
-  }
   const languageReady = import('./i18n').then((module) => module.initUiLanguage());
   // Web-only early CSS fetch: bootstrap still imports this module and remains
   // the readiness owner. The Electron path keeps its existing load order.
@@ -65,6 +60,7 @@ if (launchApplication) {
       void import('./boot-session-read').then((module) => module.startRestoredSessionReads()).catch(() => undefined);
     }
     await import('./bootstrap');
+    if (remoteBrowser) scheduleMarkdownBodyPreload();
   } catch (error) {
     if (remoteBrowser) recoverShellBootstrap();
     throw error;
@@ -72,4 +68,17 @@ if (launchApplication) {
 } else {
   // The lightweight installation page is rendered by remote-shim itself.
   await remoteShimReady;
+}
+
+function scheduleMarkdownBodyPreload(): void {
+  const load = (): void => {
+    void import('./markdown-body-loader')
+      .then((module) => module.preloadMarkdownBody())
+      .catch(() => undefined);
+  };
+  if (typeof window.requestIdleCallback === 'function') {
+    window.requestIdleCallback(load, { timeout: 1_500 });
+  } else {
+    window.setTimeout(load, 0);
+  }
 }

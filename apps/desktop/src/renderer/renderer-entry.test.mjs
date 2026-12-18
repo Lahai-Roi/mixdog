@@ -71,3 +71,53 @@ test('remote browser keeps shell-update recovery static when a stale lazy chunk 
   await assert.rejects(import('./main.tsx?remote-stale-recovery'), /stale chunk 404/);
   assert.deepEqual(events, ['install', 'recover']);
 });
+
+test('remote browser defers preloadMarkdownBody until after bootstrap finishes', async (t) => {
+  const { window } = installTestDom(t, { globals: { navigator: { userAgent: 'Mozilla/5.0 Mobile Safari' } } });
+  const events = [];
+  let idleCallback = null;
+  window.requestIdleCallback = (cb) => {
+    idleCallback = cb;
+    return 1;
+  };
+  t.mock.module('./shell-update-state.ts', {
+    namedExports: {
+      installShellUpdateState: () => events.push('install'),
+      recoverShellBootstrap: () => events.push('recover'),
+    },
+  });
+  t.mock.module('./remote-shim.ts', {});
+  t.mock.module('./mobile-surface.ts', {
+    namedExports: {
+      isInstalledMobileWebAppSurface: () => true,
+      isMobileDeviceSurface: () => true,
+    },
+  });
+  t.mock.module('./markdown-body-loader.ts', {
+    namedExports: {
+      preloadMarkdownBody: () => {
+        events.push('preload-markdown');
+        return Promise.resolve();
+      },
+    },
+  });
+  t.mock.module('./font-faces-styles.ts', {});
+  t.mock.module('./bootstrap-styles.ts', {});
+  t.mock.module('./i18n.ts', {
+    namedExports: {
+      initUiLanguage: async () => {
+        events.push('language');
+      },
+    },
+  });
+  t.mock.module('./bootstrap.tsx', {
+    namedExports: {},
+  });
+
+  await import('./main.tsx?remote-deferred-markdown');
+  assert.deepEqual(events, ['install', 'language']);
+  assert.equal(typeof idleCallback, 'function');
+  idleCallback();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(events, ['install', 'language', 'preload-markdown']);
+});

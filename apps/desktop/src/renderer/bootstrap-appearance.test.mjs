@@ -75,3 +75,64 @@ test('the entry applies the saved fonts and theme before the first render', asyn
   assert.equal(atFirstRender.scale, '0.9');
   assert.match(atFirstRender.themeSheet, /--mx-bg-deep: #0f1720;/);
 });
+
+test('remote mobile reveal prioritizes Pretendard and loads JetBrains Mono only after reveal rAF fires', async (t) => {
+  for (const [file, exports] of Object.entries(STUBS)) t.mock.module(file, stub(exports));
+  t.mock.module('./remote-first-screen-hold.ts', stub({ announceShellPainted() {} }));
+  t.mock.module('react-dom/client', {
+    namedExports: {
+      createRoot: () => ({
+        render() {},
+      }),
+    },
+  });
+  const { window, document } = installTestDom(t, {
+    actEnvironment: false,
+    expose: ['MutationObserver'],
+    globals: { navigator: { userAgent: 'Mozilla/5.0 (Linux; Android 14) Mobile' } },
+  });
+  const fontLoads = [];
+  let releaseMono;
+  const monoPromise = new Promise((resolve) => {
+    releaseMono = resolve;
+  });
+  Object.defineProperty(document, 'fonts', {
+    value: {
+      ready: Promise.resolve(),
+      load: (font, text) => {
+        fontLoads.push(text ? `${font}:${text}` : font);
+        return font.includes('JetBrains Mono') ? monoPromise : Promise.resolve([]);
+      },
+    },
+  });
+  let revealed = false;
+  const rAFQueue = [];
+  window.requestAnimationFrame = (cb) => {
+    rAFQueue.push(cb);
+    return rAFQueue.length;
+  };
+  window.mixdogRevealApp = () => {
+    revealed = true;
+  };
+
+  await import('./bootstrap.tsx?mobile-font-gate');
+  assert.deepEqual(fontLoads, ['400 15px "Pretendard Variable":한글']);
+
+  window.dispatchEvent(new window.Event('mixdog:react-committed'));
+  for (let i = 0; i < 20 && rAFQueue.length === 0; i += 1) await new Promise((r) => setImmediate(r));
+  assert.equal(rAFQueue.length, 1, 'reveal frame was scheduled');
+  assert.equal(revealed, false, 'reveal has not executed before rAF fires');
+  assert.deepEqual(
+    fontLoads,
+    ['400 15px "Pretendard Variable":한글'],
+    'JetBrains Mono must not start loading before reveal rAF executes'
+  );
+
+  rAFQueue.shift()();
+  assert.equal(revealed, true, 'mobile shell reveals when rAF executes');
+  assert.deepEqual(fontLoads, [
+    '400 15px "Pretendard Variable":한글',
+    '400 13px "JetBrains Mono Variable"',
+  ]);
+  releaseMono([]);
+});

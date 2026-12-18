@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { createServer, request } from 'node:http';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gzipSync, brotliCompressSync } from 'node:zlib';
@@ -114,3 +115,117 @@ test('the device manifest is conditional per device', () =>
     assert.equal(b.status, 200);
     assert.equal(JSON.parse(b.body).start_url, '/d/b/');
   }));
+
+test('release CSP script-src hash caches across requests and invalidates on release changes', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mixdog-static-csp-'));
+  const target = join(dir, 'index.html');
+  const boot = join(dir, 'boot.js');
+  const sourceV1 = 'window.mixdogBoot = "v1";';
+  writeFileSync(boot, sourceV1);
+  writeFileSync(target, `<!doctype html><script>${sourceV1}</script>`);
+  const server = createServer((req, res) => sendStaticFile(req, res, target));
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const get = (headers = {}) =>
+    new Promise((resolve, reject) => {
+      const req = request({ host: '127.0.0.1', port: server.address().port, path: '/', method: 'GET', headers }, (res) => {
+        const chunks = [];
+        res.on('data', (chunk) => chunks.push(chunk));
+        res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
+      });
+      req.on('error', reject);
+      req.end();
+    });
+  try {
+    const hash1 = createHash('sha256').update(sourceV1).digest('base64');
+    const first = await get();
+    assert.equal(
+      first.headers['content-security-policy'].match(/script-src[^;]*/)?.[0],
+      `script-src 'self' 'sha256-${hash1}'`
+    );
+    const second = await get({ 'if-none-match': first.headers.etag });
+    assert.equal(second.status, 304);
+    assert.equal(second.headers['content-security-policy'], first.headers['content-security-policy']);
+
+    // Atomic same-length release swap (with precompressed .br) must invalidate
+    // both the cached CSP hash and the ETag validator without returning a stale 304.
+    const sameLenV1 = 'window.mixdogBoot = "11";'.padEnd(200, ' ');
+    const sameLenV2 = 'window.mixdogBoot = "22";'.padEnd(200, ' ');
+    const htmlPad = 'x'.repeat(1100);
+    const stagedBoot = join(dir, 'boot.js.next');
+    const stagedHtml = join(dir, 'index.html.next');
+    const stagedBr = join(dir, 'index.html.br.next');
+    const htmlV1 = `<!doctype html><!--${htmlPad}--><script>${sameLenV1}</script>`;
+    const htmlV2 = `<!doctype html><!--${htmlPad}--><script>${sameLenV2}</script>`;
+    writeFileSync(boot, sameLenV1);
+    writeFileSync(target, htmlV1);
+    writeFileSync(`${target}.br`, brotliCompressSync(htmlV1));
+    const v1 = await get({ 'accept-encoding': 'br' });
+    const v1Cached = await get({ 'accept-encoding': 'br', 'if-none-match': v1.headers.etag });
+    assert.equal(v1Cached.status, 304);
+    assert.equal(v1Cached.headers['content-security-policy'], v1.headers['content-security-policy']);
+
+    writeFileSync(stagedBoot, sameLenV2);
+    writeFileSync(stagedHtml, htmlV2);
+    writeFileSync(stagedBr, brotliCompressSync(htmlV2));
+    renameSync(stagedBoot, boot);
+    renameSync(stagedHtml, target);
+
+    // Mid-swap window: index.html is v2 while index.html.br is still v1.
+    // Must not serve stale 304 or v1 Brotli paired with v2 CSP hash.
+    const hash2 = createHash('sha256').update(sameLenV2).digest('base64');
+    const midSwap = await get({ 'accept-encoding': 'br, gzip', 'if-none-match': v1.headers.etag });
+    assert.equal(midSwap.status, 200);
+    assert.notEqual(midSwap.headers.etag, v1.headers.etag);
+    assert.notEqual(midSwap.headers['content-encoding'], 'br');
+    assert.equal(
+      midSwap.headers['content-security-policy'].match(/script-src[^;]*/)?.[0],
+      `script-src 'self' 'sha256-${hash2}'`
+    );
+
+    // Once index.html.br is also swapped to v2, Brotli resumes with v2 ETag and CSP.
+    renameSync(stagedBr, `${target}.br`);
+    const updated = await get({ 'accept-encoding': 'br', 'if-none-match': v1.headers.etag });
+    assert.equal(updated.status, 200);
+    assert.equal(updated.headers['content-encoding'], 'br');
+    assert.notEqual(updated.headers.etag, v1.headers.etag);
+    assert.equal(
+      updated.headers['content-security-policy'].match(/script-src[^;]*/)?.[0],
+      `script-src 'self' 'sha256-${hash2}'`
+    );
+    rmSync(boot);
+    rmSync(`${target}.br`);
+    const withoutBoot = await get();
+    assert.equal(withoutBoot.headers['content-security-policy'].match(/script-src[^;]*/)?.[0], "script-src 'self'");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('identity and live-gzip representations maintain distinct validators on the same asset', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mixdog-static-live-gzip-'));
+  const target = join(dir, 'app.js');
+  writeFileSync(target, 'console.log("hello");'.repeat(120));
+  const server = createServer((req, res) => sendStaticFile(req, res, target));
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const get = (headers = {}) =>
+    new Promise((resolve, reject) => {
+      const req = request({ host: '127.0.0.1', port: server.address().port, path: '/app.js', method: 'GET', headers }, (res) => {
+        const chunks = [];
+        res.on('data', (chunk) => chunks.push(chunk));
+        res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
+      });
+      req.on('error', reject);
+      req.end();
+    });
+  try {
+    const raw = await get({ 'accept-encoding': 'identity' });
+    const gz = await get({ 'accept-encoding': 'gzip' });
+    assert.notEqual(raw.headers.etag, gz.headers.etag);
+    assert.equal((await get({ 'accept-encoding': 'identity', 'if-none-match': raw.headers.etag })).status, 304);
+    assert.equal((await get({ 'accept-encoding': 'gzip', 'if-none-match': gz.headers.etag })).status, 304);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

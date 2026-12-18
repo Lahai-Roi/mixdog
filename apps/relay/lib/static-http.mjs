@@ -2,9 +2,9 @@
 // path-escape guard, SPA fallback rule, gzip negotiation and pairing cookie
 // live here outside the server entrypoint.
 import { createHash } from 'node:crypto';
-import { createReadStream, existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, createReadStream, existsSync, fstatSync, openSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { createGzip } from 'node:zlib';
+import { brotliDecompressSync, createGzip, gunzipSync } from 'node:zlib';
 
 import { HASHED_ASSET_NAME } from './hashed-asset-name.mjs';
 export { HASHED_ASSET_NAME };
@@ -49,17 +49,46 @@ const NO_CACHE_SUFFIXES = [
 const PRECOMPRESSED_EXTENSIONS = new Set(['.br', '.gz']);
 // Keep validators, not asset bodies, across requests. Release swaps and
 // in-place edits invalidate the entry, including precompressed siblings.
+function fileStamp(info) {
+  return `${info.dev}:${info.ino}:${info.size}:${info.mtimeMs}:${info.ctimeMs}`;
+}
+
+function readFileSnapshot(path) {
+  const fd = openSync(path, 'r');
+  try {
+    const info = fstatSync(fd);
+    const body = readFileSync(fd);
+    return { info, body };
+  } finally {
+    closeSync(fd);
+  }
+}
+
 const staticValidators = new Map();
-function staticEtag(target, encoding) {
+function staticEtag(target, encoding, preRead) {
+  if (preRead) {
+    const stamp = fileStamp(preRead.info);
+    const cacheKey = `${target}\0${encoding}`;
+    const cached = staticValidators.get(cacheKey);
+    if (cached?.stamp === stamp) return { etag: cached.etag, info: preRead.info };
+    const etag = `W/"${createHash('sha256').update(encoding).update(preRead.body).digest('hex')}"`;
+    staticValidators.delete(cacheKey);
+    staticValidators.set(cacheKey, { stamp, etag });
+    while (staticValidators.size > 256) staticValidators.delete(staticValidators.keys().next().value);
+    return { etag, info: preRead.info };
+  }
   const info = statSync(target);
-  const stamp = [info.dev, info.ino, info.size, info.mtimeMs, info.ctimeMs, encoding].join(':');
-  const cached = staticValidators.get(target);
-  if (cached?.stamp === stamp) return cached.etag;
-  const etag = `W/"${createHash('sha256').update(encoding).update(readFileSync(target)).digest('hex')}"`;
-  staticValidators.delete(target);
-  staticValidators.set(target, { stamp, etag });
+  const stamp = fileStamp(info);
+  const cacheKey = `${target}\0${encoding}`;
+  const cached = staticValidators.get(cacheKey);
+  if (cached?.stamp === stamp) return { etag: cached.etag, info };
+  const snap = readFileSnapshot(target);
+  const realStamp = fileStamp(snap.info);
+  const etag = `W/"${createHash('sha256').update(encoding).update(snap.body).digest('hex')}"`;
+  staticValidators.delete(cacheKey);
+  staticValidators.set(cacheKey, { stamp: realStamp, etag });
   while (staticValidators.size > 256) staticValidators.delete(staticValidators.keys().next().value);
-  return etag;
+  return { etag, info: snap.info };
 }
 
 function notModified(request, etag) {
@@ -97,22 +126,80 @@ export const BROWSER_SECURITY_HEADERS = Object.freeze({
   'X-Frame-Options': 'DENY',
 });
 
-function browserSecurityHeadersForTarget(target) {
-  if (!target.endsWith('index.html')) return BROWSER_SECURITY_HEADERS;
+const releaseSecurityHeaders = new Map();
+const verifiedHtmlSiblings = new Map();
+
+function precompressedHtmlMatchesTarget(target, htmlInfo, htmlBody, precompressed) {
+  const htmlStamp = fileStamp(htmlInfo);
+  const siblingStamp = fileStamp(precompressed.info);
+  const cacheKey = `${target}\0${precompressed.encoding}`;
+  const cached = verifiedHtmlSiblings.get(cacheKey);
+  if (cached?.htmlStamp === htmlStamp && cached.siblingStamp === siblingStamp) {
+    return { matches: cached.matches, siblingSnap: null };
+  }
   try {
-    const source = readFileSync(join(dirname(target), 'boot.js'), 'utf8');
-    const document = readFileSync(target, 'utf8');
-    if (!document.includes(`<script>${source}</script>`)) return BROWSER_SECURITY_HEADERS;
-    const hash = createHash('sha256').update(source).digest('base64');
-    return {
-      ...BROWSER_SECURITY_HEADERS,
-      'Content-Security-Policy': BROWSER_SECURITY_HEADERS['Content-Security-Policy'].replace(
-        "script-src 'self'",
-        `script-src 'self' 'sha256-${hash}'`
-      ),
-    };
+    const siblingSnap = readFileSnapshot(precompressed.path);
+    const htmlSnap = htmlBody ? null : readFileSnapshot(target);
+    if (htmlSnap && fileStamp(htmlSnap.info) !== htmlStamp) return { matches: false, siblingSnap: null };
+    const expected = htmlBody ?? htmlSnap.body;
+    const decoded =
+      precompressed.encoding === 'br' ? brotliDecompressSync(siblingSnap.body) : gunzipSync(siblingSnap.body);
+    const matches = decoded.equals(expected);
+    verifiedHtmlSiblings.delete(cacheKey);
+    verifiedHtmlSiblings.set(cacheKey, { htmlStamp, siblingStamp: fileStamp(siblingSnap.info), matches });
+    while (verifiedHtmlSiblings.size > 64) {
+      verifiedHtmlSiblings.delete(verifiedHtmlSiblings.keys().next().value);
+    }
+    return { matches, siblingSnap };
   } catch {
-    return BROWSER_SECURITY_HEADERS;
+    return { matches: false, siblingSnap: null };
+  }
+}
+function browserSecurityHeadersForTarget(target) {
+  if (!target.endsWith('index.html')) {
+    return { headers: BROWSER_SECURITY_HEADERS, targetInfo: null, targetBody: null };
+  }
+  const bootPath = join(dirname(target), 'boot.js');
+  let bootInfo;
+  let targetInfo;
+  try {
+    bootInfo = statSync(bootPath);
+    targetInfo = statSync(target);
+  } catch {
+    releaseSecurityHeaders.delete(target);
+    return { headers: BROWSER_SECURITY_HEADERS, targetInfo: null, targetBody: null };
+  }
+  const stamp = `${fileStamp(targetInfo)}|${fileStamp(bootInfo)}`;
+  const cached = releaseSecurityHeaders.get(target);
+  if (cached?.stamp === stamp) {
+    releaseSecurityHeaders.delete(target);
+    releaseSecurityHeaders.set(target, cached);
+    return { headers: cached.headers, targetInfo, targetBody: null };
+  }
+  try {
+    const bootSnap = readFileSnapshot(bootPath);
+    const docSnap = readFileSnapshot(target);
+    const realStamp = `${fileStamp(docSnap.info)}|${fileStamp(bootSnap.info)}`;
+    const source = bootSnap.body.toString('utf8');
+    const document = docSnap.body.toString('utf8');
+    const headers = document.includes(`<script>${source}</script>`)
+      ? Object.freeze({
+          ...BROWSER_SECURITY_HEADERS,
+          'Content-Security-Policy': BROWSER_SECURITY_HEADERS['Content-Security-Policy'].replace(
+            "script-src 'self'",
+            `script-src 'self' 'sha256-${createHash('sha256').update(source).digest('base64')}'`
+          ),
+        })
+      : BROWSER_SECURITY_HEADERS;
+    releaseSecurityHeaders.delete(target);
+    releaseSecurityHeaders.set(target, { stamp: realStamp, headers });
+    while (releaseSecurityHeaders.size > 64) {
+      releaseSecurityHeaders.delete(releaseSecurityHeaders.keys().next().value);
+    }
+    return { headers, targetInfo: docSnap.info, targetBody: docSnap.body };
+  } catch {
+    releaseSecurityHeaders.delete(target);
+    return { headers: BROWSER_SECURITY_HEADERS, targetInfo: null, targetBody: null };
   }
 }
 
@@ -305,27 +392,33 @@ export function encodingAccepted(header, encoding) {
 // Repeats resolveStaticTarget's escape check: a symlinked sibling must not return bytes from outside the root.
 function precompressedSibling(target, suffix, fileExists) {
   const path = `${target}${suffix}`;
-  if (!fileExists(path)) return '';
+  if (!fileExists(path)) return null;
   try {
-    if (realpathSync(path) !== `${realpathSync(target)}${suffix}`) return '';
-    if (!statSync(path).isFile()) return '';
+    if (realpathSync(path) !== `${realpathSync(target)}${suffix}`) return null;
+    const info = statSync(path);
+    if (!info.isFile()) return null;
+    return { path, info };
   } catch {
-    return '';
+    return null;
   }
-  return path;
+}
+
+function selectPrecompressedEntry(target, acceptEncoding, fileExists = existsSync) {
+  if (encodingAccepted(acceptEncoding, 'br')) {
+    const entry = precompressedSibling(target, '.br', fileExists);
+    if (entry) return { path: entry.path, encoding: 'br', info: entry.info };
+  }
+  if (encodingAccepted(acceptEncoding, 'gzip')) {
+    const entry = precompressedSibling(target, '.gz', fileExists);
+    if (entry) return { path: entry.path, encoding: 'gzip', info: entry.info };
+  }
+  return null;
 }
 
 /** The precompressed sibling (`.br`/`.gz`, written by `npm run stage:web`) the client accepts, or null when none was staged. */
 export function selectPrecompressed(target, acceptEncoding, fileExists = existsSync) {
-  if (encodingAccepted(acceptEncoding, 'br')) {
-    const path = precompressedSibling(target, '.br', fileExists);
-    if (path) return { path, encoding: 'br' };
-  }
-  if (encodingAccepted(acceptEncoding, 'gzip')) {
-    const path = precompressedSibling(target, '.gz', fileExists);
-    if (path) return { path, encoding: 'gzip' };
-  }
-  return null;
+  const entry = selectPrecompressedEntry(target, acceptEncoding, fileExists);
+  return entry ? { path: entry.path, encoding: entry.encoding } : null;
 }
 
 function cacheControlForTarget(target, hashedAsset) {
@@ -336,18 +429,64 @@ function cacheControlForTarget(target, hashedAsset) {
 /** Stream a resolved file with cache/compression/HEAD handling. */
 export function sendStaticFile(request, response, target, extraHeaders = {}, { varyOnCookie = false } = {}) {
   const type = MIME_TYPES[extname(target).toLowerCase()] || 'application/octet-stream';
-  const size = statSync(target).size;
+  const isHtmlShell = target.endsWith('index.html');
+  let security = browserSecurityHeadersForTarget(target);
+  let info = security.targetInfo ?? statSync(target);
+  let size = info.size;
   const hashedAsset = target.split(sep).includes('assets') && HASHED_ASSET_NAME.test(target);
-  const compressible = COMPRESSIBLE_TYPE.test(type) && size > COMPRESS_MIN_BYTES;
-  const precompressed = compressible ? selectPrecompressed(target, request.headers['accept-encoding']) : null;
-  const gzip = !precompressed && compressible && encodingAccepted(request.headers['accept-encoding'], 'gzip');
+  let compressible = COMPRESSIBLE_TYPE.test(type) && size > COMPRESS_MIN_BYTES;
+  let precompressed = compressible ? selectPrecompressedEntry(target, request.headers['accept-encoding']) : null;
+  let siblingSnap = null;
+  if (isHtmlShell && precompressed) {
+    const verified = precompressedHtmlMatchesTarget(target, info, security.targetBody, precompressed);
+    if (!verified.matches) precompressed = null;
+    else siblingSnap = verified.siblingSnap;
+  }
+  let gzip = !precompressed && compressible && encodingAccepted(request.headers['accept-encoding'], 'gzip');
+  let preRead = precompressed
+    ? (siblingSnap ?? undefined)
+    : security.targetBody
+      ? { info, body: security.targetBody }
+      : undefined;
+  let validator = staticEtag(
+    precompressed?.path || target,
+    precompressed?.encoding || (gzip ? 'gzip' : 'identity'),
+    preRead
+  );
+  if (isHtmlShell) {
+    const currentTargetInfo = precompressed || !security.targetInfo ? statSync(target) : validator.info;
+    if (fileStamp(currentTargetInfo) !== fileStamp(info)) {
+      security = browserSecurityHeadersForTarget(target);
+      info = security.targetInfo ?? currentTargetInfo;
+      size = info.size;
+      compressible = COMPRESSIBLE_TYPE.test(type) && size > COMPRESS_MIN_BYTES;
+      precompressed = compressible ? selectPrecompressedEntry(target, request.headers['accept-encoding']) : null;
+      siblingSnap = null;
+      if (precompressed) {
+        const verified = precompressedHtmlMatchesTarget(target, info, security.targetBody, precompressed);
+        if (!verified.matches) precompressed = null;
+        else siblingSnap = verified.siblingSnap;
+      }
+      gzip = !precompressed && compressible && encodingAccepted(request.headers['accept-encoding'], 'gzip');
+      preRead = precompressed
+        ? (siblingSnap ?? undefined)
+        : security.targetBody
+          ? { info, body: security.targetBody }
+          : undefined;
+      validator = staticEtag(
+        precompressed?.path || target,
+        precompressed?.encoding || (gzip ? 'gzip' : 'identity'),
+        preRead
+      );
+    }
+  }
   const headers = {
-    ...browserSecurityHeadersForTarget(target),
+    ...security.headers,
     'Content-Type': type,
     'Cache-Control': cacheControlForTarget(target, hashedAsset),
     // Hashed build assets are content-addressed, identical in every release.
     Vary: varyOnCookie && !hashedAsset ? 'Accept-Encoding, Cookie' : 'Accept-Encoding',
-    ETag: staticEtag(precompressed?.path || target, precompressed?.encoding || (gzip ? 'gzip' : 'identity')),
+    ETag: validator.etag,
     ...extraHeaders,
   };
   if (notModified(request, headers.ETag)) {
@@ -360,7 +499,7 @@ export function sendStaticFile(request, response, target, extraHeaders = {}, { v
   // the stream ends.
   if (precompressed) {
     headers['Content-Encoding'] = precompressed.encoding;
-    headers['Content-Length'] = statSync(precompressed.path).size;
+    headers['Content-Length'] = precompressed.info.size;
   } else if (gzip) {
     headers['Content-Encoding'] = 'gzip';
   } else {

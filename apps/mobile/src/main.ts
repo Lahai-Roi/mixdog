@@ -77,6 +77,7 @@ trackKeyboardInset(screen);
 let book: HostBook = emptyHostBook();
 // Which saved PCs their relays last reported online (by host URL).
 let presence = new Map<string, boolean>();
+let presenceEpoch = 0;
 let ui: ScreenState = { step: 'start' };
 let codeValue = '';
 let previewing = false;
@@ -118,8 +119,21 @@ function render(): void {
   renderPairing(screen, { view: viewFor(state, strings), state, strings, codeValue }, hooks);
 }
 
-async function readPresence(): Promise<Map<string, boolean>> {
-  presence = await fetchHostPresence(book.hosts, relayFetch);
+async function readPresence(priorityUrl?: string): Promise<Map<string, boolean>> {
+  const epoch = ++presenceEpoch;
+  presence = new Map();
+  const merge = (next: Map<string, boolean>): void => {
+    if (epoch !== presenceEpoch) return;
+    for (const [url, state] of next) presence.set(url, state);
+  };
+  const online = await fetchHostPresence(book.hosts, relayFetch, {
+    priorityUrl,
+    onUpdate: (partial) => {
+      merge(partial);
+      if (!launching && drawn && ui.step === 'start' && !navigating && !previewing && !ui.opening) render();
+    },
+  });
+  merge(online);
   return presence;
 }
 
@@ -216,14 +230,32 @@ async function saveBook(): Promise<void> {
   await Preferences.set({ key: HOSTS_KEY, value: JSON.stringify(book) });
 }
 
+let syncedOriginsKey: string | null = null;
+let syncOriginsQueue: Promise<void> = Promise.resolve();
+
+function originSetKey(origins: readonly string[]): string {
+  return [...new Set(origins)].sort().join('\n');
+}
+
 /** Tell the native side which relay origins may load (it persists them and
  *  refuses navigation to anything else). Must finish before navigating. */
-async function syncOrigins(): Promise<void> {
-  try {
-    await nativeAppInfo()?.call?.('setAllowedOrigins', { origins: originsOfBook(book) });
-  } catch {
-    // Without the bridge the native side keeps its last list.
-  }
+function syncOrigins(): Promise<void> {
+  const run = syncOriginsQueue.then(async () => {
+    const origins = originsOfBook(book);
+    const key = originSetKey(origins);
+    if (key === syncedOriginsKey) return;
+    syncedOriginsKey = null;
+    try {
+      const info = nativeAppInfo();
+      if (!info?.call) return;
+      await info.call('setAllowedOrigins', { origins });
+      syncedOriginsKey = key;
+    } catch {
+      // Without the bridge the native side keeps its last list.
+    }
+  });
+  syncOriginsQueue = run.catch(() => {});
+  return run;
 }
 
 async function openHost(

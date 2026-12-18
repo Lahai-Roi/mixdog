@@ -68,3 +68,33 @@ for (const point of ['save', 'sync'] as const) {
     assert.deepEqual(h.saved.at(-1), emptyHostBook());
   });
 }
+
+test('reopening a host on an existing origin still invokes syncOrigins so main.ts can validate against native state', async () => {
+  let book: HostBook = {
+    hosts: [{ url: URL_, deviceId: '0123456789abcdef0123456789abcdef', name: 'PC', lastOpenedAt: 1 }],
+    last: URL_,
+  };
+  let syncCalls = 0;
+  let saveCalls = 0;
+  const nav: string[] = [];
+  const deps: OpenHostDeps = {
+    getBook: () => book,
+    setBook: (b) => {
+      book = b;
+    },
+    saveBook: async () => {
+      saveCalls += 1;
+    },
+    syncOrigins: async () => {
+      syncCalls += 1;
+    },
+    isCurrent: () => true,
+    onRedeemed: () => {},
+    navigate: (u) => nav.push(u),
+    now: () => 2,
+  };
+  await openHostFlow(deps, URL_, undefined, true);
+  assert.equal(saveCalls, 1);
+  assert.equal(syncCalls, 1);
+  assert.deepEqual(nav, [`${URL_}${OFFLINE_LIST_MARK}`]);
+});

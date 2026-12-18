@@ -27,11 +27,13 @@ const SAVED_TWO = JSON.stringify({
 // Native HTTP answers the relay's presence lookup from `__mx.presence`; with
 // none set the relay is unreachable.
 const STUBS: Record<string, string> = {
-  '@capacitor/app': 'export const App = { addListener: async () => ({ remove() {} }) };',
+  '@capacitor/app':
+    'export const App = { addListener: async (event, cb) => { if (event === "appUrlOpen") globalThis.__mx.onAppUrlOpen = cb; return { remove() {} }; } };',
   '@capacitor/browser': 'export const Browser = { open: async () => {} };',
   '@capacitor/core':
     'export const Capacitor = { getPlatform: () => globalThis.__mx.platform, isNativePlatform: () => true };' +
     'export const CapacitorHttp = { request: async (o) => { globalThis.__mx.requests.push(o.url);' +
+    ' if (globalThis.__mx.slowOrigin && o.url.startsWith(globalThis.__mx.slowOrigin)) await globalThis.__mx.slowPromise;' +
     ' if (!globalThis.__mx.presence) throw new Error("offline");' +
     ' return { status: 200, data: JSON.stringify({ online: globalThis.__mx.presence }) }; } };',
   '@capacitor/preferences':
@@ -59,7 +61,12 @@ interface Boot {
   navigations: string[];
   timers: { fn: () => void; ms: number }[];
   screen: HTMLElement;
-  mx: { requests: string[]; stored?: string };
+  mx: {
+    requests: string[];
+    stored?: string;
+    bridgeCalls: Array<{ method: string; args: unknown }>;
+    onAppUrlOpen?: (event: { url: string }) => void;
+  };
 }
 
 let runs = 0;
@@ -73,6 +80,9 @@ async function boot(options: {
   update?: unknown;
   saveFails?: boolean;
   presence?: Record<string, boolean>;
+  slowOrigin?: string;
+  slowPromise?: Promise<unknown>;
+  onOriginSync?: (origins: string[], callIndex: number) => Promise<void> | void;
   settle: (b: Boot) => boolean;
 }): Promise<Boot> {
   const navigations: string[] = [];
@@ -90,17 +100,30 @@ async function boot(options: {
   } as Record<string, unknown>);
   const win = dom.window as unknown as Record<string, unknown>;
   win.setTimeout = (fn: () => void, ms: number) => timers.push({ fn, ms });
+  const bridgeCalls: Array<{ method: string; args: unknown }> = [];
+  let originSyncIndex = 0;
   win.mixdogNative = {
     platform: 'android',
-    call: async (method: string) => (method === 'getAppUpdate' ? (options.update ?? null) : null),
+    call: async (method: string, args?: unknown) => {
+      bridgeCalls.push({ method, args });
+      if (method === 'setAllowedOrigins' && options.onOriginSync) {
+        const origins = ((args as { origins?: string[] } | undefined)?.origins ?? []).slice();
+        await options.onOriginSync(origins, originSyncIndex++);
+      }
+      return method === 'getAppUpdate' ? (options.update ?? null) : null;
+    },
   };
   const mx = {
     platform: options.platform ?? 'web',
     saved: options.saved ?? null,
     saveFails: options.saveFails,
     presence: options.presence,
+    slowOrigin: options.slowOrigin,
+    slowPromise: options.slowPromise,
     requests: [] as string[],
     stored: undefined as string | undefined,
+    bridgeCalls,
+    onAppUrlOpen: undefined as ((event: { url: string }) => void) | undefined,
   };
   Object.assign(globalThis, { window: dom.window, document: dom.window.document, __mx: mx });
   Object.defineProperty(globalThis, 'navigator', { value: { language: 'en-US', userAgent: '' }, configurable: true });
@@ -442,4 +465,91 @@ test('the list a launch is sent back to keeps the last PC, shown offline, and op
   await settleUntil(() => b.navigations.length > 0);
   assert.equal(b.navigations.length, 1);
   assert.equal(JSON.parse(b.mx.stored ?? '{}').last, HOST);
+});
+
+test('ordinary saved-host startup syncs native allowed origins only once', async () => {
+  const b = await boot({ saved: SAVED, settle: (x) => x.navigations.length > 0 });
+  const originSyncs = b.mx.bridgeCalls.filter((c) => c.method === 'setAllowedOrigins');
+  assert.equal(originSyncs.length, 1);
+  assert.deepEqual(originSyncs[0].args, { origins: ['https://relay.example.com'] });
+});
+
+test('with multiple relays, a hanging secondary relay never stalls auto-launch or picker fallback', async () => {
+  const savedCrossRelay = JSON.stringify({
+    hosts: [
+      { url: HOST, deviceId: ID, name: 'Desk', lastOpenedAt: 2 },
+      { url: `https://slow-secondary.example.com/d/${ID2}/`, deviceId: ID2, name: 'Office', lastOpenedAt: 1 },
+    ],
+    last: HOST,
+  });
+  let releaseSlow!: () => void;
+  const slowPromise = new Promise<void>((resolve) => {
+    releaseSlow = resolve;
+  });
+  const b = await boot({
+    saved: savedCrossRelay,
+    presence: { [ID]: false, [ID2]: true },
+    slowOrigin: 'https://slow-secondary.example.com',
+    slowPromise,
+    settle: (x) => x.actions().includes('open-pc'),
+  });
+  assert.deepEqual(pcRows(b), [
+    ['Desk', 'Last used · Offline'],
+    ['Office', undefined],
+  ]);
+
+  releaseSlow();
+  await settleUntil(() => pcRows(b)[1]?.[1] === 'Online');
+  assert.deepEqual(pcRows(b), [
+    ['Desk', 'Last used · Offline'],
+    ['Office', 'Online'],
+  ]);
+});
+
+test('rejected initial setAllowedOrigins retries when reopening a saved host', async () => {
+  const b = await boot({
+    saved: SAVED,
+    onOriginSync: (_origins, idx) => {
+      if (idx === 0) throw new Error('bridge busy');
+    },
+    settle: (x) => x.navigations.length > 0,
+  });
+  const originSyncs = b.mx.bridgeCalls.filter((c) => c.method === 'setAllowedOrigins');
+  assert.equal(originSyncs.length, 2, 'retries after initial rejection instead of caching failed sync');
+  assert.equal(b.navigations.length, 1);
+});
+
+test('superseding opens serialize native allowed origins so the latest host is always applied last', async () => {
+  let releaseFirstNewSync!: () => void;
+  const firstNewSyncGate = new Promise<void>((resolve) => {
+    releaseFirstNewSync = resolve;
+  });
+  const syncedPayloads: string[][] = [];
+  const b = await boot({
+    saved: SAVED,
+    search: '?manage=1',
+    onOriginSync: async (origins, idx) => {
+      if (idx === 1) await firstNewSyncGate;
+      syncedPayloads.push(origins);
+    },
+    settle: (x) => x.actions().includes('open-pc') && x.mx.bridgeCalls.some((c) => c.method === 'setAllowedOrigins'),
+  });
+  const FIRST_NEW = `https://first-new.example.com/d/${ID2}/`;
+  const SECOND_NEW = `https://second-new.example.com/d/${ID2}/`;
+  b.mx.onAppUrlOpen?.({ url: FIRST_NEW });
+  await settleUntil(() => b.mx.bridgeCalls.filter((c) => c.method === 'setAllowedOrigins').length === 2);
+
+  // Supersede before the first open's setAllowedOrigins resolves; navigation must wait until native sync finishes in order.
+  b.mx.onAppUrlOpen?.({ url: SECOND_NEW });
+  for (let i = 0; i < 5; i += 1) await new Promise((r) => setImmediate(r));
+  releaseFirstNewSync();
+  await settleUntil(() => b.navigations.length > 0);
+
+  const originSyncs = b.mx.bridgeCalls.filter((c) => c.method === 'setAllowedOrigins');
+  assert.ok(originSyncs.length >= 3);
+  assert.ok(
+    syncedPayloads[syncedPayloads.length - 1]?.includes('https://second-new.example.com'),
+    'latest host origin is the final payload applied to native bridge'
+  );
+  assert.equal(JSON.parse(b.mx.stored ?? '{}').last, SECOND_NEW);
 });

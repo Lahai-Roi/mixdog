@@ -96,14 +96,17 @@ if (!isMobileDeviceSurface() && !isMobileRemoteSurface() && getSessionPanelShown
 const nativeDesktop = isNativeDesktopWindow();
 let criticalFontsReady: Promise<unknown> = Promise.resolve();
 try {
-  criticalFontsReady = Promise.allSettled([
+  const criticalFontLoads: Promise<unknown>[] = [
     // Pretendard's dynamic subset splits Hangul away from its Latin face.
     // Supplying Korean text starts a Hangul range before React's first layout.
     document.fonts.load('400 15px "Pretendard Variable"', '한글'),
-    // The mono face is part of every first paint (code, terminal), so browsers
-    // start it here too.
-    document.fonts.load('400 13px "JetBrains Mono Variable"'),
-  ]);
+  ];
+  if (nativeDesktop) {
+    // The mono face is part of desktop's first paint (code, terminal), so
+    // native windows start it here too; remote mobile loads it after reveal.
+    criticalFontLoads.push(document.fonts.load('400 13px "JetBrains Mono Variable"'));
+  }
+  criticalFontsReady = Promise.allSettled(criticalFontLoads);
 } catch {
   /* font swap stays a cosmetic fallback */
 }
@@ -111,10 +114,21 @@ try {
 // Hand the browser's pre-React gate to the same in-app boot cover as Desktop.
 // A timer or navigation signal must not expose unfinished catalogs, layout or
 // onboarding. DesktopBootGate owns readiness and its bounded recovery path.
-function revealInstalledWebApp(): void {
+function revealInstalledWebApp(onRevealed?: () => void): void {
   const reveal = (window as typeof window & { mixdogRevealApp?: () => void }).mixdogRevealApp;
-  if (typeof reveal !== 'function') return;
-  window.requestAnimationFrame(() => reveal());
+  if (typeof reveal !== 'function') {
+    onRevealed?.();
+    return;
+  }
+  if (typeof window.requestAnimationFrame === 'function') {
+    window.requestAnimationFrame(() => {
+      reveal();
+      onRevealed?.();
+    });
+  } else {
+    reveal();
+    onRevealed?.();
+  }
 }
 
 const reactCommitted = new Promise<void>((resolve) => {
@@ -157,7 +171,15 @@ void reactCommitted.then(() => {
   void fontsSettled.then(() => {
     markBootStage('fonts-settled');
     window.mixdogDesktop?.rendererReady?.();
-    revealInstalledWebApp();
+    revealInstalledWebApp(() => {
+      if (!nativeDesktop) {
+        try {
+          void Promise.resolve(document.fonts?.load?.('400 13px "JetBrains Mono Variable"')).catch(() => undefined);
+        } catch {
+          /* font swap stays a cosmetic fallback */
+        }
+      }
+    });
     // With the launch faces settled and the window revealed, warm UI text
     // faces without fetching fonts that only equations use.
     scheduleFontWarmup();
