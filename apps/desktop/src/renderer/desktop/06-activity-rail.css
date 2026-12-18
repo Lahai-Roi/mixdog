@@ -263,7 +263,8 @@
   max-width: none;
   margin: 0;
 }
-.activity-rail > .remote-pc-switcher-rail > .remote-pc-rail-button {
+.activity-rail > .remote-pc-switcher-rail > .remote-pc-rail-button,
+.activity-rail > .sidebar-dock-toggle {
   position: relative;
   isolation: isolate;
   width: 47px;
@@ -278,12 +279,14 @@
   cursor: pointer;
   transition: color var(--mx-motion-ink);
 }
-.activity-rail > .remote-pc-switcher-rail > .remote-pc-rail-button > svg {
+.activity-rail > .remote-pc-switcher-rail > .remote-pc-rail-button > svg,
+.activity-rail > .sidebar-dock-toggle > svg {
   width: 22px;
   height: 22px;
   color: inherit;
 }
-.activity-rail > .remote-pc-switcher-rail > .remote-pc-rail-button::before {
+.activity-rail > .remote-pc-switcher-rail > .remote-pc-rail-button::before,
+.activity-rail > .sidebar-dock-toggle::before {
   content: "";
   position: absolute;
   z-index: -1;
@@ -293,19 +296,23 @@
   opacity: 0;
   transition: opacity var(--mx-motion-ink);
 }
-.activity-rail > .remote-pc-switcher-rail > .remote-pc-rail-button:is(:hover, :focus-visible, [aria-expanded="true"]) {
+.activity-rail > .remote-pc-switcher-rail > .remote-pc-rail-button:is(:hover, :focus-visible, [aria-expanded="true"]),
+.activity-rail > .sidebar-dock-toggle:is(:hover, :focus-visible, .is-active) {
   color: var(--mx-text);
   background: transparent;
   outline: 0;
 }
-.activity-rail > .remote-pc-switcher-rail > .remote-pc-rail-button:is(:hover, :focus-visible)::before {
+.activity-rail > .remote-pc-switcher-rail > .remote-pc-rail-button:is(:hover, :focus-visible)::before,
+.activity-rail > .sidebar-dock-toggle:is(:hover, :focus-visible)::before {
   opacity: 1;
 }
-.activity-rail > .remote-pc-switcher-rail > .remote-pc-rail-button[aria-expanded="true"]::before {
+.activity-rail > .remote-pc-switcher-rail > .remote-pc-rail-button[aria-expanded="true"]::before,
+.activity-rail > .sidebar-dock-toggle.is-active::before {
   opacity: 1;
   background: var(--mx-rail-tile-active);
 }
-.activity-rail > .remote-pc-switcher-rail > .remote-pc-rail-button:focus-visible {
+.activity-rail > .remote-pc-switcher-rail > .remote-pc-rail-button:focus-visible,
+.activity-rail > .sidebar-dock-toggle:focus-visible {
   box-shadow: var(--mx-list-focus-ring);
 }
 .activity-rail > .remote-pc-switcher-rail > .remote-pc-rail-button > .remote-pc-dot {

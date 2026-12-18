@@ -1,4 +1,4 @@
-import { ChevronDown, ChevronUp } from 'lucide-react';
+import { ChevronDown, ChevronUp, PanelLeftClose, PanelLeftOpen } from 'lucide-react';
 import type React from 'react';
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 
@@ -294,6 +294,9 @@ export const ActivityRail = memo(function ActivityRail({
   navigationItems,
   activeNavigationId,
   onSelectNavigation,
+  sidebarOpen,
+  wideTouchRemote = false,
+  onToggleSidebar,
 }: {
   /** The settings surface is open, so the rail-foot button reads selected. */
   settingsOpen: boolean;
@@ -310,6 +313,9 @@ export const ActivityRail = memo(function ActivityRail({
   navigationItems: readonly WorkbenchSideViewDescriptor[];
   activeNavigationId: WorkbenchSideViewId | null;
   onSelectNavigation(id: WorkbenchSideViewId): void;
+  sidebarOpen?: boolean;
+  wideTouchRemote?: boolean;
+  onToggleSidebar?(event?: { timeStamp?: number }): void;
 }) {
   const {
     usageOpen,
@@ -379,8 +385,27 @@ export const ActivityRail = memo(function ActivityRail({
   };
   return (
     <aside className="activity-rail" aria-label={t('Activity Bar')} ref={railRef}>
-      {/* A plain browser tab has no title band: the PC switcher heads the rail. */}
-      {plainBrowserChrome && <RemotePcSwitcher placement="rail" />}
+      {/* A plain browser tab has no title band: unfolded touch surfaces use the top
+          rail slot to open/close their docked sidebar; other browser tabs keep the PC switcher. */}
+      {plainBrowserChrome &&
+        (wideTouchRemote && onToggleSidebar ? (
+          <button
+            type="button"
+            className={`sidebar-dock-toggle ${sidebarOpen ? 'is-active' : ''}`}
+            aria-label={sidebarOpen ? t('Close sidebar') : t('Open sidebar')}
+            aria-pressed={Boolean(sidebarOpen)}
+            data-tooltip={sidebarOpen ? t('Close sidebar') : t('Open sidebar')}
+            onClick={(event) => onToggleSidebar(event)}
+          >
+            {sidebarOpen ? (
+              <PanelLeftClose size={22} aria-hidden="true" />
+            ) : (
+              <PanelLeftOpen size={22} aria-hidden="true" />
+            )}
+          </button>
+        ) : (
+          <RemotePcSwitcher placement="rail" />
+        ))}
       <nav className="sidebar-primary-nav" aria-label={t('Sidebar')} ref={navRef}>
         <ActivityRailNavigation entries={navigationItems} activeId={activeNavigationId} onSelect={onSelectNavigation} />
       </nav>

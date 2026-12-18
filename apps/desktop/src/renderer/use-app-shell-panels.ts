@@ -36,6 +36,7 @@ import { useSidePanelOpenFlip } from './app-side-panel-flip';
 import { usePageHideFlush } from './layout-persistence';
 import { NEW_SCHEDULE_REQUEST_EVENT } from './routine-editor-request';
 import { BOTTOM_SHEET_QUERY, NARROW_SHELL_QUERY, useResponsiveShellBands } from './use-responsive-shell-bands';
+import { useWideTouchRemoteSurface } from './mobile-surface';
 
 const withPanel = <T extends string>(current: ReadonlySet<T>, panel: T): ReadonlySet<T> =>
   current.has(panel) ? current : new Set([...current, panel]);
@@ -222,17 +223,19 @@ export function useAppShellPanels(activeBottomPanelPaneId: string) {
     getSidePanelMode,
     (): SidePanelMode => 'close-both'
   );
-  // Narrow web/desktop windows use the both-folding policy; the layout now
-  // depends only on available resolution, never device or pointer type.
+  // Narrow web/desktop windows use the both-folding policy, except wide touch
+  // remote surfaces (e.g. unfolded foldables >= 640px) which can dock inline.
   const { narrowShell, bottomSheetBand } = useResponsiveShellBands();
-  const responsiveSidePanels = narrowShell;
+  const wideTouchRemote = useWideTouchRemoteSurface();
+  const narrowOverlay = narrowShell && !wideTouchRemote;
+  const responsiveSidePanels = narrowOverlay;
   const activeSidePanelMode = responsiveSidePanels ? 'close-both' : preferredSidePanelMode;
   const activeSidePanelLayout = sidePanelLayout(activeSidePanelMode);
-  const wasNarrowShell = useRef(narrowShell);
+  const wasNarrowShell = useRef(narrowOverlay);
   // Callback-safe mirror: the sheet-exclusivity rule below runs inside
   // stable useCallbacks and must read the CURRENT band.
-  const narrowShellRef = useRef(narrowShell);
-  narrowShellRef.current = narrowShell;
+  const narrowShellRef = useRef(narrowOverlay);
+  narrowShellRef.current = narrowOverlay;
   const [sidebarOpen, setSidebarOpen] = useState(() => {
     if (!desktopFeatureEnabled('sessions')) return false;
     if (activeSidePanelLayout.sidebarLockedOpen) return true;
@@ -240,20 +243,20 @@ export function useAppShellPanels(activeBottomPanelPaneId: string) {
   });
   const desktopSidebarOpen = useRef(sidebarOpen);
   const persistSidebarState = useCallback(() => {
-    if (narrowShell || wasNarrowShell.current) return;
+    if (narrowOverlay || wasNarrowShell.current) return;
     desktopSidebarOpen.current = sidebarOpen;
     try {
       window.localStorage.setItem(SIDEBAR_OPEN_KEY, String(sidebarOpen));
     } catch {
       /* layout persistence is a convenience only */
     }
-  }, [narrowShell, sidebarOpen]);
+  }, [narrowOverlay, sidebarOpen]);
   usePageHideFlush(persistSidebarState);
   useEffect(() => {
-    if (narrowShell || wasNarrowShell.current) return;
+    if (narrowOverlay || wasNarrowShell.current) return;
     const timer = window.setTimeout(persistSidebarState, 120);
     return () => window.clearTimeout(timer);
-  }, [narrowShell, persistSidebarState]);
+  }, [narrowOverlay, persistSidebarState]);
   const {
     settingsOpen,
     setSettingsOpen,
@@ -324,7 +327,7 @@ export function useAppShellPanels(activeBottomPanelPaneId: string) {
     applySidebarOpen(activeSidePanelLayout.sidebarOpen && desktopFeatureEnabled('sessions'));
     // The dock half of the policy applies inside usePaneSideDocks.
   }, [activeSidePanelMode]);
-  const { mainPanel: mainPanelRef } = useSidePanelOpenFlip(narrowShell);
+  const { mainPanel: mainPanelRef } = useSidePanelOpenFlip(narrowOverlay);
   const openSidebar = useCallback(() => {
     if (sidebarOpenIntent.current) return;
     sidebarOpenIntent.current = true;
@@ -355,16 +358,16 @@ export function useAppShellPanels(activeBottomPanelPaneId: string) {
     bottomPanel.toggle();
   }, [bottomPanel, dismissSheetsForBottomPanel]);
   useEffect(() => {
-    if (wasNarrowShell.current === narrowShell) return;
-    wasNarrowShell.current = narrowShell;
-    if (narrowShell) {
+    if (wasNarrowShell.current === narrowOverlay) return;
+    wasNarrowShell.current = narrowOverlay;
+    if (narrowOverlay) {
       if (sidebarOpenIntent.current) applySidebarOpen(false, 'instant');
       return;
     }
     if (desktopSidebarOpen.current !== sidebarOpenIntent.current) {
       applySidebarOpen(desktopSidebarOpen.current, 'instant');
     }
-  }, [narrowShell, applySidebarOpen]);
+  }, [narrowOverlay, applySidebarOpen]);
   const wasBottomSheetBand = useBottomPanelBandRestore(bottomPanel, bottomSheetBand);
   const {
     mountedSidebarPanels,
@@ -429,5 +432,6 @@ export function useAppShellPanels(activeBottomPanelPaneId: string) {
     trackSidebarPanelModule,
     wasBottomSheetBand,
     webhooksOpen,
+    wideTouchRemote,
   };
 }

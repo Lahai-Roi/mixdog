@@ -25,6 +25,7 @@ export interface UseAppSidebarHubOptions {
   webhooksOpen: boolean;
   projectsOpen: boolean;
   sidebarOpen: boolean;
+  wideTouchRemote?: boolean;
   applySidebarOpen: (open: boolean, motion?: 'animated' | 'instant') => void;
   sidebarViewGroups: ReturnType<typeof useAppSideDocks>['sidebarViewGroups'];
   loadedSidebarPanels: ReturnType<typeof useAppShellPanels>['loadedSidebarPanels'];
@@ -99,6 +100,7 @@ export function useAppSidebarHub({
   webhooksOpen,
   projectsOpen,
   sidebarOpen,
+  wideTouchRemote = false,
   applySidebarOpen,
   sidebarViewGroups,
   loadedSidebarPanels,
@@ -229,6 +231,7 @@ export function useAppSidebarHub({
     nonConversationTabOpen,
     returnFromNonConversationTab,
     sidebarOpen,
+    sidebarDocked: Boolean(wideTouchRemote && sidebarOpen),
     applySidebarOpen,
     sidebarSubPanelOpen: schedulesOpen || webhooksOpen || projectsOpen,
     closeSidebarSubPanel: closeSidebarPanels,

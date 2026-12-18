@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { DesktopSessionSummary } from '../shared/contract';
 import { beginBootSurface, reportBootSurfaceReady, reportBootSurfaceStage } from './boot-metrics';
+import { setSharedSidebarOrder, SIDEBAR_FAVORITE_PREFIX } from './bot-order-store';
 import { commitForkGroupOrder, visibleForkRootIds } from './session-fork-groups';
 import {
   commitShownOrder,
@@ -330,6 +331,9 @@ export function useSessionRowReorder({
       commitForkGroupOrder(list.rows, list.visible, nextRootIds)
     );
     setCustom((current) => ({ ...current, [listKey]: full }));
+    if (listKey === 'favorites') {
+      setSharedSidebarOrder(SIDEBAR_FAVORITE_PREFIX, full.slice(0, 100));
+    }
     // Dragging in an activity-ordered list turns that list's mode to Custom.
     const kind = listKey === 'favorites' ? 'favorites' : 'sessions';
     if (prefs[kind] !== 'custom') setPrefs({ [kind]: 'custom' });

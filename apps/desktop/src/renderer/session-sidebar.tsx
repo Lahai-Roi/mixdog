@@ -63,7 +63,18 @@ import {
 } from './session-sidebar-sections';
 import { withOpen, type OpenMap } from './sidebar-open-state';
 import { groupForkRows, type ForkRowRole } from './session-fork-groups';
-import { SIDEBAR_PROJECT_PREFIX, SIDEBAR_SECTION_PREFIX } from './bot-order-store';
+import {
+  favoriteOrderMode,
+  setSharedFavoriteOrderMode,
+  setSharedSidebarOrder,
+  shareSidebarOrderIfNone,
+  sharedSidebarOrder,
+  SIDEBAR_FAVORITE_PREFIX,
+  SIDEBAR_PROJECT_PREFIX,
+  SIDEBAR_SECTION_PREFIX,
+  useBotOrder,
+} from './bot-order-store';
+import { isRemoteBrowserRenderer } from './remote-ui-projection';
 import { useSharedSidebarOrder } from './use-shared-sidebar-order';
 import {
   applySessionOrder,
@@ -323,7 +334,8 @@ function useSessionOrdering(
   sessions: readonly DesktopSessionSummary[],
   hasSessionSurface: boolean,
   showAgents: boolean,
-  contactHomeIds: ReadonlySet<string> | null
+  contactHomeIds: ReadonlySet<string> | null,
+  sessionsReady: boolean
 ) {
   const projectionRef = useRef<SessionOrderingProjection | undefined>(undefined);
   const projection = useMemo(() => {
@@ -333,16 +345,43 @@ function useSessionOrdering(
   }, [hasSessionSurface, sessions, showAgents, contactHomeIds]);
   const sessionsById = useMemo(() => new Map(sessions.map((session) => [session.id, session])), [sessions]);
   const allRows = useMemo(() => rowsOfIds(projection.allIds, sessionsById), [projection.allIds, sessionsById]);
-  const [orderPrefs, setOrderPrefs] = useState(readOrderPrefs);
+  const sharedOrder = useBotOrder();
+  const [localOrderPrefs, setOrderPrefs] = useState(readOrderPrefs);
   const [customOrders, setCustomOrders] = useState(readCustomOrders);
+  const sharedFavoriteMode = useMemo(() => favoriteOrderMode(sharedOrder), [sharedOrder]);
+  const orderPrefs = useMemo(
+    () => (sharedFavoriteMode ? { ...localOrderPrefs, favorites: sharedFavoriteMode } : localOrderPrefs),
+    [localOrderPrefs, sharedFavoriteMode]
+  );
   const activityFavoriteRows = useMemo(
     () => rowsOfIds(projection.favoriteIds, sessionsById),
     [projection.favoriteIds, sessionsById]
   );
-  const favoriteRows = useMemo(
-    () => applySessionOrder(activityFavoriteRows, orderPrefs.favorites, customOrders.favorites),
-    [activityFavoriteRows, orderPrefs.favorites, customOrders.favorites]
+  const activityFavoriteIds = useMemo(
+    () => activityFavoriteRows.map((session) => session.id),
+    [activityFavoriteRows]
   );
+  const sharedFavoriteIds = useMemo(
+    () => sharedSidebarOrder(SIDEBAR_FAVORITE_PREFIX, activityFavoriteIds, sharedOrder),
+    [activityFavoriteIds, sharedOrder]
+  );
+  const favoriteRows = useMemo(
+    () => applySessionOrder(activityFavoriteRows, orderPrefs.favorites, sharedFavoriteIds ?? customOrders.favorites),
+    [activityFavoriteRows, orderPrefs.favorites, sharedFavoriteIds, customOrders.favorites]
+  );
+  // PC host seeds the shared favorites order when none is stored yet, and pins
+  // newly favorited sessions once ready so PC and paired mobile devices match.
+  useEffect(() => {
+    if (!sessionsReady || isRemoteBrowserRenderer() || activityFavoriteIds.length === 0) return;
+    const desiredIds = favoriteRows.map((session) => session.id).slice(0, 100);
+    if (!sharedFavoriteIds) {
+      void shareSidebarOrderIfNone(SIDEBAR_FAVORITE_PREFIX, desiredIds);
+      return;
+    }
+    if (orderPrefs.favorites === 'custom' && sharedFavoriteIds.length < desiredIds.length) {
+      setSharedSidebarOrder(SIDEBAR_FAVORITE_PREFIX, desiredIds);
+    }
+  }, [sessionsReady, activityFavoriteIds.length, favoriteRows, sharedFavoriteIds, orderPrefs.favorites]);
   // Every unarchived session: what is not shown by 즐겨찾기 or a status group
   // (each may be hidden) rests in 최근 or its folder.
   const liveRows = useMemo(() => allRows.filter((session) => !session.archived), [allRows]);
@@ -351,6 +390,7 @@ function useSessionOrdering(
     [liveRows, orderPrefs.sessions, customOrders.recent]
   );
   const updateOrderPrefs = useCallback((update: Partial<SessionOrderPrefs>) => {
+    if (update.favorites) setSharedFavoriteOrderMode(update.favorites);
     setOrderPrefs((current) => {
       const next = { ...current, ...update };
       writeOrderPrefs(next);
@@ -985,7 +1025,7 @@ export const SessionSidebar = React.memo(function SessionSidebar({
     rows,
     updateOrderPrefs,
     updateCustomOrders,
-  } = useSessionOrdering(sessions, hasSessionSurface, showAgents, agents.contactHomeIds);
+  } = useSessionOrdering(sessions, hasSessionSurface, showAgents, agents.contactHomeIds, sessionsReady);
   const openState = useSidebarOpenState();
   const archivedRows = useMemo(() => allRows.filter((session) => session.archived), [allRows]);
   const { attentionOf, statusPlacement, needsRows, workingRows } = useSidebarStatusPlacement({

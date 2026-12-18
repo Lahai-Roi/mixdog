@@ -206,6 +206,26 @@ export function retainedChoiceOrder(stored: readonly string[], choice: RetainCho
  *  entries, so the desktop and every paired phone show one order. */
 export const SIDEBAR_SECTION_PREFIX = 'sidebar-section:';
 export const SIDEBAR_PROJECT_PREFIX = 'sidebar-project:';
+export const SIDEBAR_FAVORITE_PREFIX = 'sidebar-favorite:';
+const SIDEBAR_FAVORITE_MODE_PREFIX = 'sidebar-favorite-mode:';
+
+export function favoriteOrderMode(order: readonly string[] = current): 'recent' | 'custom' | null {
+  const stored = order
+    .find((id) => id.startsWith(SIDEBAR_FAVORITE_MODE_PREFIX))
+    ?.slice(SIDEBAR_FAVORITE_MODE_PREFIX.length);
+  return stored === 'recent' || stored === 'custom' ? stored : null;
+}
+
+export function setSharedFavoriteOrderMode(mode: 'recent' | 'custom'): void {
+  const entry = `${SIDEBAR_FAVORITE_MODE_PREFIX}${mode}`;
+  const next = () => [...current.filter((id) => !id.startsWith(SIDEBAR_FAVORITE_MODE_PREFIX)), entry];
+  const api = hostApi();
+  if (!api || loaded) {
+    commit(next());
+    return;
+  }
+  void loadBotOrder(api).then(() => (loaded ? commit(next()) : publish(next())));
+}
 /** The host refuses an entry longer than this (setBotOrder). */
 const ENTRY_MAX = 128;
 

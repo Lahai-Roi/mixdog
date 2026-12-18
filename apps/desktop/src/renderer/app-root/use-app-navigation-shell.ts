@@ -99,7 +99,9 @@ export function useAppNavigationShell(shell: AppWorkspaceShell) {
   const closeSidebarForNavigation = useCallback(
     (motion: 'animated' | 'instant' = 'animated') => {
       if (window.innerWidth <= 760) {
-        applySidebarOpen(false, motion);
+        if (!document.documentElement.hasAttribute('data-sidebar-docked')) {
+          applySidebarOpen(false, motion);
+        }
         paneSideDocks.setOpen(focusedLeafIdRef.current, false);
       }
     },

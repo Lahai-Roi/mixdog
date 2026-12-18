@@ -31,7 +31,7 @@
      desktop side panel it toggles in one frame — a slide would pass over the
      rail. The frame stays layout-transparent on PC (05-shell.css); phones
      promote it to one sheet with the rail inside (07-mobile-chrome.css). */
-  :root:not([data-mixdog-mobile-tabs]) .sidebar-drawer-frame > .workbench-side-panel {
+  :root:not([data-mixdog-mobile-tabs]):not([data-sidebar-docked]) .sidebar-drawer-frame > .workbench-side-panel {
     position: fixed;
     z-index: 40;
     top: calc(var(--titlebar-height) + env(safe-area-inset-top, 0px));
@@ -45,6 +45,27 @@
     border-left: 0;
     border-radius: 0 var(--mx-radius-sheet) var(--mx-radius-sheet) 0;
     box-shadow: 24px 0 24px var(--mx-alpha-dark-24);
+  }
+  :root[data-sidebar-docked]:not([data-mixdog-mobile-tabs]) .sidebar-drawer-frame > .workbench-side-panel {
+    position: relative;
+    width: clamp(196px, 31vw, 232px);
+    min-width: 196px;
+    max-width: 232px;
+    flex: 0 0 clamp(196px, 31vw, 232px);
+    border-right: 1px solid var(--mx-border-muted);
+  }
+  :root[data-sidebar-docked]:not([data-mixdog-mobile-tabs]) .sidebar.session-sidebar,
+  :root[data-sidebar-docked]:not([data-mixdog-mobile-tabs])
+    .sidebar.session-sidebar
+    > :is(.session-panel-header, .session-sidebar-sessions, .session-sidebar-scroll, .session-sidebar-panels) {
+    min-width: 0;
+  }
+  :root[data-sidebar-docked]:not([data-mixdog-mobile-tabs]) .sidebar-backdrop {
+    display: none;
+  }
+  :root[data-sidebar-docked]:not([data-mixdog-mobile-tabs]) .main-panel {
+    flex: 1 1 0;
+    min-width: 0;
   }
   /* The sheet width is fixed here; a drag would only rewrite the stored
      wide-band width out of sight. */

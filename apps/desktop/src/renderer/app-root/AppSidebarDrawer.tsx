@@ -6,7 +6,7 @@ import type { RailUpdateSettingsTarget } from '../RailUpdateSlot';
 import { useStableEvent } from '../use-stable-event';
 import { OPEN_AGENTS_VIEW_EVENT } from '../mixy-identity';
 import { useEdgeSwipeDrawers } from '../use-edge-swipe-drawers';
-import { isMobileDeviceSurface, useMobileRemoteSurface } from '../mobile-surface';
+import { isMobileDeviceSurface, useMobileRemoteSurface, useWideTouchRemoteSurface } from '../mobile-surface';
 import { RemotePcCard, remotePcSurface } from '../RemotePcSwitcher';
 import {
   WorkbenchSidePanel,
@@ -33,6 +33,7 @@ interface AppSidebarDrawerProps {
   sidebarMotion: ReturnType<typeof useAppShellPanels>['sidebarMotion'];
   openSidebar: () => void;
   applySidebarOpen: (open: boolean) => void;
+  toggleSidebar?: ReturnType<typeof useAppShellPanels>['toggleSidebar'];
   settingsOpen: boolean;
   setSettingsOpen: (open: boolean) => void;
   /** Onboarding is open or still deciding whether to open. */
@@ -99,6 +100,7 @@ export function AppSidebarDrawer({
   sidebarMotion,
   openSidebar,
   applySidebarOpen,
+  toggleSidebar,
   settingsOpen,
   setSettingsOpen,
   onboardingActive,
@@ -121,6 +123,7 @@ export function AppSidebarDrawer({
   leftViewInputs,
 }: AppSidebarDrawerProps) {
   const phone = useMobileRemoteSurface();
+  const wideTouchRemote = useWideTouchRemoteSurface();
   const starterGuideShown = useStarterGuideShown();
   const shownViewInputs = inputsKey(useDeferredValue(leftViewInputs));
   const shownView = activeSideViews.left;
@@ -197,6 +200,9 @@ export function AppSidebarDrawer({
         navigationItems={navigationItems}
         activeNavigationId={sidebarOpen ? activeSideViews.left : null}
         onSelectNavigation={selectSideView}
+        sidebarOpen={sidebarOpen}
+        wideTouchRemote={wideTouchRemote}
+        onToggleSidebar={toggleSidebar}
       />
       <WorkbenchSidePanel
         side="left"
@@ -218,6 +224,8 @@ export function AppSidebarDrawer({
               onOpenSettings={openSettingsFromRail}
               onCloseSettings={closeSettings}
             />
+          ) : wideTouchRemote && remotePcSurface() ? (
+            <RemotePcCard drawerOpen={sidebarOpen} />
           ) : undefined
         }
       />

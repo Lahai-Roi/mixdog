@@ -7939,5 +7939,7 @@
   "Refreshing this block after the switch…": "전환 후 이 지침을 다시 읽는 중…",
   "Could not refresh this block after the switch; your draft is kept: {{error}}": "전환 후 이 지침을 다시 읽지 못했습니다. 편집 중 내용은 그대로 유지됩니다: {{error}}",
   "This block was changed elsewhere while you had a draft. Save stays off: copy your draft if you need it, then reload the saved text.": "다른 곳에서 이 지침이 바뀌었어요. 편집 중인 내용이 있어 저장을 꺼 두었어요. 필요하면 복사해 둔 뒤 저장된 내용을 다시 불러오세요.",
-  "Reload saved text": "저장된 내용 다시 불러오기"
+  "Reload saved text": "저장된 내용 다시 불러오기",
+  "Open sidebar": "사이드바 열기",
+  "Close sidebar": "사이드바 닫기"
 }

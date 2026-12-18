@@ -69,7 +69,9 @@ export function AppShellLayout({
     shellPanels;
   const { workbenchSideLayout, activeSideViews, sidebarDiff, closeSidebarDiff } = sideDocks;
   const sidebarCollapsed = !(sidebarOpen && workbenchSideLayout.layout.left.length);
+  const sidebarDocked = Boolean(shellPanels.wideTouchRemote && !sidebarCollapsed);
   useRootFlag('data-sidebar-collapsed', sidebarCollapsed);
+  useRootFlag('data-sidebar-docked', sidebarDocked);
   const {
     onboardingOpen,
     onboardingReady,
@@ -136,7 +138,7 @@ export function AppShellLayout({
               closeSidebarDiff={closeSidebarDiff}
               openFileTab={openFileTab}
             />
-            <SidebarBackdrop open={sidebarOpen} onClose={() => applySidebarOpen(false)} />
+            <SidebarBackdrop open={sidebarOpen && !sidebarDocked} onClose={() => applySidebarOpen(false)} />
             <main className="main-panel" ref={mainPanelRef}>
               <AppWorkspaceMain
                 {...taskLifecycle}
