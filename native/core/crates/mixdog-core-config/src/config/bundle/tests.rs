@@ -24,9 +24,18 @@ fn doc(value: Value) -> Doc {
     value.as_object().unwrap().clone()
 }
 
+/// `json!` objects merged in order: one literal this large exceeds the macro's recursion limit.
+fn merged(parts: impl IntoIterator<Item = Value>) -> Value {
+    let mut map = serde_json::Map::new();
+    for part in parts {
+        map.extend(part.as_object().unwrap().clone());
+    }
+    Value::Object(map)
+}
+
 /// A config stuffed with everything a bundle must never carry, beside the settings it may.
 fn stuffed() -> Value {
-    json!({
+    let secrets = json!({
         "defaultsVersion": 3,
         "providers": { "openai": { "apiKey": "sk-CANARY-provider", "baseURL": "https://CANARY.example" } },
         "mcpServers": { "files": { "env": { "TOKEN": "mcp-CANARY-env" } } },
@@ -37,7 +46,9 @@ fn stuffed() -> Value {
         "remote": { "enabled": true, "token": "remote-CANARY-token" },
         "notifications": { "migratedAt": 5, "devices": { "phone1": { "pairKey": "pair-CANARY-key", "scope": "all" } } },
         "toolPolicy": { "shell": "allow-CANARY" },
-        "terminal": { "profiles": [{ "path": "C:\\Users\\Hasu\\terminal-CANARY.exe" }] },
+        "terminal": { "profiles": [{ "path": "C:\\Users\\Hasu\\terminal-CANARY.exe" }] }
+    });
+    let desktop = json!({
         "desktop": {
             "keepAwake": false,
             "notificationVolume": 50,
@@ -51,40 +62,47 @@ fn stuffed() -> Value {
         },
         "ui": { "theme": "nord", "token": "ui-CANARY-token" },
         "outputStyle": "minimal",
-        "quotaAutoResume": false,
-        "agent": {
-            "default": "sonnet-high",
-            "presets": [{
-                "id": "mine", "name": "mine", "type": "agent", "provider": "anthropic", "model": "claude-x", "effort": "high",
-                "apiKey": "preset-CANARY-key", "account": "acct-CANARY", "tools": "full",
-                "fallbacks": [{ "provider": "openai", "model": "gpt-x", "baseURL": "https://fallback-CANARY.example" }]
-            }],
-            "agents": { "worker": {
-                "provider": "openai", "model": "gpt-x", "effort": "low", "apiKey": "agent-CANARY-key", "baseURL": "https://agent-CANARY.example",
-                "modelParameters": { "temperature": 0.2, "max_output_tokens": 100, "api_key": "param-CANARY-key", "authToken": "param-CANARY-token", "bearer_token": "param-CANARY-bearer" },
-                "fallbacks": [{ "provider": "anthropic", "model": "fb", "account": "fallback-CANARY-account" }]
-            } },
-            "maintenance": { "title": { "provider": "openai", "model": "mini", "fast": true, "token": "maint-CANARY-token" } },
-            "webSearchRoute": { "provider": "openai", "model": "gpt-search", "apiKey": "web-CANARY-key" },
-            "modelSettings": { "openai/gpt-x": { "favorite": true, "effort": "low", "secret": "model-CANARY-secret" } },
-            "autoEffortBase": "medium",
-            "disabledAgents": ["agent-a"],
-            "workflow": { "active": "my-flow" },
-            "orchestrationMode": "swarm",
-            "profile": { "title": "Hasu", "language": "ko", "experienceLevel": "expert" },
-            "autoClear": { "enabled": false, "idleMs": 3_600_000, "minContextPercent": 20 },
-            "compaction": { "auto": false, "summaryMode": "smart", "unlisted": "compaction-CANARY" },
-            "recap": { "enabled": false },
-            "lineEdit": { "enabled": false },
-            "heartbeat": true,
-            "heartbeatIntervalMinutes": 30,
-            "shell": { "command": "C:\\Program Files\\PowerShell\\pwsh.exe" },
-            "developer": { "allowAllActions": true },
-            "worktree": { "root": "C:\\worktrees-CANARY" },
-            "networkProxy": { "password": "agent-proxy-CANARY" },
-            "mcpServers": { "x": { "env": { "K": "agent-mcp-CANARY" } } }
-        }
-    })
+        "quotaAutoResume": false
+    });
+    let routes = json!({
+        "default": "sonnet-high",
+        "presets": [{
+            "id": "mine", "name": "mine", "type": "agent", "provider": "anthropic", "model": "claude-x", "effort": "high",
+            "apiKey": "preset-CANARY-key", "account": "acct-CANARY", "tools": "full",
+            "fallbacks": [{ "provider": "openai", "model": "gpt-x", "baseURL": "https://fallback-CANARY.example" }]
+        }],
+        "agents": { "worker": {
+            "provider": "openai", "model": "gpt-x", "effort": "low", "apiKey": "agent-CANARY-key", "baseURL": "https://agent-CANARY.example",
+            "modelParameters": { "temperature": 0.2, "max_output_tokens": 100, "api_key": "param-CANARY-key", "authToken": "param-CANARY-token", "bearer_token": "param-CANARY-bearer" },
+            "fallbacks": [{ "provider": "anthropic", "model": "fb", "account": "fallback-CANARY-account" }]
+        } }
+    });
+    let side_routes = json!({
+        "maintenance": { "title": { "provider": "openai", "model": "mini", "fast": true, "token": "maint-CANARY-token" } },
+        "webSearchRoute": { "provider": "openai", "model": "gpt-search", "apiKey": "web-CANARY-key" },
+        "modelSettings": { "openai/gpt-x": { "favorite": true, "effort": "low", "secret": "model-CANARY-secret" } },
+        "autoEffortBase": "medium",
+        "disabledAgents": ["agent-a"]
+    });
+    let settings = json!({
+        "workflow": { "active": "my-flow" },
+        "orchestrationMode": "swarm",
+        "profile": { "title": "Hasu", "language": "ko", "experienceLevel": "expert" },
+        "autoClear": { "enabled": false, "idleMs": 3_600_000, "minContextPercent": 20 },
+        "compaction": { "auto": false, "summaryMode": "smart", "unlisted": "compaction-CANARY" },
+        "recap": { "enabled": false },
+        "lineEdit": { "enabled": false },
+        "heartbeat": true,
+        "heartbeatIntervalMinutes": 30
+    });
+    let local = json!({
+        "shell": { "command": "C:\\Program Files\\PowerShell\\pwsh.exe" },
+        "developer": { "allowAllActions": true },
+        "worktree": { "root": "C:\\worktrees-CANARY" },
+        "networkProxy": { "password": "agent-proxy-CANARY" },
+        "mcpServers": { "x": { "env": { "K": "agent-mcp-CANARY" } } }
+    });
+    merged([secrets, desktop, json!({ "agent": merged([routes, side_routes, settings, local]) })])
 }
 
 fn exported(doc: &Doc) -> Value {
