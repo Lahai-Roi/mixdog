@@ -117,14 +117,13 @@ final class MixdogDictation {
     try {
       executor.execute(
           () -> {
-            if (active != null) finish(active);
+            if (active != null) releaseTake(active);
             active = null;
           });
     } catch (RejectedExecutionException ignored) {
       // Already closed.
     }
   }
-
   void close() {
     reset();
     executor.shutdown();
@@ -133,7 +132,7 @@ final class MixdogDictation {
   private boolean start(int id) {
     if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
         != PackageManager.PERMISSION_GRANTED) return false;
-    if (active != null) finish(active);
+    if (active != null) releaseTake(active);
     active = null;
     int minimum =
         AudioRecord.getMinBufferSize(
@@ -176,8 +175,23 @@ final class MixdogDictation {
         return;
       }
       if (read == 0) continue;
-      if (take.pcm.size() < MAX_BYTES) take.pcm.write(block, 0, read);
-      emit(take.id, "level", rms(block, read));
+      int remaining = MAX_BYTES - take.pcm.size();
+      if (remaining > 0) {
+        int toWrite = Math.min(read, remaining);
+        take.pcm.write(block, 0, toWrite);
+        emit(take.id, "level", rms(block, toWrite));
+      }
+      if (take.pcm.size() >= MAX_BYTES) {
+        if (take.running) {
+          try {
+            take.record.stop();
+          } catch (IllegalStateException ignored) {
+            // Already stopped.
+          }
+          emit(take.id, "ended", -1);
+        }
+        return;
+      }
     }
   }
 
@@ -185,8 +199,14 @@ final class MixdogDictation {
     Take take = active;
     if (take == null || take.id != id) return "null";
     active = null;
-    byte[] pcm = finish(take);
-    if (pcm.length < 2) return "null";
+    stopTake(take);
+    if (take.pcm.size() < 2) {
+      take.pcm.reset();
+      return "null";
+    }
+    byte[] pcm = take.pcm.toByteArray();
+    take.pcm.reset();
+    take = null;
     File out = File.createTempFile("dictation-", ".m4a", context.getCacheDir());
     try {
       encodeAac(pcm, out);
@@ -202,12 +222,17 @@ final class MixdogDictation {
 
   private boolean cancel(int id) {
     if (active == null || active.id != id) return false;
-    finish(active);
+    releaseTake(active);
     active = null;
     return true;
   }
 
-  private static byte[] finish(Take take) {
+  private static void releaseTake(Take take) {
+    stopTake(take);
+    take.pcm.reset();
+  }
+
+  private static void stopTake(Take take) {
     take.running = false;
     try {
       take.record.stop();
@@ -215,12 +240,11 @@ final class MixdogDictation {
       // Never started or already stopped.
     }
     try {
-      take.reader.join();
+      if (take.reader != null) take.reader.join();
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
     }
     take.record.release();
-    return take.pcm.toByteArray();
   }
 
   private void emit(int take, String type, double level) {

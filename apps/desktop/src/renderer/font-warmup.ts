@@ -1,4 +1,5 @@
 import { inputQuietRemainingMs } from './boot-warmup';
+import { isMobileBudgetSurface } from './mobile-surface';
 import { connectionQuality, isRemoteSurface } from './network-conditions';
 import { resolveUiLanguage } from './i18n';
 
@@ -52,6 +53,7 @@ export function scheduleFontWarmup(): void {
   try {
     const fonts = document.fonts;
     if (!fonts) return;
+    if (isMobileBudgetSurface()) return;
     const remote = isRemoteSurface();
     if (remote && connectionQuality() !== 'normal') return;
     const idleSlice: (callback: () => void) => unknown =

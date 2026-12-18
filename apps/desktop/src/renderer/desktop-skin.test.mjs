@@ -466,3 +466,59 @@ test('prepareCustomSkin releases its temporary video decoder on capture success,
   assert.equal(unreleased.length, 0, 'all three temporary custom-skin video decoders are paused, cleared, and load()-reset');
   assert.deepEqual(revokedUrls, ['blob:skin-test/1', 'blob:skin-test/2', 'blob:skin-test/3']);
 });
+
+test('mobile skin video releases its decoder when hidden and restores src and plays when visible', async (t) => {
+  const { calls, loads, setHidden, video, window } = motionDom(t, {
+    userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/130 Mobile Safari/537.36',
+  });
+  const { syncSkinMotion } = await import('./skin-motion.ts');
+  syncSkinMotion(
+    { key: 'custom:1', kind: 'video', poster: 'poster.jpg', source: () => 'blob:custom-video' },
+    () => {}
+  );
+  const el = video();
+  assert.ok(el);
+  assert.equal(el.getAttribute('src'), 'blob:custom-video');
+  assert.equal(calls.at(-1), 'play');
+  el.dispatchEvent(new window.Event('playing'));
+  assert.equal(el.dataset.ready, 'true');
+
+  setHidden(true);
+  assert.equal(el.hasAttribute('src'), false, 'hidden mobile video drops src');
+  assert.equal(loads.length, 1, 'releaseSkinVideo calls load() to drop decoder');
+  assert.equal(el.dataset.ready, undefined, 'poster stays visible until restored frame plays');
+
+  setHidden(false);
+  assert.equal(el.getAttribute('src'), 'blob:custom-video', 'visible restores saved src');
+  assert.equal(calls.at(-1), 'play');
+  el.dispatchEvent(new window.Event('playing'));
+  assert.equal(el.dataset.ready, 'true');
+
+  syncSkinMotion(null, () => {});
+});
+
+test('desktop Electron and desktop remote browsers keep pause/resume intact even on idle-reclaim while hidden', async (t) => {
+  for (const userAgent of [
+    'Mozilla/5.0 Electron/41.0.0',
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+  ]) {
+    const { calls, loads, setHidden, video, window } = motionDom(t, { userAgent });
+    const { syncSkinMotion } = await import('./skin-motion.ts');
+    const { IDLE_RECLAIM_EVENT } = await import('./idle-reclaim.ts');
+    syncSkinMotion(
+      { key: `desktop:${userAgent}`, kind: 'video', poster: 'poster.jpg', source: () => 'loop.webm' },
+      () => {}
+    );
+    const el = video();
+    assert.ok(el);
+    setHidden(true);
+    assert.equal(loads.length, 0, 'desktop hide only pauses');
+    window.dispatchEvent(new window.Event(IDLE_RECLAIM_EVENT));
+    assert.equal(loads.length, 0, 'desktop idle-reclaim does not drop decoder');
+    assert.equal(el.getAttribute('src'), 'loop.webm');
+
+    setHidden(false);
+    assert.equal(calls.at(-1), 'play');
+    syncSkinMotion(null, () => {});
+  }
+});

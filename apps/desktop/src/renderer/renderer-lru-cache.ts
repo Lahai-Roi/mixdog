@@ -10,8 +10,8 @@ export class RendererLruCache<K, V> {
   constructor(
     private readonly options: {
       name: string;
-      maxEntries: number;
-      maxChars: number;
+      maxEntries: number | (() => number);
+      maxChars: number | (() => number);
       measure(value: V, key: K): number;
       isPinned?(key: K): boolean;
       onTrim?(): void;
@@ -19,6 +19,14 @@ export class RendererLruCache<K, V> {
     }
   ) {
     if (options.register !== false) this.register();
+  }
+
+  private maxEntries(): number {
+    return typeof this.options.maxEntries === 'function' ? this.options.maxEntries() : this.options.maxEntries;
+  }
+
+  private maxChars(): number {
+    return typeof this.options.maxChars === 'function' ? this.options.maxChars() : this.options.maxChars;
   }
 
   private pinnedChars(): number {
@@ -66,10 +74,11 @@ export class RendererLruCache<K, V> {
     const prevChars = this.entries.get(key)?.chars ?? 0;
     this.delete(key);
     const chars = this.options.measure(value, key);
-    if (!Number.isFinite(chars) || chars < 0 || chars > this.options.maxChars) return;
+    const maxChars = this.maxChars();
+    if (!Number.isFinite(chars) || chars < 0 || chars > maxChars) return;
     this.entries.set(key, { value, chars });
     this.retained += chars;
-    this.trim(this.options.maxChars);
+    this.trim(maxChars);
     if (this.unregister && chars > prevChars) enforceRendererCacheBudget();
   }
 
@@ -86,9 +95,10 @@ export class RendererLruCache<K, V> {
 
   trim(target: number): void {
     const isPinned = this.options.isPinned;
+    const maxEntries = this.maxEntries();
     let evicted = false;
     for (const key of [...this.entries.keys()]) {
-      if (this.entries.size <= this.options.maxEntries && this.retained <= target) break;
+      if (this.entries.size <= maxEntries && this.retained <= target) break;
       if (isPinned?.(key)) continue;
       this.delete(key);
       evicted = true;

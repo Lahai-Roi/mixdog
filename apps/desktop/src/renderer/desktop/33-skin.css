@@ -480,6 +480,33 @@ html[data-mixdog-skin] .transcript-error-notice[data-marker]:not(.message.assist
 html[data-mixdog-skin] .message.user .message-body {
   background: color-mix(in srgb, var(--mx-skin-card) 88%, var(--mx-skin-tint));
 }
+/* Mobile: disable GPU backdrop blur on per-row and chrome skin plates while keeping readable translucent fallback fills. */
+html[data-mixdog-skin][data-mixdog-mobile-tabs]
+  :is(
+    .pane-surface-cover,
+    .composer,
+    .message.assistant:not(.mx-chat-row *),
+    .live-activity-status:not(.message.assistant *, .mx-chat-row *),
+    .turn-status:not(.message.assistant *, .mx-chat-row *),
+    .compaction-divider:not(.message.assistant *, .mx-chat-row *),
+    .transcript-error-notice:not(.message.assistant *, .mx-chat-row *),
+    .transcript-virtual-row-content
+      :is(
+        .question-card:not([data-agent-mode]),
+        .question-card[data-agent-mode],
+        .ask-user-record,
+        .turn-changes-card,
+        .transcript-visualize-turn,
+        .approval-prompt
+      ),
+    .transcript-day-divider > time
+  ),
+html[data-mixdog-skin][data-mixdog-mobile-tabs]
+  .tool-activity[data-surface="desktop"]:not(.message.assistant *, .mx-chat-row *)::before {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  background: color-mix(in srgb, var(--mx-skin-card) 88%, var(--mx-skin-tint));
+}
 /* The bot chat's bubble for the user's lines is an accent wash over the
    bubble token; under a skin that token is a translucent message plate, so
    the wash goes over the plate's opaque paper instead (its ink holds there). */

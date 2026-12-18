@@ -37,9 +37,9 @@ test('Settings › General › Terminal sets the scrollback from the fixed choic
     const options = () => [...document.querySelectorAll('[role="option"]')];
     assert.deepEqual(
       options().map((option) => option.textContent),
-      ['1,000 lines', '5,000 lines', '10,000 lines (default)', '50,000 lines', '100,000 lines']
+      ['1,000 lines', '2,000 lines', '5,000 lines', '10,000 lines (default)', '50,000 lines', '100,000 lines']
     );
-    await act(async () => options()[3].click());
+    await act(async () => options()[4].click());
     assert.equal(getTerminalScrollback(), 50_000);
     assert.equal(trigger().textContent, '50,000 lines');
     assert.equal(host.querySelector('[role="alert"]'), null);
@@ -55,6 +55,35 @@ test('Settings › General › Terminal sets the scrollback from the fixed choic
     assert.equal(trigger().textContent, '50,000 lines');
   } finally {
     window.Storage.prototype.setItem = setItem;
+    window.localStorage.removeItem(STORAGE_KEY);
+    await act(async () => root.unmount());
+    host.remove();
+  }
+});
+
+test('Settings › General › Terminal marks 2,000 lines as default on mobile surfaces', async () => {
+  window.localStorage.removeItem(STORAGE_KEY);
+  document.documentElement.setAttribute('data-mixdog-mobile-tabs', '');
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(React.createElement(TerminalScrollbackGroup, { pending: null })));
+    const trigger = () => host.querySelector('[role="combobox"]');
+    assert.equal(trigger().textContent, '2,000 lines (default)');
+    await act(async () => trigger().click());
+    const options = () => [...document.querySelectorAll('[role="option"]')];
+    assert.deepEqual(
+      options().map((option) => option.textContent),
+      ['1,000 lines', '2,000 lines (default)', '5,000 lines', '10,000 lines', '50,000 lines', '100,000 lines']
+    );
+    await act(async () => options()[3].click());
+    assert.equal(getTerminalScrollback(), 10_000);
+    await act(async () => trigger().click());
+    await act(async () => options()[1].click());
+    assert.equal(getTerminalScrollback(), 2_000);
+  } finally {
+    document.documentElement.removeAttribute('data-mixdog-mobile-tabs');
     window.localStorage.removeItem(STORAGE_KEY);
     await act(async () => root.unmount());
     host.remove();

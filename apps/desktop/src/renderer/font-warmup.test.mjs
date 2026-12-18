@@ -152,3 +152,28 @@ test('remote warmup keeps the existing delayed face-set policy and skips KaTeX',
   assert.deepEqual(loaded, ['Pretendard Variable', 'JetBrains Mono Variable']);
   assert.deepEqual(requested, []);
 });
+
+test('mobile surface skips eager document.fonts.forEach preload so Blink demand-loads Hangul subsets', async (t) => {
+  const { window, document } = installTestDom(t, {
+    html: '<!doctype html><html data-mixdog-mobile-tabs><body><div id="root">세션</div></body></html>',
+    globals: {
+      navigator: {
+        userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/131 Mobile Safari/537.36',
+        connection: { effectiveType: '4g' },
+      },
+    },
+  });
+  window.mixdogRemoteServer = 'https://relay.mixdog.test';
+  window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'ko');
+  const timers = [];
+  window.setTimeout = (callback, delay) => timers.push({ callback, delay });
+  const { loaded, requested, listening } = fontSet(
+    document,
+    ['Pretendard Variable', 'JetBrains Mono Variable'].map((family) => ({ family }))
+  );
+  scheduleFontWarmup();
+  assert.equal(timers.length, 0);
+  assert.deepEqual(loaded, []);
+  assert.deepEqual(requested, []);
+  assert.equal(listening(), 0);
+});

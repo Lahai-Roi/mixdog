@@ -9,7 +9,7 @@ import {
   uiFormatLocale,
 } from '../i18n';
 import {
-  DEFAULT_TERMINAL_SCROLLBACK,
+  defaultTerminalScrollback,
   getTerminalScrollback,
   setTerminalScrollback,
   subscribeTerminalScrollback,
@@ -320,6 +320,7 @@ export function TerminalScrollbackGroup({ pending }: Pick<PanelContext, 'pending
   const lines = useSyncExternalStore(subscribeTerminalScrollback, getTerminalScrollback, getTerminalScrollback);
   const [error, setError] = useState('');
   const locale = uiFormatLocale();
+  const defaultLines = defaultTerminalScrollback();
   return (
     <Group title={t('Terminal')}>
       <SelectRow
@@ -332,7 +333,7 @@ export function TerminalScrollbackGroup({ pending }: Pick<PanelContext, 'pending
           const text = t('{{count}} lines', { count: choice.toLocaleString(locale) });
           return {
             value: String(choice),
-            label: choice === DEFAULT_TERMINAL_SCROLLBACK ? `${text} ${t('(default)')}` : text,
+            label: choice === defaultLines ? `${text} ${t('(default)')}` : text,
           };
         })}
         onChange={(next) => {

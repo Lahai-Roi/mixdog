@@ -1,9 +1,12 @@
 import type { SessionSnapshot } from '../shared/contract';
 import type { Snapshot } from './desktop-types';
+import { isMobileBudgetSurface } from './mobile-surface';
 import { RendererLruCache } from './renderer-lru-cache';
 
 const SESSION_SNAPSHOT_CACHE_LIMIT = 6;
 const SESSION_SNAPSHOT_CACHE_BYTE_LIMIT = 16 * 1024 * 1024;
+const MOBILE_SESSION_SNAPSHOT_CACHE_LIMIT = 2;
+const MOBILE_SESSION_SNAPSHOT_CACHE_BYTE_LIMIT = 4 * 1024 * 1024;
 const SNAPSHOT_BASE_BYTES = 1_024;
 const MAX_ESTIMATE_DEPTH = 16;
 const MAX_ESTIMATED_VALUE_BYTES = SESSION_SNAPSHOT_CACHE_BYTE_LIMIT + 1;
@@ -51,19 +54,24 @@ interface SessionSnapshotCache {
   dispose(): void;
 }
 
+const sessionSnapshotCacheLimit = (): number =>
+  isMobileBudgetSurface() ? MOBILE_SESSION_SNAPSHOT_CACHE_LIMIT : SESSION_SNAPSHOT_CACHE_LIMIT;
+const sessionSnapshotCacheByteLimit = (): number =>
+  isMobileBudgetSurface() ? MOBILE_SESSION_SNAPSHOT_CACHE_BYTE_LIMIT : SESSION_SNAPSHOT_CACHE_BYTE_LIMIT;
+
 export function createSessionSnapshotCache({
-  maxEntries = SESSION_SNAPSHOT_CACHE_LIMIT,
-  maxBytes = SESSION_SNAPSHOT_CACHE_BYTE_LIMIT,
+  maxEntries = sessionSnapshotCacheLimit,
+  maxBytes = sessionSnapshotCacheByteLimit,
   registerBudget = true,
 }: {
-  maxEntries?: number;
-  maxBytes?: number;
+  maxEntries?: number | (() => number);
+  maxBytes?: number | (() => number);
   registerBudget?: boolean;
 } = {}): SessionSnapshotCache {
   const entries = new RendererLruCache<string, Snapshot>({
     name: `session-snapshots-${++snapshotCacheSequence}`,
     maxEntries,
-    maxChars: maxBytes / 2,
+    maxChars: typeof maxBytes === 'function' ? () => maxBytes() / 2 : maxBytes / 2,
     measure: (snapshot) => estimateSessionSnapshotBytes(snapshot) / 2,
     register: registerBudget,
   });

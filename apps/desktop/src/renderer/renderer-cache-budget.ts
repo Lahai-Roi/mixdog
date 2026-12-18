@@ -1,6 +1,13 @@
+import { isMobileBudgetSurface } from './mobile-surface';
+
 // Chars, not bytes: probes count JS string length and V8 stores these as
 // UTF-16, so the real cost is roughly twice the number below.
 export const RENDERER_CACHE_BUDGET_CHARS = 24 * 1024 * 1024;
+export const MOBILE_RENDERER_CACHE_BUDGET_CHARS = 6 * 1024 * 1024;
+
+export function rendererCacheBudgetChars(): number {
+  return isMobileBudgetSurface() ? MOBILE_RENDERER_CACHE_BUDGET_CHARS : RENDERER_CACHE_BUDGET_CHARS;
+}
 /** The share of the budget the caches that can be trimmed keep however much pinned content counts against it: content
  *  shown past the budget would otherwise empty them on every frame, and each would rebuild what it is trimmed of at once. */
 const TRIMMABLE_RESERVE_SHARE = 0.25;
@@ -51,7 +58,7 @@ function pinnedChars(cache: BudgetedCache): number {
 /** Trim registered caches, largest trimmable part first, until the total fits the budget. Pinned characters count
  *  against it, but the trimmable ones are never trimmed below their reserve (`TRIMMABLE_RESERVE_SHARE`).
  *  Returns the resulting total so callers/tests can assert convergence. */
-export function enforceRendererCacheBudget(budget = RENDERER_CACHE_BUDGET_CHARS): number {
+export function enforceRendererCacheBudget(budget = rendererCacheBudgetChars()): number {
   let total = totalBudgetedChars();
   if (total <= budget) return total;
   let pinned = 0;

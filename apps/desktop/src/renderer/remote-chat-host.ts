@@ -18,6 +18,7 @@ import { viewIsStale } from '../main/remote-view-staleness.ts';
 import { remoteToolOutput, remoteTranscriptRow, remoteTranscriptSnapshot } from '../main/remote-transcript.ts';
 import { historyPositionOf, rowsOf } from '../../../../packages/protocol-client/src/rows.ts';
 import { registerIdleReclaim } from './idle-reclaim.ts';
+import { isMobileBudgetSurface } from './mobile-surface.ts';
 import { outputCutByCore, readWholeToolOutput, type WholeOutputReader } from './remote-item-output.ts';
 import { enforceRendererCacheBudget, registerBudgetedCache } from './renderer-cache-budget.ts';
 import { estimateRetainedChars } from './renderer-value-weight.ts';
@@ -39,6 +40,8 @@ const HISTORY_ROW_ID_MAX_CHARS = 512;
 const LATEST_ROWS = HISTORY_PAGE_ITEMS;
 const HELD_HISTORY_ROWS = 400;
 const HELD_HISTORY_SESSIONS = 8;
+const MOBILE_HELD_HISTORY_ROWS = 150;
+const MOBILE_HELD_HISTORY_SESSIONS = 3;
 /** session-host.ts agentRoomAction */
 const ROOM_ACTIONS: ReadonlySet<string> = new Set(['create', 'update', 'continue', 'leave', 'reset', 'remove']);
 
@@ -221,10 +224,12 @@ export function createTranscriptHistory() {
       held.set(rowId, { row, chars });
       retainedChars += chars;
     }
-    while (held.size > HELD_HISTORY_ROWS) {
+    const maxRows = isMobileBudgetSurface() ? MOBILE_HELD_HISTORY_ROWS : HELD_HISTORY_ROWS;
+    const maxSessions = isMobileBudgetSurface() ? MOBILE_HELD_HISTORY_SESSIONS : HELD_HISTORY_SESSIONS;
+    while (held.size > maxRows) {
       deleteRow(sessionId, held, held.keys().next().value as string);
     }
-    while (heldHistory.size > HELD_HISTORY_SESSIONS) {
+    while (heldHistory.size > maxSessions) {
       const oldestSession = heldHistory.keys().next().value as string;
       const dropped = heldHistory.get(oldestSession);
       if (dropped) {

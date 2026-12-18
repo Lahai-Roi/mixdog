@@ -155,7 +155,7 @@ export class RelaySession {
   private ws: RelaySocket;
   private readonly url: string;
   private readonly pairing: RelayE2EEPairingMaterial;
-  private readonly reuse: ParkedSocket | null;
+  private readonly reused: boolean;
   private readonly sink: TransportSink;
   private readonly resolveOpen: (writer: TransportWriter) => void;
   private readonly rejectOpen: (error: Error) => void;
@@ -212,7 +212,7 @@ export class RelaySession {
     this.ws = init.ws;
     this.url = init.url;
     this.pairing = init.pairing;
-    this.reuse = init.reuse;
+    this.reused = Boolean(init.reuse);
     this.sink = init.sink;
     this.resolveOpen = init.resolve;
     this.rejectOpen = init.reject;
@@ -258,7 +258,10 @@ export class RelaySession {
       this.arm(HANDSHAKE_DEADLINE_MS);
       this.deps.encrypting?.();
     };
-    if (init.reuse) for (const data of init.reuse.inbox) this.received(data);
+    if (init.reuse) {
+      for (const data of init.reuse.inbox) this.received(data);
+      if (!Object.isFrozen(init.reuse.inbox)) init.reuse.inbox.length = 0;
+    }
   }
 
   /** `ws` carries this session: its frames are handled in order, and its end ends the session or, for a resumable one, keeps it. */
@@ -763,7 +766,7 @@ export class RelaySession {
 
   private async answerChallenge(challenge: RelayE2EEChallenge): Promise<void> {
     this.challengesSeen += 1;
-    if (this.reuse && this.challengesSeen === 1) this.deps.reused?.();
+    if (this.reused && this.challengesSeen === 1) this.deps.reused?.();
     this.deps.encrypting?.();
     if (this.challengesSeen > MAX_HANDSHAKE_RESTARTS + 1) throw new Error('duplicate relay encryption challenge');
     const mine = ++this.generation;

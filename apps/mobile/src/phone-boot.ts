@@ -16,6 +16,7 @@ import {
   setRemoteRedialAt,
 } from '../../desktop/src/renderer/remote-connection-state.ts';
 import { connectionTimeline, type ConnectionTimeline } from '../../desktop/src/renderer/remote-connection-timeline.ts';
+import { isMobileBudgetSurface } from '../../desktop/src/renderer/mobile-budget-surface.ts';
 import { setRemoteHostName, setRemoteHostOpenAccess } from '../../desktop/src/renderer/remote-host-access-state.ts';
 import { notifyMediaSessionChanged } from '../../desktop/src/renderer/remote-media-session-state.ts';
 import { publishMediaKey, revokeMediaKey } from '../../desktop/src/renderer/remote-media-lane.ts';
@@ -44,11 +45,18 @@ import { WAKE_TRAFFIC_PROOF_MS, closeCategory } from './relay-session.ts';
 /** A plain browser tab keeps its socket across a quick tab switch; installed apps and native background events suspend at
  *  once, or, while a send is pending, when that send ends: within this bound either way. */
 export const BACKGROUND_GRACE_MS = 30_000;
-
+const IDLE_RECLAIM_EVENT = 'mixdog:idle-reclaim';
+const NATIVE_MEMORY_TRIM_EVENT = 'mixdognativememorytrim';
+export const MEMORY_TRIM_THROTTLE_MS = 5_000;
+export const HIDDEN_IDLE_RECLAIM_MS = 20_000;
 function isInstalledAppSurface(): boolean {
   if (nativeAppInfo()) return true;
   if (typeof window !== 'undefined' && window.matchMedia?.('(display-mode: standalone)').matches === true) return true;
   return typeof navigator !== 'undefined' && (navigator as Navigator & { standalone?: boolean }).standalone === true;
+}
+
+function isMobileIdleReclaimSurface(): boolean {
+  return Boolean(nativeAppInfo()) || isMobileBudgetSurface();
 }
 
 export interface PhoneEnv {
@@ -282,13 +290,30 @@ export function bootPhone(ctx: RemoteShimContext, env: PhoneEnv): PhoneBoot {
   const sendLinkChanged = (): void => {
     for (const listener of [...sendLinkListeners]) listener();
   };
+  const nowMs = env.now ?? Date.now;
+  let lastIdleReclaimAt = Number.NEGATIVE_INFINITY;
+  const triggerIdleReclaim = (): boolean => {
+    if (!isMobileIdleReclaimSurface()) return false;
+    const now = nowMs();
+    if (now - lastIdleReclaimAt < MEMORY_TRIM_THROTTLE_MS) return false;
+    lastIdleReclaimAt = now;
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+      window.dispatchEvent(new Event(IDLE_RECLAIM_EVENT));
+    }
+    return true;
+  };
   let graceTimer: ReturnType<typeof setTimeout> | undefined;
+  let hiddenReclaimTimer: ReturnType<typeof setTimeout> | undefined;
   let suspendWhenIdle = false;
+  let reclaimWhenIdle = false;
   const pendingSends = new Set<AbortSignal>();
   const clearBackgroundWait = (): void => {
     clearTimeout(graceTimer);
     graceTimer = undefined;
+    clearTimeout(hiddenReclaimTimer);
+    hiddenReclaimTimer = undefined;
     suspendWhenIdle = false;
+    reclaimWhenIdle = false;
   };
   // Whether a media session was published before: the next one replaces it.
   let mediaPublished = false;
@@ -612,6 +637,7 @@ export function bootPhone(ctx: RemoteShimContext, env: PhoneEnv): PhoneBoot {
     note((t) => t.released());
     currentLink()?.suspend();
     sendLinkChanged();
+    triggerIdleReclaim();
   };
   const armBackgroundGrace = (): void => {
     if (graceTimer !== undefined) return;
@@ -620,12 +646,24 @@ export function bootPhone(ctx: RemoteShimContext, env: PhoneEnv): PhoneBoot {
       if (suspendWhenIdle || gate.hidden()) suspend();
     }, BACKGROUND_GRACE_MS);
   };
+  const armHiddenReclaim = (): void => {
+    if (hiddenReclaimTimer !== undefined || !isMobileIdleReclaimSurface()) return;
+    const timer = setTimeout(() => {
+      hiddenReclaimTimer = undefined;
+      if (gate.hidden() && pendingSends.size === 0) triggerIdleReclaim();
+    }, HIDDEN_IDLE_RECLAIM_MS);
+    (timer as unknown as { unref?: () => void }).unref?.();
+    hiddenReclaimTimer = timer;
+  };
   const enterBackground = (immediate: boolean): void => {
     wasHidden = true;
     currentLink()?.hidden();
     resyncOnWake = true;
     note((t) => t.away('background'));
-    if (!env.suspendApplies() || ctx.backgroundSuspended) return;
+    if (!env.suspendApplies() || ctx.backgroundSuspended) {
+      if (!env.suspendApplies() && !immediate && gate.hidden() && pendingSends.size === 0) armHiddenReclaim();
+      return;
+    }
     if (!background) {
       background = true;
       phone?.screen?.refresh();
@@ -643,6 +681,19 @@ export function bootPhone(ctx: RemoteShimContext, env: PhoneEnv): PhoneBoot {
   };
   const suspendImmediately = (): void => enterBackground(true);
   const beginBackgroundGrace = (): void => enterBackground(false);
+  const onNativeMemoryTrim = (event?: Event): void => {
+    const detail = (event as { detail?: { level?: unknown; severe?: unknown } } | undefined)?.detail;
+    const severe = detail?.severe === true;
+    const level = typeof detail?.level === 'number' ? detail.level : undefined;
+    const inBackground = background || gate.hidden() || ctx.backgroundSuspended;
+    if (!severe && !inBackground && (level === undefined || level < 20)) return;
+    if (pendingSends.size > 0) {
+      reclaimWhenIdle = true;
+      return;
+    }
+    reclaimWhenIdle = false;
+    triggerIdleReclaim();
+  };
   const probe = (): void => {
     if (versionRefused || !inFront()) return;
     phone?.link.probe();
@@ -724,6 +775,7 @@ export function bootPhone(ctx: RemoteShimContext, env: PhoneEnv): PhoneBoot {
   window.addEventListener('pageshow', wake);
   window.addEventListener('pagehide', suspendImmediately);
   window.addEventListener(NATIVE_BACKGROUND_EVENT, suspendImmediately);
+  window.addEventListener(NATIVE_MEMORY_TRIM_EVENT, onNativeMemoryTrim);
   window.addEventListener(NATIVE_FOREGROUND_EVENT, wake);
   window.addEventListener(NATIVE_NETWORK_CHANGE_EVENT, recycleForNetworkChange);
   // Tapping the disconnect overlay runs the same recovery a wake does.
@@ -751,6 +803,10 @@ export function bootPhone(ctx: RemoteShimContext, env: PhoneEnv): PhoneBoot {
             () => {
               if (!pendingSends.delete(over)) return;
               if (suspendWhenIdle && pendingSends.size === 0) suspend();
+              else if (reclaimWhenIdle && pendingSends.size === 0) {
+                reclaimWhenIdle = false;
+                triggerIdleReclaim();
+              } else if (!env.suspendApplies() && gate.hidden() && pendingSends.size === 0) armHiddenReclaim();
             },
             { once: true }
           );

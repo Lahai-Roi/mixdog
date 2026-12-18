@@ -1,6 +1,7 @@
 package io.mixdog.app;
 
 import android.Manifest;
+import android.content.ComponentCallbacks2;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.net.Uri;
@@ -39,18 +40,18 @@ public final class MixdogNativeHost implements WebViewCompat.WebMessageListener 
   static final String EVENT_FOREGROUND = "mixdognativeforeground";
   static final String EVENT_NETWORK = "mixdognativenetwork";
   static final String EVENT_DICTATION = "mixdognativedictation";
+  static final String EVENT_MEMORY_TRIM = "mixdognativememorytrim";
   private static WeakReference<MixdogNativeHost> current = new WeakReference<>(null);
-
   private final MainActivity activity;
   private final MixdogAppUpdater updater;
   private final MixdogFileSave fileSave;
   private final MixdogDictation dictation;
   private final MixdogImagePaste imagePaste;
   private boolean backgrounded;
+  private volatile boolean destroyed;
   // One token per loaded page: file-save handles belong to the page that began
   // them and die when the WebView navigates (touched on the UI thread only).
   private Object pageEpoch = new Object();
-
   MixdogNativeHost(MainActivity activity) {
     this.activity = activity;
     this.updater = new MixdogAppUpdater(activity, () -> dispatch("mixdognativeupdate"));
@@ -104,6 +105,46 @@ public final class MixdogNativeHost implements WebViewCompat.WebMessageListener 
     dispatch(EVENT_NETWORK);
   }
 
+  void onTrimMemory(int level) {
+    handleMemoryPressure(level, isSevereMemoryTrim(level));
+  }
+
+  @SuppressWarnings("deprecation")
+  void onLowMemory() {
+    handleMemoryPressure(ComponentCallbacks2.TRIM_MEMORY_COMPLETE, true);
+  }
+
+  @SuppressWarnings("deprecation")
+  private static boolean isSevereMemoryTrim(int level) {
+    return (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
+            && level < ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN)
+        || level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE;
+  }
+
+  private void handleMemoryPressure(int level, boolean severe) {
+    if (destroyed) return;
+    Runnable task =
+        () -> {
+          if (destroyed || activity.isDestroyed() || activity.isFinishing()) return;
+          WebView webView = activity.getBridge() == null ? null : activity.getBridge().getWebView();
+          if (webView == null) return;
+          if (severe) {
+            webView.clearCache(false);
+          }
+          webView.evaluateJavascript(
+              "window.dispatchEvent(new CustomEvent('"
+                  + EVENT_MEMORY_TRIM
+                  + "',{detail:{level:"
+                  + level
+                  + ",severe:"
+                  + severe
+                  + "}}))",
+              null);
+        };
+    if (Looper.myLooper() == Looper.getMainLooper()) task.run();
+    else activity.runOnUiThread(task);
+  }
+
   /** This app's notification settings; the app's details page when the device has none. */
   private boolean openNotificationSettings() {
     Intent settings =
@@ -125,12 +166,12 @@ public final class MixdogNativeHost implements WebViewCompat.WebMessageListener 
   }
 
   void onDestroy() {
+    destroyed = true;
     updater.close();
     fileSave.onDestroy();
     dictation.close();
     imagePaste.close();
   }
-
   /** The WebView started loading a page (UI thread): the previous page's save handles end. */
   static void pageStarted() {
     MixdogNativeHost host = current.get();
@@ -139,8 +180,8 @@ public final class MixdogNativeHost implements WebViewCompat.WebMessageListener 
     host.pageEpoch = new Object();
     host.fileSave.release(previous);
     host.dictation.reset();
+    host.imagePaste.reset();
   }
-
   /**
    * Register once, before the first page load. Removing and re-adding a listener on a live page
    * invalidates every reply proxy of that frame, including Capacitor's bridge, and the next plugin
@@ -221,10 +262,26 @@ public final class MixdogNativeHost implements WebViewCompat.WebMessageListener 
   }
 
   private void evaluate(String script) {
+    evaluate(script, null);
+  }
+
+  private void evaluate(String script, MixdogImagePaste.DeliveryGuard guard) {
+    if (destroyed || activity.isDestroyed() || activity.isFinishing()) return;
+    if (guard != null && !guard.allow()) return;
     WebView webView = activity.getBridge() == null ? null : activity.getBridge().getWebView();
     if (webView == null) return;
-    if (Looper.myLooper() == Looper.getMainLooper()) webView.evaluateJavascript(script, null);
-    else webView.post(() -> webView.evaluateJavascript(script, null));
+    if (Looper.myLooper() == Looper.getMainLooper()) {
+      webView.evaluateJavascript(script, null);
+    } else {
+      activity.runOnUiThread(
+          () -> {
+            if (destroyed || activity.isDestroyed() || activity.isFinishing()) return;
+            if (guard != null && !guard.allow()) return;
+            WebView currentWebView =
+                activity.getBridge() == null ? null : activity.getBridge().getWebView();
+            if (currentWebView != null) currentWebView.evaluateJavascript(script, null);
+          });
+    }
   }
 
   private String permission() {

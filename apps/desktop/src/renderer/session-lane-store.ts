@@ -16,6 +16,7 @@ import { reconcileSessionProjection } from '../main/state-delta';
 import { noteCarried } from './list-carry';
 import { rowsHeldFrom, streamPositionReached } from '../../../../packages/protocol-client/src/index.ts';
 import { registerIdleReclaim } from './idle-reclaim';
+import { isMobileBudgetSurface } from './mobile-surface';
 import { readEffortAuto } from './route-auto-effort';
 import { sessionHasTab } from './transcript-list-reader-place';
 
@@ -83,6 +84,12 @@ interface SessionLaneStore {
 
 const SESSION_LANE_CACHE_LIMIT = 64;
 const SESSION_LANE_CACHE_BYTE_LIMIT = 24 * 1024 * 1024;
+const MOBILE_SESSION_LANE_CACHE_LIMIT = 16;
+const MOBILE_SESSION_LANE_CACHE_BYTE_LIMIT = 6 * 1024 * 1024;
+const sessionLaneCacheLimit = (): number =>
+  isMobileBudgetSurface() ? MOBILE_SESSION_LANE_CACHE_LIMIT : SESSION_LANE_CACHE_LIMIT;
+const sessionLaneCacheByteLimit = (): number =>
+  isMobileBudgetSurface() ? MOBILE_SESSION_LANE_CACHE_BYTE_LIMIT : SESSION_LANE_CACHE_BYTE_LIMIT;
 const BACKGROUND_BUDGET_INTERVAL_MS = 1_000;
 const SESSION_LANE_BUDGET_IDLE_TIMEOUT_MS = 250;
 const SESSION_LANE_BUDGET_FALLBACK_MS = 32;
@@ -104,17 +111,22 @@ function idleScheduleHost(): IdleScheduleHost {
 /** The rows kept of a session no pane shows (its lane is the state it had when the core let it go: a return reads the
  *  session again, and rows that come back equal keep the objects, and so the rendered bodies, held here). */
 export const HIDDEN_SESSION_ROW_BUDGET = 512;
+export const MOBILE_HIDDEN_SESSION_ROW_BUDGET = 128;
+
+export function hiddenSessionRowBudget(): number {
+  return isMobileBudgetSurface() ? MOBILE_HIDDEN_SESSION_ROW_BUDGET : HIDDEN_SESSION_ROW_BUDGET;
+}
 /** How often the lanes no pane shows are swept while the window is in use; hiding the window and an idle reclaim
  *  sweep at once. */
 const HIDDEN_SESSION_SWEEP_MS = 60_000;
 
 /** What is kept of the state of a session no pane shows. A session no pane holds a tab of keeps nothing; one a pane may
- *  show again keeps its tail while it fits HIDDEN_SESSION_ROW_BUDGET, and otherwise none: a pane that shows it again
+ *  show again keeps its tail while it fits hiddenSessionRowBudget(), and otherwise none: a pane that shows it again
  *  enters it at its end (use-conversation-timeline.ts), and what is not kept is read again then. */
 function keptOfHiddenLane(sessionId: string, snapshot: Snapshot): Snapshot | null {
   if (sessionHasTab(sessionId) === false) return null;
   const items = laneTranscript(snapshot) ?? [];
-  if (items.length > HIDDEN_SESSION_ROW_BUDGET) return null;
+  if (items.length > hiddenSessionRowBudget()) return null;
   const { transcriptViewItems: stretch, transcriptViews: listed } = snapshot as {
     transcriptViewItems?: unknown;
     transcriptViews?: unknown;
@@ -696,13 +708,13 @@ function createApprovalMembership(snapshots: SessionLaneCache) {
 }
 
 export function createSessionLaneStore({
-  maxEntries = SESSION_LANE_CACHE_LIMIT,
-  maxBytes = SESSION_LANE_CACHE_BYTE_LIMIT,
+  maxEntries = sessionLaneCacheLimit,
+  maxBytes = sessionLaneCacheByteLimit,
   decorator = sharedTranscriptSnapshotDecorator,
   budget = false,
 }: {
-  maxEntries?: number;
-  maxBytes?: number;
+  maxEntries?: number | (() => number);
+  maxBytes?: number | (() => number);
   /** Shared with the focused pipeline by default: separate decorator
    *  instances re-issued row identities on pane focus swaps (rows remounted,
    *  transcript jumped). */
@@ -1064,7 +1076,7 @@ export function createSessionLaneStore({
       const entry = snapshots.get(sessionId);
       const view = entry?.snapshot;
       if (!view || view.transcriptPreview || isStreamingSnapshot(view)) return undefined;
-      if ((view.items?.length ?? 0) > HIDDEN_SESSION_ROW_BUDGET) return undefined;
+      if ((view.items?.length ?? 0) > hiddenSessionRowBudget()) return undefined;
       return entry;
     },
     revision(sessionId) {

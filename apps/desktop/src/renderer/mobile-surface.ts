@@ -3,6 +3,7 @@ import { nativeAppInfo } from '../shared/native-app';
 import { remoteWindowInfo } from '../shared/remote-window';
 import { isIosDevice, isPhoneDevice, isTouchDevice, readSurfaceProbe, usesPhoneLayout } from '../shared/surface-class';
 import { isRemoteBrowserRenderer } from './remote-ui-projection';
+export { isMobileBudgetSurface } from './mobile-budget-surface';
 
 /** A remote-browser-only check: false elsewhere, and false when probing the
  *  host environment throws. */

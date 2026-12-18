@@ -631,3 +631,40 @@ test('a device key the page cannot have ends the attempt instead of answering wi
   );
   assert.equal(ws.closes.length, 1, 'the socket is closed; the next attempt tries again');
 });
+
+test('reused parked socket releases its replayed inbox frames after replay', async () => {
+  const ws = new RelayHoldingSocket();
+  const closed: Array<{ code: number; reason: string }> = [];
+  let reusedCalls = 0;
+  const made = await makeDeps(ws, () => 1_000, closed);
+  const deps: RelayConnectorDeps = {
+    ...made.deps,
+    reused: () => {
+      reusedCalls += 1;
+    },
+  };
+  const challenge = JSON.stringify(createRelayE2EEChallenge());
+  const parked = { ws, inbox: [challenge] };
+  const state: ConnectorState = { active: null, current: null, parked: null };
+  const session = new RelaySession({
+    state,
+    deps,
+    ws,
+    url: 'wss://relay.test/ws',
+    pairing: made.pairing,
+    reuse: parked,
+    sink: { frame: () => {}, closed: () => {} },
+    resolve: () => {},
+    reject: () => {},
+  });
+  try {
+    assert.equal(parked.inbox.length, 0, 'replayed inbox array is cleared immediately');
+    assert.equal('reuse' in session, false, 'session does not retain ParkedSocket reference');
+    const hello = await ws.waitForSend((frame) => typeof frame === 'string' && frame.includes('e2ee-hello'));
+    assert.ok(hello);
+    assert.equal(reusedCalls, 1);
+  } finally {
+    ws.onclose?.({ code: 1000, reason: 'test done' });
+    assert.equal(state.current, null);
+  }
+});

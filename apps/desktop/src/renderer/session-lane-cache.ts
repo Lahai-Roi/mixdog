@@ -1,5 +1,6 @@
 import type { Snapshot } from './desktop-types';
 import { carriedFrom } from './list-carry';
+import { isMobileBudgetSurface } from './mobile-surface';
 import { estimateRetainedChars } from './renderer-value-weight';
 
 /** No row or field of a lane is measured past this many characters. */
@@ -93,6 +94,7 @@ interface SessionLaneEntry {
 }
 
 const MAX_INACTIVE_LANES = 10;
+const MOBILE_MAX_INACTIVE_LANES = 4;
 const MAX_INACTIVE_AGE_MS = 15 * 60_000;
 
 export class SessionLaneCache {
@@ -100,8 +102,9 @@ export class SessionLaneCache {
 
   constructor(
     private readonly options: {
-      maxEntries: number;
-      maxBytes: number;
+      maxEntries: number | (() => number);
+      maxBytes: number | (() => number);
+      maxInactiveLanes?: number | (() => number);
       /** A pane reads the lane. */
       subscribed(sessionId: string): boolean;
       /** The lane is never let go: a pane reads it, shows it, or is about to. */
@@ -110,6 +113,23 @@ export class SessionLaneCache {
       onEvict?(sessionId: string): void;
     }
   ) {}
+
+  private maxEntries(): number {
+    return typeof this.options.maxEntries === 'function' ? this.options.maxEntries() : this.options.maxEntries;
+  }
+
+  private maxBytes(): number {
+    return typeof this.options.maxBytes === 'function' ? this.options.maxBytes() : this.options.maxBytes;
+  }
+
+  private maxInactiveLanes(): number {
+    if (this.options.maxInactiveLanes !== undefined) {
+      return typeof this.options.maxInactiveLanes === 'function'
+        ? this.options.maxInactiveLanes()
+        : this.options.maxInactiveLanes;
+    }
+    return isMobileBudgetSurface() ? MOBILE_MAX_INACTIVE_LANES : MAX_INACTIVE_LANES;
+  }
 
   private evict(sessionId: string): void {
     if (!this.entries.delete(sessionId)) return;
@@ -171,8 +191,9 @@ export class SessionLaneCache {
   }
 
   prune(): void {
-    const maxEntries = Math.max(0, this.options.maxEntries);
-    const maxChars = Math.max(0, this.options.maxBytes) / 2;
+    const maxEntries = Math.max(0, this.maxEntries());
+    const maxChars = Math.max(0, this.maxBytes()) / 2;
+    const maxInactiveLanes = this.maxInactiveLanes();
     let inactive = 0;
     let chars = 0;
     for (const [sessionId, entry] of this.entries) {
@@ -186,7 +207,7 @@ export class SessionLaneCache {
       chars += weight;
     }
     for (const [sessionId, entry] of this.entries) {
-      if (inactive <= MAX_INACTIVE_LANES && this.entries.size <= maxEntries && chars <= maxChars) break;
+      if (inactive <= maxInactiveLanes && this.entries.size <= maxEntries && chars <= maxChars) break;
       if (this.options.kept(sessionId)) continue;
       this.evict(sessionId);
       inactive -= 1;

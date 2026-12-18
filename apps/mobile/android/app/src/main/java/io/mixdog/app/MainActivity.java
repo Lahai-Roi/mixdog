@@ -305,13 +305,23 @@ public class MainActivity extends BridgeActivity {
     if (!isChangingConfigurations() && nativeHost != null) nativeHost.onBackground();
     super.onStop();
   }
+  @Override
+  public void onTrimMemory(int level) {
+    super.onTrimMemory(level);
+    if (nativeHost != null) nativeHost.onTrimMemory(level);
+  }
+
+  @Override
+  public void onLowMemory() {
+    super.onLowMemory();
+    if (nativeHost != null) nativeHost.onLowMemory();
+  }
 
   @Override
   public void onDestroy() {
     if (nativeHost != null) nativeHost.onDestroy();
     super.onDestroy();
   }
-
   @Override
   public void onRequestPermissionsResult(
       int requestCode, String[] permissions, int[] grantResults) {

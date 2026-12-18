@@ -4,7 +4,7 @@
 export const IDLE_RECLAIM_EVENT = 'mixdog:idle-reclaim';
 
 const tasks = new Set<() => void>();
-let listening = false;
+let listenedWindow: Window | null = null;
 
 function runIdleReclaim(): void {
   for (const task of [...tasks]) {
@@ -21,8 +21,8 @@ function runIdleReclaim(): void {
  *  unregister handle; module-level registrations simply never call it. */
 export function registerIdleReclaim(task: () => void): () => void {
   tasks.add(task);
-  if (!listening && typeof window !== 'undefined') {
-    listening = true;
+  if (typeof window !== 'undefined' && listenedWindow !== window) {
+    listenedWindow = window;
     window.addEventListener(IDLE_RECLAIM_EVENT, runIdleReclaim);
   }
   return () => {

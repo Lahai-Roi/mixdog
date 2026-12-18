@@ -43,8 +43,8 @@ const addListener = (map: Map<string, Set<Listener>>, type: string, fn: Listener
 const removeListener = (map: Map<string, Set<Listener>>, type: string, fn: Listener): void => {
   map.get(type)?.delete(fn);
 };
-const emit = (map: Map<string, Set<Listener>>, type: string): void => {
-  const event = { type } as Event;
+const emit = (map: Map<string, Set<Listener>>, type: string, extra?: Record<string, unknown>): void => {
+  const event = { type, ...extra } as Event;
   for (const fn of [...(map.get(type) ?? [])]) fn(event);
 };
 const resetPage = (): void => {
@@ -1751,6 +1751,153 @@ test("a send's link taken before the first connection ends when the PC refuses t
     assert.ok(told > 0, 'and its send was told');
   } finally {
     boot.resetPairing();
+    resetPage();
+  }
+});
+
+test('suspending dispatches mixdog:idle-reclaim and native memory trim throttles safely without breaking sends or resume', async () => {
+  resetPage();
+  page.navigator = {
+    userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36',
+  };
+  const { bootPhone, HIDDEN_IDLE_RECLAIM_MS, MEMORY_TRIM_THROTTLE_MS } = await import('./phone-boot.ts');
+  const identity = await generateRelayE2EEServerIdentity();
+  let clock = 10_000;
+  let reclaims = 0;
+  window.addEventListener('mixdog:idle-reclaim', () => {
+    reclaims += 1;
+  });
+  const sockets: Array<ReturnType<typeof readyRelaySocket>> = [];
+  const boot = bootPhone(makeCtx(identity), {
+    version: conformanceOptions.clientInfo.version,
+    now: () => clock,
+    createSocket: () => {
+      const far = readyRelaySocket(identity, { autoPong: true });
+      sockets.push(far);
+      far.start();
+      return far.ws;
+    },
+    suspendApplies: () => true,
+    visualizePanels: () => [],
+    random: () => 0.5,
+    updateRequired() {},
+  });
+  try {
+    await boot.synced();
+    // Low foreground trim is ignored.
+    emit(windowListeners, 'mixdognativememorytrim', { detail: { level: 10, severe: false } });
+    assert.equal(reclaims, 0);
+
+    // Severe trim triggers idle-reclaim and throttles rapid repeats (including suspend within cooldown).
+    emit(windowListeners, 'mixdognativememorytrim', { detail: { level: 80, severe: true } });
+    emit(windowListeners, 'mixdognativememorytrim', { detail: { level: 80, severe: true } });
+    assert.equal(reclaims, 1);
+
+    clock += MEMORY_TRIM_THROTTLE_MS;
+    // Pending send defers suspend and native memory trim reclaim until the send finishes.
+    const send = new AbortController();
+    boot.sendLink().pending?.(send.signal);
+    emit(windowListeners, 'mixdognativememorytrim', { detail: { level: 80, severe: true } });
+    assert.equal(reclaims, 1, 'native memory trim waits for pending send');
+    emit(windowListeners, NATIVE_BACKGROUND_EVENT);
+    assert.equal(reclaims, 1, 'suspend waits for pending send');
+    send.abort();
+    assert.equal(reclaims, 2, 'suspend dispatches idle-reclaim once pending send settles');
+
+    // Background trim respects throttle then fires again after cooldown.
+    emit(windowListeners, 'mixdognativememorytrim', { detail: { level: 40, severe: false } });
+    assert.equal(reclaims, 2);
+    clock += MEMORY_TRIM_THROTTLE_MS;
+    emit(windowListeners, 'mixdognativememorytrim', { detail: { level: 40, severe: false } });
+    assert.equal(reclaims, 3);
+
+    // Resume reconnects cleanly after idle-reclaim.
+    emit(windowListeners, NATIVE_FOREGROUND_EVENT);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await boot.synced();
+    assert.equal(boot.sendLink().live(), true);
+
+    // Suspend immediately after a severe trim within cooldown is throttled cleanly.
+    clock += MEMORY_TRIM_THROTTLE_MS;
+    emit(windowListeners, 'mixdognativememorytrim', { detail: { level: 80, severe: true } });
+    assert.equal(reclaims, 4);
+    emit(windowListeners, NATIVE_BACKGROUND_EVENT);
+    assert.equal(reclaims, 4, 'suspend within throttle window does not double-fire idle-reclaim');
+    assert.equal(HIDDEN_IDLE_RECLAIM_MS, 20_000);
+  } finally {
+    boot.resetPairing();
+    resetPage();
+  }
+});
+
+test('paired desktop browser never runs mobile background/hidden idle-reclaim, while plain mobile browser tab does after hidden grace', async (t) => {
+  resetPage();
+  page.navigator = {
+    userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+  };
+  const { bootPhone, HIDDEN_IDLE_RECLAIM_MS } = await import('./phone-boot.ts');
+  const identity = await generateRelayE2EEServerIdentity();
+  let desktopReclaims = 0;
+  window.addEventListener('mixdog:idle-reclaim', () => {
+    desktopReclaims += 1;
+  });
+  const desktopBoot = bootPhone(makeCtx(identity), {
+    version: conformanceOptions.clientInfo.version,
+    createSocket: () => {
+      const far = readyRelaySocket(identity, { autoPong: true });
+      far.start();
+      return far.ws;
+    },
+    suspendApplies: () => true,
+    visualizePanels: () => [],
+    random: () => 0.5,
+    updateRequired() {},
+  });
+  try {
+    await desktopBoot.synced();
+    emit(windowListeners, NATIVE_BACKGROUND_EVENT);
+    assert.equal(desktopReclaims, 0, 'desktop browser suspend never fires mobile idle-reclaim');
+  } finally {
+    desktopBoot.resetPairing();
+    resetPage();
+  }
+
+  // Plain mobile browser tab (suspendApplies: false) runs hidden reclaim after 20s and respects pending sends.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  page.navigator = {
+    userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148',
+  };
+  let mobileReclaims = 0;
+  window.addEventListener('mixdog:idle-reclaim', () => {
+    mobileReclaims += 1;
+  });
+  const mobileBoot = bootPhone(makeCtx(identity), {
+    version: conformanceOptions.clientInfo.version,
+    createSocket: () => {
+      const far = readyRelaySocket(identity, { autoPong: true });
+      far.start();
+      return far.ws;
+    },
+    suspendApplies: () => false,
+    visualizePanels: () => [],
+    random: () => 0.5,
+    updateRequired() {},
+  });
+  try {
+    const send = new AbortController();
+    mobileBoot.sendLink().pending?.(send.signal);
+    doc.visibilityState = 'hidden';
+    emit(documentListeners, 'visibilitychange');
+    t.mock.timers.tick(HIDDEN_IDLE_RECLAIM_MS + 1_000);
+    assert.equal(mobileReclaims, 0, 'plain mobile tab defers hidden reclaim while send is pending');
+
+    send.abort();
+    t.mock.timers.tick(HIDDEN_IDLE_RECLAIM_MS - 1);
+    assert.equal(mobileReclaims, 0);
+    t.mock.timers.tick(1);
+    assert.equal(mobileReclaims, 1, 'plain mobile tab reclaims after 20s hidden once pending send settles');
+  } finally {
+    mobileBoot.resetPairing();
     resetPage();
   }
 });

@@ -1,5 +1,6 @@
 import { registerIdleReclaim } from './idle-reclaim';
 import { loadImage } from './load-image';
+import { isMobileBudgetSurface } from './mobile-surface';
 import { isRemoteContentSurface } from './remote-conversation-privacy';
 import { enforceRendererCacheBudget, registerBudgetedCache } from './renderer-cache-budget';
 import { afterStartupReads } from './startup-reads';
@@ -8,6 +9,7 @@ const PREVIEW_MAX_SIDE = 320;
 export const PREVIEW_MAX_BYTES = 40 * 1024;
 const PREVIEW_STORE_MAX_BYTES = 50 * 1024 * 1024;
 export const HOT_LIMIT = 96;
+export const MOBILE_HOT_LIMIT = 24;
 
 export interface PreviewMeta {
   key: string;
@@ -223,7 +225,8 @@ export function createImagePreviewStore(backend: PreviewBackend, maxBytes = PREV
     hot.set(key, dataUrl);
     hotChars += dataUrl.length + key.length;
     if (preservedSession !== undefined) hotSession.set(key, preservedSession);
-    while (hot.size > HOT_LIMIT) forget(hot.keys().next().value as string);
+    const hotLimit = isMobileBudgetSurface() ? MOBILE_HOT_LIMIT : HOT_LIMIT;
+    while (hot.size > hotLimit) forget(hot.keys().next().value as string);
     ensureRegistered();
     enforceRendererCacheBudget();
   };

@@ -1,8 +1,15 @@
+import { isMobileBudgetSurface } from './mobile-surface';
+
 // "Scrollback" (Settings → General → Terminal): lines of output each terminal
 // tab keeps to scroll back through. Stored on this device and applied to open
 // terminals at once.
-export const TERMINAL_SCROLLBACK_CHOICES = [1_000, 5_000, 10_000, 50_000, 100_000] as const;
+export const TERMINAL_SCROLLBACK_CHOICES = [1_000, 2_000, 5_000, 10_000, 50_000, 100_000] as const;
 export const DEFAULT_TERMINAL_SCROLLBACK = 10_000;
+export const MOBILE_DEFAULT_TERMINAL_SCROLLBACK = 2_000;
+
+export function defaultTerminalScrollback(): number {
+  return isMobileBudgetSurface() ? MOBILE_DEFAULT_TERMINAL_SCROLLBACK : DEFAULT_TERMINAL_SCROLLBACK;
+}
 
 const SCROLLBACK_KEY = 'mixdog.desktop.terminal-scrollback.v1';
 const CHANGE_EVENT = 'mixdog:terminal-scrollback-changed';
@@ -16,7 +23,7 @@ export function getTerminalScrollback(): number {
   } catch {
     // Without storage the default applies.
   }
-  return DEFAULT_TERMINAL_SCROLLBACK;
+  return defaultTerminalScrollback();
 }
 
 /** False when the choice could not be stored; the previous value then stays. */

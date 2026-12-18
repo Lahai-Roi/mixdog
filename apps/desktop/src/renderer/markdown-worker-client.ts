@@ -3,6 +3,7 @@ import { registerIdleReclaim } from './idle-reclaim';
 import { containsMarkdownMath } from './markdown-math-detect';
 import { DEFAULT_IDLE_TIMEOUT_MS, type MarkdownParsePriority, MarkdownWorkerHost } from './markdown-worker-host';
 export type { MarkdownParsePriority };
+import { isMobileBudgetSurface } from './mobile-surface';
 import { RendererLruCache } from './renderer-lru-cache';
 import {
   markdownAstCacheChars,
@@ -10,12 +11,14 @@ import {
 } from './markdown-ast-weight';
 
 const AST_CACHE_MAX_ENTRIES = 512;
+const MOBILE_AST_CACHE_MAX_ENTRIES = 128;
 const AST_CACHE_TOTAL_CHARACTERS = 8 * AST_CACHE_MAX_CHARACTERS;
+const MOBILE_AST_CACHE_TOTAL_CHARACTERS = 2 * AST_CACHE_MAX_CHARACTERS;
 const AST_CACHE_MAX_ENTRY_CHARACTERS = 128 * 1024;
 const astCache = new RendererLruCache<string, MarkdownAstRoot>({
   name: 'markdown-ast',
-  maxEntries: AST_CACHE_MAX_ENTRIES,
-  maxChars: AST_CACHE_TOTAL_CHARACTERS,
+  maxEntries: () => (isMobileBudgetSurface() ? MOBILE_AST_CACHE_MAX_ENTRIES : AST_CACHE_MAX_ENTRIES),
+  maxChars: () => (isMobileBudgetSurface() ? MOBILE_AST_CACHE_TOTAL_CHARACTERS : AST_CACHE_TOTAL_CHARACTERS),
   measure: markdownAstCacheChars,
 });
 const workerHost = new MarkdownWorkerHost();
@@ -36,12 +39,14 @@ function rememberStreamingMarkdownAst(text: string, root: MarkdownAstRoot): void
 }
 
 export const HIDDEN_WORKER_RECLAIM_MS = 15_000;
+export const MOBILE_HIDDEN_WORKER_RECLAIM_MS = 2_000;
 const observedDocuments = new WeakSet<Document>();
 
 function idleTimeoutMsForVisibility(): number {
-  return typeof document !== 'undefined' && document.visibilityState === 'hidden'
-    ? HIDDEN_WORKER_RECLAIM_MS
-    : DEFAULT_IDLE_TIMEOUT_MS;
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+    return isMobileBudgetSurface() ? MOBILE_HIDDEN_WORKER_RECLAIM_MS : HIDDEN_WORKER_RECLAIM_MS;
+  }
+  return DEFAULT_IDLE_TIMEOUT_MS;
 }
 
 function syncWorkerIdlePolicy(): void {

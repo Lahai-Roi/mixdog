@@ -211,6 +211,9 @@
      only the pointer shape is pinned. */
   cursor: default;
 }
+html[data-mixdog-mobile-tabs] .transcript {
+  will-change: auto;
+}
 /* The composer dock floats over the transcript's bottom. The scroller keeps
    the conversation's whole height (and the height a soft keyboard covers,
    --mx-keyboard-inset from shell-viewport.ts), so the composer, the island and

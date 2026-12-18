@@ -1,3 +1,5 @@
+import { registerIdleReclaim } from './idle-reclaim';
+import { isMobileBudgetSurface } from './mobile-surface';
 export type SkinMotion = {
   /** Identity of the media: an unchanged key keeps the playing element. */
   key: string;
@@ -7,24 +9,58 @@ export type SkinMotion = {
   source(): string | Promise<Blob | null>;
 };
 
-type Layer = { key: string; element: HTMLVideoElement | HTMLImageElement; video: HTMLVideoElement | null; url: string };
+type Layer = {
+  key: string;
+  element: HTMLVideoElement | HTMLImageElement;
+  video: HTMLVideoElement | null;
+  url: string;
+  src: string;
+  videoReleased: boolean;
+};
 
 const REDUCED_MOTION = '(prefers-reduced-motion: reduce)';
 let layer: Layer | null = null;
 let watchedWindow: Window | null = null;
+let unregisterReclaim: (() => void) | null = null;
 
 function prefersReducedMotion(): boolean {
   return window.matchMedia?.(REDUCED_MOTION).matches === true;
 }
 
+function shouldReleaseVideoOnHide(): boolean {
+  return isMobileBudgetSurface();
+}
+function releaseLayerVideo(current: Layer): void {
+  if (!current.video || current.videoReleased) return;
+  current.videoReleased = true;
+  delete current.element.dataset.ready;
+  releaseSkinVideo(current.video);
+}
+
+function restoreAndPlayVideo(current: Layer): void {
+  const video = current.video;
+  if (!video) return;
+  if (current.videoReleased) {
+    if (!current.src) return;
+    current.videoReleased = false;
+    video.src = current.src;
+  }
+  void video.play().catch(() => {});
+}
+
 /** Autoplay that the browser refuses leaves the poster in place. */
-function playWhileVisible(video: HTMLVideoElement): void {
-  if (document.hidden) video.pause();
-  else void video.play().catch(() => {});
+function playWhileVisible(current: Layer): void {
+  if (!current.video) return;
+  if (document.hidden) {
+    if (shouldReleaseVideoOnHide()) releaseLayerVideo(current);
+    else current.video.pause();
+  } else {
+    restoreAndPlayVideo(current);
+  }
 }
 
 function onVisibility(): void {
-  if (layer?.video) playWhileVisible(layer.video);
+  if (layer?.video) playWhileVisible(layer);
 }
 
 /** Stops playback and resets the media pipeline so Chromium drops the decoder immediately. */
@@ -35,7 +71,7 @@ export function releaseSkinVideo(video: HTMLVideoElement): void {
 }
 
 function release(current: Layer): void {
-  if (current.video) releaseSkinVideo(current.video);
+  if (current.video && !current.videoReleased) releaseSkinVideo(current.video);
   current.element.remove();
   if (current.url) URL.revokeObjectURL(current.url);
 }
@@ -62,14 +98,21 @@ function createElement(motion: SkinMotion): Layer {
     () => {
       element.dataset.ready = 'true';
     },
-    { once: true }
+    video ? undefined : { once: true }
   );
-  return { key: motion.key, element, video, url: '' };
+  return { key: motion.key, element, video, url: '', src: '', videoReleased: false };
 }
 
 function attach(current: Layer, src: string): void {
+  current.src = src;
+  if (current.video && document.hidden && shouldReleaseVideoOnHide()) {
+    current.videoReleased = true;
+    current.video.pause();
+    return;
+  }
+  current.videoReleased = false;
   current.element.src = src;
-  if (current.video) playWhileVisible(current.video);
+  if (current.video) playWhileVisible(current);
 }
 
 /** Show `motion` (null: none) behind the shell; `repaint` runs when the
@@ -79,6 +122,12 @@ export function syncSkinMotion(motion: SkinMotion | null, repaint: () => void): 
     watchedWindow = window;
     document.addEventListener('visibilitychange', onVisibility);
     window.matchMedia?.(REDUCED_MOTION).addEventListener('change', repaint);
+    unregisterReclaim?.();
+    unregisterReclaim = registerIdleReclaim(() => {
+      if (shouldReleaseVideoOnHide() && typeof document !== 'undefined' && document.hidden && layer?.video) {
+        releaseLayerVideo(layer);
+      }
+    });
   }
   const wanted = motion && !prefersReducedMotion() ? motion : null;
   if (layer && layer.key === wanted?.key && layer.element.isConnected) return;

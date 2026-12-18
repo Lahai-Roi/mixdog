@@ -184,22 +184,24 @@ test('a phone keeps its recent sessions mounted and switches back by visibility 
   assert.equal(view.surfaceOf('b').hasAttribute('data-retained'), true);
   assert.equal(view.host.ownerDocument.querySelector('.transcript-skeleton'), null, 'no skeleton on a warm switch');
 
-  // Memory stays bounded: the shown session plus the two most recent ones.
+  // Memory stays bounded: the shown session plus the most recent retained one.
   await view.render(tabs, C);
   await view.flushFrame();
-  // The pool is full: D reuses the owner B gave up, and still opens cold.
+  const cNode = view.conversation('c');
+  assert.ok(cNode);
+  // The pool is full: D reuses the oldest retained slot and still opens cold.
   await view.render(tabs, D);
   assert.ok(view.conversation('d'), 'a cold session on a reused owner mounts in the switch commit');
   assert.equal(view.host.ownerDocument.querySelector('.transcript-skeleton'), null, 'and paints no skeleton');
-  assert.equal(view.conversation('a'), first, 'the retained sessions are not remounted');
+  assert.equal(view.conversation('c'), cNode, 'the retained session is not remounted');
   await view.flushFrame();
   assert.ok(view.conversation('d'));
-  assert.deepEqual(view.mountedSessions(), ['a', 'c', 'd']);
-  assert.equal(view.host.ownerDocument.querySelectorAll('.conversation-persistent-surface').length, 3);
+  assert.deepEqual(view.mountedSessions(), ['c', 'd']);
+  assert.equal(view.host.ownerDocument.querySelectorAll('.conversation-persistent-surface').length, 2);
 
   // A closed tab is not kept.
   await view.render([A, B, D], D);
-  assert.deepEqual(view.mountedSessions(), ['a', 'd']);
+  assert.deepEqual(view.mountedSessions(), ['d']);
 });
 
 // User: 세션 들어갈 때 화면이 튄다. A desktop session switch remounted the
@@ -318,7 +320,7 @@ test('a phone session whose lane is already loaded mounts in the opening frame, 
   assert.equal(view.host.ownerDocument.querySelector('.transcript-skeleton'), null, 'no skeleton frame first');
 });
 
-test('a phone keeps two hidden sessions in total, however many panes it has', async (t) => {
+test('a phone keeps one hidden session in total, however many panes it has', async (t) => {
   const view = await mountPhoneWorkspace(t);
   const [E] = ['e'].map(session);
   const show = async (first, second, focused) => {
@@ -332,9 +334,9 @@ test('a phone keeps two hidden sessions in total, however many panes it has', as
   await show(one(B), two(D), one(B));
   await show(one(C), two(D), one(C));
   await show(one(C), two(E), two(E));
-  // Each pane's active session (C, E) plus two retained ones overall (D, B):
-  // a per-pane budget would also have kept A.
-  assert.deepEqual(view.liveSessions(), ['b', 'c', 'd', 'e']);
+  // Each pane's active session (C, E) plus one retained one overall (D):
+  // a per-pane budget would also have kept A and B.
+  assert.deepEqual(view.liveSessions(), ['c', 'd', 'e']);
 });
 
 // Settings → compose with the conversation parked behind a file tab: the text

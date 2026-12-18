@@ -33,6 +33,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -80,7 +81,7 @@ final class MixdogAppUpdater {
   // One release lookup per process, whichever updater instance (activity
   // recreation) asked; its result goes to the newest instance.
   private static final AtomicBoolean LOOKUP_RUNNING = new AtomicBoolean(false);
-  private static volatile MixdogAppUpdater active = null;
+  private static final AtomicReference<MixdogAppUpdater> ACTIVE = new AtomicReference<>();
 
   private static final ScheduledExecutorService WORK =
       Executors.newSingleThreadScheduledExecutor(
@@ -167,7 +168,7 @@ final class MixdogAppUpdater {
     } else if (prefs.getLong(LAST_CHECK, 0) > 0) {
       status = "up-to-date";
     }
-    active = this;
+    ACTIVE.set(this);
     WORK.execute(this::startupCleanup);
   }
 
@@ -180,6 +181,7 @@ final class MixdogAppUpdater {
   }
 
   void close() {
+    ACTIVE.compareAndSet(this, null);
     synchronized (this) {
       closed = true;
       foreground = false;
@@ -283,7 +285,7 @@ final class MixdogAppUpdater {
               activity.startActivity(settings);
             } catch (ActivityNotFoundException e) {
               synchronized (this) {
-                if ("needs-permission".equals(status)) fail("install");
+                if (!closed && "needs-permission".equals(status)) fail("install");
               }
             }
           });
@@ -426,7 +428,7 @@ final class MixdogAppUpdater {
             ok = false;
           }
           LOOKUP_RUNNING.set(false);
-          MixdogAppUpdater latest = active;
+          MixdogAppUpdater latest = ACTIVE.get();
           if (latest != null) latest.finishLookup(found, ok);
         });
   }
@@ -792,7 +794,7 @@ final class MixdogAppUpdater {
               .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
     } catch (IllegalArgumentException e) {
       synchronized (this) {
-        if ("installing".equals(status)) fail("install");
+        if (!closed && "installing".equals(status)) fail("install");
       }
       return;
     }
@@ -800,7 +802,7 @@ final class MixdogAppUpdater {
     activity.runOnUiThread(
         () -> {
           synchronized (this) {
-            if (!"installing".equals(status)) return;
+            if (closed || !"installing".equals(status)) return;
             try {
               activity.startActivity(launch);
               installerLaunched = true;

@@ -23,6 +23,7 @@ import { isRemoteConnectionInterruptedError } from './remote-connection-state';
 import { translateRangeError } from './page-fetch-bridge';
 import { buildPageSrcdoc, buildPageSrcdocDetailed, resolvePageReference } from './remote-page-inliner';
 import { registerIdleReclaim } from './idle-reclaim';
+import { isMobileBudgetSurface } from './mobile-surface';
 import { enforceRendererCacheBudget, registerBudgetedCache } from './renderer-cache-budget';
 import type { RemotePageCache } from './remote-page-cache';
 import {
@@ -177,6 +178,8 @@ export function useBlobPreviewLease(url: string, onRevoked: () => void): BlobPre
 
 const BLOB_CACHE_LIMIT = 48;
 const BLOB_CACHE_MAX_CHARS = 24 * 1024 * 1024;
+const MOBILE_BLOB_CACHE_LIMIT = 16;
+const MOBILE_BLOB_CACHE_MAX_CHARS = 6 * 1024 * 1024;
 
 /** The stop of a download the user cancelled. */
 export function previewCancelled(): Error {
@@ -578,9 +581,11 @@ function createBlobUrlCache() {
     const previousActiveKey = activeKey;
     activeKey = pinKey;
     try {
-      if (blobs.size > BLOB_CACHE_LIMIT || retainedChars > BLOB_CACHE_MAX_CHARS) {
+      const blobLimit = isMobileBudgetSurface() ? MOBILE_BLOB_CACHE_LIMIT : BLOB_CACHE_LIMIT;
+      const blobMaxChars = isMobileBudgetSurface() ? MOBILE_BLOB_CACHE_MAX_CHARS : BLOB_CACHE_MAX_CHARS;
+      if (blobs.size > blobLimit || retainedChars > blobMaxChars) {
         for (const [oldest, dropped] of [...blobs]) {
-          if (blobs.size <= BLOB_CACHE_LIMIT && retainedChars <= BLOB_CACHE_MAX_CHARS) break;
+          if (blobs.size <= blobLimit && retainedChars <= blobMaxChars) break;
           if (isBudgetPinned(oldest, dropped)) continue;
           evict(oldest, dropped);
         }
