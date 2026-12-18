@@ -966,6 +966,10 @@ export function TranscriptList({
   const landOwedPlace = (): boolean => {
     const owed = owedPlaceRef.current;
     if (!owed) return false;
+    if (!hasOwedPlaceRef.current()) {
+      owedPlaceRef.current = null;
+      return false;
+    }
     const rowEl = rowElementsRef.current.get(owed.key);
     const index = model.indexOfKey(owed.key, owed.index);
     const past =
@@ -983,16 +987,15 @@ export function TranscriptList({
   const landOwedPlaceRef = useRef(landOwedPlace);
   landOwedPlaceRef.current = landOwedPlace;
   const settleOwedPlaceRef = useRef(() => {});
-
+  const hasOwedPlaceRef = useRef<() => boolean>(() => false);
   // biome-ignore lint/correctness/useExhaustiveDependencies: visibility starts a fresh node cache
   const rowNodes = useMemo(() => createTranscriptRowNodes(rows, renderRow), [rows, renderRow, shown]);
-  // The rows that paint, for the reader's place as for the gaps between rows (`rowSteps`).
   const paintedRef = useRef<PaintedRows | null>(null);
   paintedRef.current = {
     paints: (index) => rowNodes.paints(index),
     below: (index) => rowNodes.paintedBelow(index),
   };
-  const { pendingIndex, pendingPlace, landPendingPlace, settleOwedPlace } = useFlowReaderPlace({
+  const { pendingIndex, pendingPlace, landPendingPlace, settleOwedPlace, hasOwedPlace } = useFlowReaderPlace({
     sessionKey,
     viewport,
     rowsRef,
@@ -1002,6 +1005,7 @@ export function TranscriptList({
     painted: paintedRef,
   });
   settleOwedPlaceRef.current = settleOwedPlace;
+  hasOwedPlaceRef.current = hasOwedPlace;
   pendingPlaceRef.current = Boolean(pendingPlace);
 
   /** The rows whose replies the entry parses in the commit that shows them (MarkdownParseOffscreenContext `entry`):

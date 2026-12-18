@@ -168,7 +168,8 @@ async function mountFind(t, texts, { older = null, panel = false, follow: clock 
     h(
       'article',
       { className: 'message assistant' },
-      h('div', { className: 'message-body' }, h('p', null, row.item.text))
+      h('div', { className: 'message-body' }, h('p', null, row.item.text)),
+      row.item.pending ? h('span', { hidden: true, 'data-transcript-pending': '' }) : null
     );
   const state = { find: null, follow: null, paused: 0, ends: 0, ranges: 0 };
   // Every range the marks are built from.
@@ -307,6 +308,7 @@ async function mountFind(t, texts, { older = null, panel = false, follow: clock 
   return {
     dom,
     viewport,
+    heights,
     state,
     render,
     rowsOf,
@@ -576,4 +578,106 @@ test('closing the find leaves the view at the match; follow comes back as for an
   await view.settle();
   assert.equal(view.state.follow.following, true, 'standing at the end follows again');
   assert.equal(view.viewport.scrollTop, end());
+});
+
+test('TranscriptList owed place does not undo word-centering on a near-end row across subsequent resizes', async (t) => {
+  const { owedReaderPlace } = await import('./transcript-list-reader-place.ts');
+  const clock = { now: 6_000_000 };
+  const view = await mountFind(t, filler(40, { 38: 'near-end needle' }), { follow: clock });
+  const rangeProto = view.dom.window.document.createRange().constructor.prototype;
+  const realRangeRect = rangeProto.getBoundingClientRect;
+  t.after(() => {
+    if (realRangeRect) rangeProto.getBoundingClientRect = realRangeRect;
+    else delete rangeProto.getBoundingClientRect;
+  });
+  let rangeReady = false;
+  rangeProto.getBoundingClientRect = function rangeRect() {
+    if (!rangeReady) return { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 };
+    const row = this.startContainer?.parentElement?.closest?.('.transcript-virtual-row');
+    if (row) {
+      const top = view.rowTop(row) + 20;
+      return { top, bottom: top + 20, left: 20, right: 120, width: 100, height: 20 };
+    }
+    return { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 };
+  };
+  await act(async () => view.state.find.openFind());
+  await act(async () => {
+    view.state.follow.pause();
+    view.viewport.scrollTop = 0;
+    view.viewport.dispatchEvent(new view.dom.window.Event('scroll'));
+  });
+  await view.settle();
+  // Row-38 (200px) + row-39 (40px) = 240px < 400px viewport: 'center' (top 100) clamps at top=160 -> owed=true.
+  view.heights.set('row-38', 200);
+  view.heights.set('row-39', 40);
+  const field = view.input();
+  const setter = Object.getOwnPropertyDescriptor(view.dom.window.HTMLInputElement.prototype, 'value').set;
+  await act(async () => {
+    setter.call(field, 'needle');
+    field.dispatchEvent(new view.dom.window.Event('input', { bubbles: true }));
+  });
+  assert.equal(owedReaderPlace('pane-1', view.session), true, 'clamped near-end row leaves owed place active');
+  const clampedTop = view.rowTop(view.rowElement('row-38'));
+  assert.ok(clampedTop > 100, `row-38 landed clamped below 100px (got ${clampedTop})`);
+  rangeReady = true;
+  await act(async () => {
+    await new Promise((resolve) => view.dom.window.requestAnimationFrame(resolve));
+    await new Promise((resolve) => view.dom.window.requestAnimationFrame(resolve));
+  });
+  const centeredScrollTop = view.viewport.scrollTop;
+  const centeredRowTop = view.rowTop(view.rowElement('row-38'));
+  assert.ok(Math.abs(centeredRowTop + 30 - 200) <= 6, `word centered near 200 (rowTop ${centeredRowTop})`);
+  assert.equal(owedReaderPlace('pane-1', view.session), false, 'owed place settled once word centered');
+  // Trigger subsequent layout/resize settle passes on TranscriptList: owed place must NOT undo word-centering.
+  await view.settle();
+  assert.equal(view.viewport.scrollTop, centeredScrollTop, 'TranscriptList resize does not undo word-centering');
+});
+
+test('find waits for pending layout below a matched row, centers the word once settled, and stays centered', async (t) => {
+  const { owedReaderPlace } = await import('./transcript-list-reader-place.ts');
+  const clock = { now: 6_500_000 };
+  const entries = filler(40, { 38: 'settling needle' });
+  const view = await mountFind(t, entries, { follow: clock });
+  const rangeProto = view.dom.window.document.createRange().constructor.prototype;
+  const realRangeRect = rangeProto.getBoundingClientRect;
+  t.after(() => {
+    if (realRangeRect) rangeProto.getBoundingClientRect = realRangeRect;
+    else delete rangeProto.getBoundingClientRect;
+  });
+  rangeProto.getBoundingClientRect = function rangeRect() {
+    const row = this.startContainer?.parentElement?.closest?.('.transcript-virtual-row');
+    if (row) {
+      const top = view.rowTop(row) + 220;
+      return { top, bottom: top + 20, left: 20, right: 120, width: 100, height: 20 };
+    }
+    return { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 };
+  };
+  await act(async () => view.state.find.openFind());
+  await act(async () => {
+    view.state.follow.pause();
+    view.viewport.scrollTop = 0;
+    view.viewport.dispatchEvent(new view.dom.window.Event('scroll'));
+  });
+  await view.settle();
+  // Mark row-39 as pending and short (40px) while row-38 is 300px tall with word at +220 (needs row-39 taller to center).
+  const pendingRows = view.rowsOf(entries).map((row) =>
+    row.key === 'row-39' ? { ...row, item: { ...row.item, pending: true } } : row
+  );
+  view.heights.set('row-38', 300);
+  view.heights.set('row-39', 40);
+  await view.render(pendingRows);
+  await view.type('needle');
+  // Now row-39 resolves taller (500px) and clears pending: find finishes centering word at rowTop + 230 = 200.
+  const settledRows = pendingRows.map((row) =>
+    row.key === 'row-39' ? { ...row, item: { ...row.item, pending: false } } : row
+  );
+  view.heights.set('row-39', 500);
+  await view.render(settledRows);
+  await view.settle();
+  const centeredScrollTop = view.viewport.scrollTop;
+  const centeredRowTop = view.rowTop(view.rowElement('row-38'));
+  assert.ok(Math.abs(centeredRowTop + 230 - 200) <= 6, `word centered near 200 after settle (rowTop ${centeredRowTop})`);
+  assert.equal(owedReaderPlace('pane-1', view.session), false);
+  await view.settle();
+  assert.equal(view.viewport.scrollTop, centeredScrollTop);
 });

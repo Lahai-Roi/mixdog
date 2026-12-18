@@ -1,5 +1,4 @@
 import { createContext, useContext } from 'react';
-import type { TranscriptItem } from './desktop-types';
 import { t } from './i18n';
 
 /** The query of the conversation's open find bar; '' while it is closed. */
@@ -16,39 +15,6 @@ export function foldCase(text: string): string {
   }
   return out;
 }
-
-let toolTexts = new WeakMap<object, string>();
-
-export function clearToolFindText(): void {
-  toolTexts = new WeakMap();
-}
-
-function collectStrings(value: unknown, out: string[], depth: number): void {
-  if (typeof value === 'string') out.push(value);
-  else if (depth < 3 && value && typeof value === 'object') {
-    for (const entry of Object.values(value)) collectStrings(entry, out, depth + 1);
-  }
-}
-
-/** What a folded tool round holds in memory: its calls' arguments and outputs as received. */
-export function toolItemsFindText(items: readonly TranscriptItem[]): string {
-  return items
-    .map((item) => {
-      let text = toolTexts.get(item);
-      if (text === undefined) {
-        const parts: string[] = [];
-        collectStrings(item.args, parts, 0);
-        if (typeof item.result === 'string') parts.push(item.result);
-        if (typeof item.rawResult === 'string' && item.rawResult !== item.result) parts.push(item.rawResult);
-        text = foldCase(parts.join('\n'));
-        toolTexts.set(item, text);
-      }
-      return text;
-    })
-    .join('\n');
-}
-
-/** A folded part of a row holds a match of the open find bar: the row says so instead of opening. */
 export function FoldedFindHint({
   folded,
   text,

@@ -124,7 +124,7 @@ test('a schedule’s or webhook’s result stored before its routine marker is s
   );
 });
 
-test('a match only in a long paste past its shown lines or in a folded tool round is found as folded', () => {
+test('a match only in a long paste past its shown lines is found as folded, while tool activity rows are excluded', () => {
   const lines = Array.from({ length: 30 }, (_, index) => `line ${index}`);
   lines[25] = 'Error: ENOENT no such file';
   const token = '[Pasted text #1 +30 lines]';
@@ -144,7 +144,6 @@ test('a match only in a long paste past its shown lines or in a folded tool roun
     findMatches(rows, 'enoent').map((match) => [match.key, match.folded]),
     [
       ['paste', true],
-      ['tools', true],
       ['a1', false],
     ]
   );
@@ -557,7 +556,7 @@ test('closing the bar lets go of the prompts’ text it read, pastes included: a
   }
 });
 
-test('closing find releases the search text of settled replies and tool results still in the conversation', async () => {
+test('closing find releases the search text of settled replies while ignoring tool results', async () => {
   const answer = reply('answer', '');
   const tool = stored({ kind: 'tool', id: 'call', name: 'shell' }, 'p-call');
   const reads = new Set();
@@ -572,12 +571,12 @@ test('closing find releases the search text of settled replies and tool results 
   const view = await mountFindHook([answer, { _tag: 'ToolActivity', key: 'tools', turnKey: 't', items: [tool] }]);
   try {
     await view.type('needle');
-    assert.equal(view.count(), '1/2 messages');
+    assert.equal(view.count(), '1/1 messages');
     await act(async () => view.state.find.close());
     reads.clear();
     await act(async () => view.state.find.openFind());
-    assert.equal(view.count(), '1/2 messages');
-    assert.deepEqual(reads, new Set(['text', 'result']));
+    assert.equal(view.count(), '1/1 messages');
+    assert.deepEqual(reads, new Set(['text']));
   } finally {
     await view.dispose();
   }
@@ -960,6 +959,344 @@ test('a hidden pane reads no rows and marks nothing while its bar stays open', a
     assert.equal(view.count(), '1/2 messages', 'shown again, it reads what came meanwhile');
     assert.equal(marks().length, 2);
   } finally {
+    await view.dispose();
+    delete globalThis.CSS;
+    delete globalThis.Highlight;
+  }
+});
+
+test('jumping to a match in a tall message centers the highlighted word inside the usable viewport height', async () => {
+  const { voidReaderPlace } = await import('./transcript-list-reader-place.ts');
+  class FakeHighlight extends Set {}
+  globalThis.CSS = { highlights: new Map() };
+  globalThis.Highlight = FakeHighlight;
+  const rangeProto = document.createRange().constructor.prototype;
+  const realRangeRect = rangeProto.getBoundingClientRect;
+  const rows = [reply('hit', 'leading context and the needle far down inside a tall reply')];
+  const view = await mountFindHook(rows, { shown: true }, 'center-word-test');
+  try {
+    view.viewport.innerHTML =
+      '<div class="transcript-virtual-row" data-timeline-key="hit"><article class="message assistant"><div class="message-body"><p>leading context and the needle far down inside a tall reply</p></div></article></div>';
+    view.viewport.style.setProperty('--transcript-dock-inset', '100px');
+    Object.defineProperty(view.viewport, 'clientHeight', { configurable: true, value: 600 });
+    Object.defineProperty(view.viewport, 'scrollHeight', { configurable: true, value: 2_000 });
+    view.viewport.scrollTop = 200;
+    view.viewport.getBoundingClientRect = () => ({
+      top: 0,
+      bottom: 600,
+      left: 0,
+      right: 800,
+      width: 800,
+      height: 600,
+    });
+    rangeProto.getBoundingClientRect = () => ({
+      top: 920,
+      bottom: 940,
+      left: 40,
+      right: 100,
+      width: 60,
+      height: 20,
+    });
+    await view.type('needle');
+    // Simulate TranscriptList finishing the pending row open, then let the rAF center pass land on the word.
+    voidReaderPlace('iso-pane', 'center-word-test');
+    await act(async () => {
+      await new Promise((resolve) => window.requestAnimationFrame(resolve));
+      await new Promise((resolve) => window.requestAnimationFrame(resolve));
+    });
+    // Usable viewport height is 600 - 100 = 500 -> center at 250. Word center is at 930 -> delta +680 -> scrollTop 880.
+    assert.equal(view.viewport.scrollTop, 880);
+  } finally {
+    if (realRangeRect) rangeProto.getBoundingClientRect = realRangeRect;
+    else delete rangeProto.getBoundingClientRect;
+    voidReaderPlace('iso-pane', 'center-word-test');
+    await view.dispose();
+    delete globalThis.CSS;
+    delete globalThis.Highlight;
+  }
+});
+
+test('jumping to a live match inside the comfortable viewport band still centers it and pauses follow when scrolling up', async () => {
+  const { defaultSessionLaneStore } = await import('./session-lane-store.ts');
+  class FakeHighlight extends Set {}
+  globalThis.CSS = { highlights: new Map() };
+  globalThis.Highlight = FakeHighlight;
+  const rangeProto = document.createRange().constructor.prototype;
+  const realRangeRect = rangeProto.getBoundingClientRect;
+  const session = 'live-comfortable-center';
+  const live = {
+    _tag: 'AssistantPart',
+    key: 'live',
+    turnKey: 'live',
+    active: true,
+    live: true,
+    item: { kind: 'assistant', id: 'tail-live', text: 'Looking for the needle' },
+  };
+  await act(async () => {
+    defaultSessionLaneStore.setShownSessionIds([session]);
+    defaultSessionLaneStore.apply({
+      sessionId: session,
+      frameSource: 'live',
+      snapshot: {
+        sessionId: session,
+        busy: true,
+        items: [],
+        streamingTail: { kind: 'assistant', id: 'tail-live', text: 'Looking for the needle', streaming: true },
+      },
+    });
+    await new Promise((resolve) => window.requestAnimationFrame(resolve));
+  });
+  const view = await mountFindHook([reply('a', 'one'), live], { shown: true }, session);
+  try {
+    view.viewport.innerHTML =
+      '<div class="transcript-virtual-row" data-timeline-key="live"><article class="message assistant"><div class="message-body"><p>Looking for the needle</p></div></article></div>';
+    view.viewport.style.setProperty('--transcript-dock-inset', '100px');
+    Object.defineProperty(view.viewport, 'clientHeight', { configurable: true, value: 600 });
+    Object.defineProperty(view.viewport, 'scrollHeight', { configurable: true, value: 1_600 });
+    view.viewport.scrollTop = 800;
+    view.viewport.getBoundingClientRect = () => ({
+      top: 0,
+      bottom: 600,
+      left: 0,
+      right: 800,
+      width: 800,
+      height: 600,
+    });
+    rangeProto.getBoundingClientRect = () => ({
+      top: 50,
+      bottom: 70,
+      left: 40,
+      right: 100,
+      width: 60,
+      height: 20,
+    });
+    await view.type('needle');
+    await act(async () => {
+      await new Promise((resolve) => window.requestAnimationFrame(resolve));
+    });
+    assert.equal(view.state.ends, 1, 'jumped to the live end');
+    assert.equal(view.state.moves, 1, 'follow was paused when centering scrolled upward');
+    // Usable viewport center is 250; target center is 60 -> delta -190 -> scrollTop 610.
+    assert.equal(view.viewport.scrollTop, 610);
+  } finally {
+    if (realRangeRect) rangeProto.getBoundingClientRect = realRangeRect;
+    else delete rangeProto.getBoundingClientRect;
+    await view.dispose();
+    await act(async () => defaultSessionLaneStore.clear());
+    delete globalThis.CSS;
+    delete globalThis.Highlight;
+  }
+});
+
+test('closing find before mount clears pending centering so reopening does not fire a stale scroll', async () => {
+  const { voidReaderPlace } = await import('./transcript-list-reader-place.ts');
+  class FakeHighlight extends Set {}
+  globalThis.CSS = { highlights: new Map() };
+  globalThis.Highlight = FakeHighlight;
+  const rangeProto = document.createRange().constructor.prototype;
+  const realRangeRect = rangeProto.getBoundingClientRect;
+  const session = 'close-cancel-center';
+  const view = await mountFindHook([reply('hit', 'the needle')], { shown: true }, session);
+  try {
+    view.viewport.style.setProperty('--transcript-dock-inset', '100px');
+    Object.defineProperty(view.viewport, 'clientHeight', { configurable: true, value: 600 });
+    Object.defineProperty(view.viewport, 'scrollHeight', { configurable: true, value: 2_000 });
+    view.viewport.scrollTop = 200;
+    view.viewport.getBoundingClientRect = () => ({
+      top: 0,
+      bottom: 600,
+      left: 0,
+      right: 800,
+      width: 800,
+      height: 600,
+    });
+    rangeProto.getBoundingClientRect = () => ({
+      top: 920,
+      bottom: 940,
+      left: 40,
+      right: 100,
+      width: 60,
+      height: 20,
+    });
+    await view.type('needle');
+    await view.key('Escape');
+    voidReaderPlace('iso-pane', session);
+    view.viewport.scrollTop = 123;
+    view.viewport.innerHTML =
+      '<div class="transcript-virtual-row" data-timeline-key="hit"><article class="message assistant"><div class="message-body"><p>the needle</p></div></article></div>';
+    await act(async () => view.state.find.openFind());
+    await act(async () => {
+      await new Promise((resolve) => window.requestAnimationFrame(resolve));
+      await new Promise((resolve) => window.requestAnimationFrame(resolve));
+    });
+    assert.equal(view.viewport.scrollTop, 123);
+  } finally {
+    if (realRangeRect) rangeProto.getBoundingClientRect = realRangeRect;
+    else delete rangeProto.getBoundingClientRect;
+    voidReaderPlace('iso-pane', session);
+    await view.dispose();
+    delete globalThis.CSS;
+    delete globalThis.Highlight;
+  }
+});
+
+test('exhausting centering retries drops pending centering so later DOM mutations do not jump', async () => {
+  const { voidReaderPlace } = await import('./transcript-list-reader-place.ts');
+  class FakeHighlight extends Set {}
+  globalThis.CSS = { highlights: new Map() };
+  globalThis.Highlight = FakeHighlight;
+  const rangeProto = document.createRange().constructor.prototype;
+  const realRangeRect = rangeProto.getBoundingClientRect;
+  const session = 'retry-cap-center';
+  const view = await mountFindHook([reply('hit', 'the needle')], { shown: true }, session);
+  try {
+    view.viewport.style.setProperty('--transcript-dock-inset', '100px');
+    Object.defineProperty(view.viewport, 'clientHeight', { configurable: true, value: 600 });
+    Object.defineProperty(view.viewport, 'scrollHeight', { configurable: true, value: 2_000 });
+    view.viewport.scrollTop = 200;
+    view.viewport.getBoundingClientRect = () => ({
+      top: 0,
+      bottom: 600,
+      left: 0,
+      right: 800,
+      width: 800,
+      height: 600,
+    });
+    rangeProto.getBoundingClientRect = () => ({
+      top: 920,
+      bottom: 940,
+      left: 40,
+      right: 100,
+      width: 60,
+      height: 20,
+    });
+    await view.type('needle');
+    voidReaderPlace('iso-pane', session);
+    for (let frame = 0; frame < 26; frame += 1) {
+      await act(async () => {
+        await new Promise((resolve) => window.requestAnimationFrame(resolve));
+      });
+    }
+    view.viewport.scrollTop = 150;
+    await act(async () => {
+      view.viewport.innerHTML =
+        '<div class="transcript-virtual-row" data-timeline-key="hit"><article class="message assistant"><div class="message-body"><p>the needle</p></div></article></div>';
+    });
+    await act(async () => {
+      await new Promise((resolve) => window.requestAnimationFrame(resolve));
+    });
+    assert.equal(view.viewport.scrollTop, 150);
+  } finally {
+    if (realRangeRect) rangeProto.getBoundingClientRect = realRangeRect;
+    else delete rangeProto.getBoundingClientRect;
+    voidReaderPlace('iso-pane', session);
+    await view.dispose();
+    delete globalThis.CSS;
+    delete globalThis.Highlight;
+  }
+});
+
+test('jumping to a match in folded pasted user text centers the folded-match hint', async () => {
+  const { voidReaderPlace } = await import('./transcript-list-reader-place.ts');
+  class FakeHighlight extends Set {}
+  globalThis.CSS = { highlights: new Map() };
+  globalThis.Highlight = FakeHighlight;
+  const session = 'folded-paste-center';
+  const pasted = `${Array.from({ length: 14 }, (_, index) => `line ${index + 1}`).join('\n')}\nhidden-needle`;
+  const token = '[Pasted text #1 +15 lines]';
+  registerSentAttachments('u1', [
+    { token, kind: 'text', name: 'Pasted text', mimeType: 'text/plain', data: pasted, paste: true },
+  ]);
+  const view = await mountFindHook([user('u1', `intro\n${token}`)], { shown: true }, session);
+  try {
+    view.viewport.innerHTML =
+      '<div class="transcript-virtual-row" data-timeline-key="u1"><article class="message user"><div class="message-body"><p>intro</p><button type="button" class="conversation-find-fold-hint">Match in folded content</button></div></article></div>';
+    const hint = view.viewport.querySelector('.conversation-find-fold-hint');
+    hint.getBoundingClientRect = () => ({
+      top: 440,
+      bottom: 460,
+      left: 20,
+      width: 140,
+      height: 20,
+    });
+    view.viewport.style.setProperty('--transcript-dock-inset', '100px');
+    Object.defineProperty(view.viewport, 'clientHeight', { configurable: true, value: 600 });
+    Object.defineProperty(view.viewport, 'scrollHeight', { configurable: true, value: 2_000 });
+    view.viewport.scrollTop = 200;
+    view.viewport.getBoundingClientRect = () => ({
+      top: 0,
+      bottom: 600,
+      left: 0,
+      right: 800,
+      width: 800,
+      height: 600,
+    });
+    await view.type('hidden-needle');
+    voidReaderPlace('iso-pane', session);
+    await act(async () => {
+      await new Promise((resolve) => window.requestAnimationFrame(resolve));
+      await new Promise((resolve) => window.requestAnimationFrame(resolve));
+    });
+    // Usable center is 250; hint center is 450 -> delta +200 -> scrollTop 400.
+    assert.equal(view.viewport.scrollTop, 400);
+  } finally {
+    voidReaderPlace('iso-pane', session);
+    await view.dispose();
+    delete globalThis.CSS;
+    delete globalThis.Highlight;
+  }
+});
+
+test('continuing to type while keeping the same match does not cancel pending word-centering', async () => {
+  const { voidReaderPlace } = await import('./transcript-list-reader-place.ts');
+  class FakeHighlight extends Set {}
+  globalThis.CSS = { highlights: new Map() };
+  globalThis.Highlight = FakeHighlight;
+  const rangeProto = document.createRange().constructor.prototype;
+  const realRangeRect = rangeProto.getBoundingClientRect;
+  const session = 'typing-preserves-center';
+  const view = await mountFindHook(
+    [reply('hit', 'leading context and the needle far down inside a tall reply')],
+    { shown: true },
+    session
+  );
+  try {
+    view.viewport.style.setProperty('--transcript-dock-inset', '100px');
+    Object.defineProperty(view.viewport, 'clientHeight', { configurable: true, value: 600 });
+    Object.defineProperty(view.viewport, 'scrollHeight', { configurable: true, value: 2_000 });
+    view.viewport.scrollTop = 200;
+    view.viewport.getBoundingClientRect = () => ({
+      top: 0,
+      bottom: 600,
+      left: 0,
+      right: 800,
+      width: 800,
+      height: 600,
+    });
+    rangeProto.getBoundingClientRect = () => ({
+      top: 920,
+      bottom: 940,
+      left: 40,
+      right: 100,
+      width: 60,
+      height: 20,
+    });
+    // First character triggers the jump to 'hit' before the row has mounted.
+    await view.type('need');
+    // Continuing to type keeps 'hit' selected without a new jump: centering must stay pending.
+    await view.type('needle');
+    view.viewport.innerHTML =
+      '<div class="transcript-virtual-row" data-timeline-key="hit"><article class="message assistant"><div class="message-body"><p>leading context and the needle far down inside a tall reply</p></div></article></div>';
+    voidReaderPlace('iso-pane', session);
+    await act(async () => {
+      await new Promise((resolve) => window.requestAnimationFrame(resolve));
+      await new Promise((resolve) => window.requestAnimationFrame(resolve));
+    });
+    assert.equal(view.viewport.scrollTop, 880);
+  } finally {
+    if (realRangeRect) rangeProto.getBoundingClientRect = realRangeRect;
+    else delete rangeProto.getBoundingClientRect;
+    voidReaderPlace('iso-pane', session);
     await view.dispose();
     delete globalThis.CSS;
     delete globalThis.Highlight;

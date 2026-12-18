@@ -1,8 +1,8 @@
 // Find in a conversation: which rows of the loaded window hold the query, by what each row shows and what it holds
-// folded in memory (a long paste's hidden lines, a folded tool round's calls).
+// folded in memory (a long paste's hidden lines).
 import { historyPositionOf } from '../../../../packages/protocol-client/src/rows.ts';
 import { isLegacyRoutineResult } from './agent-chat-place';
-import { clearToolFindText, foldCase, toolItemsFindText } from './conversation-find-hint';
+import { foldCase } from './conversation-find-hint';
 import type { TranscriptItem } from './desktop-types';
 import { isMarkdownPage, type MarkdownPageItem, type MarkdownUnit, publishedPages } from './markdown-document';
 import { renderedFallbackCode } from './MarkdownSourceFallback';
@@ -56,7 +56,6 @@ export class FindReading {
   clear(): void {
     this.prompts = new WeakMap();
     this.rowTexts = new WeakMap();
-    clearToolFindText();
     this.units = new WeakMap();
     this.hits = new WeakMap();
   }
@@ -188,8 +187,6 @@ function rowText(row: TranscriptRowModel, sources: FindSources): RowText | null 
   if (reply && isReply(reply)) {
     const shown = replyText(String(reply.text || ''));
     text = shown === null ? null : { shown: foldCase(shown), folded: '' };
-  } else if (row._tag === 'ToolActivity') {
-    text = { shown: '', folded: toolItemsFindText(row.items) };
   }
   if (text) sources.reading?.rowTexts.set(source, text);
   return text;
@@ -204,12 +201,7 @@ function liveRowHolds(row: TranscriptRowModel, needle: string, sources: FindSour
 }
 
 function rowPosition(row: TranscriptRowModel): string | undefined {
-  const items = row._tag === 'ToolActivity' ? row.items : 'item' in row && row.item ? [row.item] : [];
-  for (const item of items) {
-    const position = historyPositionOf(item);
-    if (position !== undefined) return position;
-  }
-  return undefined;
+  return 'item' in row && row.item ? historyPositionOf(row.item) : undefined;
 }
 
 /** One search of the rows: its matches, and apart from them those of the settled rows and where the live rows stand,

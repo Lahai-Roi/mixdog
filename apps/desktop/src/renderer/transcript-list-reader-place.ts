@@ -110,6 +110,13 @@ export function pendingReaderPlace(pane: string, session: string): ReaderPlace |
 export function owedReaderPlace(pane: string, session: string): boolean {
   return kept(pane, session)?.owed === true;
 }
+/** Marks an owed reader place as settled when another scroll owner (such as conversation find) takes over. */
+export function settleOwedReaderPlace(pane: string, session: string): void {
+  const entry = kept(pane, session);
+  if (!entry?.owed) return;
+  keep(pane, session, { ...entry, owed: false });
+  changed();
+}
 
 /** Opens the pane's view of the session at a record: the rows around it are read if they are not held, and the reader
  *  is put on its row. */
@@ -117,8 +124,6 @@ export function openReaderPlace(pane: string, session: string, place: ReaderPlac
   keep(pane, session, { place, pending: true });
   changed();
 }
-
-/** The record the place names is no longer in the history: the reader is at the end. */
 export function voidReaderPlace(pane: string, session: string): void {
   if (!kept(pane, session)) return;
   keep(pane, session, null);
@@ -365,6 +370,7 @@ export function useFlowReaderPlace({
   landPendingPlace: () => boolean;
   /** The list no longer owes the place it landed short of: reached, or let go. */
   settleOwedPlace: () => void;
+  hasOwedPlace: () => boolean;
 } {
   const pane = useReaderPane();
   const active = useSurfaceActive();
@@ -517,5 +523,7 @@ export function useFlowReaderPlace({
     if (entry?.owed) keep(pane, sessionKey, { ...entry, owed: false });
   }, [pane, sessionKey]);
 
-  return { pendingIndex, pendingPlace, landPendingPlace, settleOwedPlace };
+  const hasOwedPlace = useCallback((): boolean => owedReaderPlace(pane, sessionKey), [pane, sessionKey]);
+
+  return { pendingIndex, pendingPlace, landPendingPlace, settleOwedPlace, hasOwedPlace };
 }

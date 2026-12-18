@@ -29,9 +29,19 @@ import { isImeKey } from './question-card-keys';
 import { useSurfaceActive } from './surface-activity';
 import { usePaneKey } from './pane-key-context';
 import { isTerminalFindChord } from './TerminalFindBar';
-import { openReaderPlace, readerRows, releaseReaderScope, useReaderPane } from './transcript-list-reader-place';
+import { ownScrollWrites } from './own-scroll-writes';
+import { transcriptDockInset } from './transcript-list-dock-inset';
+import {
+  openReaderPlace,
+  owedReaderPlace,
+  pendingReaderPlace,
+  readerRows,
+  releaseReaderScope,
+  settleOwedReaderPlace,
+  useReaderPane,
+} from './transcript-list-reader-place';
 import type { TranscriptRowModel } from './transcript-rows';
-
+const BODY_PENDING = '[data-transcript-pending]:not([data-transcript-pending="read"])';
 const IS_MAC = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform);
 /** Surfaces a conversation may hold that keep a find of their own. */
 const OWN_FIND = '.xterm, .monaco-editor, .rich-markdown';
@@ -92,6 +102,7 @@ export function useConversationFind({
   const [open, setOpen] = useState(false);
   const [query, setQueryState] = useState('');
   const [currentKey, setCurrentKey] = useState<string | null>(null);
+  const [jumpNonce, setJumpNonce] = useState(0);
   const [focusNonce, setFocusNonce] = useState(0);
   const [shownSession, setShownSession] = useState(sessionKey);
   if (shownSession !== sessionKey) {
@@ -174,15 +185,22 @@ export function useConversationFind({
   }, [active, reading]);
   const currentIndex = currentKey === null ? -1 : matches.findIndex((match) => match.key === currentKey);
 
+  const jumpNonceRef = useRef(0);
+  const pendingCenterRef = useRef<{ key: string; liveEnd: boolean; nonce: number; attempts: number } | null>(null);
   const view = useCallback(() => (viewport.current ? readerRows(viewport.current) : null), [viewport]);
   const jump = useCallback(
     (match: FindMatch) => {
       setCurrentKey(match.key);
+      const nextNonce = jumpNonceRef.current + 1;
+      jumpNonceRef.current = nextNonce;
+      setJumpNonce(nextNonce);
       if (match.position === undefined) {
+        pendingCenterRef.current = { key: match.key, liveEnd: true, nonce: nextNonce, attempts: 0 };
         toEnd();
         return;
       }
       if (!readerPane) return;
+      pendingCenterRef.current = { key: match.key, liveEnd: false, nonce: nextNonce, attempts: 0 };
       pauseFollow();
       openReaderPlace(readerPane, sessionKey, { position: match.position, key: match.key, top: 'center' });
     },
@@ -240,6 +258,7 @@ export function useConversationFind({
     setFocusNonce((nonce) => nonce + 1);
   }, []);
   const close = useCallback(() => {
+    pendingCenterRef.current = null;
     setOpen(false);
     composing.current = false;
     // A dock panel's scope holds the match's place only while its find is open; a pane keeps its reader's.
@@ -281,20 +300,105 @@ export function useConversationFind({
     };
   }, [searching]);
 
+  const pauseFollowRef = useRef(pauseFollow);
+  pauseFollowRef.current = pauseFollow;
+
   // The marks: every mounted match when the query or the current row changes, then only the rows the list touches.
+  // After an explicit jump, refine scrollTop once to center the actual highlighted word inside tall rows.
   useLayoutEffect(() => {
     const root = viewport.current;
-    if (!searching || !root) return undefined;
+    if (!searching || !root) {
+      pendingCenterRef.current = null;
+      return undefined;
+    }
+    const activePending = pendingCenterRef.current;
+    if (activePending && (activePending.key !== (currentKey ?? '') || activePending.nonce !== jumpNonce)) {
+      pendingCenterRef.current = null;
+    }
     const painter = createFindPainter(root);
+    let centerFrame = 0;
+    const MAX_CENTER_ATTEMPTS = 24;
+    const cancelCenter = (): void => {
+      pendingCenterRef.current = null;
+      if (centerFrame) {
+        window.cancelAnimationFrame(centerFrame);
+        centerFrame = 0;
+      }
+    };
+    const retryCenter = (): boolean => {
+      const pending = pendingCenterRef.current;
+      if (!pending || pending.attempts >= MAX_CENTER_ATTEMPTS) return false;
+      if (!centerFrame) {
+        pending.attempts += 1;
+        centerFrame = window.requestAnimationFrame(() => {
+          centerFrame = 0;
+          tryCenter();
+        });
+      }
+      return true;
+    };
+    const tryCenter = (): void => {
+      const pending = pendingCenterRef.current;
+      if (!pending || pending.key !== (currentKey ?? '') || pending.nonce !== jumpNonce) return;
+      if (readerPane && pendingReaderPlace(readerPane, sessionKey)) {
+        if (!retryCenter()) pendingCenterRef.current = null;
+        return;
+      }
+      const currentRow = Array.from(root.querySelectorAll<HTMLElement>('.transcript-virtual-row')).find(
+        (el) => el.dataset.timelineKey === pending.key
+      );
+      const targetRect = painter.currentTargetRect();
+      const viewRect = root.getBoundingClientRect();
+      const usableHeight = viewRect.height > 0 ? Math.max(0, viewRect.height - transcriptDockInset(root)) : 0;
+      const viewCenter = viewRect.top + usableHeight * 0.5;
+      const delta = targetRect ? targetRect.top + targetRect.height * 0.5 - viewCenter : 0;
+      const maxTop = Math.max(0, root.scrollHeight - root.clientHeight);
+      const clamped = targetRect ? root.scrollTop + delta > maxTop + 1 || root.scrollTop + delta < -1 : false;
+      const hasPending = Boolean(root.querySelector(BODY_PENDING));
+      const layoutSettling =
+        !pending.liveEnd &&
+        (Boolean(currentRow?.querySelector(BODY_PENDING)) ||
+          (hasPending && (clamped || (Boolean(readerPane) && owedReaderPlace(readerPane, sessionKey)))));
+      if (!targetRect || viewRect.height <= 0 || layoutSettling) {
+        if (retryCenter()) return;
+        if (!targetRect || viewRect.height <= 0) {
+          pendingCenterRef.current = null;
+          return;
+        }
+      }
+      pendingCenterRef.current = null;
+      if (readerPane) settleOwedReaderPlace(readerPane, sessionKey);
+      const nextTop = Math.max(0, Math.min(root.scrollTop + delta, maxTop));
+      const move = Math.abs(delta) > 4 && Math.abs(nextTop - root.scrollTop) >= 1;
+      const landedTop = move ? nextTop : root.scrollTop;
+      if (pending.liveEnd && (landedTop < root.scrollTop || landedTop < maxTop - 1)) pauseFollowRef.current();
+      if (!move) return;
+      ownScrollWrites(root, () => {
+        root.scrollTop = nextTop;
+      });
+    };
     painter.paint(query, currentKey ?? '');
-    const observer = new MutationObserver((records) => painter.update(records));
+    tryCenter();
+    const observer = new MutationObserver((records) => {
+      painter.update(records);
+      tryCenter();
+    });
     observer.observe(root, { childList: true, subtree: true, characterData: true });
+    root.addEventListener('wheel', cancelCenter, { passive: true });
+    root.addEventListener('pointerdown', cancelCenter, { passive: true });
+    root.addEventListener('touchstart', cancelCenter, { passive: true });
     return () => {
+      if (centerFrame) window.cancelAnimationFrame(centerFrame);
+      root.removeEventListener('wheel', cancelCenter);
+      root.removeEventListener('pointerdown', cancelCenter);
+      root.removeEventListener('touchstart', cancelCenter);
       observer.disconnect();
       painter.clear();
     };
-  }, [searching, query, currentKey, viewport]);
-
+  }, [searching, query, currentKey, jumpNonce, readerPane, sessionKey, viewport]);
+  useLayoutEffect(() => () => {
+    pendingCenterRef.current = null;
+  }, []);
   const toggleRef = useRef(() => {});
   toggleRef.current = () => (open ? close() : openFind());
   useLayoutEffect(() => {

@@ -4,8 +4,8 @@ import { foldCase } from './conversation-find-hint';
 
 const HIT = 'conversation-find';
 const CURRENT = 'conversation-find-current';
-/** The text a row shows a match in: message bodies and an open tool round's calls. */
-const TEXT_SCOPES = '.message-body, .tool-activity-content, .tool-detail-text';
+/** The text a row shows a match in: conversation message bodies only. */
+const TEXT_SCOPES = '.message-body';
 
 interface HighlightSet {
   add(range: Range): unknown;
@@ -128,6 +128,25 @@ export function createFindPainter(root: Element) {
       }
       for (const row of [...painted.keys()]) if (!row.isConnected) clearRow(row);
       for (const row of touched) paintRow(row);
+    },
+    /** Bounding rect of the active match highlight (or folded-match hint) inside the current row. */
+    currentTargetRect(): DOMRect | null {
+      if (!currentKey) return null;
+      for (const row of root.querySelectorAll<HTMLElement>(ROW)) {
+        if (row.dataset.timelineKey !== currentKey) continue;
+        const first = painted.get(row)?.current[0];
+        if (first && typeof first.getBoundingClientRect === 'function') {
+          const rect = first.getBoundingClientRect();
+          if (rect.height > 0 || rect.width > 0) return rect;
+        }
+        const hint = row.querySelector<HTMLElement>('.conversation-find-fold-hint');
+        if (hint && typeof hint.getBoundingClientRect === 'function') {
+          const rect = hint.getBoundingClientRect();
+          if (rect.height > 0 || rect.width > 0) return rect;
+        }
+        return null;
+      }
+      return null;
     },
     clear,
   };
