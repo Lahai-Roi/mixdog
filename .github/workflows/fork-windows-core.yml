@@ -129,7 +129,8 @@ jobs:
           cargo nextest run --locked \
             --manifest-path native/core/Cargo.toml \
             --config-file native/core/.config/nextest.toml --profile ci \
-            --no-tests=fail -p mixdog-tools
+            --no-tests=fail -p mixdog-tools \
+            --features mixdog-tools/policy-observer,mixdog-tools/test-support
 
       # mixdog-scm carries one Windows link fix the mixdog-core-session tests above exercise; its own suite has never run on a
       # hosted Windows runner, so it reports here without holding the build.
