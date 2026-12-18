@@ -127,19 +127,17 @@ function finiteNonNegativeKb(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
 }
 
-function processMetrics(getAppMetrics: App['getAppMetrics']) {
+function processMetrics(getAppMetrics: App['getAppMetrics']): ProcessMetricEntry[] {
   try {
-    return getAppMetrics()
-      .slice(0, MAX_LISTED_ELECTRON_PROCESSES)
-      .map((metric) => ({
-        pid: metric.pid,
-        type: metric.type,
-        name: metric.name,
-        serviceName: metric.serviceName,
-        workingSetKb: metric.memory.workingSetSize,
-        peakWorkingSetKb: metric.memory.peakWorkingSetSize,
-        privateKb: metric.memory.privateBytes,
-      }));
+    return getAppMetrics().map((metric) => ({
+      pid: metric.pid,
+      type: metric.type,
+      name: metric.name,
+      serviceName: metric.serviceName,
+      workingSetKb: metric.memory.workingSetSize,
+      peakWorkingSetKb: metric.memory.peakWorkingSetSize,
+      privateKb: metric.memory.privateBytes,
+    }));
   } catch {
     return [];
   }
@@ -199,6 +197,8 @@ function collectRendererAttribution<T extends RendererContents>(
   };
 }
 
+const fullProcessMetricsBySample = new WeakMap<object, readonly ProcessMetricEntry[]>();
+
 /** Working set of the app's own shell renderers only (browser pages and
  *  auxiliary surfaces excluded), with how many processes it summed. */
 export function shellRendererWorkingSet(sample: ReturnType<typeof sampleProcessMemory>): {
@@ -210,9 +210,10 @@ export function shellRendererWorkingSet(sample: ReturnType<typeof sampleProcessM
       .filter((row) => row.role === 'local-shell' || row.role === 'server-shell')
       .map((row) => row.rendererOsPid)
   );
+  const metrics = fullProcessMetricsBySample.get(sample) ?? sample.processes;
   let workingSetKb = 0;
   let processes = 0;
-  for (const metric of sample.processes) {
+  for (const metric of metrics) {
     if (!shellPids.has(metric.pid)) continue;
     workingSetKb += metric.workingSetKb || 0;
     processes += 1;
@@ -221,10 +222,13 @@ export function shellRendererWorkingSet(sample: ReturnType<typeof sampleProcessM
 }
 
 export function sampleProcessMemory<T extends RendererContents>(sources: ProcessMemorySources<T>) {
-  return {
-    processes: processMetrics(sources.getAppMetrics),
+  const allProcesses = processMetrics(sources.getAppMetrics);
+  const sample = {
+    processes: allProcesses.slice(0, MAX_LISTED_ELECTRON_PROCESSES),
     rendererAttribution: collectRendererAttribution(sources).rendererAttribution,
   };
+  fullProcessMetricsBySample.set(sample, allProcesses);
+  return sample;
 }
 
 function summarizeMetric(

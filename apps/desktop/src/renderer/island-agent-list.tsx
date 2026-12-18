@@ -1,5 +1,5 @@
 import { ChevronDown, ChevronRight } from 'lucide-react';
-import { Fragment, type ReactNode, type RefObject, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, memo, type ReactNode, type RefObject, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AgentIslandRow } from './AgentIslandRow';
 import { agentKindPlace, agentRoleLabel, poolRowKey, type IslandAgentRow } from './agent-activity-model';
 import { agentFinishedAtMs, agentStateWords } from './agent-row-meta';
@@ -27,7 +27,6 @@ import { t } from './i18n';
 import { ClearFinishedButton, IslandColumnSizer, IslandPanelFoot, IslandPanelHead } from './IslandPanelFoot';
 import { clearableAgents, clearFinishedAgents } from './session-jobs';
 import { MxIcon } from './MxIcon';
-import { useClock } from './use-clock';
 import { releasePointerFocus, useSessionRailFolds } from './session-rail-folds';
 import { agentsHeadMark, agentsInProgress, HeadFigures, jobsTabMark, widestClocks } from './island-marks';
 
@@ -61,7 +60,7 @@ function agentKindGroups(sessionId: string, agents: readonly IslandAgentRow[]): 
 /** A kind's fold, one line, as To-do's "Remaining 6" line: the kind, the chevron, then at the line's end the mark and
  *  how many are in progress, as a section head reads, neither with none in progress. The route (model and effort)
  *  is the line's tooltip where every agent of the kind whose route is known, now or last, shows the same one. */
-function AgentKindFold({
+const AgentKindFold = memo(function AgentKindFold({
   sessionId,
   group,
   foldKey,
@@ -72,7 +71,7 @@ function AgentKindFold({
   group: AgentKindGroup;
   foldKey: string;
   open: boolean;
-  onToggle(): void;
+  onToggle(foldKey: string, open: boolean): void;
 }) {
   const { kind, rows, active } = group;
   const route = useSharedRouteText(rows.map(({ node }) => rememberedRoute(sessionId, node.agent)));
@@ -92,7 +91,7 @@ function AgentKindFold({
         aria-label={!open && needs > 0 ? `${label}, ${t('Needs you {{needs}}', { needs })}` : label}
         title={route || undefined}
         onClick={(event) => {
-          onToggle();
+          onToggle(foldKey, !open);
           releasePointerFocus(event);
         }}
       >
@@ -104,7 +103,7 @@ function AgentKindFold({
       </button>
     </div>
   );
-}
+});
 
 /** An agents list (the island's Agents tab, the session panel's Agents
  *  section), built as the To-do list: one fold a kind
@@ -127,7 +126,7 @@ export function AgentGroupList({
   /** A kind's fold before the user sets it: open on the island, folded in the session panel. */
   kindsOpen?: boolean;
   usage: Pick<IslandUsageSummary, 'agentRowTokens' | 'agentRowFloors'>;
-  clock: number;
+  clock?: number;
   listRef?: RefObject<HTMLDivElement | null>;
   className: string;
   sizer: ReactNode;
@@ -135,6 +134,10 @@ export function AgentGroupList({
 }) {
   const folds = useSessionRailFolds(sessionId);
   const groups = useMemo(() => agentKindGroups(sessionId, agents), [sessionId, agents]);
+  const handleToggleFold = useCallback(
+    (foldKey: string, nextOpen: boolean) => folds.setGroups({ [foldKey]: nextOpen }),
+    [folds.setGroups]
+  );
   return (
     <div ref={listRef} className={className} role="tree" aria-label={t('Agents')}>
       {groups.map((group) => {
@@ -148,7 +151,7 @@ export function AgentGroupList({
               group={group}
               foldKey={key}
               open={open}
-              onToggle={() => folds.setGroups({ [key]: !open })}
+              onToggle={handleToggleFold}
             />
             {open &&
               rows.map(({ node, state, finished }, index) => (
@@ -239,7 +242,6 @@ export function AgentsPanel({
   onClose(): void;
   onOpenSession?(sessionId: string, title: string, ownerSessionId: string): void;
 }) {
-  const clock = useClock(true);
   const list = useRef<HTMLDivElement>(null);
   useWholeRowList(list);
   return (
@@ -262,7 +264,6 @@ export function AgentsPanel({
           sessionId={sessionId}
           agents={agents}
           usage={usage}
-          clock={clock}
           listRef={list}
           className="composer-island-pbody composer-island-jobs composer-island-agents schedules-list agent-pool-list"
           sizer={<IslandColumnSizer labels={agentStateLabels()} />}

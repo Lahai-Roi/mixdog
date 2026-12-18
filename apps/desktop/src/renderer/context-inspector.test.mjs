@@ -729,3 +729,38 @@ test('choosing a tree row drills down into its tools by count and estimated toke
   assert.equal(document.querySelector('.context-detail-bar h3').textContent, t('User messages'));
   assert.equal(document.querySelector('.context-preview-content'), null, 'a new category drops the open preview');
 });
+
+test('hovering or clicking a message child cell in the map highlights collapsed Messages and re-opens it on click', async (context) => {
+  await mountTreeInspector(context);
+  const head = () => document.querySelector('.context-tree-head');
+  const toolCell = () => document.querySelector('.context-block-map i[data-context-key="toolResults"]');
+  const map = () => document.querySelector('.context-block-map');
+
+  // While expanded, hovering a child cell highlights the child row, not the group head.
+  await act(async () => {
+    toolCell().dispatchEvent(new window.Event('pointerover', { bubbles: true }));
+  });
+  assert.equal(document.querySelector('button[data-context-key="toolResults"]').dataset.hot, 'true');
+  assert.equal(head().dataset.hot, undefined);
+
+  await act(async () => {
+    map().dispatchEvent(new window.Event('pointerleave', { bubbles: false }));
+  });
+
+  // Collapse Messages: hovering any child part lights up the group head.
+  await click('.context-tree-head');
+  assert.equal(head().getAttribute('aria-expanded'), 'false');
+  await act(async () => {
+    toolCell().dispatchEvent(new window.Event('pointerover', { bubbles: true }));
+  });
+  assert.equal(head().dataset.hot, 'true');
+
+  // Clicking the child cell re-opens Messages and selects that child category.
+  await act(async () => {
+    toolCell().dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+  });
+  assert.equal(head().getAttribute('aria-expanded'), 'true');
+  assert.equal(head().dataset.hot, undefined);
+  assert.equal(document.querySelector('button[data-context-key="toolResults"]').getAttribute('aria-pressed'), 'true');
+  assert.equal(document.querySelector('.context-detail-bar h3').textContent, t('Tool results'));
+});

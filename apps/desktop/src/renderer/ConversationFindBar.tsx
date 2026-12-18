@@ -155,9 +155,15 @@ export function useConversationFind({
     pass: FindPass;
   } | null>(null);
   const [reading] = useState(() => new FindReading());
+  const prevSessionRef = useRef(sessionKey);
+  if (prevSessionRef.current !== sessionKey) {
+    prevSessionRef.current = sessionKey;
+    reading.clear();
+    scan.current = null;
+  }
   // Everything a pass reads besides the rows, the query and the live rows' pages: what the settled rows are read with.
   const readRef = useRef<readonly unknown[]>([]);
-  const read = [parser, sessionId, pastes];
+  const read = [parser, sessionId, pastes, sessionKey];
   if (read.some((value, index) => value !== readRef.current[index])) readRef.current = read;
   const matchesFor = useCallback(
     (inRows: readonly TranscriptRowModel[], text: string): readonly FindMatch[] => {
@@ -173,20 +179,20 @@ export function useConversationFind({
     [reading, published]
   );
   const matches = searching ? matchesFor(rows, query) : NO_MATCHES;
-  // What a search read (the prompts' text with their pastes) and the pass over it live while the bar searches a query,
-  // and go together.
-  const active = searching && query !== '';
+  // biome-ignore lint/correctness/useExhaustiveDependencies: sessionKey resets FindReading cache on session switch
   useEffect(() => {
-    if (!active) return undefined;
+    if (!searching) return undefined;
     return () => {
       reading.clear();
       scan.current = null;
     };
-  }, [active, reading]);
+  }, [searching, reading, sessionKey]);
   const currentIndex = currentKey === null ? -1 : matches.findIndex((match) => match.key === currentKey);
 
   const jumpNonceRef = useRef(0);
-  const pendingCenterRef = useRef<{ key: string; liveEnd: boolean; nonce: number; attempts: number } | null>(null);
+  const pendingCenterRef = useRef<{ key: string; liveEnd: boolean; nonce: number; readySince: number | null } | null>(
+    null
+  );
   const view = useCallback(() => (viewport.current ? readerRows(viewport.current) : null), [viewport]);
   const jump = useCallback(
     (match: FindMatch) => {
@@ -195,12 +201,12 @@ export function useConversationFind({
       jumpNonceRef.current = nextNonce;
       setJumpNonce(nextNonce);
       if (match.position === undefined) {
-        pendingCenterRef.current = { key: match.key, liveEnd: true, nonce: nextNonce, attempts: 0 };
+        pendingCenterRef.current = { key: match.key, liveEnd: true, nonce: nextNonce, readySince: null };
         toEnd();
         return;
       }
       if (!readerPane) return;
-      pendingCenterRef.current = { key: match.key, liveEnd: false, nonce: nextNonce, attempts: 0 };
+      pendingCenterRef.current = { key: match.key, liveEnd: false, nonce: nextNonce, readySince: null };
       pauseFollow();
       openReaderPlace(readerPane, sessionKey, { position: match.position, key: match.key, top: 'center' });
     },
@@ -303,47 +309,88 @@ export function useConversationFind({
   const pauseFollowRef = useRef(pauseFollow);
   pauseFollowRef.current = pauseFollow;
 
-  // The marks: every mounted match when the query or the current row changes, then only the rows the list touches.
-  // After an explicit jump, refine scrollTop once to center the actual highlighted word inside tall rows.
+  const root = viewport.current;
+  const painterRef = useRef<ReturnType<typeof createFindPainter> | null>(null);
+  const paintedQueryRef = useRef<string | null>(null);
+  const centerFrameRef = useRef(0);
+  const tryCenterRef = useRef<() => void>(() => {});
+  const currentMatchPositionRef = useRef<string | undefined>(undefined);
+  currentMatchPositionRef.current = currentIndex >= 0 ? matches[currentIndex]?.position : undefined;
+
+  // Keep the painter and MutationObserver alive across stepping/query changes.
   useLayoutEffect(() => {
-    const root = viewport.current;
     if (!searching || !root) {
       pendingCenterRef.current = null;
+      painterRef.current = null;
+      paintedQueryRef.current = null;
       return undefined;
     }
-    const activePending = pendingCenterRef.current;
-    if (activePending && (activePending.key !== (currentKey ?? '') || activePending.nonce !== jumpNonce)) {
-      pendingCenterRef.current = null;
-    }
     const painter = createFindPainter(root);
-    let centerFrame = 0;
-    const MAX_CENTER_ATTEMPTS = 24;
+    painterRef.current = painter;
+    paintedQueryRef.current = null;
     const cancelCenter = (): void => {
       pendingCenterRef.current = null;
-      if (centerFrame) {
-        window.cancelAnimationFrame(centerFrame);
-        centerFrame = 0;
+      if (centerFrameRef.current) {
+        window.cancelAnimationFrame(centerFrameRef.current);
+        centerFrameRef.current = 0;
       }
     };
-    const retryCenter = (): boolean => {
-      const pending = pendingCenterRef.current;
-      if (!pending || pending.attempts >= MAX_CENTER_ATTEMPTS) return false;
-      if (!centerFrame) {
-        pending.attempts += 1;
-        centerFrame = window.requestAnimationFrame(() => {
-          centerFrame = 0;
-          tryCenter();
+    const observer = new MutationObserver((records) => {
+      painter.update(records);
+      tryCenterRef.current();
+    });
+    observer.observe(root, { childList: true, subtree: true, characterData: true });
+    root.addEventListener('wheel', cancelCenter, { passive: true });
+    root.addEventListener('pointerdown', cancelCenter, { passive: true });
+    root.addEventListener('touchstart', cancelCenter, { passive: true });
+    return () => {
+      if (centerFrameRef.current) {
+        window.cancelAnimationFrame(centerFrameRef.current);
+        centerFrameRef.current = 0;
+      }
+      root.removeEventListener('wheel', cancelCenter);
+      root.removeEventListener('pointerdown', cancelCenter);
+      root.removeEventListener('touchstart', cancelCenter);
+      observer.disconnect();
+      painter.clear();
+      painterRef.current = null;
+      paintedQueryRef.current = null;
+    };
+  }, [searching, root]);
+  // Paint on query change, swap active highlight on key change, and center the active match when ready.
+  useLayoutEffect(() => {
+    const painter = painterRef.current;
+    if (!searching || !root || !painter) return;
+    const activeKey = currentKey ?? '';
+    const activePending = pendingCenterRef.current;
+    if (activePending && (activePending.key !== activeKey || activePending.nonce !== jumpNonce)) {
+      pendingCenterRef.current = null;
+    }
+    if (centerFrameRef.current) {
+      window.cancelAnimationFrame(centerFrameRef.current);
+      centerFrameRef.current = 0;
+    }
+    const CENTER_TIMEOUT_MS = 2_500;
+    const retryCenter = (): void => {
+      if (!pendingCenterRef.current) return;
+      if (!centerFrameRef.current) {
+        centerFrameRef.current = window.requestAnimationFrame(() => {
+          centerFrameRef.current = 0;
+          tryCenterRef.current();
         });
       }
-      return true;
     };
     const tryCenter = (): void => {
       const pending = pendingCenterRef.current;
-      if (!pending || pending.key !== (currentKey ?? '') || pending.nonce !== jumpNonce) return;
+      if (!pending || pending.key !== activeKey || pending.nonce !== jumpNonce) return;
+      // Do not burn the readiness budget while TranscriptList is still landing the target row.
       if (readerPane && pendingReaderPlace(readerPane, sessionKey)) {
-        if (!retryCenter()) pendingCenterRef.current = null;
+        pending.readySince = null;
+        retryCenter();
         return;
       }
+      const now = Date.now();
+      if (pending.readySince === null) pending.readySince = now;
       const currentRow = Array.from(root.querySelectorAll<HTMLElement>('.transcript-virtual-row')).find(
         (el) => el.dataset.timelineKey === pending.key
       );
@@ -360,7 +407,10 @@ export function useConversationFind({
         (Boolean(currentRow?.querySelector(BODY_PENDING)) ||
           (hasPending && (clamped || (Boolean(readerPane) && owedReaderPlace(readerPane, sessionKey)))));
       if (!targetRect || viewRect.height <= 0 || layoutSettling) {
-        if (retryCenter()) return;
+        if (now - pending.readySince < CENTER_TIMEOUT_MS) {
+          retryCenter();
+          return;
+        }
         if (!targetRect || viewRect.height <= 0) {
           pendingCenterRef.current = null;
           return;
@@ -368,34 +418,48 @@ export function useConversationFind({
       }
       pendingCenterRef.current = null;
       if (readerPane) settleOwedReaderPlace(readerPane, sessionKey);
-      const nextTop = Math.max(0, Math.min(root.scrollTop + delta, maxTop));
-      const move = Math.abs(delta) > 4 && Math.abs(nextTop - root.scrollTop) >= 1;
-      const landedTop = move ? nextTop : root.scrollTop;
-      if (pending.liveEnd && (landedTop < root.scrollTop || landedTop < maxTop - 1)) pauseFollowRef.current();
-      if (!move) return;
-      ownScrollWrites(root, () => {
-        root.scrollTop = nextTop;
-      });
+      const prevTop = root.scrollTop;
+      const nextTop = Math.max(0, Math.min(prevTop + delta, maxTop));
+      const move = Math.abs(delta) > 4 && Math.abs(nextTop - prevTop) >= 1;
+      const landedTop = move ? nextTop : prevTop;
+      const shouldPauseFollow = pending.liveEnd && (landedTop < prevTop || landedTop < maxTop - 1);
+      if (move) {
+        ownScrollWrites(root, () => {
+          root.scrollTop = nextTop;
+        });
+      }
+      if (shouldPauseFollow) pauseFollowRef.current();
     };
-    painter.paint(query, currentKey ?? '');
+    tryCenterRef.current = tryCenter;
+    if (paintedQueryRef.current !== query) {
+      const prevAnchor = painter.currentAnchor();
+      paintedQueryRef.current = query;
+      painter.paint(query, activeKey);
+      const nextAnchor = painter.currentAnchor();
+      if (
+        !composing.current &&
+        query !== '' &&
+        activeKey !== '' &&
+        prevAnchor !== null &&
+        nextAnchor !== null &&
+        prevAnchor.key === activeKey &&
+        nextAnchor.key === activeKey &&
+        (prevAnchor.kind !== nextAnchor.kind ||
+          prevAnchor.startContainer !== nextAnchor.startContainer ||
+          prevAnchor.startOffset !== nextAnchor.startOffset)
+      ) {
+        pendingCenterRef.current = {
+          key: activeKey,
+          liveEnd: currentMatchPositionRef.current === undefined,
+          nonce: jumpNonce,
+          readySince: null,
+        };
+      }
+    } else {
+      painter.setCurrentKey(activeKey);
+    }
     tryCenter();
-    const observer = new MutationObserver((records) => {
-      painter.update(records);
-      tryCenter();
-    });
-    observer.observe(root, { childList: true, subtree: true, characterData: true });
-    root.addEventListener('wheel', cancelCenter, { passive: true });
-    root.addEventListener('pointerdown', cancelCenter, { passive: true });
-    root.addEventListener('touchstart', cancelCenter, { passive: true });
-    return () => {
-      if (centerFrame) window.cancelAnimationFrame(centerFrame);
-      root.removeEventListener('wheel', cancelCenter);
-      root.removeEventListener('pointerdown', cancelCenter);
-      root.removeEventListener('touchstart', cancelCenter);
-      observer.disconnect();
-      painter.clear();
-    };
-  }, [searching, query, currentKey, jumpNonce, readerPane, sessionKey, viewport]);
+  }, [searching, query, currentKey, jumpNonce, readerPane, sessionKey, root]);
   useLayoutEffect(() => () => {
     pendingCenterRef.current = null;
   }, []);

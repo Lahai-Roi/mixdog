@@ -22,6 +22,7 @@ import {
 } from './visualize-chat-inline.ts';
 import { INLINE_FRAME_CSP, useInlinePurifier } from './visualize-inline.ts';
 import { releaseVisualizeSession, resetVisualizePanelMemory, resyncVisualizeStates } from './visualize-store.ts';
+import { SurfaceActiveContext } from './surface-activity.ts';
 
 // biome-ignore lint/correctness/useHookAtTopLevel: useInlinePurifier is a module's test seam setter, not a React hook
 useInlinePurifier(createDOMPurify(new JSDOM('').window));
@@ -360,11 +361,11 @@ test('a static preview tells the transcript the wheel and finger it cannot take'
   assert.deepEqual(
     heard,
     [
-      ['touchstart', true, 540],
+      ['touchstart', true, 530],
       ['touchmove', true, 570],
       ['touchend', true, undefined],
     ],
-    'the start and end always, the drag down at its top, in the transcript’s coordinates'
+    'deferred touchstart seeded at the prior touch point when chaining begins, in the transcript’s coordinates'
   );
 });
 
@@ -384,4 +385,82 @@ test('on a phone the frame takes no swipe until tapped, and can be let go again'
   assert.ok(release);
   await view.click(release);
   assert.ok(shield(), 'covered again');
+});
+
+test('hidden surface unmounts static and scripted inline iframes and remounts cleanly on return', async (t) => {
+  for (const remote of [false, true]) {
+    await t.test(remote ? 'scripted' : 'static', async (sub) => {
+      resetVisualizeCardMemory();
+      resetChatInlineMemory();
+      resyncVisualizeStates([]);
+      resetVisualizePanelMemory();
+      const { dom, document, root } = installTestDom(sub, {
+        expose: [
+          'HTMLElement',
+          'HTMLIFrameElement',
+          'Node',
+          'Event',
+          'MouseEvent',
+          'CustomEvent',
+          'MutationObserver',
+          'getComputedStyle',
+        ],
+        rootId: 'root',
+      });
+      if (remote) dom.window.mixdogRemoteServer = 'wss://relay.test';
+      const content = remote
+        ? { kind: 'html', title: 'Interactive', source: '<button>ok</button>' }
+        : { kind: 'svg', title: 'Logo', source: SVG };
+      const turns = [[contentOpen('o1', 'v1', 10, content)]];
+      const renderActive = (active) =>
+        act(async () => {
+          root.render(
+            h(
+              SurfaceActiveContext.Provider,
+              { value: active },
+              h(
+                TurnChangesContext.Provider,
+                { value: { sessionId: 's', busy: false, turnRunning: false, onOpenSessionDiff() {}, onOpenFile() {} } },
+                turns.map((items, index) => h('div', { key: index }, h(ToolVisualizeCards, { items, sessionId: 's' })))
+              )
+            )
+          );
+        });
+      await renderActive(true);
+      await settle();
+      await act(async () =>
+        document
+          .querySelector('[data-visualize-inline-toggle="o1"]')
+          .dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }))
+      );
+      await settle();
+      const expectedKind = remote ? 'scripted' : 'static';
+      assert.equal(
+        document.querySelectorAll(`.transcript-visualize-inline-frame[data-visualize-inline-frame="${expectedKind}"]`)
+          .length,
+        1
+      );
+
+      await renderActive(false);
+      await settle();
+      assert.equal(
+        document.querySelectorAll('.transcript-visualize-inline-frame').length,
+        0,
+        `${expectedKind} iframe unmounts when surface hides`
+      );
+
+      await renderActive(true);
+      await settle();
+      assert.equal(
+        document.querySelectorAll(`.transcript-visualize-inline-frame[data-visualize-inline-frame="${expectedKind}"]`)
+          .length,
+        1,
+        `${expectedKind} iframe remounts cleanly when surface returns`
+      );
+      await act(async () => root.render(null));
+      resetChatInlineMemory();
+      resyncVisualizeStates([]);
+      resetVisualizePanelMemory();
+    });
+  }
 });

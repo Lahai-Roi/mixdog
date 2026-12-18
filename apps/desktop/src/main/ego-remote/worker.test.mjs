@@ -147,14 +147,16 @@ test('the bridge runs the fixed command with no shell and no window, relays even
   assert.deepEqual(events, [
     { targetId: 'T1', method: 'Page.screencastFrame', params: { data: 'AAAA', sessionId: 4 } },
   ]);
-  // If the streaming tab moves out of Freedog Remote without detaching S1, live frames and acks are blocked immediately.
+  // If the streaming tab moves out of Freedog Remote without detaching S1, cdp commands detect it, evict S1, and subsequent frames are dropped.
   await bridge.request('cdp', { targetId: 'T1', method: 'Page.stopLoading', params: {} });
-  await new Promise((resolve) => setTimeout(resolve, 60));
-  assert.equal(events.length, 1, 'frames after leaving the TaskSpace must never be forwarded');
   await assert.rejects(
     bridge.request('cdp', { targetId: 'T1', method: 'Page.screencastFrameAck', params: { sessionId: 5 } }),
     /target_not_in_space/
   );
+  const afterEvict = events.length;
+  await bridge.request('tabs');
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(events.length, afterEvict, 'frames after eviction must never be forwarded');
   await bridge.dispose();
   await assert.rejects(bridge.request('status'), /not running/);
 });
@@ -191,4 +193,136 @@ test('the only binary is the one under the user’s Ego install directory', () =
       .endsWith('.local/share/ego/active_version_dir/ego-browser.exe'),
     true
   );
+});
+
+test('dispose sets disposed immediately, aborts hung shutdown quickly, kills child, and never fires onExit', async () => {
+  const { writeFile } = await import('node:fs/promises');
+  const { EventEmitter } = await import('node:events');
+  let killed = 0;
+  let exitEvents = 0;
+  const started = Date.now();
+  const bridge = await startEgoWorkerBridge({
+    command: 'ego-browser-stand-in',
+    spawnImpl: () => {
+      const ee = new EventEmitter();
+      return Object.assign(ee, {
+        stdin: {
+          on: () => undefined,
+          end: (script) => {
+            const match = /"readyPath":"([^"]+)"/.exec(script);
+            if (match) {
+              const readyPath = JSON.parse(`"${match[1]}"`);
+              void writeFile(readyPath, JSON.stringify({ port: 43210, pid: process.pid }));
+            }
+          },
+        },
+        exitCode: null,
+        kill: () => {
+          killed += 1;
+          ee.emit('exit');
+          return true;
+        },
+      });
+    },
+    fetchImpl: (_url, init = {}) =>
+      new Promise((_resolve, reject) => {
+        init.signal?.addEventListener('abort', () => reject(new Error('aborted')));
+      }),
+  });
+  bridge.onExit(() => {
+    exitEvents += 1;
+  });
+  await Promise.all([bridge.dispose(), bridge.dispose()]);
+  const elapsed = Date.now() - started;
+  assert.equal(killed, 1);
+  assert.equal(exitEvents, 0);
+  assert.ok(elapsed < 800, `dispose took too long: ${elapsed}ms`);
+});
+
+test('worker filters CDP events by allowlist, avoids listTabs per event, and emits Ego.sessionInvalidated', async () => {
+  const customStub = `
+    globalThis.ego = {
+      listTabsCalls: 0,
+      failListTabs: false,
+      sendCDPMessage(json) {
+        const msg = JSON.parse(json);
+        setImmediate(() => {
+          if (msg.method === 'Target.attachToTarget') {
+            return ego.onCDPMessage(JSON.stringify({ id: msg.id, result: { sessionId: 'S1' } }));
+          }
+          ego.onCDPMessage(JSON.stringify({ id: msg.id, result: {} }));
+          if (msg.method === 'Page.startScreencast') {
+            ego.onCDPMessage(JSON.stringify({ method: 'Network.requestWillBeSent', sessionId: 'S1', params: { requestId: '1' } }));
+            ego.onCDPMessage(JSON.stringify({ method: 'Page.lifecycleEvent', sessionId: 'S1', params: { name: 'load' } }));
+            ego.onCDPMessage(JSON.stringify({ method: 'Page.javascriptDialogOpening', sessionId: 'S1', params: { type: 'alert', message: 'hi' } }));
+            ego.onCDPMessage(JSON.stringify({ method: 'Page.screencastFrame', sessionId: 'S1', params: { data: 'BBBB', sessionId: 1 } }));
+          }
+          if (msg.method === 'Page.reload') {
+            ego.failListTabs = true;
+          }
+        });
+      },
+      async listTaskSpaces() { return { taskSpaces: [{ id: 9, name: 'Freedog Remote' }] }; },
+      async createTaskSpace() { return { id: 9 }; },
+      async useTaskSpace() {},
+      async listTabs() {
+        ego.listTabsCalls += 1;
+        if (ego.failListTabs) throw new Error('transient');
+        return { tabs: [{ targetId: 'T1', title: 'One', url: 'https://one.test/', active: true }] };
+      },
+      async createTab() { return { targetId: 'T2' }; },
+    };
+  `;
+  const child = spawn(process.execPath, ['--input-type=module', '-'], { stdio: ['pipe', 'ignore', 'pipe'] });
+  const bridge = await startEgoWorkerBridge({
+    command: 'stub',
+    spawnImpl: () => ({
+      stdin: { on: () => undefined, end: (script) => child.stdin.end(customStub + script) },
+      get exitCode() {
+        return child.exitCode;
+      },
+      on: (event, listener) => child.on(event, listener),
+      kill: () => child.kill(),
+    }),
+  });
+  try {
+    const events = [];
+    bridge.onEvent((event) => events.push(event));
+    await bridge.request('cdp', { targetId: 'T1', method: 'Page.startScreencast', params: {} });
+    const deadline = Date.now() + 3000;
+    while (events.length < 2 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+    await new Promise((r) => setTimeout(r, 40));
+    assert.deepEqual(
+      events.map((e) => e.method),
+      ['Page.javascriptDialogOpening', 'Page.screencastFrame']
+    );
+    await bridge.request('cdp', { targetId: 'T1', method: 'Page.reload', params: {} });
+    await assert.rejects(bridge.request('tabs'), /ego_unavailable/);
+    const invDeadline = Date.now() + 3000;
+    while (!events.some((e) => e.method === 'Ego.sessionInvalidated') && Date.now() < invDeadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(events.some((e) => e.method === 'Ego.sessionInvalidated' && e.targetId === 'T1'), true);
+  } finally {
+    await bridge.dispose();
+  }
+});
+
+test('worker exits cleanly with code 1 when globalThis.ego is missing', async () => {
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const directory = await mkdtemp(join(tmpdir(), 'ego-missing-api-'));
+  const readyPath = join(directory, 'ready.json');
+  const child = spawn(process.execPath, ['--input-type=module', '-'], { stdio: ['pipe', 'ignore', 'pipe'] });
+  let stderr = '';
+  child.stderr.on('data', (chunk) => {
+    stderr += chunk.toString();
+  });
+  child.stdin.end(buildEgoWorkerScript({ token: 't', readyPath, parentPid: process.pid }));
+  const [code] = await new Promise((resolve) => child.once('exit', (...args) => resolve(args)));
+  await rm(directory, { recursive: true, force: true });
+  assert.equal(code, 1);
+  assert.match(stderr, /ego worker: ego API missing/);
+  assert.doesNotMatch(stderr, /ReferenceError/);
 });

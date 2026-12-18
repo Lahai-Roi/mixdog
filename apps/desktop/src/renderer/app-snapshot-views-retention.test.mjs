@@ -7,7 +7,14 @@ import React, { act } from 'react';
 import { installTestDom } from './test-support/test-dom.mjs';
 import { installPhonePaneDom } from './test-support/phone-pane-dom.mjs';
 import { defaultSessionLaneStore } from './session-lane-store.ts';
-import { PaneAssistantRow, PaneContextIndicator, PaneGoalIsland } from './app-snapshot-views.tsx';
+import {
+  PaneAssistantRow,
+  PaneContextIndicator,
+  PaneGoalIsland,
+  SnapshotUtilityDock,
+  selectDesktopSnapshot,
+  useDesktopSnapshotSelector,
+} from './app-snapshot-views.tsx';
 v8.setFlagsFromString('--expose-gc');
 const collectGarbage = vm.runInNewContext('gc');
 const settleGc = async () => {
@@ -411,4 +418,67 @@ test('PaneConversation settled streaming rows and context prefetch release histo
     0,
     `PaneConversation retained ${retainedCount} obsolete full snapshots (${retainedBytes} probe bytes; entry=${retainedEntry}, stream=${retainedStreams}/${TURN_COUNT}, settled=${retainedSettled}/${TURN_COUNT - 1}, mountedRows=${mountedRows})`
   );
+});
+
+test('useDesktopSnapshotSelector and prewarmed SnapshotUtilityDock release superseded snapshots when hidden', async (t) => {
+  const { root, document } = installTestDom(t, { rootId: 'root', globals: { React } });
+  let currentSnapshot = { id: 'snap-1', payload: makePayload('dock-1', 512 * 1024) };
+  const listeners = new Set();
+  const store = {
+    getSnapshot: () => currentSnapshot,
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  };
+  const publish = (tag) => {
+    const next = { id: `snap-${tag}`, payload: makePayload(`dock-${tag}`, 512 * 1024) };
+    currentSnapshot = next;
+    for (const listener of [...listeners]) listener();
+    return new WeakRef(next);
+  };
+
+  function SelectorProbe({ enabled }) {
+    const selected = useDesktopSnapshotSelector(store, selectDesktopSnapshot, Object.is, enabled);
+    return React.createElement('div', { 'data-selected': selected.id ?? 'empty' });
+  }
+
+  const snap1Ref = new WeakRef(currentSnapshot);
+  await act(async () => root.render(React.createElement(SelectorProbe, { enabled: false })));
+  assert.equal(listeners.size, 0, 'disabled selector does not subscribe');
+  assert.equal(document.querySelector('[data-selected]').dataset.selected, 'empty');
+
+  await act(async () => root.render(React.createElement(SelectorProbe, { enabled: true })));
+  assert.equal(listeners.size, 1);
+  assert.equal(document.querySelector('[data-selected]').dataset.selected, 'snap-1');
+
+  const snap2Ref = await (async () => {
+    let ref;
+    await act(async () => {
+      ref = publish('2');
+    });
+    return ref;
+  })();
+  await settleGc();
+  assert.equal(snap1Ref.deref(), undefined, 'superseded snapshot released by selector');
+
+  await act(async () => root.render(React.createElement(SelectorProbe, { enabled: false })));
+  assert.equal(listeners.size, 0, 'disabling selector unsubscribes');
+  currentSnapshot = { id: 'snap-3', payload: makePayload('dock-3', 64) };
+  await settleGc();
+  assert.equal(snap2Ref.deref(), undefined, 'hiding selector releases previously cached snapshot');
+
+  // Prewarmed hidden SnapshotUtilityDock does not subscribe to snapshotStore while hidden.
+  await act(async () =>
+    root.render(
+      React.createElement(SnapshotUtilityDock, {
+        snapshotStore: store,
+        hidden: true,
+        prewarm: true,
+        open: false,
+        tab: 'search',
+      })
+    )
+  );
+  assert.equal(listeners.size, 0, 'prewarmed hidden dock skips snapshotStore subscription');
 });

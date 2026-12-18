@@ -1952,6 +1952,7 @@ export function TranscriptList({
         settleOwedPlaceRef.current();
       }
       if (!followingRef.current && !h.pendingPlace) {
+        h.captureLiveAnchor();
         if (!heldEndRef.current) {
           const prevFloor = readingContentFloorRef.current + bottomInset.current;
           const natural = model.totalExtent(bottomInset.current);
@@ -1964,7 +1965,6 @@ export function TranscriptList({
             h.applySpacers();
           }
         }
-        h.captureLiveAnchor();
       }
       h.commitWindowIfChanged(-1, true, true);
     };
@@ -2047,16 +2047,25 @@ export function TranscriptList({
         if (h.pendingPlace) return;
         const topSp = topSpacerRef.current;
         const botSp = bottomSpacerRef.current;
-        const hasRowContentChange = records.some(
-          (record) =>
-            record.target !== space &&
-            record.target !== topSp &&
-            record.target !== botSp &&
-            !(
-              record.type === 'attributes' &&
-              (record.target as HTMLElement).classList?.contains('transcript-virtual-row')
-            )
-        );
+        const layoutReady =
+          root.style.visibility !== 'hidden' &&
+          space.getAttribute('data-flow-layout') === 'ready' &&
+          space.getAttribute(TRANSCRIPT_ENTRY_LAYOUT_ATTRIBUTE) === 'ready';
+        const hasRowContentChange = records.some((record) => {
+          const target = record.target as HTMLElement;
+          if (target === space || target === topSp || target === botSp) return false;
+          if (record.type === 'attributes') {
+            if (target.classList?.contains('transcript-virtual-row')) return false;
+            if (
+              layoutReady &&
+              record.attributeName === 'style' &&
+              (target.localName === 'mx-fade' || target.hasAttribute?.('data-stream-fade'))
+            ) {
+              return false;
+            }
+          }
+          return true;
+        });
         if (!hasRowContentChange) return;
         if (!root.isConnected || lastHeightRef.current <= 0) return;
         if (followingRef.current) {
@@ -2064,7 +2073,7 @@ export function TranscriptList({
           // The end is put back before any later frame callback reads the view; the rows' sizes come from the resize
           // that lays them out.
           h.releaseEndedStreamingFloors();
-          h.pinEndNow();
+          h.pinEndNow(!layoutReady);
         } else {
           h.compensateReadingAnchor();
         }

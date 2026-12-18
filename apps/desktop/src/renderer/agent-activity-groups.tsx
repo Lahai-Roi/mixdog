@@ -6,7 +6,6 @@ import { type ScmContextMenuState, contextMenuRowProps } from './ScmContextMenu'
 import type { DesktopAgentPoolRow, DesktopSessionSummary } from '../shared/contract';
 import {
   desktopAgentActivityState,
-  hasPendingDesktopAgentWork,
   type DesktopAgentActivityState,
 } from '../shared/agent-activity';
 import { RowOverflowMenu, rowOverflowHostProps } from './RowOverflowMenu';
@@ -20,11 +19,12 @@ import { AgentProviderMark, AgentRouteSummary, useSessionDragSource } from './ag
 import { type AgentChatIndicator, agentRowName } from './agent-chat-summary';
 import { ProgressSpinner } from './ProgressSpinner';
 import { SessionAttentionGlyph } from './session-status-mark';
-import { TextShimmer } from './transcript-primitives';
+import { TextShimmer, timeMs } from './transcript-primitives';
 import {
   agentActivityGroups,
   type agentPoolStore,
   agentRoleLabel,
+  descendantsHavePendingWork,
   flattenAgentActivityNodes,
   poolRowKey,
   startAgentPool,
@@ -36,8 +36,13 @@ import type { AgentActivityNode } from './agent-activity-model';
 /** A running row's clock: the caller's when it supplies one, otherwise a
  *  one-second tick owned by the leaf that reads it, so only that leaf
  *  re-renders each second, not its row or pane. */
-function useRowClock(state: DesktopAgentActivityState, clock: number | undefined): number {
-  const now = useClock(state === 'running' && clock === undefined);
+function useRowClock(
+  state: DesktopAgentActivityState,
+  agent: Pick<DesktopAgentPoolRow, 'turnStartedAt'>,
+  clock: number | undefined
+): number {
+  const ticking = (state === 'running' || (state === 'waiting' && Boolean(timeMs(agent.turnStartedAt)))) && clock === undefined;
+  const now = useClock(ticking);
   return clock ?? now;
 }
 
@@ -54,7 +59,7 @@ export function AgentRowElapsed({
   /** How the running clock reads; the Agents pane's full clock by default. */
   format?: (elapsed: number) => string;
 }): React.ReactElement {
-  const elapsed = agentElapsedText(state, agent, useRowClock(state, clock), format);
+  const elapsed = agentElapsedText(state, agent, useRowClock(state, agent, clock), format);
   return (
     // biome-ignore lint/a11y/useAriaPropsSupportedByRole: aria-label on <time> gives the elapsed duration an explicit accessible name
     <time
@@ -404,9 +409,7 @@ export function AgentActivityTree({
           descendantCount={descendantCount}
           fallbackProvider={group.session?.provider}
           unread={unreadSessionIds?.has(node.sessionId) === true}
-          waitingForTasks={flattenAgentActivityNodes(node.children).some(({ agent }) =>
-            hasPendingDesktopAgentWork(agent)
-          )}
+          waitingForTasks={descendantsHavePendingWork(node)}
           onPrefetchSession={onPrefetchSession}
           onOpenLeadSession={onOpenLeadSession}
           onOpenSession={onOpenSession}

@@ -88,8 +88,14 @@ function openPageLink(href: unknown): void {
 /** Loads `srcdoc` into a `sandbox="allow-scripts"` frame: through the relay's
  *  /preview-frame page when it answers, else as a plain srcdoc. Returns the
  *  cleanup. Shared by the full-window viewer and the visualize panel.
- *  `onShown` runs once the page has painted (never after the cleanup). */
-export function loadSandboxedPage(frame: HTMLIFrameElement, page: string, onShown?: () => void): () => void {
+ *  `onShown` runs once the page has painted (never after the cleanup).
+ *  `onFallback` runs if `/preview-frame` times out and srcdoc fallback starts. */
+export function loadSandboxedPage(
+  frame: HTMLIFrameElement,
+  page: string,
+  onShown?: () => void,
+  onFallback?: () => void
+): () => void {
   const srcdoc = sandboxedPageDocument(page);
   const onMessage = (event: MessageEvent): void => {
     if (event.source !== frame.contentWindow) return;
@@ -116,6 +122,7 @@ export function loadSandboxedPage(frame: HTMLIFrameElement, page: string, onShow
     frame.srcdoc = srcdoc;
     loadsToReveal = loads + 1;
     scriptless = true;
+    onFallback?.();
   }, PREVIEW_READY_TIMEOUT_MS);
   window.addEventListener('message', onMessage);
   // The frame stays hidden (the panel's own background shows) until the page

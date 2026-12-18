@@ -46,6 +46,7 @@ import {
   visualizeTabTooltip,
   releaseVisualizeSession,
   GONE_ONLY_STATE_LRU_MAX,
+  EVICTED_SESSION_LRU_MAX,
 } from './visualize-store.ts';
 import { setVisualizeTweakDefs, visualizePaneTweaks, resetVisualizeTweakStore } from './visualize-tweaks-store.ts';
 import {
@@ -3199,5 +3200,108 @@ test('phone: post-eviction live updates, reconnect, and rehydration preserve loc
     resetVisualizePanelMemory();
     if (previousNavigator) Object.defineProperty(globalThis, 'navigator', previousNavigator);
     else delete globalThis.navigator;
+  }
+});
+
+test('genuine idle reclaim demotes inactive recent-reader pins while preserving active readers and rehydration past LRU cap', async (t) => {
+  const React = await import('react');
+  const { act } = React;
+  const { installTestDom } = await import('./test-support/test-dom.mjs');
+  const { SurfaceActiveContext } = await import('./surface-activity.ts');
+  const { dom, root } = installTestDom(t, { rootId: 'root' });
+  const makeState = (sessionId) => ({
+    sessionId,
+    active: 'v1',
+    tabs: [
+      {
+        id: 'v1',
+        label: `${sessionId}.html`,
+        revision: 1,
+        panes: [
+          {
+            kind: 'html',
+            target: '',
+            inline: { kind: 'html', source: `<p>${'d'.repeat(120_000)}</p>`, title: sessionId },
+          },
+        ],
+      },
+    ],
+  });
+  const activeId = 'idle-active';
+  const inactiveRecentId = 'idle-recent';
+  const overflowIds = Array.from({ length: EVICTED_SESSION_LRU_MAX + 5 }, (_, i) => `evict-cap-${i}`);
+  let hostReads = 0;
+  dom.window.mixdogDesktop = {
+    visualizeState: async () => {
+      hostReads += 1;
+      return [makeState(overflowIds[0])];
+    },
+  };
+  resyncVisualizeStates([]);
+  resetVisualizePanelMemory();
+  const emptied = [];
+  const stopEmptied = onVisualizeEmptied((sessionId) => emptied.push(sessionId));
+  function Reader({ sessionId }) {
+    useVisualizeState(sessionId);
+    return null;
+  }
+  try {
+    applyVisualizeEvent({ sessionId: activeId, state: makeState(activeId) });
+    applyVisualizeEvent({ sessionId: inactiveRecentId, state: makeState(inactiveRecentId) });
+    // Visit inactiveRecentId then hide it (puts it in recentReaderSessions).
+    await act(async () =>
+      root.render(
+        React.createElement(SurfaceActiveContext.Provider, { value: true }, React.createElement(Reader, { sessionId: inactiveRecentId }))
+      )
+    );
+    await act(async () =>
+      root.render(
+        React.createElement(SurfaceActiveContext.Provider, { value: false }, React.createElement(Reader, { sessionId: inactiveRecentId }))
+      )
+    );
+    // Keep activeId mounted & active.
+    await act(async () =>
+      root.render(
+        React.createElement(SurfaceActiveContext.Provider, { value: true }, React.createElement(Reader, { sessionId: activeId }))
+      )
+    );
+
+    // Ordinary budget trim keeps inactive recent-reader pin for transient switches.
+    enforceRendererCacheBudget(0);
+    assert.equal(visualizeStateFor(inactiveRecentId).tabs.length, 1, 'ordinary trim keeps transient recent-reader pin');
+    assert.equal(visualizeStateFor(activeId).tabs.length, 1);
+
+    // Genuine idle reclaim demotes inactive recent-reader pin while keeping active reader pinned.
+    _runIdleReclaimForTest();
+    assert.equal(visualizeStateFor(inactiveRecentId).tabs.length, 0, 'idle reclaim demotes inactive recent-reader pin');
+    assert.equal(isVisualizeStateRehydrating(inactiveRecentId), true);
+    assert.equal(visualizeStateFor(activeId).tabs.length, 1, 'active reader remains pinned on idle reclaim');
+
+    // Reclaiming > EVICTED_SESSION_LRU_MAX sessions compacts oldest metadata without announcing closed tabs
+    // and preserves on-demand host rehydration when returning to the oldest session.
+    for (const id of overflowIds) applyVisualizeEvent({ sessionId: id, state: makeState(id) });
+    enforceRendererCacheBudget(0);
+    assert.deepEqual(emptied, [], 'cache eviction must not falsely announce tab closure');
+    assert.equal(isVisualizeStateRehydrating(overflowIds[0]), true, 'oldest evicted session stays rehydratable');
+    assert.equal(isVisualizeStateRehydrating(overflowIds.at(-1)), true, 'newest evicted entry retained');
+
+    await act(async () =>
+      root.render(
+        React.createElement(SurfaceActiveContext.Provider, { value: true }, React.createElement(Reader, { sessionId: overflowIds[0] }))
+      )
+    );
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    assert.equal(hostReads, 1, 'returning to compacted oldest evicted session fetches host snapshot');
+    assert.equal(visualizeStateFor(overflowIds[0]).tabs.length, 1, 'oldest session rehydrates tabs on return');
+    assert.equal(isVisualizeStateRehydrating(overflowIds[0]), false);
+    assert.deepEqual(emptied, [], 'rehydrated session never emits emptied');
+  } finally {
+    stopEmptied();
+    await act(async () => root.unmount());
+    for (const id of [activeId, inactiveRecentId, ...overflowIds]) releaseVisualizeSession(id);
+    resyncVisualizeStates([]);
+    resetVisualizePanelMemory();
   }
 });

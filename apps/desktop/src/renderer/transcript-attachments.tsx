@@ -166,8 +166,18 @@ function markerChipRefs(
 }
 
 const inflightThumbnails = new Map<string, Promise<string | undefined>>();
+export const FAILED_THUMBNAILS_MAX = 256;
 const failedThumbnails = new Set<string>();
 
+function rememberFailedThumbnail(key: string): void {
+  failedThumbnails.delete(key);
+  failedThumbnails.add(key);
+  while (failedThumbnails.size > FAILED_THUMBNAILS_MAX) {
+    const oldest = failedThumbnails.values().next().value;
+    if (oldest === undefined) break;
+    failedThumbnails.delete(oldest);
+  }
+}
 onSessionPreviewsDeleted((session) => {
   const prefix = previewKey(session, '');
   for (const key of inflightThumbnails.keys()) if (key.startsWith(prefix)) inflightThumbnails.delete(key);
@@ -191,7 +201,10 @@ export function loadAttachmentThumbnail(
     const cached = await persistentImagePreviews.get(key).catch(() => undefined);
     if (inflightThumbnails.get(key) !== request) return undefined;
     if (cached) return cached;
-    if (failedThumbnails.has(key)) return undefined;
+    if (failedThumbnails.has(key)) {
+      rememberFailedThumbnail(key);
+      return undefined;
+    }
     const read = window.mixdogDesktop?.readAttachmentThumbnail;
     if (!read) return undefined;
     let picture: string | null;
@@ -204,7 +217,7 @@ export function loadAttachmentThumbnail(
     const url = picture ? await fit(picture).catch(() => undefined) : undefined;
     if (inflightThumbnails.get(key) !== request) return undefined;
     if (!url) {
-      failedThumbnails.add(key);
+      rememberFailedThumbnail(key);
       return undefined;
     }
     await persistentImagePreviews.put(key, session, url).catch(() => undefined);

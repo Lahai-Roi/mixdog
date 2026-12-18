@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import React, { act } from 'react';
 import { installTestDom } from './test-support/test-dom.mjs';
+import { takeScrollWrite } from './own-scroll-writes';
 import {
   TRANSCRIPT_REVEAL_READER_BOUND_MS,
   TRANSCRIPT_REVEAL_SETTLE_BOUND_MS,
@@ -464,6 +465,10 @@ test('pinned sub-2px fractional bottom residuals reveal immediately while gaps a
   assert.equal(fallbacks[0].pinned, true);
   assert.equal(fallbacks[0].domGap, 2.5);
   assert.equal(scrollTop, 200);
+  const write = takeScrollWrite(viewport.current);
+  assert.ok(write, '2,500ms fallback snap registers programmatic scroll write');
+  assert.equal(write.top, 200);
+  assert.equal(write.reader, false);
 });
 
 test('reader-bound fallback reports both reader and active settle waits before snapping', async (t) => {
@@ -636,4 +641,135 @@ test('TranscriptList marks entry and flow layout ready on a clamped 1.8px residu
   assert.ok([...rowRectCalls.values()].every((count) => count === 1), 'each row rect read once per readiness pass');
   assert.ok([...streamingSelectorCalls.values()].every((count) => count === 1), 'streaming selector checked once per row');
   assert.ok([...pendingSelectorCalls.values()].every((count) => count === 1), 'pending selector checked once per row');
+});
+
+test('TranscriptList reading scroll reads live anchors before mutating minHeight, and MutationObserver skips fade-only style writes and readiness scans when ready', async (t) => {
+  const { TranscriptList } = await import('./TranscriptList.tsx');
+  const { root, document, window } = installTestDom(t, {
+    html: '<!doctype html><div id="root"></div>',
+    rootId: 'root',
+    jsdom: { url: 'http://localhost/', pretendToBeVisual: true },
+    expose: ['HTMLElement', 'Element', 'ResizeObserver', 'MutationObserver'],
+    globals: {
+      requestAnimationFrame: (cb) => setTimeout(() => cb(performance.now()), 0),
+      cancelAnimationFrame: (id) => clearTimeout(id),
+    },
+  });
+  const viewport = document.createElement('div');
+  document.body.append(viewport);
+  const content = { current: null };
+  let scrollTop = 100;
+  let scrollHeight = 500;
+  Object.defineProperties(viewport, {
+    clientHeight: { configurable: true, get: () => 200 },
+    offsetHeight: { configurable: true, get: () => 200 },
+    offsetWidth: { configurable: true, get: () => 600 },
+    clientWidth: { configurable: true, get: () => 600 },
+    scrollHeight: { configurable: true, get: () => scrollHeight },
+    scrollTop: {
+      configurable: true,
+      get: () => scrollTop,
+      set: (value) => {
+        scrollTop = value;
+      },
+    },
+  });
+  const pendingSelectorCalls = [];
+  const origGetRect = window.HTMLElement.prototype.getBoundingClientRect;
+  const origQuerySelector = window.HTMLElement.prototype.querySelector;
+  window.HTMLElement.prototype.getBoundingClientRect = function getBoundingClientRect() {
+    if (this === viewport) {
+      return { top: 0, bottom: 200, height: 200, left: 0, right: 600, width: 600, x: 0, y: 0 };
+    }
+    if (this.classList?.contains('transcript-virtual-row')) {
+      const index = Number(this.dataset.index) || 0;
+      const top = index * 50 - scrollTop;
+      return { top, bottom: top + 50, height: 50, left: 0, right: 600, width: 600, x: 0, y: 0 };
+    }
+    return origGetRect.call(this);
+  };
+  window.HTMLElement.prototype.querySelector = function querySelector(selector) {
+    if (this.classList?.contains('transcript-virtual-row') && selector.startsWith('[data-transcript-pending]:not(')) {
+      pendingSelectorCalls.push(this.dataset.timelineKey);
+    }
+    return origQuerySelector.call(this, selector);
+  };
+  const rows = Array.from({ length: 10 }, (_, i) => ({
+    _tag: 'UserMessage',
+    key: `r${i}`,
+    turnKey: `t${i}`,
+    item: { kind: 'user', id: `u${i}`, text: `msg ${i}` },
+  }));
+  const renderList = (shouldAnchorBottom) =>
+    act(async () => {
+      root.render(
+        React.createElement(TranscriptList, {
+          sessionKey: 'scroll-and-mutation',
+          rows,
+          viewport: { current: viewport },
+          content,
+          shouldAnchorBottom,
+          scrollToEndRef: { current: () => {} },
+          renderRow: (row) =>
+            row.key === 'r9'
+              ? React.createElement('mx-fade', { 'data-stream-fade': '' }, row.key)
+              : React.createElement('div', null, row.key),
+          markProgrammaticScroll: () => {},
+          hasScrollGesture: () => false,
+          onSelectionAutoScroll: () => {},
+        })
+      );
+    });
+  await renderList(false);
+  const space = content.current;
+  assert.ok(space);
+  assert.equal(space.getAttribute('data-flow-layout'), 'ready');
+  assert.equal(space.getAttribute('data-entry-layout'), 'ready');
+  assert.equal(space.style.minHeight, '');
+
+  // Reading scroll captures live anchor rects before writing space.style.minHeight (no write-before-read thrash)
+  // while keeping the reading-floor upward-scroll-clamp protection active.
+  const events = [];
+  const prevRowRect = window.HTMLElement.prototype.getBoundingClientRect;
+  window.HTMLElement.prototype.getBoundingClientRect = function patchedRect() {
+    if (this.classList?.contains('transcript-virtual-row')) events.push('read-rect');
+    return prevRowRect.call(this);
+  };
+  let minHeightValue = space.style.minHeight;
+  Object.defineProperty(space.style, 'minHeight', {
+    configurable: true,
+    get: () => minHeightValue,
+    set: (value) => {
+      events.push(`write-minHeight:${value}`);
+      minHeightValue = value;
+    },
+  });
+  scrollTop = 120;
+  await act(async () => viewport.dispatchEvent(new window.Event('scroll')));
+  const firstWrite = events.findIndex((entry) => entry.startsWith('write-minHeight:'));
+  assert.ok(firstWrite > 0, 'minHeight floor updates after reading live anchors');
+  assert.ok(
+    events.slice(0, firstWrite).includes('read-rect'),
+    'live anchor geometry reads happen before minHeight write'
+  );
+  assert.equal(events.slice(firstWrite + 1).includes('read-rect'), false, 'no row rect read after minHeight write');
+  window.HTMLElement.prototype.getBoundingClientRect = prevRowRect;
+  // Switch back to following at end and verify MutationObserver ignores pure <mx-fade> style updates
+  // and pins end without triggering syncLayoutReadiness DOM scans on streaming content mutations.
+  await renderList(true);
+  scrollTop = 250;
+  scrollHeight = 500;
+  pendingSelectorCalls.length = 0;
+  const fadeEl = space.querySelector('mx-fade');
+  assert.ok(fadeEl);
+  fadeEl.style.setProperty('--mx-fade-delay', '0ms');
+  await act(async () => {});
+  assert.equal(scrollTop, 250, 'fade-only style mutation does not trigger end-pin');
+  assert.equal(pendingSelectorCalls.length, 0, 'fade-only style mutation does not scan rows');
+
+  scrollHeight = 560;
+  fadeEl.textContent = 'updated streaming token';
+  await act(async () => {});
+  assert.equal(scrollTop, 360, 'content mutation while following still pins end immediately');
+  assert.equal(pendingSelectorCalls.length, 0, 'ready streaming mutation skips full readiness scan');
 });

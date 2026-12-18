@@ -25,6 +25,19 @@ let observer: MutationObserver | null = null;
 /** Every registry's selector in one list: one scan per inserted subtree. */
 let anySelector = '';
 
+function hasListeners(): boolean {
+  return registries.some((registry) => registry.listeners.size > 0);
+}
+
+function disconnectObserver(): void {
+  observer?.disconnect();
+  observer = null;
+  for (const registry of registries) {
+    registry.members.clear();
+    registry.ordered = null;
+    registry.scanned = false;
+  }
+}
 function observe(): void {
   observer?.observe(document.documentElement, {
     childList: true,
@@ -151,7 +164,8 @@ export function registerElements(selector: string, attributes: readonly string[]
       sync();
       registry.listeners.add(listener);
       return () => {
-        registry.listeners.delete(listener);
+        if (!registry.listeners.delete(listener)) return;
+        if (!hasListeners()) disconnectObserver();
       };
     },
   };

@@ -6,6 +6,7 @@
 import { randomBytes } from 'node:crypto';
 
 import type {
+  DesktopBrowserPageDialog,
   DesktopBrowserTabControlResult,
   DesktopRemoteBrowserControl,
   DesktopRemoteBrowserStreamFrame,
@@ -73,10 +74,13 @@ interface EgoTab {
   mainFrameId: string | null;
   blocked: boolean;
   frameSeq: number;
+  viewSeq: number;
+  dialogSeq: number;
+  dialog: DesktopBrowserPageDialog | null;
+  frameSize: { width: number; height: number };
   viewport: { width: number; height: number };
   view: View | null;
 }
-
 class EgoUnavailableError extends Error {}
 
 function sameStream(a: DesktopRemoteBrowserStreamOptions, b: DesktopRemoteBrowserStreamOptions): boolean {
@@ -155,7 +159,7 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
   let syncing: Promise<void> | null = null;
   /** Bumped by every shutdown: a launch that began before one never installs its worker. */
   let epoch = 0;
-
+  let lobbySeq = 0;
   const listed = (): DesktopRemoteBrowserTab[] =>
     deps.enabled()
       ? [
@@ -181,10 +185,11 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
       loading: tab.loading,
       canGoBack: tab.canGoBack,
       canGoForward: tab.canGoForward,
-      width: tab.viewport.width,
-      height: tab.viewport.height,
+      width: tab.frameSize.width,
+      height: tab.frameSize.height,
       viewportWidth: tab.viewport.width,
       viewportHeight: tab.viewport.height,
+      ...(tab.dialog && !tab.blocked ? { dialog: tab.dialog } : {}),
       ...(tab.view?.fit === 'settled' ? { fitSettled: true as const } : {}),
       ...(tab.view?.fit === 'failed' ? { fitFailed: true as const } : {}),
       ...extra,
@@ -231,6 +236,7 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
   /** Ends the worker and forgets its tabs (their ids belong to this launch). */
   async function shutdown(): Promise<void> {
     epoch += 1;
+    lobbySeq += 1;
     clearTimers();
     for (const off of unsubscribe) off();
     unsubscribe = [];
@@ -242,7 +248,6 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
     updateIndicator();
     await current?.dispose().catch(() => undefined);
   }
-
   function viewersChanged(): void {
     updateIndicator();
     if (viewerCount() > 0) {
@@ -413,6 +418,22 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
   function onEvent({ targetId, method, params }: EgoWorkerEvent): void {
     const tab = [...tabs.values()].find((candidate) => candidate.targetId === targetId);
     if (!tab) return;
+    if (method === 'Ego.sessionInvalidated') {
+      const view = tab.view;
+      if (view) {
+        view.screencast = false;
+        if (!tab.blocked) {
+          const seq = tab.viewSeq;
+          const mine = epoch;
+          void (async () => {
+            if (view.options.fit) await applyFit(tab, view, view.options);
+            if (mine !== epoch || tabs.get(tab.id) !== tab || tab.viewSeq !== seq || tab.view !== view) return;
+            await startScreencast(tab);
+          })().catch(() => undefined);
+        }
+      }
+      return;
+    }
     if (method === 'Page.screencastFrame') {
       const data = typeof params.data === 'string' ? params.data : '';
       const ack = () =>
@@ -426,12 +447,9 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
       const size = jpegSize(data);
       const viewportWidth = Number(metadata.deviceWidth) || fitted?.width || size?.width || 1;
       const viewportHeight = Number(metadata.deviceHeight) || fitted?.height || size?.height || 1;
-      tab.viewport = { width: size?.width ?? viewportWidth, height: size?.height ?? viewportHeight };
-      publish({
-        ...frameOf(tab, { image: { mimeType: 'image/jpeg', data } }),
-        viewportWidth,
-        viewportHeight,
-      });
+      tab.frameSize = { width: size?.width ?? viewportWidth, height: size?.height ?? viewportHeight };
+      tab.viewport = { width: viewportWidth, height: viewportHeight };
+      publish(frameOf(tab, { image: { mimeType: 'image/jpeg', data } }));
       ack();
       return;
     }
@@ -440,6 +458,7 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
       if (frame.parentId) return;
       tab.mainFrameId = typeof frame.id === 'string' ? frame.id : tab.mainFrameId;
       tab.documentSeq += 1;
+      tab.dialog = null;
       void applyUrl(tab, String(frame.url ?? '')).then(() => {
         deps.tabsChanged();
         return refreshHistory(tab);
@@ -467,8 +486,47 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
       return;
     }
     if (method === 'Page.frameStartedLoading' || method === 'Page.frameStoppedLoading') {
-      tab.loading = method === 'Page.frameStartedLoading';
-      if (!tab.loading) void refreshHistory(tab);
+      const frameId = typeof params.frameId === 'string' ? params.frameId : '';
+      if (!frameId) return;
+      const loading = method === 'Page.frameStartedLoading';
+      const applyLoading = () => {
+        if (tab.loading !== loading) {
+          tab.loading = loading;
+          deps.tabsChanged();
+        }
+        if (!loading) void refreshHistory(tab);
+      };
+      if (tab.mainFrameId) {
+        if (frameId === tab.mainFrameId) applyLoading();
+        return;
+      }
+      const documentSeq = tab.documentSeq;
+      void (async () => {
+        const resolved = await mainFrameIdOf(tab);
+        if (tabs.get(tab.id) !== tab || tab.documentSeq !== documentSeq) return;
+        if (!tab.mainFrameId) tab.mainFrameId = resolved;
+        if (frameId === tab.mainFrameId) applyLoading();
+      })().catch(() => undefined);
+      return;
+    }
+    if (method === 'Page.javascriptDialogOpening') {
+      tab.dialogSeq += 1;
+      const type = typeof params.type === 'string' ? params.type : 'alert';
+      const message = type === 'beforeunload' ? '' : String(params.message ?? '');
+      const defaultPrompt = type === 'prompt' && typeof params.defaultPrompt === 'string' ? params.defaultPrompt : undefined;
+      tab.dialog = {
+        id: `dialog_${tab.dialogSeq}`,
+        type,
+        message,
+        ...(defaultPrompt !== undefined ? { defaultPrompt } : {}),
+      };
+      if (tab.view && !tab.blocked) publish(frameOf(tab));
+      return;
+    }
+    if (method === 'Page.javascriptDialogClosed') {
+      if (!tab.dialog) return;
+      tab.dialog = null;
+      if (tab.view && !tab.blocked) publish(frameOf(tab));
     }
   }
 
@@ -496,12 +554,15 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
             mainFrameId: null,
             blocked: false,
             frameSeq: 0,
+            viewSeq: 0,
+            dialogSeq: 0,
+            dialog: null,
+            frameSize: { width: 0, height: 0 },
             viewport: { width: 0, height: 0 },
             view: null,
           };
           tabs.set(tab.id, tab);
           changed = true;
-          await applyUrl(tab, entry.url);
         }
         if (tab.url !== entry.url) {
           changed = true;
@@ -513,8 +574,12 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
           changed = true;
         }
       }
+      const removedViewed: string[] = [];
       for (const [id, tab] of [...tabs]) {
         if (seen.has(tab.targetId)) continue;
+        if (tab.view) removedViewed.push(id);
+        tab.viewSeq += 1;
+        tab.view = null;
         tabs.delete(id);
         changed = true;
         gone = true;
@@ -522,6 +587,7 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
       // The last viewed tab may be the one that went: the indicator, polling and idle timer follow the viewers.
       if (gone) viewersChanged();
       if (changed) deps.tabsChanged();
+      for (const id of removedViewed) publish(statusFrame(id, 'Ego Lite tab is no longer available.'));
     })().finally(() => {
       syncing = null;
     });
@@ -550,7 +616,13 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
     }
   }
 
-  async function startTabView(tab: EgoTab, options: DesktopRemoteBrowserStreamOptions): Promise<void> {
+  async function startTabView(
+    tab: EgoTab,
+    options: DesktopRemoteBrowserStreamOptions,
+    seq = ++tab.viewSeq,
+    mine = epoch
+  ): Promise<void> {
+    const stale = (): boolean => mine !== epoch || tabs.get(tab.id) !== tab || tab.viewSeq !== seq;
     const previous = tab.view;
     // A renewal omitting `fit` keeps the take-over; only a changed size or fit restarts the picture.
     if (
@@ -559,30 +631,77 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
       (options.fit === undefined || sameFit(previous.options.fit, options.fit))
     ) {
       // A picture that failed to start is started again by the renewal.
-      await startScreencast(tab);
+      try {
+        await startScreencast(tab);
+      } catch (error) {
+        if (!stale() && tab.view === previous) {
+          tab.view = null;
+          viewersChanged();
+        }
+        throw error;
+      }
+      if (stale() && tabs.get(tab.id) === tab && mine === epoch && !tab.view) {
+        void cdp(tab, 'Page.stopScreencast').catch(() => undefined);
+      }
       return;
     }
-    if (previous) await stopScreencast(tab);
+    if (previous) {
+      await stopScreencast(tab);
+      if (stale()) return;
+    }
     const view: View = {
       options: { ...options, fit: options.fit === undefined ? previous?.options.fit : options.fit },
       fit: previous?.fit ?? 'none',
       screencast: false,
     };
-    tab.view = view;
     await applyFit(tab, view, options);
+    if (stale()) {
+      if (options.fit && tabs.get(tab.id) === tab && mine === epoch && !tab.view) {
+        void cdp(tab, 'Emulation.clearDeviceMetricsOverride').catch(() => undefined);
+      }
+      return;
+    }
+    tab.view = view;
     viewersChanged();
     startPolling();
-    if (tab.blocked) publish(frameOf(tab));
-    else await startScreencast(tab);
+    if (tab.blocked) {
+      publish(frameOf(tab));
+      return;
+    }
+    try {
+      await startScreencast(tab);
+    } catch (error) {
+      if (!stale() && tab.view === view) {
+        tab.view = null;
+        viewersChanged();
+      }
+      throw error;
+    }
+    if (stale()) {
+      if (tabs.get(tab.id) === tab && mine === epoch && !tab.view) {
+        void cdp(tab, 'Page.stopScreencast').catch(() => undefined);
+      }
+      return;
+    }
+    if (tab.blocked) {
+      if (view.screencast) await stopScreencast(tab);
+      return;
+    }
     if (view.fit === 'failed') publish(frameOf(tab));
   }
 
   async function startLobby(options: DesktopRemoteBrowserStreamOptions): Promise<void> {
-    const renewal = lobby !== null && bridge !== null;
-    lobby = { options };
-    if (renewal) return;
+    if (lobby !== null && bridge !== null) {
+      lobby = { options };
+      return;
+    }
+    const seq = ++lobbySeq;
+    const mine = epoch;
     await ensureBridge();
+    if (seq !== lobbySeq || mine !== epoch || !deps.enabled()) return;
     await sync();
+    if (seq !== lobbySeq || mine !== epoch || !deps.enabled()) return;
+    lobby = { options };
     startPolling();
     viewersChanged();
     publish(statusFrame(EGO_REMOTE_HOME_TAB_ID, EGO_LOBBY_MESSAGE));
@@ -590,10 +709,13 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
 
   function stopView(tabId: string): void {
     if (tabId === EGO_REMOTE_HOME_TAB_ID) {
+      lobbySeq += 1;
       lobby = null;
     } else {
       const tab = tabs.get(tabId);
-      if (!tab?.view) return;
+      if (!tab) return;
+      tab.viewSeq += 1;
+      if (!tab.view) return;
       void stopScreencast(tab);
       void cdp(tab, 'Emulation.clearDeviceMetricsOverride').catch(() => undefined);
       tab.view = null;
@@ -672,6 +794,25 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
         if (control.text) await cdp(tab, 'Input.insertText', { text: control.text });
         else await cdp(tab, 'Input.imeSetComposition', { text: '', selectionStart: 0, selectionEnd: 0 });
         return;
+      case 'answer-dialog': {
+        if (!tab.dialog || control.requestId !== tab.dialog.id) return;
+        const promptText =
+          tab.dialog.type === 'prompt' && control.accept
+            ? control.keepDefault
+              ? (tab.dialog.defaultPrompt ?? '')
+              : (control.promptText ?? '')
+            : undefined;
+        const dialogId = tab.dialog.id;
+        await cdp(tab, 'Page.handleJavaScriptDialog', {
+          accept: control.accept,
+          ...(promptText !== undefined ? { promptText } : {}),
+        });
+        if (tab.dialog?.id === dialogId) {
+          tab.dialog = null;
+          if (tab.view && !tab.blocked) publish(frameOf(tab));
+        }
+        return;
+      }
       default:
         throw new Error('This input is not supported for Ego Lite.');
     }
@@ -696,13 +837,22 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
           if (tabId === EGO_REMOTE_HOME_TAB_ID) {
             await startLobby(options);
           } else {
+            const target = tabs.get(tabId);
+            if (!target) throw new Error('Ego Lite tab is no longer available.');
+            const seq = ++target.viewSeq;
+            const mine = epoch;
             await ensureBridge();
-            if (!tabs.size) await sync();
-            await startTabView(requireTab(tabId), options);
+            if (tabs.get(tabId) !== target) throw new Error('Ego Lite tab is no longer available.');
+            if (mine !== epoch || target.viewSeq !== seq) return;
+            await startTabView(target, options, seq, mine);
           }
         } catch (error) {
+          if (error instanceof EgoUnavailableError || (error as Error).message === 'Ego Lite tab is no longer available.') {
+            publish(statusFrame(tabId, (error as Error).message));
+          }
           if (!(error instanceof EgoUnavailableError)) throw error;
-          publish(statusFrame(tabId, error.message));
+        } finally {
+          if (bridge && viewerCount() === 0) viewersChanged();
         }
       })();
     },
@@ -725,8 +875,8 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
           const created = await createTab(url);
           return { remainingTabs: tabs.size, tabId: created.id };
         }
-        await ensureBridge();
         const tab = requireTab(tabId);
+        await ensureBridge();
         switch (control.type) {
           case 'navigate':
             await navigate(tab, control.url);

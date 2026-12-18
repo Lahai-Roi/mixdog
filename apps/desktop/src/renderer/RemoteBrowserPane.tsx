@@ -322,6 +322,7 @@ function useRemoteDockTabs({
       const reply = await closeSessionTab(id);
       if (reply?.remainingTabs === 0) closeDock();
     } else if (tabs.length < 2) closeDock();
+    else if (id === EGO_REMOTE_HOME_TAB_ID) return;
     else await closeTab(id);
   };
   /** "+" on a main-workspace strip: the address field opens the new tab. */

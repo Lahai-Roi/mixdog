@@ -3,9 +3,13 @@ import test from 'node:test';
 
 import { desktopToolActivityItemPresentation } from './transcript-tool-model.ts';
 import {
+  CARD_VERSIONS_LIMIT,
+  NEWEST_CARDS_SESSION_LIMIT,
+  TAB_TITLES_SESSION_LIMIT,
   noteVisualizeCards,
   previewFileLabel,
   rememberVisualizeTabTitles,
+  resetVisualizeCardMemory,
   sameTarget,
   subscribeVisualizeCards,
   visualizeCallTabTitle,
@@ -545,4 +549,52 @@ test('an unkept reload (version 0) never falls back to a remembered kept version
   const stepped = { ...unkeptTab, version: 2 };
   assert.equal(visualizeCardVersion(stepped), 2);
   assert.equal(visualizeCardOwnVersion(session, call, visualizeCardVersion(stepped), true, stepped), 2);
+});
+
+test('newestCards, cardVersions, and tabTitles are bounded by LRU caps', () => {
+  resetVisualizeCardMemory();
+  const makeCall = (id, tabId = 'v1', at = 1) => ({
+    id,
+    pending: false,
+    targets: ['site/a.html'],
+    label: '',
+    tabId,
+    at,
+  });
+
+  // 1. newestCards bounds sessions by LRU.
+  for (let i = 0; i < NEWEST_CARDS_SESSION_LIMIT + 3; i += 1) {
+    noteVisualizeCards(`nc-${i}`, [makeCall(`c-${i}`, 'v1', 10)]);
+  }
+  // Oldest session nc-0 was evicted from newestCards, so an unrelated call id appears newest (untracked).
+  assert.equal(visualizeCardNewest('nc-0', makeCall('other', 'v1', 1)), true);
+  // Most recent session still tracks its newest card.
+  const latestNc = `nc-${NEWEST_CARDS_SESSION_LIMIT + 2}`;
+  assert.equal(visualizeCardNewest(latestNc, makeCall('other', 'v1', 1)), false);
+
+  // 2. cardVersions bounds entries by LRU.
+  for (let i = 0; i < CARD_VERSIONS_LIMIT + 5; i += 1) {
+    const call = makeCall(`cv-${i}`, 'v1', 10);
+    noteVisualizeCards('cv-sess', [call]);
+    visualizeCardOwnVersion('cv-sess', call, i + 1, true);
+  }
+  // Oldest cardVersion (cv-0) was evicted, so asking as non-newest falls back to 0.
+  assert.equal(visualizeCardOwnVersion('cv-sess', makeCall('cv-0', 'v1', 10), 999, false), 0);
+  // Latest cardVersion survives.
+  const lastIdx = CARD_VERSIONS_LIMIT + 4;
+  assert.equal(visualizeCardOwnVersion('cv-sess', makeCall(`cv-${lastIdx}`, 'v1', 10), 999, false), lastIdx + 1);
+
+  // 3. tabTitles bounds sessions by LRU.
+  for (let i = 0; i < TAB_TITLES_SESSION_LIMIT + 3; i += 1) {
+    rememberVisualizeTabTitles(`tt-${i}`, [
+      openCall(`o-${i}`, { targets: ['a.html'], label: `Label ${i}` }, `Showing a.html as tab v1.`, 1),
+    ]);
+  }
+  const probe = { id: 'q', kind: 'tool', name: 'visualize', args: { action: 'check', input: { tab: 'v1' } }, result: 'ok' };
+  assert.equal(visualizeCallTabTitle('tt-0', probe), '');
+  assert.equal(
+    visualizeCallTabTitle(`tt-${TAB_TITLES_SESSION_LIMIT + 2}`, probe),
+    `Label ${TAB_TITLES_SESSION_LIMIT + 2}`
+  );
+  resetVisualizeCardMemory();
 });

@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, useState, type MutableRefObject, type RefObject } from 'react';
 import { flushSync } from 'react-dom';
 import type { TranscriptEntryWait } from '../shared/transcript-read-diagnostics';
+import { ownScrollWrites } from './own-scroll-writes';
 import { syncScrollProgress } from './scroll-progress';
 import { END_TOLERANCE_PX } from './transcript-follow-rules';
 import { dockInsetMatches, onDockInsetLaidOut, transcriptDockInset } from './transcript-list-dock-inset';
@@ -274,7 +275,9 @@ export function useTranscriptReveal({
           ];
           emitFallback(activeWaits, elapsed, positionGap, domGap);
           if (pinnedRef.current) {
-            root.scrollTop = Math.max(0, root.scrollHeight - root.clientHeight);
+            ownScrollWrites(root, () => {
+              root.scrollTop = Math.max(0, root.scrollHeight - root.clientHeight);
+            });
           }
           return null;
         }

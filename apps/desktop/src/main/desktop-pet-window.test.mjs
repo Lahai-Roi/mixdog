@@ -154,11 +154,16 @@ function fakeContents() {
   const listeners = new Map();
   const handlers = new Map();
   const sent = [];
+  const throttling = [];
   return {
     sent,
+    throttling,
     destroyed: false,
     isDestroyed() {
       return this.destroyed;
+    },
+    setBackgroundThrottling(allowed) {
+      throttling.push(allowed);
     },
     send(channel, ...args) {
       sent.push([channel, ...args]);
@@ -2133,4 +2138,53 @@ test('Size is persisted, validated, and a new size replaces the window with one 
   assert.deepEqual([small.bounds.width, small.bounds.height], [512, 336]);
   const after = sprite(small.bounds, desktopPetGeometry(50));
   assert.deepEqual([after.left, after.bottom], [feet.left, feet.bottom]);
+});
+
+test('destroyPetWindow clears lastView and hidden windows coalesce views while allowing background throttling', async () => {
+  let failWrites = false;
+  const { pet, app, windows } = await started({
+    composer: COMPOSER,
+    beforeCoreCall(method) {
+      if (failWrites && method === 'desktopPet/state/write') {
+        throw new Error('core write failed');
+      }
+    },
+  });
+  const first = windows[0];
+  assert.equal(first.webContents.throttling.at(0), false, 'unthrottled before first paint');
+  assert.equal(first.webContents.throttling.at(-1), false, 'unthrottled while visible');
+
+  // Hide the pet window (no composer) and verify background throttling is enabled once hidden.
+  await app.webContents.emit(DESKTOP_PET_IPC.composer, null);
+  assert.equal(first.shown, false);
+  assert.equal(first.webContents.throttling.at(-1), true, 'throttled when hidden after first paint');
+  assert.equal(first.webContents.lastView().visible, false);
+
+  // Redundant publish & theme updates while hidden are coalesced until shown again.
+  const sentWhileHiddenBefore = first.webContents.sent.length;
+  await app.webContents.emit(DESKTOP_PET_IPC.publish, { ...STATE, bubble: { kind: 'reply', key: 'k1', text: 'One' } });
+  await app.webContents.emit(DESKTOP_PET_IPC.publish, { ...STATE, bubble: { kind: 'reply', key: 'k2', text: 'Two' } });
+  await app.webContents.emit(DESKTOP_PET_IPC.theme, { scheme: 'dark', vars: { '--mx-text': '#ffffff' } });
+  assert.equal(first.webContents.sent.length, sentWhileHiddenBefore, 'no view IPC sent while hidden');
+
+  // Showing again resumes unthrottled mode and pushes the latest state & theme once.
+  await app.webContents.emit(DESKTOP_PET_IPC.composer, COMPOSER);
+  assert.equal(first.shown, true);
+  assert.equal(first.webContents.throttling.at(-1), false, 'unthrottled when shown');
+  assert.equal(first.webContents.lastView().bubble.key, 'k2');
+  assert.equal(first.webContents.lastView().theme.scheme, 'dark');
+
+  // Turning off destroys the window and clears lastView so nothing retains or sends to it later.
+  await pet.setEnabled(false);
+  assert.equal(first.destroyed, true);
+  const sentAfterDestroy = first.webContents.sent.length;
+  failWrites = true;
+  await assert.rejects(() => pet.setOption('collapsed', true), /core write failed/);
+  assert.equal(first.webContents.sent.length, sentAfterDestroy, 'lastView was cleared on destroy');
+
+  const { readFile } = await import('node:fs/promises');
+  const index = await readFile(new URL('./index.ts', import.meta.url), 'utf8');
+  const start = index.indexOf('function createDesktopPetController');
+  const controllerBlock = index.slice(start, index.indexOf('function windowsRemoteScreens', start));
+  assert.doesNotMatch(controllerBlock, /backgroundThrottling:\s*false/);
 });

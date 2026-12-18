@@ -302,3 +302,37 @@ test('startup summary preserves partial data on collection failures without leak
   assert.equal(contentsFailed.byRole['unattributed-renderer'].processCount, 1);
   assert.equal(JSON.stringify(contentsFailed).includes('secret'), false);
 });
+
+test('shellRendererWorkingSet aggregates across all processes before truncating sample.processes to 32 entries', () => {
+  const routes = new WindowRouteRegistry();
+  const earlyLocal = contents(1, 5001);
+  const lateLocal = contents(2, 5035);
+  const lateServer = contents(3, 5036);
+  routes.register(earlyLocal, 'local');
+  routes.register(lateLocal, 'local');
+  routes.register(lateServer, 'remote');
+
+  const rawMetrics = [];
+  for (let i = 1; i <= 38; i += 1) {
+    rawMetrics.push({
+      pid: 5000 + i,
+      type: i === 1 || i === 35 || i === 36 ? 'Tab' : 'Utility',
+      memory: { workingSetSize: 100 * i, peakWorkingSetSize: 120 * i, privateBytes: 50 * i },
+    });
+  }
+
+  const sample = sampleProcessMemory({
+    getAppMetrics: () => rawMetrics,
+    getAllWebContents: () => [earlyLocal, lateLocal, lateServer],
+    browserPageWindow: () => null,
+    ownerWindow: () => ({ id: 1 }),
+    connectionIdFor: (id) => routes.connectionIdFor(id),
+    localConnectionId: 'local',
+  });
+
+  assert.equal(sample.processes.length, 32);
+  assert.deepEqual(shellRendererWorkingSet(sample), {
+    workingSetKb: 100 * 1 + 100 * 35 + 100 * 36,
+    processes: 3,
+  });
+});

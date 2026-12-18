@@ -581,3 +581,58 @@ test('the live status line picks up a quiet state that arrives alone on the lane
   });
   assert.match(document.querySelector('.live-activity-quiet')?.textContent || '', /waiting on provider/);
 });
+
+test('AgentsPanel does not subscribe to the 1s clock when no agent is running and only ticks running leaves', async (t) => {
+  const { AgentsPanel } = await import('./island-agent-list.tsx');
+  const { islandAgentRows } = await import('./agent-activity-model.ts');
+  const { root, document, window } = mount(t);
+  const intervals = new Set();
+  const origSetInterval = window.setInterval;
+  const origClearInterval = window.clearInterval;
+  window.setInterval = (fn, ms) => {
+    const id = origSetInterval(fn, ms);
+    intervals.add(id);
+    return id;
+  };
+  window.clearInterval = (id) => {
+    intervals.delete(id);
+    return origClearInterval(id);
+  };
+  const emptyUsage = {
+    agentTokens: null,
+    cacheHitRate: null,
+    costUsd: null,
+    costFloor: false,
+    agentsFloor: false,
+    agentRowTokens: new Map(),
+    agentRowFloors: new Set(),
+  };
+  const settledPool = [lead, worker('rested')];
+  await act(async () =>
+    root.render(
+      React.createElement(AgentsPanel, {
+        sessionId: 'lead-a',
+        agents: islandAgentRows(settledPool, 'lead-a'),
+        shellKeys: null,
+        usage: emptyUsage,
+        onClose() {},
+      })
+    )
+  );
+  assert.equal(intervals.size, 0, 'no running agent rows -> no 1s clock interval registered');
+
+  const runningPool = [lead, worker('busy', { status: 'running', stage: 'running', idleSince: null, turnStartedAt: NOW - 5_000 })];
+  await act(async () =>
+    root.render(
+      React.createElement(AgentsPanel, {
+        sessionId: 'lead-a',
+        agents: islandAgentRows(runningPool, 'lead-a'),
+        shellKeys: null,
+        usage: emptyUsage,
+        onClose() {},
+      })
+    )
+  );
+  assert.ok(intervals.size > 0, 'running leaf subscribes to 1s clock');
+  assert.match(document.querySelector('.agent-activity-elapsed')?.textContent ?? '', /\d+:\d+/);
+});

@@ -281,3 +281,57 @@ test('the live tail freezes every completed top-level block', () => {
   assert.equal(parts.unstableText, 'Tail');
   assert.equal(parts.parseUnstable, true);
 });
+
+test('character-by-character streaming keeps identical frozen boundaries across representative markdown', () => {
+  const nonRetracting = new Set(['code fences', 'tables', 'math', 'unfinished fence']);
+  for (const [name, text] of Object.entries(REPRESENTATIVE)) {
+    const cache = createStreamingMarkdownCache();
+    let frozen = '';
+    for (let end = 0; end <= text.length; end += 1) {
+      const prefix = text.slice(0, end);
+      const parts = resolveStreamingMarkdownChunks(prefix, cache);
+      for (const chunk of parts.added) {
+        assert.equal(chunk.start, frozen.length, `${name} @${end}: contiguous start`);
+        frozen += chunk.text;
+      }
+      assert.equal(frozen + parts.unstableText, prefix, `${name} @${end}: full text preserved`);
+      if (nonRetracting.has(name)) {
+        const starts = markdownBlockStarts(prefix);
+        const expectedSplit = starts.length > 1 ? starts.at(-1) : 0;
+        assert.equal(frozen.length, expectedSplit, `${name} @${end}: frozen boundary`);
+        assert.equal(parts.unstableText, prefix.slice(expectedSplit), `${name} @${end}: unstable tail`);
+      }
+    }
+  }
+});
+
+test('mid-line streaming appends on long non-fenced blocks reuse cached boundaries without rescanning', () => {
+  const baseLines = Array.from({ length: 200 }, (_, i) => `- item ${i}: detailed entry`).join('\n');
+  const cache = createStreamingMarkdownCache();
+  let stream = `${baseLines}\n- item 200: start`;
+  resolveStreamingMarkdownChunks(stream, cache);
+  const scansBefore = cache.boundaryScans;
+  for (const token of [' word1', ' word2', ' word3', ' word4']) {
+    stream += token;
+    const parts = resolveStreamingMarkdownChunks(stream, cache);
+    assert.equal(parts.added.length, 0);
+  }
+  assert.equal(cache.boundaryScans, scansBefore, 'no full rescan on mid-line appends');
+
+  stream += '\n\n# Next section';
+  const after = resolveStreamingMarkdownChunks(stream, cache);
+  assert.equal(cache.boundaryScans, scansBefore + 1, 'crossing newline rescans once');
+  assert.equal(after.added.length, 1);
+  assert.equal(after.unstableText, '# Next section');
+});
+
+test('reference-definition continuation title followed by extra text rescans mid-line and splits cleanly', () => {
+  const cache = createStreamingMarkdownCache();
+  const opening = resolveStreamingMarkdownChunks('[a]: /url\n"Title"', cache);
+  assert.deepEqual(chunksOf(opening), []);
+  assert.equal(opening.unstableText, '[a]: /url\n"Title"');
+
+  const split = resolveStreamingMarkdownChunks('[a]: /url\n"Title" more', cache);
+  assert.deepEqual(chunksOf(split), ['[a]: /url\n']);
+  assert.equal(split.unstableText, '"Title" more');
+});

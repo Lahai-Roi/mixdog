@@ -22,12 +22,24 @@ export const EGO_WORKER_CDP_METHODS = [
   'Page.getNavigationHistory',
   'Page.getFrameTree',
   'Page.navigateToHistoryEntry',
+  'Page.handleJavaScriptDialog',
   'Emulation.setDeviceMetricsOverride',
   'Emulation.clearDeviceMetricsOverride',
   'Input.dispatchMouseEvent',
   'Input.dispatchKeyEvent',
   'Input.insertText',
   'Input.imeSetComposition',
+] as const;
+
+/** The only CDP events the worker forwards to the host. */
+export const EGO_WORKER_CDP_EVENTS = [
+  'Page.screencastFrame',
+  'Page.frameNavigated',
+  'Page.navigatedWithinDocument',
+  'Page.frameStartedLoading',
+  'Page.frameStoppedLoading',
+  'Page.javascriptDialogOpening',
+  'Page.javascriptDialogClosed',
 ] as const;
 
 const WORKER_BODY = String.raw`
@@ -39,12 +51,12 @@ const HOST = '127.0.0.1';
 const CDP_TIMEOUT_MS = 15000;
 const MAX_BODY_BYTES = 262144;
 const ALLOWED_CDP = new Set(CONFIG.cdpMethods);
+const ALLOWED_CDP_EVENTS = new Set(CONFIG.cdpEvents);
 const ego = globalThis.ego;
 if (!ego || typeof ego.sendCDPMessage !== 'function') {
   process.stderr.write('ego worker: ego API missing\n');
   process.exit(1);
 }
-
 class WorkerError extends Error {
   constructor(code, status) {
     super(code);
@@ -71,6 +83,7 @@ function forgetSession(sessionId) {
   const targetId = targetBySession.get(sessionId);
   targetBySession.delete(sessionId);
   if (targetId !== undefined && sessionByTarget.get(targetId) === sessionId) sessionByTarget.delete(targetId);
+  return targetId;
 }
 
 ego.onCDPMessage = (raw) => {
@@ -87,23 +100,15 @@ ego.onCDPMessage = (raw) => {
   }
   if (typeof message.method !== 'string') return;
   if (message.method === 'Target.detachedFromTarget' && message.params) {
-    forgetSession(String(message.params.sessionId || ''));
+    const targetId = forgetSession(String(message.params.sessionId || ''));
+    if (targetId !== undefined) broadcast({ targetId, method: 'Ego.sessionInvalidated', params: {} });
     return;
   }
+  if (!ALLOWED_CDP_EVENTS.has(message.method)) return;
   const sessionId = message.sessionId;
   const targetId = targetBySession.get(sessionId);
   if (targetId === undefined) return;
-  const event = { targetId, method: message.method, params: message.params || {} };
-  void exclusive(async () => {
-    if (targetBySession.get(sessionId) !== targetId) return;
-    const tabs = await listTabsUnlocked();
-    if (!tabs.some((tab) => tab.targetId === targetId)) {
-      evict(targetId);
-      return;
-    }
-    if (targetBySession.get(sessionId) !== targetId) return;
-    broadcast(event);
-  }).catch(() => {});
+  broadcast({ targetId, method: message.method, params: message.params || {} });
 };
 ego.onSendCDPMessageError = () => {};
 
@@ -168,9 +173,11 @@ async function listTabsUnlocked() {
     await ego.useTaskSpace(id);
     result = await ego.listTabs();
   } catch {
+    const invalidated = [...sessionByTarget.keys()];
     spaceId = null;
     sessionByTarget.clear();
     targetBySession.clear();
+    for (const targetId of invalidated) broadcast({ targetId, method: 'Ego.sessionInvalidated', params: {} });
     throw new WorkerError('ego_unavailable', 502);
   }
   const list = Array.isArray(result) ? result : result && Array.isArray(result.tabs) ? result.tabs : [];
@@ -346,6 +353,11 @@ setInterval(() => {
 
 /** The ES module `ego-browser nodejs` runs: a loopback JSON-RPC and event bridge to the worker-owned TaskSpace. */
 export function buildEgoWorkerScript(config: EgoWorkerConfig): string {
-  const settings = { ...config, spaceName: EGO_REMOTE_SPACE_NAME, cdpMethods: EGO_WORKER_CDP_METHODS };
+  const settings = {
+    ...config,
+    spaceName: EGO_REMOTE_SPACE_NAME,
+    cdpMethods: EGO_WORKER_CDP_METHODS,
+    cdpEvents: EGO_WORKER_CDP_EVENTS,
+  };
   return `const CONFIG = ${JSON.stringify(settings)};\n${WORKER_BODY}`;
 }

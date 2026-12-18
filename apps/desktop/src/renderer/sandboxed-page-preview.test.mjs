@@ -140,3 +140,49 @@ test("a page's #anchor links replace the frame's entry; its own pushState is unt
   assert.equal(click.defaultPrevented, true, 'the anchor click does not push a fragment entry');
   assert.equal(win.history.length, before);
 });
+
+test('onFallback fires once when /preview-frame times out, and never when ready arrives or cleanup runs first', () => {
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    const timedOut = fakeFrame();
+    let fallbackCount = 0;
+    const unloadTimedOut = loadSandboxedPage(
+      timedOut,
+      '<p>timeout</p>',
+      undefined,
+      () => (fallbackCount += 1)
+    );
+    mock.timers.tick(3100);
+    assert.equal(fallbackCount, 1);
+    unloadTimedOut();
+
+    const ready = fakeFrame();
+    let readyFallback = 0;
+    const unloadReady = loadSandboxedPage(
+      ready,
+      '<p>ready</p>',
+      undefined,
+      () => (readyFallback += 1)
+    );
+    window.dispatchEvent(
+      new window.MessageEvent('message', { data: { type: 'mixdog-preview-ready' }, source: ready.contentWindow })
+    );
+    mock.timers.tick(3100);
+    assert.equal(readyFallback, 0);
+    unloadReady();
+
+    const early = fakeFrame();
+    let earlyFallback = 0;
+    const unloadEarly = loadSandboxedPage(
+      early,
+      '<p>early</p>',
+      undefined,
+      () => (earlyFallback += 1)
+    );
+    unloadEarly();
+    mock.timers.tick(3100);
+    assert.equal(earlyFallback, 0);
+  } finally {
+    mock.timers.reset();
+  }
+});

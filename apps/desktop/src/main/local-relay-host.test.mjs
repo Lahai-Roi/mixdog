@@ -1,10 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { mkdtempSync, writeFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createLocalRelayHost, parseDotEnv, resolveLocalRelayConfig } from './local-relay-host';
-
+import {
+  createLocalRelayHost,
+  matchesServerEntry,
+  parseDotEnv,
+  resolveLocalRelayConfig,
+  verifyRelayProcessWithOs,
+} from './local-relay-host';
 function makeFixture(t) {
   const root = mkdtempSync(join(tmpdir(), 'local-relay-host-'));
   const relayDir = join(root, 'relay');
@@ -68,6 +74,8 @@ test('starts hidden with ELECTRON_RUN_AS_NODE, preserves on release-core, and ki
       spawned.push({ cmd, args, opts });
       return { pid: 42424, unref() {} };
     },
+    verifyRelayProcess: async ({ pid }) => pid === 42424,
+    isPidAlive: () => false,
     killImpl: (pid, sig) => killed.push([pid, sig]),
   });
 
@@ -102,6 +110,8 @@ test('adopts previously managed relay after release-core reload and stops it on 
     spawnImpl: () => {
       throw new Error('must not spawn when port is already listening');
     },
+    verifyRelayProcess: async ({ pid }) => pid === 55111,
+    isPidAlive: () => false,
     killImpl: (pid, sig) => killed.push([pid, sig]),
   });
 
@@ -128,4 +138,314 @@ test('does not stop an externally started relay', async (t) => {
   assert.deepEqual(res, { started: false, adopted: false, pid: null });
   await host.stop({ preserve: false });
   assert.deepEqual(killed, []);
+});
+
+test('serializes overlapping start and stop calls so stop during checkPort aborts spawn and concurrent starts never double-spawn', async (t) => {
+  const fx = makeFixture(t);
+  let releasePortCheck;
+  const portGate = new Promise((resolve) => {
+    releasePortCheck = resolve;
+  });
+  let checkCalls = 0;
+  let spawnedCount = 0;
+  const killed = [];
+  const host = createLocalRelayHost({
+    env: {
+      MIXDOG_RELAY_URL: 'wss://example.ts.net',
+      MIXDOG_LOCAL_RELAY_DIR: fx.relayDir,
+      MIXDOG_LOCAL_RELAY_ENV: fx.envFile,
+    },
+    isPortListening: async () => {
+      checkCalls += 1;
+      if (checkCalls === 1) await portGate;
+      return false;
+    },
+    spawnImpl: () => {
+      spawnedCount += 1;
+      return { pid: 61000 + spawnedCount, unref() {} };
+    },
+    verifyRelayProcess: async () => true,
+    isPidAlive: () => false,
+    killImpl: (pid, sig) => killed.push([pid, sig]),
+  });
+
+  const startPending = host.start();
+  await new Promise((resolve) => setImmediate(resolve));
+  const stopPending = host.stop({ preserve: false });
+  releasePortCheck();
+  const [startRes] = await Promise.all([startPending, stopPending]);
+  assert.deepEqual(startRes, { started: false, adopted: false, pid: null });
+  assert.equal(spawnedCount, 0);
+  assert.deepEqual(killed, []);
+
+  const [s1, s2] = await Promise.all([host.start(), host.start()]);
+  assert.equal(spawnedCount, 1);
+  assert.deepEqual(s1, { started: true, adopted: false, pid: 61001 });
+  assert.deepEqual(s2, { started: false, adopted: false, pid: 61001 });
+  await host.stop({ preserve: false });
+  assert.deepEqual(killed, [[61001, 'SIGTERM']]);
+});
+
+test('attaches child error and exit listeners to log safely and clean up state', async (t) => {
+  const fx = makeFixture(t);
+  const logs = [];
+  const killed = [];
+  const children = [];
+  const host = createLocalRelayHost({
+    env: {
+      MIXDOG_RELAY_URL: 'wss://example.ts.net',
+      MIXDOG_LOCAL_RELAY_DIR: fx.relayDir,
+      MIXDOG_LOCAL_RELAY_ENV: fx.envFile,
+    },
+    isPortListening: async () => false,
+    spawnImpl: () => {
+      const child = Object.assign(new EventEmitter(), {
+        pid: 72001 + children.length,
+        exitCode: null,
+        signalCode: null,
+        unref() {},
+      });
+      children.push(child);
+      return child;
+    },
+    verifyRelayProcess: async () => true,
+    isPidAlive: () => false,
+    killImpl: (pid, sig) => killed.push([pid, sig]),
+    onLog: (msg) => logs.push(msg),
+  });
+
+  const started = await host.start();
+  assert.equal(started.pid, 72001);
+  assert.equal(children[0].listenerCount('error'), 1);
+  assert.equal(children[0].listenerCount('exit'), 1);
+
+  children[0].emit('error', new Error('ephemeral failure'));
+  assert.ok(logs.some((m) => m.includes('ephemeral failure')));
+
+  children[0].exitCode = 1;
+  children[0].emit('exit', 1, null);
+  for (let i = 0; i < 20; i += 1) {
+    const cur = JSON.parse(readFileSync(join(fx.dataDir, 'managed-relay.json'), 'utf8'));
+    if (cur.pid === null) break;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  const savedAfterExit = JSON.parse(readFileSync(join(fx.dataDir, 'managed-relay.json'), 'utf8'));
+  assert.equal(savedAfterExit.pid, null);
+  await host.stop({ preserve: false });
+  assert.deepEqual(killed, [], 'already-exited child is not signaled');
+});
+
+test('refuses to adopt or signal an unverified or reused PID', async (t) => {
+  const fx = makeFixture(t);
+  writeFileSync(
+    join(fx.dataDir, 'managed-relay.json'),
+    JSON.stringify({ pid: 88888, port: 9800, startedAt: 1000 })
+  );
+  const killed = [];
+  const logs = [];
+  const adoptHost = createLocalRelayHost({
+    env: {
+      MIXDOG_RELAY_URL: 'wss://example.ts.net',
+      MIXDOG_LOCAL_RELAY_DIR: fx.relayDir,
+      MIXDOG_LOCAL_RELAY_ENV: fx.envFile,
+    },
+    isPortListening: async () => true,
+    verifyRelayProcess: async () => false,
+    killImpl: (pid, sig) => killed.push([pid, sig]),
+    onLog: (msg) => logs.push(msg),
+  });
+
+  const adoptRes = await adoptHost.start();
+  assert.deepEqual(adoptRes, { started: false, adopted: false, pid: null });
+  await adoptHost.stop({ preserve: false });
+  assert.deepEqual(killed, []);
+  assert.equal(JSON.parse(readFileSync(join(fx.dataDir, 'managed-relay.json'), 'utf8')).pid, null);
+  assert.ok(logs.some((m) => m.includes('88888')));
+
+  let allowVerify = true;
+  const stopHost = createLocalRelayHost({
+    env: {
+      MIXDOG_RELAY_URL: 'wss://example.ts.net',
+      MIXDOG_LOCAL_RELAY_DIR: fx.relayDir,
+      MIXDOG_LOCAL_RELAY_ENV: fx.envFile,
+    },
+    isPortListening: async () => false,
+    spawnImpl: () => ({ pid: 88889, unref() {} }),
+    verifyRelayProcess: async () => allowVerify,
+    killImpl: (pid, sig) => killed.push([pid, sig]),
+    onLog: (msg) => logs.push(msg),
+  });
+
+  await stopHost.start();
+  allowVerify = false;
+  await stopHost.stop({ preserve: false });
+  assert.deepEqual(killed, [], 'must not SIGTERM a PID whose identity fails verification at stop time');
+  assert.equal(JSON.parse(readFileSync(join(fx.dataDir, 'managed-relay.json'), 'utf8')).pid, null);
+  assert.ok(logs.some((m) => m.includes('88889')));
+});
+
+test('quit arriving during adoption still verifies and stops the handed-off relay', async (t) => {
+  const fx = makeFixture(t);
+  writeFileSync(
+    join(fx.dataDir, 'managed-relay.json'),
+    JSON.stringify({ pid: 55112, port: 9800, startedAt: 1000 })
+  );
+  let releasePort;
+  const portGate = new Promise((resolve) => {
+    releasePort = resolve;
+  });
+  let releaseVerify;
+  const verifyGate = new Promise((resolve) => {
+    releaseVerify = resolve;
+  });
+  let verifyCalls = 0;
+  const killed = [];
+
+  const host = createLocalRelayHost({
+    env: {
+      MIXDOG_RELAY_URL: 'wss://example.ts.net',
+      MIXDOG_LOCAL_RELAY_DIR: fx.relayDir,
+      MIXDOG_LOCAL_RELAY_ENV: fx.envFile,
+    },
+    isPortListening: async () => {
+      await portGate;
+      return true;
+    },
+    verifyRelayProcess: async ({ pid }) => {
+      verifyCalls += 1;
+      if (verifyCalls === 1) await verifyGate;
+      return pid === 55112;
+    },
+    isPidAlive: () => false,
+    killImpl: (pid, sig) => killed.push([pid, sig]),
+  });
+
+  const startPending = host.start();
+  await new Promise((resolve) => setImmediate(resolve));
+  const stopPending = host.stop({ preserve: false });
+  releasePort();
+  await new Promise((resolve) => setImmediate(resolve));
+  releaseVerify();
+
+  await Promise.all([startPending, stopPending]);
+  assert.deepEqual(killed, [[55112, 'SIGTERM']]);
+  assert.equal(JSON.parse(readFileSync(join(fx.dataDir, 'managed-relay.json'), 'utf8')).pid, null);
+});
+
+test('inconclusive verification and unconfirmed exit retain managed-relay.json', async (t) => {
+  const fx = makeFixture(t);
+  const logs = [];
+  const killed = [];
+
+  // Inconclusive verification on adopt retains persisted PID.
+  writeFileSync(join(fx.dataDir, 'managed-relay.json'), JSON.stringify({ pid: 91001, port: 9800 }));
+  const adoptHost = createLocalRelayHost({
+    env: {
+      MIXDOG_RELAY_URL: 'wss://example.ts.net',
+      MIXDOG_LOCAL_RELAY_DIR: fx.relayDir,
+      MIXDOG_LOCAL_RELAY_ENV: fx.envFile,
+    },
+    isPortListening: async () => true,
+    verifyRelayProcess: async () => 'inconclusive',
+    onLog: (msg) => logs.push(msg),
+  });
+  const adoptRes = await adoptHost.start();
+  assert.deepEqual(adoptRes, { started: false, adopted: false, pid: null });
+  assert.equal(JSON.parse(readFileSync(join(fx.dataDir, 'managed-relay.json'), 'utf8')).pid, 91001);
+
+  // Inconclusive verification on stop skips SIGTERM and retains persisted PID.
+  let verifyOutcome = 'verified';
+  let alive = false;
+  const stopHost = createLocalRelayHost({
+    env: {
+      MIXDOG_RELAY_URL: 'wss://example.ts.net',
+      MIXDOG_LOCAL_RELAY_DIR: fx.relayDir,
+      MIXDOG_LOCAL_RELAY_ENV: fx.envFile,
+    },
+    isPortListening: async () => false,
+    spawnImpl: () => ({ pid: 91002, unref() {} }),
+    verifyRelayProcess: async () => verifyOutcome,
+    isPidAlive: () => alive,
+    killImpl: (pid, sig) => killed.push([pid, sig]),
+    onLog: (msg) => logs.push(msg),
+  });
+  await stopHost.start();
+  verifyOutcome = 'inconclusive';
+  await stopHost.stop({ preserve: false });
+  assert.deepEqual(killed, []);
+  assert.equal(JSON.parse(readFileSync(join(fx.dataDir, 'managed-relay.json'), 'utf8')).pid, 91002);
+
+  // Verified stop where process fails to exit retains persisted PID so retry can stop it.
+  verifyOutcome = 'verified';
+  alive = true;
+  await stopHost.stop({ preserve: false });
+  assert.deepEqual(killed, [[91002, 'SIGTERM']]);
+  assert.equal(JSON.parse(readFileSync(join(fx.dataDir, 'managed-relay.json'), 'utf8')).pid, 91002);
+
+  // Retry succeeds once process exits.
+  alive = false;
+  await stopHost.stop({ preserve: false });
+  assert.equal(JSON.parse(readFileSync(join(fx.dataDir, 'managed-relay.json'), 'utf8')).pid, null);
+});
+
+test('POSIX verification forces LC_ALL=C and enforces exact serverEntry and start-time checks', async () => {
+  const entry = '/Users/Test User/relay/server.mjs';
+  assert.equal(matchesServerEntry(`"/app/Mixdog" "${entry}"`, entry, 'darwin'), true);
+  assert.equal(matchesServerEntry(`/app/Mixdog ${entry} --flag`, entry, 'linux'), true);
+  assert.equal(matchesServerEntry(`/app/Mixdog ${entry}.bak`, entry, 'linux'), false);
+  assert.equal(matchesServerEntry(`/app/Mixdog /other${entry}`, entry, 'linux'), false);
+
+  const startedAt = Date.parse('Fri Dec 18 19:00:00 2026');
+  const seenEnvs = [];
+  const ok = await verifyRelayProcessWithOs(
+    { pid: 1234, port: 9800, serverEntry: entry, startedAt },
+    {
+      platform: 'linux',
+      env: { LC_ALL: 'ko_KR.UTF-8', LANG: 'ko_KR.UTF-8' },
+      isPidAlive: () => true,
+      execFileImpl: (_file, _args, opts, cb) => {
+        seenEnvs.push(opts.env);
+        cb(null, `Fri Dec 18 19:00:02 2026 /app/Mixdog ${entry}\n`, '');
+      },
+    }
+  );
+  assert.equal(ok, 'verified');
+  assert.equal(seenEnvs[0].LC_ALL, 'C');
+  assert.equal(seenEnvs[0].LANG, 'C');
+
+  const suffixSpoof = await verifyRelayProcessWithOs(
+    { pid: 1234, port: 9800, serverEntry: entry, startedAt },
+    {
+      platform: 'linux',
+      isPidAlive: () => true,
+      execFileImpl: (_file, _args, _opts, cb) => {
+        cb(null, `Fri Dec 18 19:00:02 2026 /app/Mixdog ${entry}.bak\n`, '');
+      },
+    }
+  );
+  assert.equal(suffixSpoof, 'not-ours');
+
+  const staleStart = await verifyRelayProcessWithOs(
+    { pid: 1234, port: 9800, serverEntry: entry, startedAt },
+    {
+      platform: 'linux',
+      isPidAlive: () => true,
+      execFileImpl: (_file, _args, _opts, cb) => {
+        cb(null, `Fri Dec 18 19:05:00 2026 /app/Mixdog ${entry}\n`, '');
+      },
+    }
+  );
+  assert.equal(staleStart, 'not-ours');
+
+  const timedOut = await verifyRelayProcessWithOs(
+    { pid: 1234, port: 9800, serverEntry: entry, startedAt },
+    {
+      platform: 'linux',
+      isPidAlive: () => true,
+      execFileImpl: (_file, _args, _opts, cb) => {
+        cb(new Error('ETIMEDOUT'), '', '');
+      },
+    }
+  );
+  assert.equal(timedOut, 'inconclusive');
 });

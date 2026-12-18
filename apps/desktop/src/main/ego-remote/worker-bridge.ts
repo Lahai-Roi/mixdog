@@ -41,6 +41,7 @@ export interface EgoWorkerBridgeOptions {
 const READY_POLL_MS = 100;
 const READY_TIMEOUT_MS = 20_000;
 const REQUEST_TIMEOUT_MS = 15_000;
+const SHUTDOWN_TIMEOUT_MS = 300;
 const ENV_KEYS = new Set(
   ['PATH', 'HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP', 'TMPDIR', 'SYSTEMROOT', 'COMSPEC'].map(
     (key) => key.toUpperCase()
@@ -71,6 +72,7 @@ export async function startEgoWorkerBridge(options: EgoWorkerBridgeOptions): Pro
   const eventListeners = new Set<(event: EgoWorkerEvent) => void>();
   const exitListeners = new Set<() => void>();
   let disposed = false;
+  let disposing: Promise<void> | null = null;
   let exited = false;
   const cleanup = () => void rm(directory, { recursive: true, force: true }).catch(() => undefined);
   const notifyExit = () => {
@@ -93,6 +95,7 @@ export async function startEgoWorkerBridge(options: EgoWorkerBridgeOptions): Pro
   child.stdin?.end(buildEgoWorkerScript({ token, readyPath, parentPid: process.pid }));
 
   const kill = () => {
+    if (exited) return;
     try {
       child.kill();
     } catch {
@@ -125,17 +128,25 @@ export async function startEgoWorkerBridge(options: EgoWorkerBridgeOptions): Pro
   const base = `http://127.0.0.1:${port}`;
   const headers = { Authorization: `Bearer ${token}` };
 
-  async function request(op: string, body: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
-    if (disposed || exited) throw new Error('Ego Lite worker is not running.');
+  async function sendRpc(
+    op: string,
+    body: Record<string, unknown> = {},
+    timeoutMs = options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS
+  ): Promise<Record<string, unknown>> {
     const response = await fetchImpl(`${base}/rpc`, {
       method: 'POST',
       headers: { ...headers, 'Content-Type': 'application/json' },
       body: JSON.stringify({ ...body, op }),
-      signal: AbortSignal.timeout(options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     const parsed = (await response.json().catch(() => ({}))) as Record<string, unknown>;
     if (!response.ok) throw new Error(typeof parsed.error === 'string' ? parsed.error : `HTTP ${response.status}`);
     return parsed;
+  }
+
+  async function request(op: string, body: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
+    if (disposed || exited) throw new Error('Ego Lite worker is not running.');
+    return sendRpc(op, body);
   }
 
   void (async () => {
@@ -180,13 +191,29 @@ export async function startEgoWorkerBridge(options: EgoWorkerBridgeOptions): Pro
       exitListeners.add(listener);
       return () => exitListeners.delete(listener);
     },
-    async dispose() {
-      if (disposed) return;
-      await request('shutdown').catch(() => undefined);
+    dispose() {
+      if (disposing) return disposing;
       disposed = true;
-      abort.abort();
-      kill();
-      cleanup();
+      disposing = (async () => {
+        let timer: NodeJS.Timeout | undefined;
+        try {
+          if (!exited) {
+            await Promise.race([
+              sendRpc('shutdown', {}, SHUTDOWN_TIMEOUT_MS),
+              new Promise<void>((resolve) => {
+                timer = setTimeout(resolve, SHUTDOWN_TIMEOUT_MS);
+                timer.unref?.();
+              }),
+            ]).catch(() => undefined);
+          }
+        } finally {
+          if (timer) clearTimeout(timer);
+          abort.abort();
+          kill();
+          cleanup();
+        }
+      })();
+      return disposing;
     },
   };
 }

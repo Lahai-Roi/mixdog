@@ -21,6 +21,12 @@ interface StreamingMarkdownCache {
   scanOffset: number;
   /** How far the search for the end of the line at `scanOffset` got. */
   scanSearched: number;
+  /** `scanOffset` of the last full boundary scan, or -1 when a rescan is owed. */
+  scannedOffset: number;
+  /** `stableText.length` at the last boundary scan. */
+  scannedStableLength: number;
+  /** Number of full boundary scans performed on this cache. */
+  boundaryScans: number;
   fenceMarker: string;
   fenceLength: number;
   /** A fence is open and the blocks before it are frozen. */
@@ -58,6 +64,9 @@ export function createStreamingMarkdownCache(): StreamingMarkdownCache {
     sourceText: '',
     scanOffset: 0,
     scanSearched: 0,
+    scannedOffset: -1,
+    scannedStableLength: 0,
+    boundaryScans: 0,
     fenceMarker: '',
     fenceLength: 0,
     fenceFrozen: false,
@@ -71,6 +80,8 @@ function resetCache(cache: StreamingMarkdownCache): void {
 function rewindTail(cache: StreamingMarkdownCache): void {
   cache.scanOffset = cache.stableText.length;
   cache.scanSearched = cache.scanOffset;
+  cache.scannedOffset = -1;
+  cache.scannedStableLength = 0;
   cache.fenceMarker = '';
   cache.fenceLength = 0;
   cache.fenceFrozen = false;
@@ -117,21 +128,64 @@ function scanStreamingMarkdownLines(text: string, cache: StreamingMarkdownCache)
   cache.scanOffset = lineStart;
 }
 
+function currentLineMayChangeBoundaries(line: string): boolean {
+  const trimmed = line.replace(/^[ \t]+/, '');
+  if (!trimmed) return true;
+  const first = trimmed[0];
+  if (first === '#') return /^#{1,6}$/.test(trimmed);
+  if (
+    first === '`' ||
+    first === '~' ||
+    first === '$' ||
+    first === '<' ||
+    first === '[' ||
+    first === '"' ||
+    first === "'" ||
+    first === '('
+  ) {
+    return true;
+  }
+  if (first === '=' || first === '-' || first === '*' || first === '_' || first === '+') {
+    return /^(?:[=\-*_ \t]+|[*\-+][ \t]*)$/.test(trimmed);
+  }
+  if (first >= '0' && first <= '9') {
+    return /^\d{1,9}(?:[.)][ \t]*)?$/.test(trimmed);
+  }
+  return false;
+}
+
 // Projection model: every complete top-level block except the final block
 // becomes immutable. The remaining block is the sole mutable tail.
 function stableMarkdownBoundaries(text: string, cache: StreamingMarkdownCache): number[] {
+  const prevSource = cache.sourceText;
   scanStreamingMarkdownLines(text, cache);
   const base = cache.stableText.length;
-  const starts = () =>
-    markdownBlockStarts(text.slice(base))
+  const starts = () => {
+    cache.scannedOffset = cache.scanOffset;
+    cache.scannedStableLength = base;
+    cache.boundaryScans += 1;
+    return markdownBlockStarts(text.slice(base))
       .slice(1)
       .map((offset) => base + offset);
-  if (!cache.fenceMarker) return starts();
-  // Until it closes, what follows the fence's opening line is its own: the
-  // blocks before it (a list item it sits in included) are found once, and
-  // later text inside the fence adds none.
-  if (cache.fenceFrozen) return [];
-  cache.fenceFrozen = true;
+  };
+  if (cache.fenceMarker) {
+    // Until it closes, what follows the fence's opening line is its own: the
+    // blocks before it (a list item it sits in included) are found once, and
+    // later text inside the fence adds none.
+    if (cache.fenceFrozen) return [];
+    cache.fenceFrozen = true;
+    return starts();
+  }
+  if (
+    cache.scannedOffset === cache.scanOffset &&
+    cache.scannedStableLength === base &&
+    (text === prevSource ||
+      (!text.includes('\r', cache.scanOffset) &&
+        !prevSource.includes(']:', base) &&
+        !currentLineMayChangeBoundaries(prevSource.slice(cache.scanOffset))))
+  ) {
+    return [];
+  }
   return starts();
 }
 
@@ -834,6 +888,7 @@ function freezeStableChunks(value: string, cache: StreamingMarkdownCache): Froze
     cache.stableText += chunk;
     added.push({ text: chunk, start });
   }
+  cache.scannedStableLength = cache.stableText.length;
   return added;
 }
 

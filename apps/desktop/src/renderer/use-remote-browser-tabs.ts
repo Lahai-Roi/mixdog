@@ -2,10 +2,14 @@ import { useCallback, useEffect, useMemo, useState, type Dispatch, type SetState
 
 import type { DesktopBrowserTab, DesktopRemoteBrowserControl, DesktopRemoteBrowserTab } from '../shared/contract';
 import { MAIN_BROWSER_PAGE_PREFIX } from '../shared/contract-browser';
-import { egoRemoteAdvertised, isEgoRemoteTabId, remoteTabsForPage } from '../shared/ego-remote';
+import {
+  EGO_REMOTE_HOME_TAB_ID,
+  egoRemoteAdvertised,
+  isEgoRemoteTabId,
+  remoteTabsForPage,
+} from '../shared/ego-remote';
 import { normalizeAddressInput } from './browser-address';
 import { REMOTE_CONNECTION_READY_EVENT } from './use-remote-browser-stream';
-
 /** One host-side watch per client, shared by every pane watching: the first starts it (the answer, then every push),
  *  later ones are handed the newest list, and the last to leave stops it. */
 interface SharedTabWatch {
@@ -125,7 +129,16 @@ export function useRemoteBrowserTabs({
     }
     return watchRemoteBrowserTabs(api, setTabs);
   }, [active, api, tabsSupported]);
-
+  useEffect(() => {
+    if (
+      egoPage &&
+      tabs.length > 0 &&
+      streamId !== EGO_REMOTE_HOME_TAB_ID &&
+      !tabs.some((tab) => tab.id === streamId)
+    ) {
+      setStreamId(EGO_REMOTE_HOME_TAB_ID);
+    }
+  }, [egoPage, tabs, streamId, setStreamId]);
   const selectTab = useCallback(
     (id: string) => {
       setNewTab(false);
@@ -139,15 +152,15 @@ export function useRemoteBrowserTabs({
   /** Ego Lite: a new tab of its own space (never an in-app tab), then the address in it. */
   const openEgoTab = async (url: string) => {
     if (!api?.remoteBrowserControl) return;
-    const known = new Set(hostTabs.map((tab) => tab.id));
-    const reply = await api.remoteBrowserControl(streamId, { type: 'new-tab' });
-    let id = (reply as { tabId?: string } | undefined)?.tabId;
-    if (!id) {
-      const list = (await api.remoteBrowserTabs?.(true)) ?? [];
-      id = list.find((tab) => isEgoRemoteTabId(tab.id) && !known.has(tab.id))?.id;
-    }
+    if (!/^https?:\/\//iu.test(url)) throw new Error('Only http and https addresses can be opened.');
+    const reply = (await api.remoteBrowserControl(EGO_REMOTE_HOME_TAB_ID, { type: 'navigate', url })) as
+      | { tabId?: string }
+      | undefined;
+    const id = reply?.tabId;
     if (!id) return;
-    await api.remoteBrowserControl(id, { type: 'navigate', url });
+    setTabs((current) =>
+      current.some((item) => item.id === id) ? current : [...current, { id, title: '', url, loading: true }]
+    );
     selectTab(id);
   };
   /** An address submitted on the Ego Lite lobby: the host opens it in a new tab, and that tab is shown. */
@@ -157,7 +170,13 @@ export function useRemoteBrowserTabs({
         const reply = (await api?.remoteBrowserControl?.(streamId, { type: 'navigate', url })) as
           | { tabId?: string }
           | undefined;
-        if (reply?.tabId) selectTab(reply.tabId);
+        const id = reply?.tabId;
+        if (id) {
+          setTabs((current) =>
+            current.some((item) => item.id === id) ? current : [...current, { id, title: '', url, loading: true }]
+          );
+          selectTab(id);
+        }
       } catch (error) {
         reportFailure(error);
       }
@@ -183,9 +202,9 @@ export function useRemoteBrowserTabs({
     }
   };
   const closeTab = async (id: string) => {
+    if (id === EGO_REMOTE_HOME_TAB_ID) return;
     const index = tabs.findIndex((tab) => tab.id === id);
     if (index < 0 || tabs.length < 2 || !api?.remoteBrowserCloseTab) return;
-    // Leave the page before it is released, or the live stream would recreate it.
     if (id === streamId) selectTab((tabs[index + 1] ?? tabs[index - 1]).id);
     try {
       await api.remoteBrowserCloseTab(id);

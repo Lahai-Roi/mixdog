@@ -8,6 +8,7 @@ import { t } from './i18n';
 import { isMobileDeviceSurface, usePhoneSurfaceMarked } from './mobile-surface';
 import { isRemoteHostRenderer } from './remote-ui-projection';
 import { loadSandboxedPage } from './sandboxed-page-preview';
+import { useSurfaceActive } from './surface-activity';
 import { HeightSeat } from './transcript-height-motion';
 import { withBlockedNetwork } from './visualize-blocked-network';
 import { subscribeVisualizeCards, type VisualizeCardCall, visualizeCardNewest } from './visualize-card-model';
@@ -45,31 +46,49 @@ function InlineLoading() {
   return <div className="transcript-visualize-inline-status">{t('Loading…')}</div>;
 }
 
-type StaticRender = { status: 'loading' } | { status: 'ready'; doc: string } | { status: 'error'; error: string };
+type StaticRender =
+  | { status: 'loading' }
+  | { status: 'ready'; doc: string; version: number }
+  | { status: 'error'; error: string };
 
 /** The sanitized, script-free render, as tall as its content up to the cap:
  *  measured on load and when the frame's width changes. */
 function StaticChatFrame({ content, title }: { content: VisualizeInlineContent; title: string }) {
+  const surfaceActive = useSurfaceActive();
   const [render, setRender] = useState<StaticRender>({ status: 'loading' });
   const [height, setHeight] = useState(0);
   const frameRef = useRef<HTMLIFrameElement | null>(null);
+  const renderVersionRef = useRef(0);
+  const gestures = useRef<(() => void) | null>(null);
   const { kind, source } = content;
   // biome-ignore lint/correctness/useExhaustiveDependencies: keyed on the drawn kind and source
   useEffect(() => {
+    if (!surfaceActive) {
+      gestures.current?.();
+      gestures.current = null;
+      setRender((current) => (current.status === 'loading' ? current : { status: 'loading' }));
+      setHeight((current) => (current === 0 ? current : 0));
+      return undefined;
+    }
     let alive = true;
     const theme = inlineThemeFromDocument();
     void renderInlineContent(content, theme).then((result) => {
       if (!alive) return;
-      setRender(
-        result.ok
-          ? { status: 'ready', doc: buildInlineDocument(result.html, theme) }
-          : { status: 'error', error: result.error }
-      );
+      if (!result.ok) {
+        setRender({ status: 'error', error: result.error });
+        return;
+      }
+      renderVersionRef.current += 1;
+      setRender({
+        status: 'ready',
+        doc: buildInlineDocument(result.html, theme),
+        version: renderVersionRef.current,
+      });
     });
     return () => {
       alive = false;
     };
-  }, [kind, source]);
+  }, [kind, source, surfaceActive]);
   const measure = useCallback(() => {
     const frame = frameRef.current;
     const root = frame?.contentDocument?.documentElement;
@@ -81,7 +100,6 @@ function StaticChatFrame({ content, title }: { content: VisualizeInlineContent; 
     frame.style.height = kept;
     setHeight(Math.ceil(next));
   }, []);
-  const gestures = useRef<(() => void) | null>(null);
   const loaded = useCallback(
     (frame: HTMLIFrameElement) => {
       measure();
@@ -97,7 +115,7 @@ function StaticChatFrame({ content, title }: { content: VisualizeInlineContent; 
     },
     []
   );
-  const doc = render.status === 'ready' ? render.doc : '';
+  const doc = surfaceActive && render.status === 'ready' ? render.doc : '';
   useEffect(() => {
     const frame = frameRef.current;
     if (!frame || !doc) return undefined;
@@ -110,7 +128,7 @@ function StaticChatFrame({ content, title }: { content: VisualizeInlineContent; 
     observer.observe(frame);
     return () => observer.disconnect();
   }, [doc, measure]);
-  if (render.status === 'loading') return <InlineLoading />;
+  if (!surfaceActive || render.status === 'loading') return <InlineLoading />;
   if (render.status === 'error') {
     return (
       <div className="transcript-visualize-inline-error" role="alert">
@@ -121,7 +139,7 @@ function StaticChatFrame({ content, title }: { content: VisualizeInlineContent; 
   }
   return (
     <iframe
-      key={doc}
+      key={render.version}
       ref={frameRef}
       title={title}
       className="transcript-visualize-inline-frame"
@@ -150,19 +168,29 @@ function ScriptedChatFrame({
   title: string;
   onUnavailable: () => void;
 }) {
-  const [page, setPage] = useState<string | null>(null);
+  const surfaceActive = useSurfaceActive();
+  const [pageState, setPageState] = useState<{ srcdoc: string; version: number } | null>(null);
   const [frame, setFrame] = useState<HTMLIFrameElement | null>(null);
+  const pageVersionRef = useRef(0);
   const unavailable = useRef(onUnavailable);
   unavailable.current = onUnavailable;
   const { kind, source } = content;
   // biome-ignore lint/correctness/useExhaustiveDependencies: keyed on the drawn kind and source
   useEffect(() => {
+    if (!surfaceActive) {
+      setPageState((current) => (current === null ? current : null));
+      setFrame((current) => (current === null ? current : null));
+      return undefined;
+    }
     let alive = true;
     remoteInlinePageSource(content).then(
       (next) => {
         if (!alive) return;
         if (next.srcdoc === undefined) unavailable.current();
-        else setPage(next.srcdoc);
+        else {
+          pageVersionRef.current += 1;
+          setPageState({ srcdoc: next.srcdoc, version: pageVersionRef.current });
+        }
       },
       () => {
         if (alive) unavailable.current();
@@ -171,15 +199,21 @@ function ScriptedChatFrame({
     return () => {
       alive = false;
     };
-  }, [kind, source]);
+  }, [kind, source, surfaceActive]);
+  const page = surfaceActive ? pageState : null;
   useEffect(
-    () => (frame && page !== null ? loadSandboxedPage(frame, withBlockedNetwork(containedPage(page))) : undefined),
+    () =>
+      frame && page !== null
+        ? loadSandboxedPage(frame, withBlockedNetwork(containedPage(page.srcdoc)), undefined, () =>
+            unavailable.current()
+          )
+        : undefined,
     [frame, page]
   );
   if (page === null) return <InlineLoading />;
   return (
     <iframe
-      key={page}
+      key={page.version}
       ref={setFrame}
       title={title}
       className="transcript-visualize-inline-frame is-scripted"

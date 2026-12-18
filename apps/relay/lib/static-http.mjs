@@ -70,25 +70,25 @@ function staticEtag(target, encoding, preRead) {
     const stamp = fileStamp(preRead.info);
     const cacheKey = `${target}\0${encoding}`;
     const cached = staticValidators.get(cacheKey);
-    if (cached?.stamp === stamp) return { etag: cached.etag, info: preRead.info };
+    if (cached?.stamp === stamp) return { etag: cached.etag, info: preRead.info, body: preRead.body };
     const etag = `W/"${createHash('sha256').update(encoding).update(preRead.body).digest('hex')}"`;
     staticValidators.delete(cacheKey);
     staticValidators.set(cacheKey, { stamp, etag });
     while (staticValidators.size > 256) staticValidators.delete(staticValidators.keys().next().value);
-    return { etag, info: preRead.info };
+    return { etag, info: preRead.info, body: preRead.body };
   }
   const info = statSync(target);
   const stamp = fileStamp(info);
   const cacheKey = `${target}\0${encoding}`;
   const cached = staticValidators.get(cacheKey);
-  if (cached?.stamp === stamp) return { etag: cached.etag, info };
+  if (cached?.stamp === stamp) return { etag: cached.etag, info, body: undefined };
   const snap = readFileSnapshot(target);
   const realStamp = fileStamp(snap.info);
   const etag = `W/"${createHash('sha256').update(encoding).update(snap.body).digest('hex')}"`;
   staticValidators.delete(cacheKey);
   staticValidators.set(cacheKey, { stamp: realStamp, etag });
   while (staticValidators.size > 256) staticValidators.delete(staticValidators.keys().next().value);
-  return { etag, info: snap.info };
+  return { etag, info: snap.info, body: snap.body };
 }
 
 function notModified(request, etag) {
@@ -497,17 +497,28 @@ export function sendStaticFile(request, response, target, extraHeaders = {}, { v
   // A precompressed file has a known length, so the browser gets a real
   // progress figure. Live gzip does not: its byte count is only settled when
   // the stream ends.
+  const body = preRead?.body ?? validator.body;
   if (precompressed) {
     headers['Content-Encoding'] = precompressed.encoding;
-    headers['Content-Length'] = precompressed.info.size;
+    headers['Content-Length'] = body ? body.length : validator.info.size;
   } else if (gzip) {
     headers['Content-Encoding'] = 'gzip';
   } else {
-    headers['Content-Length'] = size;
+    headers['Content-Length'] = body ? body.length : validator.info.size;
   }
   response.writeHead(200, headers);
   if (request.method === 'HEAD') {
     response.end();
+    return;
+  }
+  if (body) {
+    if (gzip) {
+      const compressor = createGzip({ level: 6 }).on('error', () => response.destroy());
+      compressor.pipe(response);
+      compressor.end(body);
+    } else {
+      response.end(body);
+    }
     return;
   }
   const source = createReadStream(precompressed ? precompressed.path : target).on('error', () => response.destroy());

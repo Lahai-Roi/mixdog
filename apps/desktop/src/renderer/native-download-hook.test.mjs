@@ -3,6 +3,8 @@
 // and data: URLs), and to the browser path otherwise. Uses a fake bridge.
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import v8 from 'node:v8';
+import vm from 'node:vm';
 
 import { deliverPreferNative } from './file-download-transfer.ts';
 import { installNativeDownloadHook } from './native-download-hook.ts';
@@ -94,4 +96,29 @@ test('clicking <a download> on a blob: or data: URL saves through the bridge', a
     ['b.bin', 10],
     ['d.txt', 2],
   ]);
+});
+
+test('uninstalling native download hook clears remembered blobs', async (t) => {
+  v8.setFlagsFromString('--expose-gc');
+  const collectGarbage = vm.runInNewContext('gc');
+  const { window, document } = installTestDom(t);
+  window.URL.createObjectURL = () => 'blob:https://mixdog.test/leak-check';
+  window.URL.revokeObjectURL = () => {};
+  const uninstall = installNativeDownloadHook(document);
+  let blob = new Blob(['retained-check']);
+  const ref = new WeakRef(blob);
+  window.URL.createObjectURL(blob);
+  blob = null;
+  for (let i = 0; i < 3; i += 1) {
+    await new Promise((resolve) => setImmediate(resolve));
+    collectGarbage();
+  }
+  assert.notEqual(ref.deref(), undefined, 'blob is retained while hook is installed');
+
+  uninstall();
+  for (let i = 0; i < 4; i += 1) {
+    await new Promise((resolve) => setImmediate(resolve));
+    collectGarbage();
+  }
+  assert.equal(ref.deref(), undefined, 'uninstall clears blobs map so unrevoked blobs can be collected');
 });

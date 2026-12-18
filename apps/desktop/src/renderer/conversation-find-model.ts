@@ -6,7 +6,7 @@ import { foldCase } from './conversation-find-hint';
 import type { TranscriptItem } from './desktop-types';
 import { isMarkdownPage, type MarkdownPageItem, type MarkdownUnit, publishedPages } from './markdown-document';
 import { renderedFallbackCode } from './MarkdownSourceFallback';
-import { readCachedStreamingMarkdownAst, syncMarkdownParser } from './markdown-worker-client';
+import { containsMarkdownMath, readCachedStreamingMarkdownAst, syncMarkdownParser } from './markdown-worker-client';
 import { extractPastedTextMarkers, sentPastes, storedPasteRead } from './transcript-attachments';
 import { isVisibleTranscriptItem, SENT_PASTE_PREVIEW_LINES, userTranscriptDisplayText } from './transcript-row';
 import type { TranscriptRowModel } from './transcript-rows';
@@ -44,6 +44,7 @@ export interface FindSources {
 export class FindReading {
   prompts = new WeakMap<object, PromptText>();
   rowTexts = new WeakMap<object, RowText>();
+  rawTexts = new WeakMap<object, string>();
   units = new WeakMap<MarkdownUnit, string>();
   hits = new WeakMap<MarkdownPageItem, { needle: string; hit: boolean }>();
 
@@ -56,6 +57,7 @@ export class FindReading {
   clear(): void {
     this.prompts = new WeakMap();
     this.rowTexts = new WeakMap();
+    this.rawTexts = new WeakMap();
     this.units = new WeakMap();
     this.hits = new WeakMap();
   }
@@ -175,10 +177,42 @@ function isReply(reply: TranscriptItem): boolean {
 
 const isLiveRow = (row: TranscriptRowModel): boolean => row._tag === 'AssistantPart' && Boolean(row.live);
 
+const HTML_ENTITY_RE = /&(?:#(?:\d{1,7}|x[\da-f]{1,6})|[a-z][\da-z]{1,31});/i;
+
+function mightMarkdownMatch(markdown: string, foldedRaw: string, needle: string): boolean {
+  if (!needle) return true;
+  if (!markdown) return false;
+  if (foldedRaw.includes(needle)) return true;
+  if (
+    containsMarkdownMath(markdown) ||
+    HTML_ENTITY_RE.test(markdown) ||
+    markdown.includes('[^') ||
+    (markdown.includes('\t') && needle.includes(' ')) ||
+    needle.includes('σ') ||
+    needle.includes('ς')
+  ) {
+    return true;
+  }
+  let pos = 0;
+  for (let index = 0; index < needle.length; index += 1) {
+    const ch = needle[index] as string;
+    let found = foldedRaw.indexOf(ch, pos);
+    if (ch === ' ') {
+      for (const ws of ['\n', '\r', '\t']) {
+        const at = foldedRaw.indexOf(ws, pos);
+        if (at >= 0 && (found < 0 || at < found)) found = at;
+      }
+    }
+    if (found < 0) return false;
+    pos = found + 1;
+  }
+  return true;
+}
+
 /** What a row shows and holds folded, as the find bar reads it (the highlighter marks the same text in the rows mounted:
  *  conversation-find-highlight.ts). Null while a reply's text cannot be read yet. A prompt's text, its pastes in it, is
  *  kept only by the find reading it. */
-function rowText(row: TranscriptRowModel, sources: FindSources): RowText | null {
+function rowText(row: TranscriptRowModel, sources: FindSources, needle?: string): RowText | null {
   if (row._tag === 'UserMessage') {
     const prompts = sources.reading?.prompts;
     const held = prompts?.get(row);
@@ -194,17 +228,36 @@ function rowText(row: TranscriptRowModel, sources: FindSources): RowText | null 
   if (held) return held;
   let text: RowText | null = NO_TEXT;
   if (reply && isReply(reply)) {
-    const shown = replyText(String(reply.text || ''));
-    text = shown === null ? null : { shown: foldCase(shown), folded: '' };
+    const markdown = String(reply.text || '');
+    const cachedAst = readCachedStreamingMarkdownAst(markdown);
+    if (cachedAst) {
+      const out: string[] = [];
+      collectText(cachedAst as HastNode, out);
+      text = { shown: foldCase(out.join('')), folded: '' };
+    } else {
+      if (needle !== undefined) {
+        let foldedRaw = sources.reading?.rawTexts.get(source);
+        if (foldedRaw === undefined) {
+          foldedRaw = foldCase(markdown);
+          sources.reading?.rawTexts.set(source, foldedRaw);
+        }
+        if (!mightMarkdownMatch(markdown, foldedRaw, needle)) return NO_TEXT;
+      }
+      const shown = replyText(markdown);
+      text = shown === null ? null : { shown: foldCase(shown), folded: '' };
+    }
   }
-  if (text) sources.reading?.rowTexts.set(source, text);
+  if (text) {
+    sources.reading?.rowTexts.set(source, text);
+    sources.reading?.rawTexts.delete(source);
+  }
   return text;
 }
 
 /** Whether a live row holds `needle`: read from the pages its row rendered when the pass has a reading, else as a
  *  settled row is. */
 function liveRowHolds(row: TranscriptRowModel, needle: string, sources: FindSources): boolean {
-  if (!sources.reading || row._tag !== 'AssistantPart') return rowText(row, sources)?.shown.includes(needle) ?? false;
+  if (!sources.reading || row._tag !== 'AssistantPart') return rowText(row, sources, needle)?.shown.includes(needle) ?? false;
   const pages = sources.reading.pages(String(row.key));
   return pages !== null && pageHolds(pages, needle, sources.reading) === true;
 }
@@ -243,7 +296,7 @@ export function findPass(
         at.push(index);
         continue;
       }
-      const text = rowText(row, sources);
+      const text = rowText(row, sources, needle);
       if (!text) continue;
       const shown = text.shown.includes(needle);
       if (!shown && !text.folded.includes(needle)) continue;

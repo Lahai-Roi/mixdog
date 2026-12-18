@@ -483,3 +483,44 @@ test('observed tool outputs count in the shared budget, release heavy payloads w
     host.remove();
   }
 });
+
+test('collapsing an expanded row releases replayable full output payload while preserving exact-revision reload', async (t) => {
+  resetFullToolOutputs();
+  const originalApi = window.mixdogDesktop;
+  const bigOutput = 'C'.repeat(120_000);
+  const readCalls = [];
+  t.after(() => {
+    resetFullToolOutputs();
+    window.mixdogDesktop = originalApi;
+  });
+  window.mixdogDesktop = {
+    readTranscriptItem: async (_sessionId, id, replayToken) => {
+      readCalls.push({ id, replayToken });
+      return { id, result: bigOutput, replayToken: 'tok-collapse' };
+    },
+  };
+  const item = { ...CUT, id: 'call-collapse-release', remoteOutputTruncated: bigOutput.length };
+  const view = await mount(item, { wanted: true });
+  try {
+    const before = totalBudgetedChars();
+    await view.click();
+    assert.equal(view.result(), bigOutput);
+    assert.equal(heldToolOutputReads(), 1);
+    assert.ok(totalBudgetedChars() - before >= 120_000);
+
+    // Collapsing the row (wanted: true -> false) releases the heavy payload while staying mounted.
+    await view.render({ item, wanted: false });
+    assert.equal(heldToolOutputReads(), 0, 'collapsed row releases replayable full output');
+    assert.ok(totalBudgetedChars() - before < 120_000, 'collapsed row no longer pins heavy chars in budget');
+    assert.match(view.result(), /omitted/u);
+
+    // Re-expanding reloads exact revision using the preserved viewed receipt and replayToken.
+    await view.render({ item, wanted: true });
+    await act(async () => Promise.resolve());
+    assert.equal(readCalls.length, 2);
+    assert.equal(readCalls[1].replayToken, 'tok-collapse');
+    assert.equal(view.result(), bigOutput);
+  } finally {
+    await view.unmount();
+  }
+});

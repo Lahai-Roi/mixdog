@@ -12,6 +12,7 @@ import {
 } from './snapshot-transcript-decoration.ts';
 import { createTranscriptIdentityReconciler } from './transcript-identity.ts';
 import { loadAttachmentThumbnail } from './transcript-row.tsx';
+import { FAILED_THUMBNAILS_MAX } from './transcript-attachments.tsx';
 import { hadLiveActivity, LiveActivity } from './transcript-status.tsx';
 import './i18n.ts';
 
@@ -215,5 +216,32 @@ test('a deleted session drops its failed-thumbnail and live-turn records', async
   } finally {
     await act(async () => root.unmount());
     restore();
+  }
+});
+
+test('failedThumbnails is bounded by LRU cap so old misses can be retried after eviction', async () => {
+  globalThis.window ??= {};
+  const calls = [];
+  globalThis.window.mixdogDesktop = {
+    readAttachmentThumbnail: (ref) => {
+      calls.push(ref);
+      return Promise.resolve(null);
+    },
+  };
+  const asIs = async (value) => value;
+  const session = 'failed-thumb-cap';
+  try {
+    for (let i = 0; i < FAILED_THUMBNAILS_MAX + 3; i += 1) {
+      await loadAttachmentThumbnail(session, `ref-${i}`, asIs);
+    }
+    const afterSeed = calls.length;
+    // Latest failure is still cached and does not trigger a host read.
+    await loadAttachmentThumbnail(session, `ref-${FAILED_THUMBNAILS_MAX + 2}`, asIs);
+    assert.equal(calls.length, afterSeed);
+    // Oldest failure (ref-0) was evicted by the cap and retries on request.
+    await loadAttachmentThumbnail(session, 'ref-0', asIs);
+    assert.equal(calls.length, afterSeed + 1);
+  } finally {
+    deleteSessionImagePreviews(session);
   }
 });

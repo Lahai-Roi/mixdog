@@ -335,3 +335,66 @@ test("the pet's floating layers come from the registry: document order, in-place
   });
   assert.equal(queries, 0);
 });
+
+test('document-wide MutationObserver disconnects at zero listeners and reconnects on resubscribe', async (t) => {
+  const { window, document } = installTestDom(t);
+  let observes = 0;
+  let disconnects = 0;
+  const BaseObserver = window.MutationObserver;
+  class SpyObserver extends BaseObserver {
+    observe(...args) {
+      observes += 1;
+      return super.observe(...args);
+    }
+    disconnect() {
+      disconnects += 1;
+      return super.disconnect();
+    }
+  }
+  window.MutationObserver = SpyObserver;
+  globalThis.MutationObserver = SpyObserver;
+
+  const { registerElements } = await import('./element-registry.ts');
+  const regA = registerElements('.spy-a', ['class']);
+  const regB = registerElements('.spy-b', ['class']);
+  assert.equal(observes, 0);
+
+  let aCalls = 0;
+  let bCalls = 0;
+  const stopA = regA.subscribe(() => {
+    aCalls += 1;
+  });
+  assert.equal(observes, 1, 'subscribing connects the observer');
+  const stopB = regB.subscribe(() => {
+    bCalls += 1;
+  });
+  const disconnectsBeforeLast = disconnects;
+  stopA();
+  assert.equal(disconnects, disconnectsBeforeLast, 'still has another listener');
+
+  stopB();
+  assert.equal(disconnects, disconnectsBeforeLast + 1, 'zero listeners disconnects the observer');
+
+  // Mutations while zero listeners are active do not trigger callbacks.
+  const elA = document.createElement('div');
+  elA.className = 'spy-a';
+  document.body.append(elA);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(aCalls, 0);
+  assert.equal(bCalls, 0);
+
+  // Re-subscribing reconnects the observer and picks up existing elements on read.
+  const stopA2 = regA.subscribe(() => {
+    aCalls += 1;
+  });
+  assert.equal(observes, 2, 'resubscribing reconnects the observer');
+  assert.deepEqual(regA.list(), [elA]);
+  const elA2 = document.createElement('div');
+  elA2.className = 'spy-a';
+  document.body.append(elA2);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(aCalls, 1, 'reconnected observer notifies new subscribers');
+  stopA2();
+  elA.remove();
+  elA2.remove();
+});

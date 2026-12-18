@@ -34,22 +34,30 @@ function registry(): { hits: HighlightSet; current: HighlightSet } | null {
 
 /** The ranges of `needle` (folded) in the text `scope` shows, its controls (a fold's own toggle or hint) left out. */
 function rangesIn(scope: Element, needle: string): Range[] {
+  const ranges: Range[] = [];
+  if (!needle) return ranges;
   const document = scope.ownerDocument;
   const walker = document.createTreeWalker(scope, 4 /* NodeFilter.SHOW_TEXT */);
   const nodes: { node: Text; start: number }[] = [];
-  let text = '';
+  const parts: string[] = [];
+  let length = 0;
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
     if (node.parentElement?.closest('button')) continue;
-    nodes.push({ node: node as Text, start: text.length });
-    text += node.nodeValue ?? '';
+    const value = node.nodeValue ?? '';
+    if (!value) continue;
+    nodes.push({ node: node as Text, start: length });
+    parts.push(value);
+    length += value.length;
   }
-  const ranges: Range[] = [];
   if (!nodes.length) return ranges;
-  const folded = foldCase(text);
+  const folded = foldCase(parts.join(''));
+  let cursor = 0;
   const at = (offset: number, end: boolean): { node: Text; offset: number } => {
-    let index = nodes.length - 1;
-    while (index > 0 && (nodes[index] as { start: number }).start > offset - (end ? 1 : 0)) index -= 1;
-    const entry = nodes[index] as { node: Text; start: number };
+    const target = offset - (end ? 1 : 0);
+    while (cursor + 1 < nodes.length && (nodes[cursor + 1] as { start: number }).start <= target) {
+      cursor += 1;
+    }
+    const entry = nodes[cursor] as { node: Text; start: number };
     return { node: entry.node, offset: offset - entry.start };
   };
   for (let from = folded.indexOf(needle); from >= 0; from = folded.indexOf(needle, from + needle.length)) {
@@ -113,6 +121,49 @@ export function createFindPainter(root: Element) {
       currentKey = key;
       for (const row of root.querySelectorAll<HTMLElement>(ROW)) paintRow(row);
     },
+    /** Moves the current-row highlight without clearing or repainting unrelated mounted rows. */
+    setCurrentKey(key: string): void {
+      if (key === currentKey) return;
+      const prevKey = currentKey;
+      currentKey = key;
+      let prevRow: HTMLElement | null = null;
+      let nextRow: HTMLElement | null = null;
+      for (const row of root.querySelectorAll<HTMLElement>(ROW)) {
+        const rowKey = row.dataset.timelineKey;
+        if (prevKey !== '' && rowKey === prevKey) prevRow = row;
+        if (key !== '' && rowKey === key) nextRow = row;
+        if ((prevKey === '' || prevRow) && (key === '' || nextRow)) break;
+      }
+      if (prevRow) {
+        prevRow.removeAttribute('data-find-current');
+        const marks = painted.get(prevRow);
+        if (marks && marks.current.length > 0) {
+          for (const range of marks.current) {
+            sets?.current.delete(range);
+            sets?.hits.add(range);
+          }
+          marks.hits.unshift(...marks.current);
+          marks.current.length = 0;
+        }
+      } else if (prevKey !== '') {
+        for (const el of root.querySelectorAll<HTMLElement>(`${ROW}[data-find-current]`)) {
+          if (el.dataset.timelineKey !== key) el.removeAttribute('data-find-current');
+        }
+      }
+      if (!needle || !nextRow) return;
+      const nextMarks = painted.get(nextRow);
+      if (nextMarks) {
+        if (nextMarks.current.length === 0 && nextMarks.hits.length > 0) {
+          const first = nextMarks.hits.shift() as Range;
+          nextMarks.current.push(first);
+          sets?.hits.delete(first);
+          sets?.current.add(first);
+        }
+        nextRow.setAttribute('data-find-current', nextMarks.current.length || nextMarks.hits.length ? 'text' : 'fold');
+      } else {
+        paintRow(nextRow);
+      }
+    },
     /** Marks again only the rows the list's changes touched. */
     update(records: readonly MutationRecord[]): void {
       const touched = new Set<HTMLElement>();
@@ -128,6 +179,25 @@ export function createFindPainter(root: Element) {
       }
       for (const row of [...painted.keys()]) if (!row.isConnected) clearRow(row);
       for (const row of touched) paintRow(row);
+    },
+    /** Active match identity inside the current mounted row, used to detect intra-row match shifts. */
+    currentAnchor(): { key: string; kind: 'text' | 'fold'; startContainer?: Node; startOffset?: number } | null {
+      if (!currentKey) return null;
+      for (const row of root.querySelectorAll<HTMLElement>(ROW)) {
+        if (row.dataset.timelineKey !== currentKey) continue;
+        const first = painted.get(row)?.current[0];
+        if (first) {
+          return {
+            key: currentKey,
+            kind: 'text',
+            startContainer: first.startContainer,
+            startOffset: first.startOffset,
+          };
+        }
+        if (row.getAttribute('data-find-current') === 'fold') return { key: currentKey, kind: 'fold' };
+        return null;
+      }
+      return null;
     },
     /** Bounding rect of the active match highlight (or folded-match hint) inside the current row. */
     currentTargetRect(): DOMRect | null {

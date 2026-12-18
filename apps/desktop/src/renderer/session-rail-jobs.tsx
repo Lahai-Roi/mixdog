@@ -9,7 +9,6 @@ import {
   AgentGroupList,
   agentsHeadMark,
   agentsInProgress,
-  islandAgentCounts,
   AgentsSummary,
   dismissShellRows,
   jobsTabMark,
@@ -87,10 +86,7 @@ export function AgentsSection({
 }) {
   const shown = open && agents.length > 0;
   const usage = useAgentsUsage({ sessionId, agentRows: agents, poolRows, busy, open: shown });
-  const { running } = islandAgentCounts(agents);
   const inProgress = agentsInProgress(agents);
-  // Only an agent at work has a clock that moves.
-  const clock = useClock(shown && running > 0);
   if (agents.length === 0) return null;
   const hasClearable = clearableAgents(agents).length > 0;
   return (
@@ -115,7 +111,6 @@ export function AgentsSection({
         sessionId={sessionId}
         agents={agents}
         usage={usage}
-        clock={clock}
         className="composer-island-jobs composer-island-agents schedules-list agent-pool-list"
         sizer={<StateColumnSizer words={agentStateWords()} />}
         kindsOpen={false}

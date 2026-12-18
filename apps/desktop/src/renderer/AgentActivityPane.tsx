@@ -5,7 +5,9 @@ import { createPortal } from 'react-dom';
 import {
   Fragment,
   lazy,
+  memo,
   Suspense,
+  useCallback,
   useEffect,
   useId,
   useMemo,
@@ -94,7 +96,54 @@ const AgentCreateDialog = lazy(() =>
 /** One contact: an agent as a messenger row over its home thread — avatar
  *  (its mascot; Mixy's carries a star), display name,
  *  time, last-message preview and the one trailing status. */
-function AgentContactRow({
+interface AgentContactRowProps {
+  contact: AgentContact;
+  /** Drop target and drag-state marks of the row (usePaneBotReorder). */
+  reorderProps?: Record<string, unknown>;
+  /** Changes when the bot list order/contacts change so drag-drop closures stay current. */
+  orderToken?: readonly AgentContact[];
+  /** Alt+Arrow on the row moves the bot (not offered for Mixy). */
+  onReorderKey?(contact: AgentContact, event: React.KeyboardEvent<HTMLElement>): void;
+  selected: boolean;
+  /** The pool nodes under its home thread: any sub-agent gives the row a chevron. */
+  subNodes?: readonly AgentActivityNode[];
+  subOpen?: boolean;
+  onToggleSub?(sessionId: string, expanded: boolean): void;
+  onOpen(contact: AgentContact): void;
+  onOpenMenu(menu: ScmContextMenuState): void;
+  onProfile(contact: AgentContact): void;
+}
+
+function sameReorderProps(
+  prev: Record<string, unknown> | undefined,
+  next: Record<string, unknown> | undefined
+): boolean {
+  if (prev === next) return true;
+  if (!prev || !next) return false;
+  return (
+    prev.draggable === next.draggable &&
+    prev['data-reordering'] === next['data-reordering'] &&
+    prev['data-drop-position'] === next['data-drop-position']
+  );
+}
+
+function sameContactRowProps(prev: AgentContactRowProps, next: AgentContactRowProps): boolean {
+  return (
+    Object.is(prev.contact, next.contact) &&
+    prev.selected === next.selected &&
+    Object.is(prev.subNodes, next.subNodes) &&
+    prev.subOpen === next.subOpen &&
+    prev.onToggleSub === next.onToggleSub &&
+    prev.onOpen === next.onOpen &&
+    prev.onOpenMenu === next.onOpenMenu &&
+    prev.onProfile === next.onProfile &&
+    prev.onReorderKey === next.onReorderKey &&
+    prev.orderToken === next.orderToken &&
+    sameReorderProps(prev.reorderProps, next.reorderProps)
+  );
+}
+
+const AgentContactRow = memo(function AgentContactRow({
   contact,
   selected,
   subNodes,
@@ -105,37 +154,21 @@ function AgentContactRow({
   onProfile,
   reorderProps,
   onReorderKey,
-}: {
-  contact: AgentContact;
-  /** Drop target and drag-state marks of the row (usePaneBotReorder). */
-  reorderProps?: object;
-  /** Alt+Arrow on the row moves the bot (not offered for Mixy). */
-  onReorderKey?(event: React.KeyboardEvent<HTMLElement>): void;
-  selected: boolean;
-  /** The pool nodes under its home thread: any sub-agent gives the row a chevron. */
-  subNodes?: readonly AgentActivityNode[];
-  subOpen?: boolean;
-  onToggleSub?(expanded: boolean): void;
-  onOpen(contact: AgentContact): void;
-  onOpenMenu(menu: ScmContextMenuState): void;
-  onProfile(contact: AgentContact): void;
-}) {
+}: AgentContactRowProps) {
   const describedBy = useId();
+  const homeId = contact.session?.id ?? '';
   const { dragProps, clickSuppressed } = useSessionDragSource(
-    contact.session?.id ?? '',
+    homeId,
     contact.name,
     contact.mixy ? undefined : contact.agentId
   );
-  useSidebarHiddenBots(); // re-render so the menu offers 사이드바에 표시 while hidden
-  const subCount = subAgentNodes(contact.session?.id ?? '', subNodes).length;
+  const subCount = subAgentNodes(homeId, subNodes).length;
   const hasSubAgents = subCount > 0;
   // An empty second line still says there are sub-agents.
   const preview = contact.preview || (hasSubAgents ? t('Sub-agents {{count}}', { count: subCount }) : '');
-  // Subscribing loads the notification overrides with the row; the items are
-  // built when the menu opens, from the store as it is then.
-  useNotificationSnapshot();
+  const toggleSub = homeId && onToggleSub ? (next: boolean) => onToggleSub(homeId, next) : undefined;
   const buildItems = () => [
-    ...(hasSubAgents && onToggleSub ? [subtreeMenuItem(subOpen, onToggleSub)] : []),
+    ...(hasSubAgents && toggleSub ? [subtreeMenuItem(subOpen, toggleSub)] : []),
     ...agentContactMenuItems(contact, { onOpen, onProfile }),
     ...(hasSubAgents && subNodes
       ? [
@@ -159,18 +192,18 @@ function AgentContactRow({
       data-agent-contact={contact.agentId}
       data-drag-frame="row"
       data-agent-disabled={contact.disabled ? 'true' : undefined}
-      {...subtreeRowAttr(hasSubAgents && Boolean(onToggleSub))}
+      {...subtreeRowAttr(hasSubAgents && Boolean(toggleSub))}
       {...reorderProps}
       data-name-only={contact.preview || contact.indicator || contact.at > 0 ? undefined : 'true'}
       {...contextMenuRowProps((point) =>
         onOpenMenu({ label: t('Actions for {{title}}', { title: contact.name }), ...point, items: buildItems() })
       )}
     >
-      {hasSubAgents && onToggleSub && (
+      {hasSubAgents && toggleSub && (
         <SubtreeToggle
           expanded={subOpen}
           name={contact.name}
-          onToggle={onToggleSub}
+          onToggle={toggleSub}
           dragProps={dragProps}
           clickSuppressed={clickSuppressed}
         />
@@ -185,7 +218,7 @@ function AgentContactRow({
         {...dragProps}
         aria-keyshortcuts={onReorderKey ? 'Alt+ArrowUp Alt+ArrowDown' : undefined}
         title={onReorderKey ? t('Drag or use Alt + arrow keys to reorder') : undefined}
-        onKeyDown={onReorderKey}
+        onKeyDown={onReorderKey ? (event) => onReorderKey(contact, event) : undefined}
         onClick={() => {
           if (!clickSuppressed()) onOpen(contact);
         }}
@@ -240,7 +273,7 @@ function AgentContactRow({
       </button>
     </li>
   );
-}
+}, sameContactRowProps);
 
 /** The existing tree rows of one owner's sub-agents, under its messenger row.
  *  Open means the owner is in the expanded set; Arrow Left on a top
@@ -287,14 +320,17 @@ function useAgentSessionExpansion(
   hiddenOwnerIds: ReadonlySet<string>
 ) {
   const [expandedSessionIds, setExpandedSessionIds] = useState<ReadonlySet<string>>(() => new Set());
-  const setSessionExpanded = (sessionId: string, expanded: boolean): void =>
-    setExpandedSessionIds((current) => {
-      if (current.has(sessionId) === expanded) return current;
-      const next = new Set(current);
-      if (expanded) next.add(sessionId);
-      else next.delete(sessionId);
-      return next;
-    });
+  const setSessionExpanded = useCallback(
+    (sessionId: string, expanded: boolean): void =>
+      setExpandedSessionIds((current) => {
+        if (current.has(sessionId) === expanded) return current;
+        const next = new Set(current);
+        if (expanded) next.add(sessionId);
+        else next.delete(sessionId);
+        return next;
+      }),
+    []
+  );
   useEffect(() => {
     const setAllExpanded = (event: Event): void => {
       const expanded = (event as CustomEvent<boolean>).detail;
@@ -359,6 +395,7 @@ function AgentBotsSection({
   selectedSessionId,
   subtreeProps,
   onOpenContact,
+  onProfileContact,
   onOpenMenu,
 }: {
   divider: boolean;
@@ -369,10 +406,19 @@ function AgentBotsSection({
   selectedSessionId: string;
   subtreeProps: SubtreeProps;
   onOpenContact(contact: AgentContact): Promise<string>;
+  onProfileContact(contact: AgentContact): void;
   onOpenMenu(menu: ScmContextMenuState): void;
 }) {
   const { expandedSessionIds, setSessionExpanded } = subtreeProps;
+  useSidebarHiddenBots(); // re-render so the menu offers 사이드바에 표시 while hidden
+  useNotificationSnapshot();
   const botList = usePaneBotReorder(contacts);
+  const botListRef = useRef(botList);
+  botListRef.current = botList;
+  const handleReorderKey = useCallback(
+    (contact: AgentContact, event: React.KeyboardEvent<HTMLElement>) => botListRef.current.onKeyDown(contact, event),
+    []
+  );
   const pinnedDividerAt = contacts.findIndex((contact) => !contact.mixy);
   return (
     <>
@@ -390,15 +436,16 @@ function AgentBotsSection({
               <AgentContactRow
                 contact={contact}
                 reorderProps={botList.rowProps(contact)}
-                onReorderKey={contact.mixy ? undefined : (event) => botList.onKeyDown(contact, event)}
+                orderToken={contacts}
+                onReorderKey={contact.mixy ? undefined : handleReorderKey}
                 subNodes={subNodes}
                 subOpen={subOpen}
-                onToggleSub={(next) => setSessionExpanded(homeId, next)}
+                onToggleSub={setSessionExpanded}
                 // The deterministic id: an empty home thread has no catalog row yet.
                 selected={Boolean(selectedSessionId) && agentHomeSessionId(contact.agentId) === selectedSessionId}
-                onOpen={(row) => void onOpenContact(row)}
+                onOpen={onOpenContact}
                 onOpenMenu={onOpenMenu}
-                onProfile={(row) => void onOpenContact(row).then((sessionId) => openAgentProfile(sessionId))}
+                onProfile={onProfileContact}
               />
               {subOpen && subNodes && subAgentNodes(homeId, subNodes).length > 0 && (
                 <li className="agent-subtree" data-agent-subtree={homeId}>
@@ -548,6 +595,7 @@ function selectAgentPaneRows({
   return { shownContacts, visibleGroups, leadRows };
 }
 
+const EMPTY_HIDDEN: ReadonlySet<PaneToggleId> = new Set();
 export function AgentActivityPane({
   active,
   sessions,
@@ -615,12 +663,21 @@ export function AgentActivityPane({
       agentContacts(contactAgents, sessions, homeNodes, unreadSessionIds, { includeDisabled: true, needsUser, asking }),
     [contactAgents, homeNodes, sessions, unreadSessionIds, needsUser, asking]
   );
-  const openContact = (contact: AgentContact): Promise<string> => openAgentContact(contact, onOpenSession);
+  const openContact = useCallback(
+    (contact: AgentContact): Promise<string> => openAgentContact(contact, onOpenSession),
+    [onOpenSession]
+  );
+  const openContactProfile = useCallback(
+    (contact: AgentContact): void => {
+      void openAgentContact(contact, onOpenSession).then((sessionId) => openAgentProfile(sessionId));
+    },
+    [onOpenSession]
+  );
 
   const botOrder = useBotOrder();
   // A finished Lead's window ends on the clock, not on an event: the Lead rows
   // call this then, and the re-render rebuilds them without the expired one.
-  const [, rebuildLeadRows] = useReducer((tick: number) => tick + 1, 0);
+  const [leadTick, rebuildLeadRows] = useReducer((tick: number) => tick + 1, 0);
   const roomList = useAgentRoomRows(sessions, needle, unreadSessionIds);
   const loading = agents === null || (!sessionsReady && groups.length === 0);
   const pageRef = useRef<HTMLDivElement | null>(null);
@@ -629,25 +686,30 @@ export function AgentActivityPane({
     if (!loading) reportBootSurfaceReady('agent-activity', 'catalog');
   }, [loading]);
   useScrollProgress(pageRef, undefined, loading);
+  const userHidden = useMemo(() => hiddenPaneGroups(botOrder), [botOrder]);
+  const hidden: ReadonlySet<PaneToggleId> = needle ? EMPTY_HIDDEN : userHidden;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: leadTick forces rebuild when a finished Lead expires
+  const { shownContacts, visibleGroups, leadRows } = useMemo(
+    () =>
+      selectAgentPaneRows({
+        contacts,
+        groups,
+        sessions,
+        needle,
+        hidden,
+        hiddenOwnerIds,
+        mixyCreated: mixyFirst.mixyCreated,
+        botOrder,
+        needsUser,
+      }),
+    [contacts, groups, sessions, needle, hidden, hiddenOwnerIds, mixyFirst.mixyCreated, botOrder, needsUser, leadTick]
+  );
   if (loading)
     return (
       <div ref={pageRef} className="schedules-page agent-activity-page">
         <InitialSurface />
       </div>
     );
-  const userHidden = hiddenPaneGroups(botOrder);
-  const hidden: ReadonlySet<PaneToggleId> = needle ? new Set() : userHidden;
-  const { shownContacts, visibleGroups, leadRows } = selectAgentPaneRows({
-    contacts,
-    groups,
-    sessions,
-    needle,
-    hidden,
-    hiddenOwnerIds,
-    mixyCreated: mixyFirst.mixyCreated,
-    botOrder,
-    needsUser,
-  });
   // The focused session's composer runs on its lane's model; a draft or the
   // engine snapshot answers otherwise.
   const composerRoute = () =>
@@ -775,6 +837,7 @@ export function AgentActivityPane({
               selectedSessionId={selectedSessionId}
               subtreeProps={subtreeProps}
               onOpenContact={openContact}
+              onProfileContact={openContactProfile}
               onOpenMenu={setMenu}
             />
           ),

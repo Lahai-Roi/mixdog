@@ -85,6 +85,7 @@ type Handler = (event: { sender?: unknown }, ...args: unknown[]) => unknown;
 export interface PetWebContents {
   send(channel: string, ...args: unknown[]): void;
   isDestroyed(): boolean;
+  setBackgroundThrottling?(allowed: boolean): void;
   ipc: {
     on(channel: string, listener: Listener): unknown;
     handle(channel: string, handler: Handler): void;
@@ -347,7 +348,9 @@ function setSaveFailed(s: PetContext, failed: boolean) {
   const last = s.lastView;
   if (last && last.window === s.pet && live(s.pet) && !s.pet.webContents.isDestroyed()) {
     // A failed core call must not need another placement RPC just to update the alert.
-    s.pet.webContents.send(DESKTOP_PET_IPC.view, { ...last.view, saveFailed: failed });
+    const next = { ...last.view, saveFailed: failed };
+    s.lastView = { window: s.pet, view: next };
+    s.pet.webContents.send(DESKTOP_PET_IPC.view, next);
   }
 }
 
@@ -556,13 +559,27 @@ async function view(s: PetContext): Promise<DesktopPetView> {
   };
 }
 
-async function pushView(s: PetContext) {
+function syncBackgroundThrottling(s: PetContext) {
   if (!live(s.pet) || s.pet.webContents.isDestroyed()) return;
-  const next = await view(s);
-  if (live(s.pet) && !s.pet.webContents.isDestroyed()) {
-    s.lastView = { window: s.pet, view: next };
-    s.pet.webContents.send(DESKTOP_PET_IPC.view, next);
+  s.pet.webContents.setBackgroundThrottling?.(s.painted && !s.pet.isVisible());
+}
+
+async function pushView(s: PetContext, force = false) {
+  if (!live(s.pet) || s.pet.webContents.isDestroyed()) return;
+  const visible = s.pet.isVisible();
+  if (!force && !visible && s.lastView?.window === s.pet && s.lastView.view.visible === false) {
+    return;
   }
+  const next = await view(s);
+  if (!live(s.pet) || s.pet.webContents.isDestroyed()) return;
+  if (!force && !next.visible && s.lastView?.window === s.pet && s.lastView.view.visible === false) {
+    return;
+  }
+  if (!force && s.lastView?.window === s.pet && isDeepStrictEqual(next, s.lastView.view)) {
+    return;
+  }
+  s.lastView = { window: s.pet, view: next };
+  s.pet.webContents.send(DESKTOP_PET_IPC.view, next);
 }
 
 function pushConfig(s: PetContext) {
@@ -579,7 +596,8 @@ async function place(s: PetContext, spot: Point) {
   s.pet.setBounds({ x, y, width: windowSize(s).width, height: windowSize(s).height });
   // Moved on or off a screen or app edge (or flipped): the menu's side, the
   // bubble's span and the layout follow.
-  if ((await edges(s)).key !== s.sentEdges) await pushView(s);
+  const canSkipHidden = !s.pet.isVisible() && s.lastView?.window === s.pet && s.lastView.view.visible === false;
+  if (!canSkipHidden && (await edges(s)).key !== s.sentEdges) await pushView(s);
 }
 
 /** Move inside the work area of the display the spot belongs to (the bot
@@ -789,11 +807,12 @@ async function layout(s: PetContext) {
     else s.pet.hide();
     // The pet pauses its idle animation while off screen.
     await pushView(s);
-  } else if ((await edges(s)).key !== s.sentEdges) {
+  } else if (show && (await edges(s)).key !== s.sentEdges) {
     // The app window moved under a free pet, or its layers changed: the
     // bubble's span and the cut-outs follow.
     await pushView(s);
   }
+  syncBackgroundThrottling(s);
   pushAppLayout(s);
 }
 
@@ -1032,7 +1051,7 @@ function listenPetWindow(s: PetContext, window: PetWindow) {
     };
   ipc.on(
     DESKTOP_PET_IPC.ready,
-    guard(() => later(s, () => pushView(s)))
+    guard(() => later(s, () => pushView(s, true)))
   );
   // Shown only once the pet has drawn its first frame: a transparent window
   // shown before then flashes an empty box on Windows.
@@ -1165,6 +1184,7 @@ async function createPetWindow(s: PetContext) {
   s.pet = window;
   s.loaded = false;
   s.painted = false;
+  window.webContents.setBackgroundThrottling?.(false);
   listenPetWindow(s, window);
   // Losing focus to the user's click closes the quick message; losing it
   // because the window hides (an app modal's backdrop, minimised with the
@@ -1176,6 +1196,7 @@ async function createPetWindow(s: PetContext) {
   });
   window.on('closed', () => {
     if (s.pet === window) s.pet = null;
+    if (s.lastView?.window === window) s.lastView = null;
   });
   // The page loads outside the queue: a slow load holds nothing else up.
   void finishLoad(s, window).catch((error: unknown) => fail(s, 'desktop pet window', error));
@@ -1187,6 +1208,7 @@ async function finishLoad(s: PetContext, window: PetWindow) {
   } catch (error) {
     if (!window.isDestroyed()) window.destroy();
     if (s.pet === window) s.pet = null;
+    if (s.lastView?.window === window) s.lastView = null;
     throw error;
   }
   if (window.isDestroyed() || s.pet !== window) return;
@@ -1203,6 +1225,7 @@ async function finishLoad(s: PetContext, window: PetWindow) {
 function destroyPetWindow(s: PetContext) {
   const window = s.pet;
   s.pet = null;
+  s.lastView = null;
   s.flipped = false;
   s.loaded = false;
   s.painted = false;

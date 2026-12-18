@@ -1936,3 +1936,48 @@ test('stored-login suggestions come from the host and filling names only the cre
     await pane.unmount();
   }
 });
+
+test('closing the Ego Lite lobby tab in the strip does not close or strip the lobby when other Ego tabs exist', async () => {
+  fakeApi();
+  const seen = tabHost([
+    { id: 'main-browser-ego-home', title: 'Ego Lite', url: '', loading: false },
+    { id: 'main-browser-ego-a', title: 'Alpha', url: 'https://a.test/', loading: false },
+  ]);
+  const pane = await mount({ sessionId: 'main-browser-ego-home', active: true });
+  try {
+    await flush();
+    assert.deepEqual(tabIds(), ['main-browser-ego-home', 'main-browser-ego-a']);
+    await act(async () => document.querySelector('button[aria-label="Close tab: Ego Lite"]').click());
+    await flush();
+    assert.deepEqual(seen.closed, []);
+    assert.deepEqual(tabIds(), ['main-browser-ego-home', 'main-browser-ego-a']);
+  } finally {
+    await pane.unmount();
+  }
+});
+
+test('an Ego Lite pane whose streamed tab disappears from the host list falls back to the lobby', async () => {
+  const state = fakeApi();
+  let pushTabs = () => {};
+  const list = [
+    { id: 'main-browser-ego-home', title: 'Ego Lite', url: '', loading: false },
+    { id: 'main-browser-ego-a', title: 'Alpha', url: 'https://a.test/', loading: false },
+  ];
+  Object.assign(window.mixdogDesktop, {
+    remoteBrowserTabs: async () => list,
+    onRemoteBrowserTabs: (listener) => {
+      pushTabs = listener;
+      return () => {};
+    },
+  });
+  const pane = await mount({ sessionId: 'main-browser-ego-a', active: true });
+  try {
+    await flush();
+    assert.equal(state.streams.at(-1)[0], 'main-browser-ego-a');
+    await act(async () => pushTabs([{ id: 'main-browser-ego-home', title: 'Ego Lite', url: '', loading: false }]));
+    await flush();
+    assert.equal(state.streams.at(-1)[0], 'main-browser-ego-home');
+  } finally {
+    await pane.unmount();
+  }
+});

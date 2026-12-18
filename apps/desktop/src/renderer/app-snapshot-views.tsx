@@ -77,26 +77,69 @@ export async function prewarmUtilityDockGitState(projectPath: string): Promise<v
 
 export const selectDesktopSnapshot = (snapshot: Snapshot) => snapshot;
 
+type SnapshotSelectorToken<T> = { kind: 'ref'; ref: WeakRef<object> } | { kind: 'value'; value: T };
+
+function toSnapshotSelectorToken<T>(value: T): SnapshotSelectorToken<T> {
+  return typeof value === 'object' && value !== null
+    ? { kind: 'ref', ref: new WeakRef(value as object) }
+    : { kind: 'value', value };
+}
+
+function readSnapshotSelectorToken<T>(token: SnapshotSelectorToken<T>): T | undefined {
+  return token.kind === 'ref' ? (token.ref.deref() as T | undefined) : token.value;
+}
+
 export function useDesktopSnapshotSelector<T>(
   store: DesktopSnapshotStore,
   selector: (snapshot: Snapshot) => T,
   isEqual: (left: T, right: T) => boolean = Object.is,
   enabled = true
 ): T {
-  const cached = useRef<{ value: T } | null>(null);
+  const cached = useRef<{
+    enabled: boolean;
+    store: DesktopSnapshotStore;
+    selector: (snapshot: Snapshot) => T;
+    value: T;
+    token: SnapshotSelectorToken<T>;
+  } | null>(null);
   const getSelection = useCallback(() => {
-    if (!enabled && cached.current) return cached.current.value;
-    const next = selector(store.getSnapshot());
     const previous = cached.current;
-    if (previous && isEqual(previous.value, next)) return previous.value;
-    cached.current = { value: next };
-    return next;
+    if (!enabled) {
+      if (previous && !previous.enabled && previous.store === store && previous.selector === selector) {
+        return previous.token;
+      }
+      const empty = selector(EMPTY_SNAPSHOT);
+      const token = toSnapshotSelectorToken(empty);
+      cached.current = { enabled: false, store, selector, value: empty, token };
+      return token;
+    }
+    const next = selector(store.getSnapshot());
+    if (
+      previous?.enabled &&
+      previous.store === store &&
+      previous.selector === selector &&
+      isEqual(previous.value, next)
+    ) {
+      if (!Object.is(previous.value, next)) {
+        previous.value = next;
+        if (previous.token.kind === 'ref' && typeof next === 'object' && next !== null) {
+          previous.token.ref = new WeakRef(next as object);
+        } else {
+          previous.token = toSnapshotSelectorToken(next);
+        }
+      }
+      return previous.token;
+    }
+    const token = toSnapshotSelectorToken(next);
+    cached.current = { enabled: true, store, selector, value: next, token };
+    return token;
   }, [enabled, isEqual, selector, store]);
   const subscribe = useCallback(
     (listener: () => void) => (enabled ? store.subscribe(listener) : () => {}),
     [enabled, store]
   );
-  return useSyncExternalStore(subscribe, getSelection, getSelection);
+  const token = useSyncExternalStore(subscribe, getSelection, getSelection);
+  return readSnapshotSelectorToken(token) ?? cached.current?.value ?? selector(EMPTY_SNAPSHOT);
 }
 
 type DraftConversationProps = Omit<
@@ -385,15 +428,18 @@ function useShownPaneLane(
   liveLane: Snapshot | null,
   heldSnapshot: Snapshot | null,
   presentedFresh: boolean,
-  live: boolean
+  live: boolean,
+  hidden: boolean
 ): Snapshot | null {
   const entryKey = `${sessionId}\n${visit}`;
   const shownLaneRef = useRef<{ entry: string; lane: Snapshot } | null>(null);
-  const shownLane = shownLaneRef.current?.entry === entryKey ? shownLaneRef.current.lane : null;
-  const lane = heldSnapshot ?? (presentedFresh && !live && !shownLane ? null : (liveLane ?? shownLane));
+  const shownLane = !hidden && shownLaneRef.current?.entry === entryKey ? shownLaneRef.current.lane : null;
+  const lane = hidden
+    ? heldSnapshot
+    : (heldSnapshot ?? (presentedFresh && !live && !shownLane ? null : (liveLane ?? shownLane)));
   useLayoutEffect(() => {
-    shownLaneRef.current = lane && !heldSnapshot && sessionId ? { entry: entryKey, lane } : null;
-  }, [entryKey, heldSnapshot, lane, sessionId]);
+    shownLaneRef.current = !hidden && lane && !heldSnapshot && sessionId ? { entry: entryKey, lane } : null;
+  }, [entryKey, heldSnapshot, hidden, lane, sessionId]);
   return lane;
 }
 
@@ -436,7 +482,7 @@ export const PaneConversation = memo(function PaneConversation({
   // over the session's current state only: a lane kept from before the session was let go is what it showed then, and
   // is not shown as now. Once this visit has shown the session's lane, losing liveness (a snapshot-less update, the
   // store cleared on a reconnect) leaves what it shows as it is until a newer frame comes: the cover is the entry's.
-  const lane = useShownPaneLane(sessionId, presentation.visit, liveLane, heldSnapshot, presentedFresh, live);
+  const lane = useShownPaneLane(sessionId, presentation.visit, liveLane, heldSnapshot, presentedFresh, live, hidden);
   const hasLane = lane !== null && lane.transcriptPreview !== true;
   const { readUnavailable, retryRead, reportRetry } = useSessionLaneRead({
     sessionId,
@@ -851,7 +897,7 @@ export const SnapshotUtilityDock = memo(function SnapshotUtilityDock({
     snapshotStore,
     selectDesktopSnapshot,
     desktopDockSnapshotsEqual,
-    activated || !hidden
+    !hidden
   );
   // Read at the moment of use: the dock's snapshot slice skips model changes.
   const readComposerModel = useCallback(

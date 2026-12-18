@@ -36,12 +36,15 @@ interface EvictedSessionEntry {
   versions: ReadonlyMap<string, number>;
   placeholder: VisualizeSessionState;
   goneOnly?: true;
+  hadTabs?: true;
+  compacted?: true;
   failed: boolean;
   retries: number;
 }
 
 const RECENT_READER_LRU_MAX = 4;
 export const GONE_ONLY_STATE_LRU_MAX = 32;
+export const EVICTED_SESSION_LRU_MAX = 64;
 const REHYDRATE_RETRY_DELAY_MS = 1_500;
 const REHYDRATE_MAX_RETRIES = 2;
 
@@ -321,9 +324,11 @@ function trimGoneOnlyStates(maxEntries: number): boolean {
     if (goneOnlyStates.size <= maxEntries) break;
     if (isActiveSession(sessionId)) continue;
     deleteGoneOnlyEntry(sessionId);
+    evictedSessions.delete(sessionId);
     evictedSessions.set(sessionId, makeEvictedGoneOnlyEntry());
     evicted = true;
   }
+  if (evicted) trimEvictedSessions(EVICTED_SESSION_LRU_MAX);
   return evicted;
 }
 
@@ -384,6 +389,7 @@ function evictUnpinnedStates(targetChars: number): void {
     if (isPinnedSession(sessionId)) continue;
     next ??= new Map(states);
     next.delete(sessionId);
+    evictedSessions.delete(sessionId);
     evictedSessions.set(sessionId, {
       active: state.active,
       versions: tabVersions(state),
@@ -399,6 +405,7 @@ function evictUnpinnedStates(targetChars: number): void {
       if (totalChars() <= targetChars) break;
       if (isActiveSession(sessionId)) continue;
       deleteGoneOnlyEntry(sessionId);
+      evictedSessions.delete(sessionId);
       evictedSessions.set(sessionId, makeEvictedGoneOnlyEntry());
       evictedGone = true;
     }
@@ -406,6 +413,7 @@ function evictUnpinnedStates(targetChars: number): void {
   if (!next && !evictedGone) return;
   if (next) states = next;
   emit();
+  trimEvictedSessions(EVICTED_SESSION_LRU_MAX);
 }
 
 function unrefTimer(timer: ReturnType<typeof setTimeout>): void {
@@ -418,6 +426,32 @@ function clearRehydrateRetryIfIdle(): void {
   if (![...evictedSessions.values()].some((entry) => entry.failed && entry.retries <= REHYDRATE_MAX_RETRIES)) {
     clearRehydrateRetryTimer();
   }
+}
+function uncompactedEvictedCount(): number {
+  let count = 0;
+  for (const entry of evictedSessions.values()) {
+    if (!entry.compacted) count += 1;
+  }
+  return count;
+}
+
+function trimEvictedSessions(maxEntries: number): boolean {
+  let excess = uncompactedEvictedCount() - maxEntries;
+  if (excess <= 0) return false;
+  let trimmed = false;
+  for (const [sessionId, entry] of evictedSessions) {
+    if (excess <= 0) break;
+    if (entry.compacted || isActiveSession(sessionId) || (pendingResyncPins.get(sessionId) ?? 0) > 0) continue;
+    if (entry.versions.size > 0) entry.hadTabs = true;
+    entry.versions = EMPTY_VERSIONS;
+    entry.placeholder = EMPTY;
+    entry.compacted = true;
+    recentReaderSessions.delete(sessionId);
+    if (!entry.goneOnly) pruneSessionPaneState(sessionId, undefined);
+    excess -= 1;
+    trimmed = true;
+  }
+  return trimmed;
 }
 
 function rehydrateIfActiveEvicted(): void {
@@ -517,7 +551,7 @@ function applyRehydratedSnapshot(
       evictedSessions.delete(sessionId);
       clearedEvicted = true;
       pruneSessionPaneState(sessionId, undefined);
-      if (entry.versions.size > 0) emptied.push(sessionId);
+      if (entry.versions.size > 0 || entry.hadTabs) emptied.push(sessionId);
       recentReaderSessions.delete(sessionId);
       if (raw) {
         goneChanged = syncGoneOnlyState(applyHeldFromRaw(sessionId, raw)) || goneChanged;
@@ -562,7 +596,7 @@ function rehydrateEvicted(): void {
       evictedSessions.delete(sessionId);
       recentReaderSessions.delete(sessionId);
       if (!entry.goneOnly) pruneSessionPaneState(sessionId, undefined);
-      if (entry.versions.size > 0) emptied.push(sessionId);
+      if (entry.versions.size > 0 || entry.hadTabs) emptied.push(sessionId);
     }
     if (!evictedSessions.size) clearRehydrateRetryTimer();
     emit();
@@ -595,8 +629,13 @@ registerBudgetedCache({
   pinned: pinnedStateChars,
   trim: evictUnpinnedStates,
 });
-registerIdleReclaim(() => evictUnpinnedStates(0));
-
+function reclaimIdleStates(): void {
+  for (const sessionId of [...recentReaderSessions]) {
+    if (!isActiveSession(sessionId)) recentReaderSessions.delete(sessionId);
+  }
+  evictUnpinnedStates(0);
+}
+registerIdleReclaim(reclaimIdleStates);
 /** Test seam: forget the in-memory panel memory so storage is re-read. */
 export function resetVisualizePanelMemory(): void {
   disconnectHost?.();
@@ -739,7 +778,7 @@ function putState(map: Map<string, VisualizeSessionState>, state: VisualizeSessi
 
 function setState(state: VisualizeSessionState): void {
   const evictedEntry = evictedSessions.get(state.sessionId);
-  const evictedHadTabs = (evictedEntry?.versions.size ?? 0) > 0;
+  const evictedHadTabs = (evictedEntry?.versions.size ?? 0) > 0 || Boolean(evictedEntry?.hadTabs);
   const next = new Map(states);
   if (!putState(next, state)) return;
   replaceStates(next, evictedEntry && !evictedEntry.goneOnly ? [state.sessionId] : undefined);
@@ -1035,7 +1074,13 @@ export function useVisualizePanelOnScreen(sessionId: string): boolean {
 function touchSession(sessionId: string): EvictedSessionEntry | undefined {
   if (states.has(sessionId)) touchState(sessionId);
   else if (goneOnlyStates.has(sessionId)) touchGoneOnlyState(sessionId);
-  else return evictedSessions.get(sessionId);
+  else {
+    const entry = evictedSessions.get(sessionId);
+    if (!entry) return undefined;
+    evictedSessions.delete(sessionId);
+    evictedSessions.set(sessionId, entry);
+    return entry;
+  }
   return undefined;
 }
 
@@ -1115,9 +1160,14 @@ function collectResyncReveals(
   const missed: Array<[string, string]> = [];
   const reopen: string[] = [];
   for (const [sessionId, state] of next) {
+    const prevEvicted = beforeEvicted.get(sessionId);
+    if (!before.has(sessionId) && prevEvicted?.compacted && !prevEvicted.goneOnly) {
+      if (rememberedOpen(state)) reopen.push(sessionId);
+      continue;
+    }
     const known = before.has(sessionId)
       ? tabVersions(before.get(sessionId))
-      : (beforeEvicted.get(sessionId)?.versions ?? new Map<string, number>());
+      : (prevEvicted?.versions ?? new Map<string, number>());
     const changed = state.tabs.filter((tab) => known.get(tab.id) !== (tab.versions?.at(-1)?.n ?? 0));
     const tab = changed.find((candidate) => candidate.id === state.active) ?? changed.at(-1);
     if (tab) missed.push([sessionId, tab.id]);
@@ -1155,8 +1205,10 @@ export function resyncVisualizeStates(snapshot: readonly VisualizeSessionState[]
   }
   const evictedGoneIds = trimGoneOnlyMap(nextGoneOnly, GONE_ONLY_STATE_LRU_MAX);
   for (const sessionId of evictedGoneIds) {
+    evictedSessions.delete(sessionId);
     evictedSessions.set(sessionId, makeEvictedGoneOnlyEntry());
   }
+  trimEvictedSessions(EVICTED_SESSION_LRU_MAX);
   const { missed, reopen } = collectResyncReveals(before, beforeEvicted, next);
   for (const [sessionId] of missed) {
     pendingResyncPins.set(sessionId, (pendingResyncPins.get(sessionId) ?? 0) + 1);
@@ -1165,7 +1217,7 @@ export function resyncVisualizeStates(snapshot: readonly VisualizeSessionState[]
   for (const [sessionId, entry] of beforeEvicted) {
     const now = next.get(sessionId);
     if (!now) recentReaderSessions.delete(sessionId);
-    if (!now?.tabs.length && entry.versions.size > 0) emptiedEvicted.push(sessionId);
+    if (!now?.tabs.length && (entry.versions.size > 0 || entry.hadTabs)) emptiedEvicted.push(sessionId);
   }
   const sameStates = next.size === states.size && [...next].every(([id, state]) => states.get(id) === state);
   const sameGoneOnly =

@@ -296,6 +296,8 @@ export function visualizeCardsShown(
 // The newest card of each tab, per session: one card per tab reads in full
 // (the latest open of it); earlier ones in the transcript fold to one line,
 // so re-opening a tab across turns does not pile up cards.
+export const NEWEST_CARDS_SESSION_LIMIT = 64;
+const NEWEST_CARDS_TABS_LIMIT = 256;
 const newestCards = new Map<string, Map<string, { id: string; at: number }>>();
 const newestListeners = new Set<() => void>();
 
@@ -303,7 +305,8 @@ function recordNewestTabCalls(
   registry: Map<string, Map<string, { id: string; at: number }>>,
   key: string,
   calls: readonly VisualizeCardCall[],
-  limit?: number
+  limit?: number,
+  tabLimit?: number
 ): void {
   let tabs = registry.get(key);
   let changed = false;
@@ -313,10 +316,15 @@ function recordNewestTabCalls(
       tabs = new Map();
       registry.set(key, tabs);
       while (limit !== undefined && registry.size > limit) registry.delete(registry.keys().next().value as string);
+    } else {
+      registry.delete(key);
+      registry.set(key, tabs);
     }
     const known = tabs.get(call.tabId);
     if (known && (known.id === call.id || known.at > call.at)) continue;
+    tabs.delete(call.tabId);
     tabs.set(call.tabId, { id: call.id, at: call.at });
+    while (tabLimit !== undefined && tabs.size > tabLimit) tabs.delete(tabs.keys().next().value as string);
     changed = true;
   }
   if (changed) for (const listener of newestListeners) listener();
@@ -324,7 +332,7 @@ function recordNewestTabCalls(
 
 /** Record `calls` as cards of `sessionId`; a later open of the same tab wins. */
 export function noteVisualizeCards(sessionId: string, calls: readonly VisualizeCardCall[]): void {
-  recordNewestTabCalls(newestCards, sessionId, calls);
+  recordNewestTabCalls(newestCards, sessionId, calls, NEWEST_CARDS_SESSION_LIMIT, NEWEST_CARDS_TABS_LIMIT);
 }
 
 /** Whether `call` is its tab's newest card (a pending or unseen one is). */
@@ -541,8 +549,18 @@ export function visualizeCardVersion(tab: VisualizeTabView | null): number {
 // The version each card's turn ended on (by session and call id): a card drawn at its
 // turn's end records it, so once a later turn opens the tab again the earlier
 // card keeps naming its own version.
+export const CARD_VERSIONS_LIMIT = 500;
 const cardVersions = new Map<string, number>();
 
+function rememberCardVersion(key: string, version: number): void {
+  cardVersions.delete(key);
+  cardVersions.set(key, version);
+  while (cardVersions.size > CARD_VERSIONS_LIMIT) {
+    const oldest = cardVersions.keys().next().value;
+    if (oldest === undefined) break;
+    cardVersions.delete(oldest);
+  }
+}
 /** Whether the host recorded, at the end of `call`'s own turn, that its tab
  *  had nothing left to show (closed, or its file gone): the state's
  *  `goneOpens`. The record names the open by its tool call id, so only this
@@ -557,6 +575,8 @@ export function visualizeCardGone(goneOpens: VisualizeSessionState['goneOpens'],
 export function resetVisualizeCardMemory(): void {
   cardVersions.clear();
   newestCards.clear();
+  turnCards.clear();
+  tabTitles.clear();
 }
 
 /** A deleted session's card records. */
@@ -583,7 +603,7 @@ export function visualizeCardOwnVersion(
   if (newest) {
     const recordedNewest = newestCards.get(sessionId)?.get(call.tabId)?.id === call.id;
     const versionKey = `${sessionId}\0${call.id}`;
-    if (recordedNewest && live && !cardVersions.has(versionKey)) cardVersions.set(versionKey, live);
+    if (recordedNewest && live && !cardVersions.has(versionKey)) rememberCardVersion(versionKey, live);
     // An open tab showing unkept live files has version 0: never fall back to a
     // remembered kept version (only a closed tab keeps the version it showed).
     if (tab && !live && tab.version == null && tab.liveUnkept) return 0;
@@ -595,6 +615,8 @@ export function visualizeCardOwnVersion(
 }
 // Tab titles as the agent gave them at open ("v1" → "요금제 배치 시안"), per
 // session, so later rows (check, capture, close…) name the page, not the id.
+export const TAB_TITLES_SESSION_LIMIT = 64;
+const TAB_TITLES_PER_SESSION_LIMIT = 128;
 const tabTitles = new Map<string, Map<string, string>>();
 
 /** The non-blank file targets an open named. */
@@ -624,8 +646,14 @@ export function rememberVisualizeTabTitles(sessionId: string, items: readonly Tr
     if (!titles) {
       titles = new Map();
       tabTitles.set(sessionId, titles);
+      while (tabTitles.size > TAB_TITLES_SESSION_LIMIT) tabTitles.delete(tabTitles.keys().next().value as string);
+    } else {
+      tabTitles.delete(sessionId);
+      tabTitles.set(sessionId, titles);
     }
+    titles.delete(tabId);
     titles.set(tabId, title);
+    while (titles.size > TAB_TITLES_PER_SESSION_LIMIT) titles.delete(titles.keys().next().value as string);
   }
 }
 

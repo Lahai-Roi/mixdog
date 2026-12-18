@@ -1140,13 +1140,16 @@ test('closing find before mount clears pending centering so reopening does not f
   }
 });
 
-test('exhausting centering retries drops pending centering so later DOM mutations do not jump', async () => {
+test('exhausting the post-readiness centering window drops pending centering so later DOM mutations do not jump', async () => {
   const { voidReaderPlace } = await import('./transcript-list-reader-place.ts');
   class FakeHighlight extends Set {}
   globalThis.CSS = { highlights: new Map() };
   globalThis.Highlight = FakeHighlight;
   const rangeProto = document.createRange().constructor.prototype;
   const realRangeRect = rangeProto.getBoundingClientRect;
+  const realNow = Date.now;
+  let now = realNow();
+  Date.now = () => now;
   const session = 'retry-cap-center';
   const view = await mountFindHook([reply('hit', 'the needle')], { shown: true }, session);
   try {
@@ -1171,12 +1174,22 @@ test('exhausting centering retries drops pending centering so later DOM mutation
       height: 20,
     });
     await view.type('needle');
-    voidReaderPlace('iso-pane', session);
-    for (let frame = 0; frame < 26; frame += 1) {
+    // Still waiting on pendingReaderPlace must not burn the readiness timeout across 30 frames.
+    for (let frame = 0; frame < 30; frame += 1) {
+      now += 100;
       await act(async () => {
         await new Promise((resolve) => window.requestAnimationFrame(resolve));
       });
     }
+    voidReaderPlace('iso-pane', session);
+    // Start the readiness clock, then advance past 2,500ms so centering expires cleanly.
+    await act(async () => {
+      await new Promise((resolve) => window.requestAnimationFrame(resolve));
+    });
+    now += 2_600;
+    await act(async () => {
+      await new Promise((resolve) => window.requestAnimationFrame(resolve));
+    });
     view.viewport.scrollTop = 150;
     await act(async () => {
       view.viewport.innerHTML =
@@ -1187,6 +1200,7 @@ test('exhausting centering retries drops pending centering so later DOM mutation
     });
     assert.equal(view.viewport.scrollTop, 150);
   } finally {
+    Date.now = realNow;
     if (realRangeRect) rangeProto.getBoundingClientRect = realRangeRect;
     else delete rangeProto.getBoundingClientRect;
     voidReaderPlace('iso-pane', session);
@@ -1298,6 +1312,399 @@ test('continuing to type while keeping the same match does not cancel pending wo
     else delete rangeProto.getBoundingClientRect;
     voidReaderPlace('iso-pane', session);
     await view.dispose();
+    delete globalThis.CSS;
+    delete globalThis.Highlight;
+  }
+});
+
+test('FindReading cache is retained across empty query while open and cleared on close, hide, or session change', async () => {
+  const answer = reply('answer', '');
+  const tool = stored({ kind: 'tool', id: 'call', name: 'shell' }, 'p-call');
+  let textReads = 0;
+  let toolReads = 0;
+  Object.defineProperty(answer.item, 'text', {
+    get() {
+      textReads += 1;
+      return 'first needle and second target';
+    },
+  });
+  Object.defineProperty(tool, 'result', {
+    get() {
+      toolReads += 1;
+      return 'needle in tool output';
+    },
+  });
+  const surface = { shown: true };
+  const rows = [answer, { _tag: 'ToolActivity', key: 'tools', turnKey: 't', items: [tool] }];
+  const view = await mountFindHook(rows, surface, 'cache-retain-1');
+  try {
+    await view.type('needle');
+    assert.equal(view.count(), '1/1 messages');
+    const afterInitial = textReads;
+    assert.ok(afterInitial > 0);
+    assert.equal(toolReads, 0);
+
+    // Clearing the query while Find stays open retains FindReading; searching another word does not re-read settled rows.
+    await view.type('');
+    assert.equal(view.count(), '');
+    await view.type('target');
+    assert.equal(view.count(), '1/1 messages');
+    assert.equal(textReads, afterInitial);
+    assert.equal(toolReads, 0);
+
+    // Surface hide clears FindReading.
+    surface.shown = false;
+    await view.render();
+    surface.shown = true;
+    await view.render();
+    assert.equal(view.count(), '1/1 messages');
+    const afterUnhide = textReads;
+    assert.ok(afterUnhide > afterInitial);
+
+    // Closing Find clears FindReading.
+    await act(async () => view.state.find.close());
+    await act(async () => view.state.find.openFind());
+    assert.equal(view.count(), '1/1 messages');
+    assert.ok(textReads > afterUnhide);
+    assert.equal(toolReads, 0);
+  } finally {
+    await view.dispose();
+  }
+});
+
+test('markdown prefilter preserves inline formatting, entities, tabs, and math matches while skipping impossible replies', () => {
+  const rows = [
+    reply('fmt', 'The **release notes** are `ready` today.'),
+    reply('ent', 'alpha &amp; omega'),
+    reply('tab', '>\t\tindented'),
+    reply('math', 'Result: $$\\alpha + \\beta$$'),
+    reply('plain', 'completely unrelated paragraph'),
+  ];
+  assert.deepEqual(
+    findMatches(rows, 'release notes are ready').map((m) => m.key),
+    ['fmt']
+  );
+  assert.deepEqual(
+    findMatches(rows, 'alpha & omega').map((m) => m.key),
+    ['ent']
+  );
+  assert.deepEqual(
+    findMatches(rows, '  indented').map((m) => m.key),
+    ['tab']
+  );
+  assert.deepEqual(
+    findMatches(rows, 'completely').map((m) => m.key),
+    ['plain']
+  );
+  assert.deepEqual(findMatches(rows, 'nonexistent_xyz_token'), []);
+});
+
+test('createFindPainter forward cursor handles split tokens, button exclusions, and setCurrentKey swaps', async () => {
+  const { createFindPainter } = await import('./conversation-find-highlight.ts');
+  class FakeHighlight extends Set {}
+  globalThis.CSS = { highlights: new Map() };
+  globalThis.Highlight = FakeHighlight;
+  const root = document.createElement('div');
+  document.body.append(root);
+  root.innerHTML =
+    '<div class="transcript-virtual-row" data-timeline-key="r1"><article class="message assistant"><div class="message-body">' +
+    '<pre><code><span>ca</span><span>t</span><span> </span><span>c</span><span>at</span><span> </span><span>cat</span></code></pre>' +
+    '<button type="button">cat</button>' +
+    '</div></article></div>' +
+    '<div class="transcript-virtual-row" data-timeline-key="r2"><article class="message assistant"><div class="message-body">' +
+    '<p>another cat here</p>' +
+    '</div></article></div>';
+  const painter = createFindPainter(root);
+  try {
+    painter.paint('cat', 'r1');
+    const hits = globalThis.CSS.highlights.get('conversation-find');
+    const current = globalThis.CSS.highlights.get('conversation-find-current');
+    // r1 has 3 matches (button excluded) -> 1 current + 2 hits; r2 has 1 hit -> total 1 current, 3 hits.
+    assert.equal(current.size, 1);
+    assert.equal(hits.size, 3);
+    for (const range of [...current, ...hits]) {
+      assert.equal(range.toString().toLowerCase(), 'cat');
+    }
+    const r1 = root.querySelector('[data-timeline-key="r1"]');
+    const r2 = root.querySelector('[data-timeline-key="r2"]');
+    assert.equal(r1.getAttribute('data-find-current'), 'text');
+    assert.equal(r2.getAttribute('data-find-current'), null);
+
+    // Stepping to r2 swaps only the affected rows' current highlight without re-walking everything.
+    painter.setCurrentKey('r2');
+    assert.equal(r1.getAttribute('data-find-current'), null);
+    assert.equal(r2.getAttribute('data-find-current'), 'text');
+    assert.equal(current.size, 1);
+    assert.equal(hits.size, 3);
+    const [activeRange] = [...current];
+    assert.ok(r2.contains(activeRange.startContainer));
+  } finally {
+    painter.clear();
+    root.remove();
+    delete globalThis.CSS;
+    delete globalThis.Highlight;
+  }
+});
+
+test('narrowing a query within the same tall row re-centers when the active match offset moves', async () => {
+  const { voidReaderPlace } = await import('./transcript-list-reader-place.ts');
+  class FakeHighlight extends Set {}
+  globalThis.CSS = { highlights: new Map() };
+  globalThis.Highlight = FakeHighlight;
+  const rangeProto = document.createRange().constructor.prototype;
+  const realRangeRect = rangeProto.getBoundingClientRect;
+  const session = 'narrow-same-row-center';
+  const rows = [reply('tall', 'a cat at the top and a catalog far below')];
+  const view = await mountFindHook(rows, { shown: true }, session);
+  try {
+    view.viewport.innerHTML =
+      '<div class="transcript-virtual-row" data-timeline-key="tall"><article class="message assistant"><div class="message-body"><p id="top-p">a cat at the top</p><p id="bot-p">and a catalog far below</p></div></article></div>';
+    const topP = view.viewport.querySelector('#top-p');
+    const botP = view.viewport.querySelector('#bot-p');
+    view.viewport.style.setProperty('--transcript-dock-inset', '100px');
+    Object.defineProperty(view.viewport, 'clientHeight', { configurable: true, value: 600 });
+    Object.defineProperty(view.viewport, 'scrollHeight', { configurable: true, value: 3_000 });
+    view.viewport.scrollTop = 100;
+    view.viewport.getBoundingClientRect = () => ({
+      top: 0,
+      bottom: 600,
+      left: 0,
+      right: 800,
+      width: 800,
+      height: 600,
+    });
+    rangeProto.getBoundingClientRect = function rectForRange() {
+      if (botP.contains(this.startContainer)) {
+        return { top: 1_240, bottom: 1_260, left: 40, right: 120, width: 80, height: 20 };
+      }
+      if (topP.contains(this.startContainer)) {
+        return { top: 440, bottom: 460, left: 40, right: 100, width: 60, height: 20 };
+      }
+      return { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 };
+    };
+    await view.type('cat');
+    voidReaderPlace('iso-pane', session);
+    await act(async () => {
+      await new Promise((resolve) => window.requestAnimationFrame(resolve));
+      await new Promise((resolve) => window.requestAnimationFrame(resolve));
+    });
+    // Usable center = 250; top match center = 450 -> delta +200 -> scrollTop 300.
+    assert.equal(view.viewport.scrollTop, 300);
+
+    // Narrow to 'catalog' in the lower paragraph of the same row 'tall' -> must re-center to the lower match.
+    await view.type('catalog');
+    // Usable center = 250; bottom match center = 1250 -> delta +1000 -> scrollTop 1300.
+    assert.equal(view.viewport.scrollTop, 1_300);
+  } finally {
+    if (realRangeRect) rangeProto.getBoundingClientRect = realRangeRect;
+    else delete rangeProto.getBoundingClientRect;
+    voidReaderPlace('iso-pane', session);
+    await view.dispose();
+    delete globalThis.CSS;
+    delete globalThis.Highlight;
+  }
+});
+
+test('slow pendingReaderPlace across 30+ frames does not expire centering before the row mounts', async () => {
+  const { voidReaderPlace } = await import('./transcript-list-reader-place.ts');
+  class FakeHighlight extends Set {}
+  globalThis.CSS = { highlights: new Map() };
+  globalThis.Highlight = FakeHighlight;
+  const rangeProto = document.createRange().constructor.prototype;
+  const realRangeRect = rangeProto.getBoundingClientRect;
+  const session = 'slow-reader-place';
+  const view = await mountFindHook([reply('hit', 'the needle')], { shown: true }, session);
+  try {
+    view.viewport.style.setProperty('--transcript-dock-inset', '100px');
+    Object.defineProperty(view.viewport, 'clientHeight', { configurable: true, value: 600 });
+    Object.defineProperty(view.viewport, 'scrollHeight', { configurable: true, value: 2_000 });
+    view.viewport.scrollTop = 200;
+    view.viewport.getBoundingClientRect = () => ({
+      top: 0,
+      bottom: 600,
+      left: 0,
+      right: 800,
+      width: 800,
+      height: 600,
+    });
+    rangeProto.getBoundingClientRect = () => ({
+      top: 920,
+      bottom: 940,
+      left: 40,
+      right: 100,
+      width: 60,
+      height: 20,
+    });
+    await view.type('needle');
+    for (let frame = 0; frame < 30; frame += 1) {
+      await act(async () => {
+        await new Promise((resolve) => window.requestAnimationFrame(resolve));
+      });
+    }
+    view.viewport.innerHTML =
+      '<div class="transcript-virtual-row" data-timeline-key="hit"><article class="message assistant"><div class="message-body"><p>the needle</p></div></article></div>';
+    voidReaderPlace('iso-pane', session);
+    await act(async () => {
+      await new Promise((resolve) => window.requestAnimationFrame(resolve));
+      await new Promise((resolve) => window.requestAnimationFrame(resolve));
+    });
+    assert.equal(view.viewport.scrollTop, 880);
+  } finally {
+    if (realRangeRect) rangeProto.getBoundingClientRect = realRangeRect;
+    else delete rangeProto.getBoundingClientRect;
+    voidReaderPlace('iso-pane', session);
+    await view.dispose();
+    delete globalThis.CSS;
+    delete globalThis.Highlight;
+  }
+});
+
+test('stepping between matches keeps MutationObserver alive and re-marks mutated rows immediately', async () => {
+  class FakeHighlight extends Set {}
+  globalThis.CSS = { highlights: new Map() };
+  globalThis.Highlight = FakeHighlight;
+  const RealMutationObserver = globalThis.MutationObserver;
+  let observes = 0;
+  let disconnects = 0;
+  globalThis.MutationObserver = class CountingMutationObserver extends RealMutationObserver {
+    observe(...args) {
+      observes += 1;
+      return super.observe(...args);
+    }
+    disconnect() {
+      disconnects += 1;
+      return super.disconnect();
+    }
+  };
+  const rows = [reply('r1', 'first needle'), reply('r2', 'second needle')];
+  const view = await mountFindHook(rows, { shown: true }, 'observer-direct-update');
+  try {
+    view.viewport.innerHTML =
+      '<div class="transcript-virtual-row" data-timeline-key="r1"><article class="message assistant"><div class="message-body"><p>first needle</p></div></article></div>' +
+      '<div class="transcript-virtual-row" data-timeline-key="r2"><article class="message assistant"><div class="message-body"><p>second needle</p></div></article></div>';
+    assert.equal(observes, 1);
+    assert.equal(disconnects, 0);
+
+    await view.type('needle');
+    assert.equal(view.count(), '1/2 messages');
+    // Stepping with Enter changes currentKey and jumpNonce without tearing down MutationObserver.
+    await view.key('Enter');
+    assert.equal(view.count(), '2/2 messages');
+    assert.equal(observes, 1);
+    assert.equal(disconnects, 0);
+    assert.equal(view.viewport.querySelector('[data-timeline-key="r1"]').getAttribute('data-find-current'), null);
+    assert.equal(view.viewport.querySelector('[data-timeline-key="r2"]').getAttribute('data-find-current'), 'text');
+
+    const r2ActiveRange = [...globalThis.CSS.highlights.get('conversation-find-current')][0];
+    // Mutating r1 updates highlights immediately after act() settles without waiting for requestAnimationFrame.
+    await act(async () => {
+      view.viewport.querySelector('[data-timeline-key="r1"] p').firstChild.data = 'first needle needle';
+    });
+    assert.equal(globalThis.CSS.highlights.get('conversation-find-current').size, 1);
+    assert.equal([...globalThis.CSS.highlights.get('conversation-find-current')][0], r2ActiveRange);
+    assert.equal(globalThis.CSS.highlights.get('conversation-find').size, 2);
+  } finally {
+    await view.dispose();
+    globalThis.MutationObserver = RealMutationObserver;
+    delete globalThis.CSS;
+    delete globalThis.Highlight;
+  }
+});
+
+test('liveEnd jump writes scrollTop before calling pauseFollow', async () => {
+  const { useConversationFind, ConversationFindBar } = await import('./ConversationFindBar.tsx');
+  const { PaneKeyContext } = await import('./pane-key-context.ts');
+  const { SurfaceActiveContext } = await import('./surface-activity.ts');
+  const { defaultSessionLaneStore } = await import('./session-lane-store.ts');
+  class FakeHighlight extends Set {}
+  globalThis.CSS = { highlights: new Map() };
+  globalThis.Highlight = FakeHighlight;
+  const rangeProto = document.createRange().constructor.prototype;
+  const realRangeRect = rangeProto.getBoundingClientRect;
+  const session = 'live-end-scroll-order';
+  const LiveRow = await liveRowComponent(session);
+  const live = {
+    _tag: 'AssistantPart',
+    key: 'live',
+    turnKey: 'live',
+    active: true,
+    live: true,
+    item: { kind: 'assistant', id: 'tail-order', text: 'Looking for the needle' },
+  };
+  await act(async () => {
+    defaultSessionLaneStore.setShownSessionIds([session]);
+    defaultSessionLaneStore.apply({
+      sessionId: session,
+      frameSource: 'live',
+      snapshot: {
+        sessionId: session,
+        busy: true,
+        items: [],
+        streamingTail: { kind: 'assistant', id: 'tail-order', text: 'Looking for the needle', streaming: true },
+      },
+    });
+    await new Promise((resolve) => window.requestAnimationFrame(resolve));
+  });
+  const host = document.createElement('div');
+  const viewport = document.createElement('div');
+  document.body.append(host, viewport);
+  viewport.innerHTML =
+    '<div class="transcript-virtual-row" data-timeline-key="live"><article class="message assistant"><div class="message-body"><p>Looking for the needle</p></div></article></div>';
+  viewport.style.setProperty('--transcript-dock-inset', '100px');
+  Object.defineProperty(viewport, 'clientHeight', { configurable: true, value: 600 });
+  Object.defineProperty(viewport, 'scrollHeight', { configurable: true, value: 1_600 });
+  viewport.scrollTop = 800;
+  viewport.getBoundingClientRect = () => ({ top: 0, bottom: 600, left: 0, right: 800, width: 800, height: 600 });
+  rangeProto.getBoundingClientRect = () => ({ top: 50, bottom: 70, left: 40, right: 100, width: 60, height: 20 });
+
+  const observedScrollTopAtPause = [];
+  let findApi = null;
+  function Pane() {
+    const find = useConversationFind({
+      rows: [reply('a', 'one'), live],
+      sessionKey: session,
+      sessionId: session,
+      viewport: { current: viewport },
+      pauseFollow: () => {
+        observedScrollTopAtPause.push(viewport.scrollTop);
+      },
+      toEnd: () => {},
+      older: null,
+      offered: false,
+    });
+    findApi = find;
+    return React.createElement(
+      React.Fragment,
+      null,
+      find.open ? React.createElement(ConversationFindBar, { find }) : null,
+      React.createElement(LiveRow, { row: live })
+    );
+  }
+  const root = createRoot(host);
+  try {
+    await act(async () =>
+      root.render(
+        React.createElement(
+          SurfaceActiveContext.Provider,
+          { value: true },
+          React.createElement(PaneKeyContext.Provider, { value: 'iso-pane' }, React.createElement(Pane))
+        )
+      )
+    );
+    await act(async () => findApi.openFind());
+    const input = host.querySelector('.conversation-find-input');
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(input, 'needle');
+      input.dispatchEvent(new window.Event('input', { bubbles: true }));
+    });
+    assert.deepEqual(observedScrollTopAtPause, [610]);
+  } finally {
+    if (realRangeRect) rangeProto.getBoundingClientRect = realRangeRect;
+    else delete rangeProto.getBoundingClientRect;
+    await act(async () => root.unmount());
+    host.remove();
+    viewport.remove();
+    await act(async () => defaultSessionLaneStore.clear());
     delete globalThis.CSS;
     delete globalThis.Highlight;
   }

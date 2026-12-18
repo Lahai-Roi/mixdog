@@ -229,3 +229,98 @@ test('identity and live-gzip representations maintain distinct validators on the
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('a release swap between initial stat and body read keeps Content-Length, ETag, CSP, and served bytes consistent', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mixdog-static-swap-race-'));
+  const target = join(dir, 'index.html');
+  const boot = join(dir, 'boot.js');
+  const asset = join(dir, 'app.js');
+  const bootV1 = 'window.mixdogBoot = "swap-v1";';
+  const bootV2 = 'window.mixdogBoot = "swap-v2-longer-payload";';
+  const htmlV1 = `<!doctype html><!--${'a'.repeat(1200)}--><script>${bootV1}</script>`;
+  const htmlV2 = `<!doctype html><!--${'b'.repeat(2400)}--><script>${bootV2}</script>`;
+  const assetV1 = 'console.log("v1");'.repeat(80);
+  const assetV2 = 'console.log("v2-longer");'.repeat(160);
+  writeFileSync(boot, bootV1);
+  writeFileSync(target, htmlV1);
+  writeFileSync(`${target}.br`, brotliCompressSync(htmlV1));
+  writeFileSync(asset, assetV1);
+  writeFileSync(`${asset}.br`, brotliCompressSync(assetV1));
+
+  let swapHtmlOnWriteHead = false;
+  let swapAssetBeforeEtag = false;
+  const server = createServer((req, res) => {
+    const origWriteHead = res.writeHead.bind(res);
+    res.writeHead = (...args) => {
+      if (swapHtmlOnWriteHead) {
+        swapHtmlOnWriteHead = false;
+        writeFileSync(boot, bootV2);
+        writeFileSync(target, htmlV2);
+        writeFileSync(`${target}.br`, brotliCompressSync(htmlV2));
+      }
+      return origWriteHead(...args);
+    };
+    if (req.url === '/app.js') {
+      const origAccept = req.headers['accept-encoding'];
+      let reads = 0;
+      Object.defineProperty(req.headers, 'accept-encoding', {
+        configurable: true,
+        get() {
+          reads += 1;
+          if (swapAssetBeforeEtag && reads === 1) {
+            swapAssetBeforeEtag = false;
+            writeFileSync(`${asset}.br`, brotliCompressSync(assetV2));
+            writeFileSync(asset, assetV2);
+          }
+          return origAccept;
+        },
+      });
+      sendStaticFile(req, res, asset);
+      return;
+    }
+    sendStaticFile(req, res, target);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const get = (path, headers = {}) =>
+    new Promise((resolve, reject) => {
+      const req = request({ host: '127.0.0.1', port: server.address().port, path, method: 'GET', headers }, (res) => {
+        const chunks = [];
+        res.on('data', (chunk) => chunks.push(chunk));
+        res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
+      });
+      req.on('error', reject);
+      req.end();
+    });
+
+  try {
+    // Swap index.html + index.html.br right after verified in-memory snapshots are taken (before body write).
+    swapHtmlOnWriteHead = true;
+    const htmlBr = await get('/', { 'accept-encoding': 'br' });
+    assert.equal(htmlBr.status, 200);
+    assert.equal(htmlBr.headers['content-encoding'], 'br');
+    assert.equal(Number(htmlBr.headers['content-length']), htmlBr.body.length);
+    assert.equal(htmlBr.body.equals(brotliCompressSync(htmlV1)), true);
+    const hash1 = createHash('sha256').update(bootV1).digest('base64');
+    assert.equal(
+      htmlBr.headers['content-security-policy'].match(/script-src[^;]*/)?.[0],
+      `script-src 'self' 'sha256-${hash1}'`
+    );
+
+    // Next request serves the new v2 release cleanly.
+    const htmlV2Res = await get('/', { 'accept-encoding': 'identity' });
+    assert.equal(htmlV2Res.status, 200);
+    assert.equal(Number(htmlV2Res.headers['content-length']), htmlV2Res.body.length);
+    assert.equal(htmlV2Res.body.toString(), htmlV2);
+
+    // Swap precompressed asset between initial stat/selection and staticEtag readFileSnapshot.
+    swapAssetBeforeEtag = true;
+    const assetBr = await get('/app.js', { 'accept-encoding': 'br' });
+    assert.equal(assetBr.status, 200);
+    assert.equal(assetBr.headers['content-encoding'], 'br');
+    assert.equal(Number(assetBr.headers['content-length']), assetBr.body.length);
+    assert.equal(assetBr.body.equals(brotliCompressSync(assetV2)), true);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

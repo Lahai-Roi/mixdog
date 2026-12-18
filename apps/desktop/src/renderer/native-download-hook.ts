@@ -40,5 +40,6 @@ export function installNativeDownloadHook(doc: Document): () => void {
     doc.removeEventListener('click', onClick, true);
     urls.createObjectURL = create;
     urls.revokeObjectURL = revoke;
+    blobs.clear();
   };
 }

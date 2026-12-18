@@ -1,4 +1,4 @@
-import { useId } from 'react';
+import { memo, useId } from 'react';
 import type { DesktopAgentActivityState } from '../shared/agent-activity';
 import type { DesktopAgentPoolRow } from '../shared/contract';
 import { AgentRowElapsed, AgentRowFrame } from './agent-activity-groups';
@@ -45,7 +45,7 @@ function finishClock(ms: number): string {
  *  An agent at work is marked data-working; its name stays a row name. Its
  *  tooltip and description say the rest: the model, the step in hand, a
  *  finished agent's worked time and the ledger total. */
-export function AgentIslandRow({
+export const AgentIslandRow = memo(function AgentIslandRow({
   node,
   state,
   finished,
@@ -62,7 +62,7 @@ export function AgentIslandRow({
   state: DesktopAgentActivityState;
   /** Idle, done, failed or cancelled. */
   finished: boolean;
-  clock: number;
+  clock?: number;
   /** The row's ledger total; undefined while the ledger has no figure for it. */
   tokens: number | undefined;
   /** `tokens` counts only the calls whose usage was reported. */
@@ -155,7 +155,7 @@ export function AgentIslandRow({
       )}
     </AgentRowFrame>
   );
-}
+});
 
 /** An agent row's ledger total in words ("1.6k tokens"), a floor's note on a line of its own; empty while the
  *  ledger has no figure for it. */

@@ -1947,7 +1947,6 @@ function disposeDesktopResources(): Promise<void> {
   stopCrashHandlerWatch = null;
   // Toasts this app still shows go with it.
   hostRole.host.closeNotifications();
-  void hostRole.host.egoRemote?.stop().catch(() => undefined);
   startupMemory.dispose();
   if (diagnosticsMemoryTimer) {
     clearInterval(diagnosticsMemoryTimer);
@@ -2028,10 +2027,23 @@ function disposeDesktopResources(): Promise<void> {
         ]);
       }
     })();
+    const egoRemoteCleanup = (() => {
+      const stop = hostRole.host.egoRemote?.stop();
+      if (!stop) return Promise.resolve();
+      let timer: NodeJS.Timeout | null = null;
+      return Promise.race([
+        stop.catch(() => undefined),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, 1_000);
+          timer.unref();
+        }),
+      ]).finally(() => {
+        if (timer) clearTimeout(timer);
+      });
+    })();
     const cleanup = Promise.all([
       browserAndComputerCleanup,
-      // Quit detaches from every server: this process's connections to their cores close (the core closes the tunnels; the servers'
-      // daemons keep running).
+      egoRemoteCleanup,
       serverConnections.closeAll(),
       Promise.resolve(stopHostListsFeed()),
       Promise.resolve(corePortRelay.dispose()),
@@ -2146,7 +2158,7 @@ const quitSequence = createDesktopQuitSequence({
     windowIpcDisposers.clear();
     await disposeDesktopResources();
     await stopLocalCore();
-    await localRelayHost.stop({ preserve: releaseCoreAtQuit });
+    await localRelayHost.stop({ preserve: coreHandedOff });
   },
   // A teardown step that never settles (a detach or a stop waiting on a hung core) must not keep the quitting app, its core and
   // the single-instance lock alive: the next launch would wait on them behind a black window.
@@ -2157,11 +2169,14 @@ const quitSequence = createDesktopQuitSequence({
       corePid: localCoreProcess?.pid ?? null,
     });
     if (coreHandedOff) return;
-    await forceEndCore(localCoreProcess, {
-      by: 'desktop-quit-teardown-timeout',
-      reason: `quit teardown timed out after ${DESKTOP_QUIT_TEARDOWN_TIMEOUT_MS}ms`,
-      waitForExit: true,
-    });
+    await Promise.allSettled([
+      forceEndCore(localCoreProcess, {
+        by: 'desktop-quit-teardown-timeout',
+        reason: `quit teardown timed out after ${DESKTOP_QUIT_TEARDOWN_TIMEOUT_MS}ms`,
+        waitForExit: true,
+      }),
+      localRelayHost.stop({ preserve: false }),
+    ]);
   },
   exit: () => {
     quitAfterDispose = true;
@@ -2749,7 +2764,6 @@ function createDesktopPetController(): DesktopPet {
           contextIsolation: true,
           sandbox: true,
           nodeIntegration: false,
-          backgroundThrottling: false,
         },
       });
       tagRendererSurface(window, 'desktop-pet');
@@ -3689,9 +3703,10 @@ if (holdsSingleInstanceLock) {
   openLinkedSession(primaryActivation, process.argv);
 
   loginShellEnvironmentReady = adoptLoginShellEnvironment();
-  void localRelayHost.start().catch(() => undefined);
+  void loginShellEnvironmentReady
+    .then(() => (appQuitting() ? undefined : localRelayHost.start()))
+    .catch(() => undefined);
   startDaemonService();
-
   void app
     .whenReady()
     .then(async () => {

@@ -262,3 +262,77 @@ test('an Ego page makes no WebRTC offer: its JPEG frames and relay input stay th
   await ego.unmount();
   delete globalThis.RTCPeerConnection;
 });
+
+test('stale Ego tab falls back to lobby once non-empty Ego tab list arrives without it', async () => {
+  const { api, state } = tabsApi([tab('main-browser-ego-home'), tab('main-browser-ego-live')]);
+  const streams = [];
+  const hook = await renderHook(() =>
+    useRemoteBrowserTabs({
+      api,
+      active: true,
+      sessionId: 'main-browser-ego-stale',
+      streamId: 'main-browser-ego-stale',
+      setStreamId: (next) => streams.push(next),
+      setActionFailure() {},
+    })
+  );
+  await waitFor(() => streams.includes('main-browser-ego-home'));
+  assert.deepEqual(streams, ['main-browser-ego-home']);
+  await hook.unmount();
+
+  // An empty list (e.g. Ego disabled) does not fall back to the lobby.
+  const emptyApi = tabsApi([tab('main-browser-1')]).api;
+  const emptyStreams = [];
+  const emptyHook = await renderHook(() =>
+    useRemoteBrowserTabs({
+      api: emptyApi,
+      active: true,
+      sessionId: 'main-browser-ego-stale',
+      streamId: 'main-browser-ego-stale',
+      setStreamId: (next) => emptyStreams.push(next),
+      setActionFailure() {},
+    })
+  );
+  await act(async () => new Promise((resolve) => setTimeout(resolve, 20)));
+  assert.deepEqual(emptyStreams, []);
+  await emptyHook.unmount();
+  void state;
+});
+
+test('closeTab ignores lobby and openTab rejects disallowed Ego URLs without creating about:blank', async () => {
+  const closed = [];
+  const controls = [];
+  const failures = [];
+  const { api } = tabsApi([tab('main-browser-ego-home'), tab('main-browser-ego-abc')]);
+  const fullApi = {
+    ...api,
+    remoteBrowserCloseTab: async (id) => closed.push(id),
+    remoteBrowserControl: async (sessionId, control) => {
+      controls.push([sessionId, control]);
+      if (control.type === 'navigate') throw new Error('This address is not allowed.');
+      return {};
+    },
+  };
+  const hook = await renderHook(() =>
+    useRemoteBrowserTabs({
+      api: fullApi,
+      active: true,
+      sessionId: 'main-browser-ego-home',
+      streamId: 'main-browser-ego-home',
+      setStreamId() {},
+      setActionFailure: (msg) => failures.push(msg),
+    })
+  );
+  await waitFor(() => hook.result.current.tabs.length === 2);
+  await act(async () => hook.result.current.closeTab('main-browser-ego-home'));
+  assert.deepEqual(closed, []);
+  assert.deepEqual(
+    hook.result.current.tabs.map((entry) => entry.id),
+    ['main-browser-ego-home', 'main-browser-ego-abc']
+  );
+
+  await act(async () => hook.result.current.openTab('https://blocked.test/'));
+  assert.deepEqual(controls, [['main-browser-ego-home', { type: 'navigate', url: 'https://blocked.test/' }]]);
+  assert.match(failures.at(-1), /not allowed/);
+  await hook.unmount();
+});

@@ -47,6 +47,8 @@ let failedReadsChars = 0;
 const requests = new Map<string, object>();
 /** Rows waiting on a read, by its key: a read wakes only its own row. */
 const listeners = new Map<string, Set<() => void>>();
+/** Rows actively displaying a payload (expanded or manually opened), by key. */
+const pins = new Map<string, Set<object>>();
 /** Prefetches waiting for a slot, oldest first, by the element that asked. */
 const holders = new Map<string, Set<object>>();
 const queued: { key: string; sessionId: string; id: string; owner: object; replayToken: string | undefined }[] = [];
@@ -199,26 +201,39 @@ function retainUnobservedRead(key: string, state: SettledReadState): void {
   enforceRendererCacheBudget();
 }
 
-function subscribeKey(key: string, listener: () => void): () => void {
-  const wasObserved = listeners.has(key);
+function subscribeKey(key: string, listener: () => void, pin: boolean): () => void {
   const set = listeners.get(key) ?? new Set<() => void>();
   listeners.set(key, set);
   set.add(listener);
-  if (!wasObserved) {
-    const keptChars = retainedReads.get(key);
-    untrackRead(key);
-    const state = reads.get(key);
-    if (state?.status === 'done') {
-      trackObservedRead(key, keptChars ?? estimateRetainedChars(state.output, FULL_TOOL_OUTPUT_MEASURE_LIMIT));
+  const pinToken = pin ? {} : null;
+  if (pinToken) {
+    const wasPinned = pins.has(key);
+    const pinSet = pins.get(key) ?? new Set<object>();
+    pins.set(key, pinSet);
+    pinSet.add(pinToken);
+    if (!wasPinned) {
+      const keptChars = retainedReads.get(key);
+      untrackRead(key);
+      const state = reads.get(key);
+      if (state?.status === 'done') {
+        trackObservedRead(key, keptChars ?? estimateRetainedChars(state.output, FULL_TOOL_OUTPUT_MEASURE_LIMIT));
+      }
     }
   }
   return () => {
     set.delete(listener);
-    if (!set.size && listeners.get(key) === set) {
-      listeners.delete(key);
-      untrackObservedRead(key);
-      const state = reads.get(key);
-      if (state && state.status !== 'loading') retainUnobservedRead(key, state);
+    if (!set.size && listeners.get(key) === set) listeners.delete(key);
+    if (pinToken) {
+      const pinSet = pins.get(key);
+      if (pinSet) {
+        pinSet.delete(pinToken);
+        if (!pinSet.size && pins.get(key) === pinSet) {
+          pins.delete(key);
+          untrackObservedRead(key);
+          const state = reads.get(key);
+          if (state && state.status !== 'loading') retainUnobservedRead(key, state);
+        }
+      }
     }
   };
 }
@@ -238,6 +253,7 @@ export function resetFullToolOutputs(): void {
   requests.clear();
   holders.clear();
   queued.length = 0;
+  pins.clear();
   queuedKeys.clear();
   prefetching = 0;
   historyPagesPending = 0;
@@ -266,6 +282,7 @@ export function releaseFullToolOutputs(sessionId: string): void {
   }
   for (const key of requests.keys()) if (key.startsWith(prefix)) requests.delete(key);
   for (const key of holders.keys()) if (key.startsWith(prefix)) holders.delete(key);
+  for (const key of pins.keys()) if (key.startsWith(prefix)) pins.delete(key);
   for (let index = queued.length - 1; index >= 0; index -= 1) {
     const entry = queued[index];
     if (entry?.sessionId === sessionId) {
@@ -334,7 +351,7 @@ function startRead(key: string, sessionId: string, id: string, prefetch: boolean
         ...(token ? { replayToken: token } : {}),
       });
     }
-    if (!listeners.has(key)) {
+    if (!pins.has(key)) {
       untrackObservedRead(key);
       retainUnobservedRead(key, state);
     } else if (state.status === 'done') {
@@ -424,7 +441,7 @@ export function releaseToolOutputPrefetch(owner: object): void {
   for (const [key, asked] of [...holders]) {
     if (!asked.delete(owner) || asked.size) continue;
     holders.delete(key);
-    if (!listeners.has(key) && reads.get(key)?.status === 'done') evictRead(key);
+    if (!pins.has(key) && reads.get(key)?.status === 'done') evictRead(key);
   }
 }
 
@@ -522,13 +539,17 @@ export function useFullToolOutput(sessionId: string, item: TranscriptItem, wante
   // Read by a member's id, the answer is that member's: only its diff belongs to this card.
   const memberRead = item.id != null && id !== String(item.id);
   const key = fullToolOutputKey(sessionId, item);
+  const wasWantedKeyRef = useRef('');
+  if (wanted) wasWantedKeyRef.current = key;
+  const collapsed = !wanted && wasWantedKeyRef.current === key;
+  const pin = surfaceActive && !collapsed;
   const subscribe = useCallback(
-    (listener: () => void) => (surfaceActive ? subscribeKey(key, listener) : () => {}),
-    [key, surfaceActive]
+    (listener: () => void) => (surfaceActive ? subscribeKey(key, listener, pin) : () => {}),
+    [key, pin, surfaceActive]
   );
   const state = useSyncExternalStore(
     subscribe,
-    () => (surfaceActive ? (reads.get(key) ?? failedReads.get(key)) : undefined),
+    () => (pin ? (reads.get(key) ?? failedReads.get(key)) : undefined),
     () => undefined
   );
   const status =

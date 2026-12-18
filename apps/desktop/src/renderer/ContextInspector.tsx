@@ -370,6 +370,7 @@ export function ContextInspector({
     closePreview();
     setExpanded({});
     setCategory(key);
+    if (MESSAGE_PARTS.has(key)) setMessagesOpen(true);
   };
   const calibration = inspection.calibration;
   const calibrated = calibration?.source === 'provider';
@@ -538,6 +539,7 @@ export function ContextInspector({
                   type="button"
                   className="context-mix-row context-tree-head"
                   data-context-group={node.key}
+                  data-hot={!messagesOpen && node.children.some((child) => child.key === hovered) ? 'true' : undefined}
                   aria-expanded={messagesOpen}
                   aria-label={label}
                   onClick={() => setMessagesOpen((open) => !open)}

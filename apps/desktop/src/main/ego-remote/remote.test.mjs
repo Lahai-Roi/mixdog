@@ -26,9 +26,11 @@ function fixture({
   gated = false,
   frameTreeGate = null,
   stopScreencastGate = null,
+  setDeviceMetricsGate = null,
+  startScreencastGate = null,
   urlFails = (raw) => raw.startsWith('chrome:'),
 } = {}) {
-  const state = { enabled, running, tabs: [{ targetId: 'T1', title: 'One', url: 'https://one.test/' }] };
+  const state = { enabled, running, tabsFails: false, tabs: [{ targetId: 'T1', title: 'One', url: 'https://one.test/' }] };
   const log = {
     cdp: [],
     requests: [],
@@ -48,7 +50,10 @@ function fixture({
     request: async (op, body = {}) => {
       log.requests.push([op, body]);
       if (op === 'status') return { spaceId: 7 };
-      if (op === 'tabs') return { tabs: state.tabs.map((tab) => ({ ...tab })) };
+      if (op === 'tabs') {
+        if (state.tabsFails) throw new Error(typeof state.tabsFails === 'string' ? state.tabsFails : 'ego_unavailable');
+        return { tabs: state.tabs.map((tab) => ({ ...tab })) };
+      }
       if (op === 'createTab') {
         state.tabs.push({ targetId: `T${state.tabs.length + 1}`, title: '', url: body.url });
         return { targetId: state.tabs.at(-1).targetId };
@@ -67,6 +72,8 @@ function fixture({
           if (frameTreeGate) await frameTreeGate;
           return { result: { frameTree: { frame: { id: 'main' } } } };
         }
+        if (body.method === 'Emulation.setDeviceMetricsOverride' && setDeviceMetricsGate) await setDeviceMetricsGate;
+        if (body.method === 'Page.startScreencast' && startScreencastGate) await startScreencastGate;
         if (body.method === 'Page.stopScreencast' && stopScreencastGate) await stopScreencastGate;
         return { result: {} };
       }
@@ -532,6 +539,7 @@ test('a blocked page’s title is never stored or leaked when navigating back to
   const blockedEntry = f.remote.tabs().find((tab) => tab.id === id);
   assert.deepEqual([blockedEntry.url, blockedEntry.title], ['', EGO_BLOCKED_MESSAGE]);
   const before = f.log.frames.length;
+  f.state.tabs = [{ targetId: 'T1', title: '', url: 'https://safe.test/' }];
   f.emit('T1', 'Page.frameNavigated', { frame: { id: 'main', url: 'https://safe.test/' } });
   await flush();
   await flush();
@@ -592,4 +600,177 @@ test('consecutive blocked navigations while stopScreencast is in flight still pu
   const cleared = f.log.frames.slice(before);
   assert.ok(cleared.length > 0, 'a clearing frame must still be published');
   assert.deepEqual([cleared.at(-1).url, cleared.at(-1).title, cleared.at(-1).image], ['', EGO_BLOCKED_MESSAGE, undefined]);
+});
+
+test('resize followed by stopView during async fit never reinstalls view or restarts screencast', async () => {
+  let resolveMetrics = () => {};
+  const setDeviceMetricsGate = new Promise((resolve) => {
+    resolveMetrics = resolve;
+  });
+  const f = fixture({ setDeviceMetricsGate, idleMs: 30 });
+  await f.remote.stream(HOME, OPTIONS);
+  const [id] = f.tabIds();
+  await f.remote.stream(id, OPTIONS);
+  await f.remote.stream(HOME, null);
+  const startsBefore = f.log.cdp.filter(([, method]) => method === 'Page.startScreencast').length;
+  const framesBefore = f.log.frames.length;
+
+  const resizing = f.remote.stream(id, { ...OPTIONS, fit: FIT });
+  await flush();
+  await f.remote.stream(id, null);
+  resolveMetrics();
+  await resizing;
+  await flush();
+
+  assert.equal(f.log.cdp.filter(([, method]) => method === 'Page.startScreencast').length, startsBefore);
+  assert.equal(f.log.frames.length, framesBefore);
+  assert.deepEqual(f.log.indicator, ['show', 'close']);
+  await wait(60);
+  assert.equal(f.log.disposed, 1);
+});
+
+test('startScreencast rejection clears tab.view and arms idle shutdown without leaking indicator', async () => {
+  const f = fixture({ cdpFails: { 'Page.startScreencast': true }, idleMs: 30 });
+  await f.remote.stream(HOME, OPTIONS);
+  const [id] = f.tabIds();
+  await f.remote.stream(HOME, null);
+  await assert.rejects(f.remote.stream(id, OPTIONS), /refused/);
+  assert.deepEqual(f.log.indicator, ['show', 'close', 'show', 'close']);
+  await wait(60);
+  assert.equal(f.log.disposed, 1);
+});
+
+test('startLobby failure does not stick unavailable state across recovery', async () => {
+  const f = fixture();
+  f.state.tabsFails = 'sync_error';
+  await assert.rejects(f.remote.stream(HOME, OPTIONS), /sync_error/);
+  assert.deepEqual(f.log.indicator, []);
+  f.state.tabsFails = false;
+  await f.remote.stream(HOME, OPTIONS);
+  assert.equal(f.log.frames.at(-1).title, 'Ego Lite is ready. Open a tab to start.');
+  assert.deepEqual(f.log.indicator, ['show']);
+});
+
+test('expired/unknown tab ID does not launch a worker, and sync deletion publishes statusFrame', async () => {
+  const cold = fixture();
+  await assert.rejects(cold.remote.stream('main-browser-ego-stale', OPTIONS), /no longer available/);
+  assert.equal(cold.log.started, 0);
+  assert.equal(cold.log.frames.filter((frame) => frame.sessionId === 'main-browser-ego-stale').length, 1);
+  assert.equal(cold.log.frames.at(-1).title, 'Ego Lite tab is no longer available.');
+
+  const f = fixture({ pollMs: 15 });
+  const id = await openTab(f);
+  f.state.tabs = [];
+  await wait(45);
+  assert.equal(
+    f.log.frames.some((frame) => frame.sessionId === id && frame.title === 'Ego Lite tab is no longer available.'),
+    true
+  );
+});
+
+test('Ego.sessionInvalidated resets screencast state and restarts stream on recovery', async () => {
+  const f = fixture();
+  const id = await openTab(f, { ...OPTIONS, fit: FIT });
+  const startsBefore = f.log.cdp.filter(([, method]) => method === 'Page.startScreencast').length;
+  f.emit('T1', 'Ego.sessionInvalidated', {});
+  await flush();
+  await flush();
+  assert.equal(f.log.cdp.filter(([, method]) => method === 'Page.startScreencast').length, startsBefore + 1);
+  f.emit('T1', 'Page.screencastFrame', { data: JPEG_BASE64, sessionId: 8, metadata: { deviceWidth: 390, deviceHeight: 700 } });
+  assert.equal(f.log.frames.at(-1).sessionId, id);
+  assert.equal(f.log.frames.at(-1).image.mimeType, 'image/jpeg');
+});
+
+test('iframe loading events are ignored and main-frame loading transitions notify tabsChanged', async () => {
+  const f = fixture();
+  const id = await openTab(f);
+  const loadingOf = () => f.remote.tabs().find((tab) => tab.id === id).loading;
+  const before = f.log.tabsChanged;
+  f.emit('T1', 'Page.frameStartedLoading', { frameId: 'child' });
+  await flush();
+  assert.equal(loadingOf(), false);
+  assert.equal(f.log.tabsChanged, before);
+
+  f.emit('T1', 'Page.frameStartedLoading', { frameId: 'main' });
+  await flush();
+  assert.equal(loadingOf(), true);
+  assert.equal(f.log.tabsChanged, before + 1);
+
+  f.emit('T1', 'Page.frameStoppedLoading', { frameId: 'child' });
+  await flush();
+  assert.equal(loadingOf(), true);
+
+  f.emit('T1', 'Page.frameStoppedLoading', { frameId: 'main' });
+  await flush();
+  assert.equal(loadingOf(), false);
+  assert.equal(f.log.tabsChanged, before + 2);
+});
+
+test('JS dialog events publish dialog metadata and answer-dialog forwards to Page.handleJavaScriptDialog', async () => {
+  const f = fixture();
+  const id = await openTab(f);
+  f.emit('T1', 'Page.javascriptDialogOpening', { type: 'prompt', message: 'Your name?', defaultPrompt: 'Ada' });
+  assert.deepEqual(f.log.frames.at(-1).dialog, {
+    id: 'dialog_1',
+    type: 'prompt',
+    message: 'Your name?',
+    defaultPrompt: 'Ada',
+  });
+  await f.remote.control(id, {
+    type: 'answer-dialog',
+    documentId: 'p1:1',
+    requestId: 'dialog_1',
+    accept: true,
+    promptText: 'Grace',
+  });
+  assert.deepEqual(f.log.cdp.at(-1), ['T1', 'Page.handleJavaScriptDialog', { accept: true, promptText: 'Grace' }]);
+  assert.equal(f.log.frames.at(-1).dialog, undefined);
+
+  f.emit('T1', 'Page.javascriptDialogOpening', { type: 'alert', message: 'Hi' });
+  assert.equal(f.log.frames.at(-1).dialog.type, 'alert');
+  f.emit('T1', 'Page.javascriptDialogClosed', { result: true, userInput: '' });
+  assert.equal(f.log.frames.at(-1).dialog, undefined);
+});
+
+test('HiDPI JS dialog frame preserves CSS viewportWidth and viewportHeight', async () => {
+  const f = fixture();
+  const id = await openTab(f, { ...OPTIONS, fit: FIT });
+  f.emit('T1', 'Page.screencastFrame', {
+    data: JPEG_BASE64,
+    sessionId: 1,
+    metadata: { deviceWidth: 390, deviceHeight: 700 },
+  });
+  f.emit('T1', 'Page.javascriptDialogOpening', { type: 'alert', message: 'HiDPI dialog' });
+  const opened = f.log.frames.at(-1);
+  assert.equal(opened.dialog.message, 'HiDPI dialog');
+  assert.deepEqual([opened.width, opened.height], [120, 240]);
+  assert.deepEqual([opened.viewportWidth, opened.viewportHeight], [390, 700]);
+
+  await f.remote.control(id, {
+    type: 'answer-dialog',
+    documentId: 'p1:1',
+    requestId: 'dialog_1',
+    accept: true,
+  });
+  const answered = f.log.frames.at(-1);
+  assert.equal(answered.dialog, undefined);
+  assert.deepEqual([answered.width, answered.height], [120, 240]);
+  assert.deepEqual([answered.viewportWidth, answered.viewportHeight], [390, 700]);
+});
+
+test('stopView during await ensureBridge never recreates view or restarts screencast', async () => {
+  const f = fixture({ idleMs: 30 });
+  await f.remote.stream(HOME, OPTIONS);
+  const [id] = f.tabIds();
+  await f.remote.stream(HOME, null);
+  const startsBefore = f.log.cdp.filter(([, method]) => method === 'Page.startScreencast').length;
+
+  const startingView = f.remote.stream(id, { ...OPTIONS, fit: FIT });
+  await f.remote.stream(id, null);
+  await startingView;
+
+  assert.equal(f.log.cdp.filter(([, method]) => method === 'Page.startScreencast').length, startsBefore);
+  assert.deepEqual(f.log.indicator, ['show', 'close']);
+  await wait(60);
+  assert.equal(f.log.disposed, 1);
 });
