@@ -110,7 +110,6 @@ jobs:
             --features mixdog-core/count-work,mixdog-core/replay-bytes,mixdog-core/test-support,mixdog-ai/count-work,mixdog-ai/replay-bytes,mixdog-ai/test-support,mixdog-ai/virtual-clock,mixdog-core-session/crash-gates,mixdog-core-session/replay-settled,mixdog-core-session/test-support,mixdog-core-session/virtual-clock \
             -p mixdog-acp \
             -p mixdog-agent \
-            -p mixdog-ai \
             -p mixdog-app-protocol \
             -p mixdog-app-protocol-params \
             -p mixdog-app-server-daemon \
@@ -120,6 +119,18 @@ jobs:
             -p mixdog-core-domains \
             -p mixdog-core-session \
             -p mixdog-store
+
+      # mixdog-ai's catalog refresh test needs a reader thread to run while a refresh lands; beside the other crates' 8,000
+      # tests the runner can starve it, so the crate runs on its own.
+      - name: Test mixdog-ai
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/test-env.sh"
+          cargo nextest run --locked \
+            --manifest-path native/core/Cargo.toml \
+            --config-file native/core/.config/nextest.toml --profile ci \
+            --no-tests=fail -p mixdog-ai \
+            --features mixdog-ai/count-work,mixdog-ai/replay-bytes,mixdog-ai/test-support,mixdog-ai/virtual-clock
 
       # The shell delivery cap, the shell file-read note and grep's inline limit take the Freedog knobs (Phase 2b).
       - name: Test mixdog-tools
