@@ -204,7 +204,8 @@ test("the composer island's head reads as its segment, a failure is its row's st
   const failed = row('stalled').closest('.agent-pool-row');
   assert.match(failed.title, /Failed/);
   assert.ok(failed.querySelector('[data-glyph="failed"]'));
-  assert.equal(failed.querySelector('.agent-row-meta-sep'), null);
+  assert.equal(failed.querySelector('.agent-row-worked')?.textContent, '0:40');
+  assert.ok(failed.querySelector('.agent-row-meta-sep'));
   // "Agents 1 ●": the name, how many are in progress (the failed and the rested one are not), the mark; no state
   // counts beside it.
   assert.equal(document.querySelector('.composer-island-phead').textContent, 'Agents1');

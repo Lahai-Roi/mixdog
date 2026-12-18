@@ -28,9 +28,35 @@ function stepGlyph(state: DesktopAgentActivityState, finished: boolean): StepGly
   return finished ? 'complete' : 'active';
 }
 
-/** How long a finished agent's last turn ran; 0 unless the pool still holds that turn's start. */
-function workedMs(agent: DesktopAgentPoolRow, end: number): number {
+const LAST_TURN_START_CAP = 256;
+const lastTurnStarts = new Map<string, number>();
+
+function turnStartKey(ownerSessionId: string, agent: DesktopAgentPoolRow): string {
+  const id = String(agent.sessionId || agent.tag || '').trim();
+  return id ? `${ownerSessionId}\u0000${id}` : '';
+}
+
+function rememberTurnStart(ownerSessionId: string, agent: DesktopAgentPoolRow): void {
   const start = timeMs(agent.turnStartedAt);
+  const key = turnStartKey(ownerSessionId, agent);
+  if (!start || !key) return;
+  if (lastTurnStarts.has(key)) lastTurnStarts.delete(key);
+  lastTurnStarts.set(key, start);
+  if (lastTurnStarts.size > LAST_TURN_START_CAP) {
+    const oldest = lastTurnStarts.keys().next().value;
+    if (oldest !== undefined) lastTurnStarts.delete(oldest);
+  }
+}
+
+/** How long a finished agent ran: prefers the turn's start (direct or remembered while active) and falls back to `startedAt` when the pool cleared `turnStartedAt` on settle. */
+function workedMs(ownerSessionId: string, agent: DesktopAgentPoolRow, end: number): number {
+  const key = turnStartKey(ownerSessionId, agent);
+  const remembered = key ? lastTurnStarts.get(key) ?? 0 : 0;
+  const direct = timeMs(agent.turnStartedAt);
+  const start =
+    (direct && end > direct ? direct : 0) ||
+    (remembered && end > remembered ? remembered : 0) ||
+    timeMs(agent.startedAt);
   return start && end > start ? end - start : 0;
 }
 
@@ -113,8 +139,9 @@ export const AgentIslandRow = memo(function AgentIslandRow({
   const { agent } = node;
   const statusId = useId();
   const detailId = useId();
+  if (!finished) rememberTurnStart(ownerSessionId, agent);
   const end = finished ? agentFinishedAtMs(agent) : 0;
-  const worked = end ? workedMs(agent, end) : 0;
+  const worked = end ? workedMs(ownerSessionId, agent, end) : 0;
   const routeAgent = finished ? rememberedRoute(ownerSessionId, agent) : agent;
   const { model, text: routeText } = useAgentRouteText(routeAgent);
   const outcome = finished && end ? agentStateWord(state) : '';
