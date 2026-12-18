@@ -169,6 +169,7 @@ export function createHostApi({
     rendererDiagnostic: (diagnostic) => sendQuietly(DESKTOP_IPC.rendererDiagnostic, diagnostic),
     rendererReady: () => sendQuietly(DESKTOP_IPC.rendererReady),
     acknowledgeWhatsNew: (version) => sendQuietly(DESKTOP_IPC.acknowledgeWhatsNew, version),
+    reloadInterface: () => sendQuietly(DESKTOP_IPC.reloadInterface),
     readPaneLayoutFile: () => ipcRenderer.sendSync(DESKTOP_IPC.readPaneLayoutFile),
     writePaneLayoutFile: (layout) => ipcRenderer.send(DESKTOP_IPC.writePaneLayoutFile, layout),
     readRendererCache: (name) => ipcRenderer.sendSync(DESKTOP_IPC.readRendererCache, name),

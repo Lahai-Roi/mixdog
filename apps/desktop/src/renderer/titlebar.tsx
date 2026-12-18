@@ -3,6 +3,7 @@
 // and the Windows caption reserve. The updater lives in the activity rail.
 import { useEffect, useLayoutEffect, useState, useSyncExternalStore, type ComponentType } from 'react';
 import { createPortal } from 'react-dom';
+import { RotateCw } from 'lucide-react';
 
 import desktopPackage from '../../package.json';
 import { t } from './i18n';
@@ -74,6 +75,26 @@ function useWhatsNewDialogs() {
   );
 }
 
+/** This PC's app window reloads its own interface (main's `reloadInterface`, the tray's item); a browser, the phone and
+ *  windows without the host bridge show nothing. */
+function ReloadInterfaceButton() {
+  const reload = typeof window === 'undefined' ? undefined : window.mixdogDesktop?.reloadInterface;
+  if (typeof reload !== 'function') return null;
+  const label = t('Reload interface');
+  return (
+    <button
+      type="button"
+      className="icon-button titlebar-reload"
+      aria-label={label}
+      data-tooltip={label}
+      data-tooltip-side="bottom"
+      onClick={() => reload()}
+    >
+      <RotateCw size={14} aria-hidden="true" />
+    </button>
+  );
+}
+
 export function DesktopTitlebar() {
   const phoneLayout = useMobileRemoteSurface();
   const windowsCaptionControls = useWindowControlsOverlayVisible();
@@ -97,6 +118,7 @@ export function DesktopTitlebar() {
           brand button and drawer carry the same information. */}
       {!phoneLayout && <RemotePcSwitcher />}
       <div className="titlebar-spacer" aria-hidden="true" />
+      {!phoneLayout && <ReloadInterfaceButton />}
       {windowsCaptionControls && <div className="titlebar-caption-space" aria-hidden="true" />}
       {dialogs}
     </header>

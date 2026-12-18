@@ -72,7 +72,8 @@ function selectionLabel(selection: WorkspaceSelection | null): string {
   }
 }
 
-const RETAINED_CONVERSATIONS = 2;
+/** Conversations kept mounted past the ones shown: a phone holds few, a desktop's frequent tabs switch back at once. */
+const RETAINED_CONVERSATIONS = { phone: 2, desktop: 6 } as const;
 
 /** After a conversation in its pane's presentation: when nothing in the conversation answers for when it can be shown
  *  (`usePanePresentation`), it is shown as it is, in the commit that mounts it. */
@@ -268,7 +269,7 @@ export function PaneWorkspace({
   const { conversationLeaves, releaseGateFor, presentOwner, keepOwner } = usePaneConversationOwners(
     workspace,
     paneSurfaceHandoffs,
-    RETAINED_CONVERSATIONS,
+    mobileSurface ? RETAINED_CONVERSATIONS.phone : RETAINED_CONVERSATIONS.desktop,
     true
   );
   useRetirePaneSurfaceHandoffs(paneSurfaceHandoffs, conversationLeaves, retireHandoffs);

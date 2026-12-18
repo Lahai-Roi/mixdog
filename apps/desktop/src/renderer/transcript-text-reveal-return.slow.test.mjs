@@ -2,7 +2,7 @@
 // (test-support/session-switch-*): what the reply received while the reader was away, and what it receives after.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { rig } from './test-support/session-switch-transcript.mjs';
+import { COLD, rig } from './test-support/session-switch-transcript.mjs';
 
 const words = (word, count) => `${word} `.repeat(count);
 const open = (id) => new Function('rig', `rig.ws.open(rig.ws.session('${id}'));`);
@@ -92,8 +92,8 @@ test('back to a kept session whose reply streamed on while the reader was away: 
 
 test('back to a session the pane let go whose reply streamed on meanwhile: shown whole when it is revealed, paced only from there', async (t) => {
   const p = await rig(t);
-  // With three sessions after it, A is let go: back to it, its list mounts anew and enters.
-  await leftStreaming(p, ['B', 'C', 'D']);
+  // With COLD after it, A is let go: back to it, its list mounts anew and enters.
+  await leftStreaming(p, COLD);
   const act = new Function('rig', `rig.core.stream('A', ${JSON.stringify(away)}); rig.ws.open(rig.ws.session('A'));`);
   const back = await paintedFrames(p, act, KEY, { until: squashed(first + away) });
   t.diagnostic(JSON.stringify(back));
@@ -179,13 +179,13 @@ test('back to a kept session the reader left with its reply still revealing: it 
 
 test('back to a session the pane let go while its reply was still revealing: shown whole when it is revealed', async (t) => {
   const p = await rig(t);
-  const { left } = await leaveRevealing(p, ['B', 'C', 'D']);
+  const { left } = await leaveRevealing(p, COLD);
   const whole = squashed(first + more);
   assert.ok(
     left > squashed(first) && left < whole - squashed(more) / 2,
     `left with most of it still to show (${left})`
   );
-  for (const id of ['C', 'D']) await p.act((session) => window.rig.ws.open(window.rig.ws.session(session)), id);
+  for (const id of COLD.slice(1)) await p.act((session) => window.rig.ws.open(window.rig.ws.session(session)), id);
   const back = await paintedFrames(p, open('A'), KEY, { until: whole });
   t.diagnostic(JSON.stringify(back));
   const revealed = back.findIndex((painted) => painted !== null);

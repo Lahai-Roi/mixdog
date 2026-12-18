@@ -230,13 +230,15 @@ test('a desktop pane keeps its recent sessions mounted and switches back by visi
   assert.equal(view.host.ownerDocument.querySelector('.transcript-skeleton'), null, 'no skeleton on a warm switch');
   assert.deepEqual(await view.pressKey('Escape'), ['a:Escape'], 'shown again, it listens again; B no longer does');
 
-  // Bounded: the shown session plus the two most recent ones.
-  await view.render(tabs, C);
-  await view.flushFrame();
-  await view.render(tabs, D);
-  await view.flushFrame();
-  assert.deepEqual(view.mountedSessions(), ['a', 'c', 'd']);
-  assert.equal(view.host.ownerDocument.querySelectorAll('.conversation-persistent-surface').length, 3);
+  // Bounded: the shown session plus the six most recent ones.
+  const more = ['e', 'f', 'g', 'h'].map(session);
+  const wide = [...tabs, ...more];
+  for (const next of [C, D, ...more]) {
+    await view.render(wide, next);
+    await view.flushFrame();
+  }
+  assert.deepEqual(view.mountedSessions(), ['a', 'c', 'd', 'e', 'f', 'g', 'h'], 'the least recent one (b) is let go');
+  assert.equal(view.host.ownerDocument.querySelectorAll('.conversation-persistent-surface').length, 7);
 });
 
 test('an idle window gives back its retained conversations and keeps the shown one', async (t) => {

@@ -3316,6 +3316,15 @@ async function createWindow(connection: DesktopConnection): Promise<void> {
   };
   interfaceReloads.set(window, reloadInterface);
   installRendererHangPrompt(window, reloadInterface);
+  // The title bar's reload, from this window's own page only.
+  const onReloadRequest = (event: Electron.IpcMainEvent): void => {
+    if (window.isDestroyed() || event.sender !== window.webContents) return;
+    if (event.senderFrame !== window.webContents.mainFrame) return;
+    diagnostics?.write('renderer-reload-from-titlebar');
+    reloadInterface();
+  };
+  ipcMain.on(DESKTOP_IPC.reloadInterface, onReloadRequest);
+  window.once('closed', () => ipcMain.removeListener(DESKTOP_IPC.reloadInterface, onReloadRequest));
 
   installNavigationGuards(window, isAllowedNavigation);
   const presentation = createWindowPresentation(

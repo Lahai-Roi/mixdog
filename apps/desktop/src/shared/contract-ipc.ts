@@ -214,6 +214,7 @@ export const DESKTOP_IPC = {
   rendererDiagnostic: 'mixdog:renderer-diagnostic',
   rendererReady: 'mixdog:renderer-ready',
   acknowledgeWhatsNew: 'mixdog:acknowledge-whats-new',
+  reloadInterface: 'mixdog:reload-interface',
   readPaneLayoutFile: 'mixdog:read-pane-layout-file',
   writePaneLayoutFile: 'mixdog:write-pane-layout-file',
   readRendererCache: 'mixdog:read-renderer-cache',

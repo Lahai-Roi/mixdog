@@ -137,8 +137,8 @@ export const open = (id) => new Function('rig', `rig.ws.open(rig.ws.session('${i
 export const one = (p) => p.act(() => {}).then(([view]) => view);
 
 /** Session A (longer than the default tail) shown and at rest (`scroll`: read from that far above its end), then the
- *  sessions `after` opened in tabs of their own, one after another. The pane keeps the two shown before the current one
- *  mounted and followed: with one session after A, A is kept; with three, A is let go and only its tab remains. */
+ *  sessions `after` opened in tabs of their own, one after another. A desktop pane keeps the six shown before the current
+ *  one mounted and followed: with one session after A, A is kept; with `COLD` (seven), A is let go and only its tab remains. */
 export async function leftLongSession(p, { scroll = 0, after = ['B'] } = {}) {
   await p.act(() => {
     window.rig.core.seed('A', 300, { tools: 1 });
@@ -154,7 +154,7 @@ export async function leftLongSession(p, { scroll = 0, after = ['B'] } = {}) {
   }
   return left;
 }
-export const COLD = ['B', 'C', 'D'];
+export const COLD = ['B', 'C', 'D', 'E', 'F', 'G', 'H'];
 
 /** The frames of switching the pane to `id`, the core answering each request it is asked three frames after the one
  *  before (the thread followed again, the window around the reader, the pages near it). */

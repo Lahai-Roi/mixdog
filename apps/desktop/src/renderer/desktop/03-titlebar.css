@@ -157,6 +157,17 @@ html[data-mixdog-titlebar="hidden"] .desktop-body {
 .topbar nav {
   -webkit-app-region: no-drag;
 }
+/* The interface reload sits at the band's trailing edge, clear of the caption reserve. */
+.topbar > .titlebar-reload {
+  display: inline-grid;
+  place-items: center;
+  flex: 0 0 28px;
+  width: 28px;
+  height: 28px;
+  margin-right: 4px;
+  padding: 0;
+  cursor: pointer;
+}
 .icon-button,
 .toolbar-sidebar {
   width: 28px;

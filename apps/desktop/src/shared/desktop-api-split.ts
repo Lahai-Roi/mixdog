@@ -300,6 +300,7 @@ export const HOST_KEYS = {
     'rendererDiagnostic',
     'rendererReady',
     'acknowledgeWhatsNew',
+    'reloadInterface',
     'readPaneLayoutFile',
     'writePaneLayoutFile',
     'readRendererCache',

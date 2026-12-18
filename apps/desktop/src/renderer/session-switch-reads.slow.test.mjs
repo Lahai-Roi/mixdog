@@ -464,8 +464,8 @@ test('a page of A still out when the pane goes back to B, left read from above: 
     window.rig.ws.open(window.rig.ws.session('B'));
   });
   await p.run(() => window.rig.wheel('pane-1', -3000));
-  // B is let go: two other sessions are shown after it, then A.
-  for (const id of ['C', 'D', 'A']) {
+  // B is let go: six other sessions are shown after it, then A.
+  for (const id of ['C', 'D', 'E', 'F', 'G', 'H', 'A']) {
     await p.act((session) => {
       if (session !== 'A') window.rig.core.seed(session, 12);
       window.rig.ws.open(window.rig.ws.session(session));
@@ -514,26 +514,28 @@ test('A to B to C before either answers: covered under the composer until C is s
 
 test('four sessions, two of them read from above, switched between every few frames: each frame shows one of them where its reader left it while the pane keeps it, and at its end, followed, once the pane enters it anew', async (t) => {
   const p = await rig(t);
-  const ids = ['A', 'B', 'C', 'D'];
+  // E to H only push A out of the sessions the pane keeps before the switches begin.
+  const ids = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
   const left = {};
   await p.run(() => {
     window.rig.core.seed('A', 300, { tools: 1 });
-    for (const id of ['B', 'C', 'D']) window.rig.core.seed(id, 40, { tools: 1 });
+    for (const id of ['B', 'C', 'D', 'E', 'F', 'G', 'H']) window.rig.core.seed(id, 40, { tools: 1 });
   });
   for (const id of ids) {
     await p.act((session) => window.rig.ws.open(window.rig.ws.session(session)), id);
     if (id === 'A' || id === 'C') await p.run(() => window.rig.wheel('pane-1', -2200));
     left[id] = await one(p);
   }
-  // C, read from above, is kept and shown again three times; A, read from above and let go, is entered anew twice.
-  const order = ['C', 'A', 'B', 'C', 'D', 'A', 'C'];
-  // What each open gives the session it shows: the pane keeps the session shown and the two shown before it mounted
+  // C, read from above, is kept and shown again throughout; A, read from above and let go, is entered anew, then let go
+  // again (six others shown after it) and entered anew once more.
+  const order = ['C', 'A', 'B', 'C', 'D', 'A', 'E', 'F', 'C', 'G', 'H', 'B', 'D', 'A', 'C'];
+  // What each open gives the session it shows: the pane keeps the session shown and the six shown before it mounted
   // (leftLongSession), and those show their reader's place; any other is entered anew and from then on is at its end.
-  let kept = ['D', 'C', 'B'];
+  let kept = ['H', 'G', 'F', 'E', 'D', 'C', 'B'];
   const rule = { A: 'place', B: 'place', C: 'place', D: 'place' };
   const rules = order.map((id) => {
     if (!kept.includes(id)) rule[id] = 'end';
-    kept = [id, ...kept.filter((other) => other !== id)].slice(0, 3);
+    kept = [id, ...kept.filter((other) => other !== id)].slice(0, 7);
     return { ...rule };
   });
   // The k-th open runs in frame 4k + 1, before that frame is sampled.

@@ -218,14 +218,14 @@ test('what is held: a long session by the window around its reader, many session
       `${many.conversations} conversations and ${many.mountedRows} rows mounted, sizes of ${many.measuredRows.rows} rows in ${many.measuredRows.sessions} sessions, ` +
       `${many.places} places; rows of sessions not shown: ${many.hiddenRows} before a sweep, ${swept.hiddenRows} after (${swept.hiddenBytes} bytes estimated)`
   );
-  assert.equal(many.followed.length, 3, 'the session shown and the two before it');
-  assert.equal(many.conversations, 3);
+  assert.equal(many.followed.length, 7, 'the session shown and the six before it');
+  assert.equal(many.conversations, 7);
   assert.ok(many.mountedRows <= 120);
   assert.equal(many.places, 41, 'one place per tab read from above');
   assert.ok(many.measuredRows.sessions <= 16);
   assert.ok(
-    swept.hiddenRows <= (swept.lanes - 3) * 512,
-    `${swept.hiddenRows} rows of ${swept.lanes - 3} sessions not shown`
+    swept.hiddenRows <= (swept.lanes - 7) * 512,
+    `${swept.hiddenRows} rows of ${swept.lanes - 7} sessions not shown`
   );
   // The first session comes back at its end.
   const before = await one(p);

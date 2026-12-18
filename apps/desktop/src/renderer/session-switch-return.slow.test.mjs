@@ -107,7 +107,7 @@ for (const scroll of [0, -3000]) {
   test(`back to a session the pane let go, ${place}: the pane shows what it showed until the session is read, then its end, followed`, async (t) => {
     const p = await rig(t);
     await leftLongSession(p, { scroll, after: COLD });
-    assert.deepEqual(await p.run(() => window.rig.core.followed().sort()), ['B', 'C', 'D'], 'A is no longer followed');
+    assert.deepEqual(await p.run(() => window.rig.core.followed().sort()), [...COLD].sort(), 'A is no longer followed');
     const before = await one(p);
     const frames = await switchTo(p, 'A');
     const arrived = assertHandover(frames, before, 'A', 'session let go');
@@ -247,7 +247,7 @@ test('row sizes learned at another text size, then the size set back: the return
   await leftLongSession(p, { scroll: -3000, after: COLD });
   // Sessions read at the large size teach the list sizes that are not those of the rows the reader comes back to.
   await p.act(() => window.rig.setTextSize('large'));
-  for (const id of ['E', 'F']) {
+  for (const id of ['I', 'J']) {
     await p.act((session) => {
       window.rig.core.seed(session, 60, { tools: 1 });
       window.rig.ws.open(window.rig.ws.session(session));

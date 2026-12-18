@@ -39,7 +39,7 @@ import {
   type SidePanelMode,
   type SidePanelPosition,
 } from '../side-panel-preferences';
-import { setSessionTabMode, useSessionTabMode, type SessionTabMode } from '../session-tab-mode';
+import { setSessionTabMode, useSessionTabMode } from '../session-tab-mode';
 import { useMobileRemoteSurface } from '../mobile-surface';
 import { followHostDisplay } from '../host-display-sync';
 import { ActionButton, AutoSaveRow, Group, ResourceRow, SelectRow, ToggleRow } from './capability-controls';
@@ -268,17 +268,11 @@ function SessionTabModeChoice({ pending }: Pick<PanelContext, 'pending'>) {
   const phone = useMobileRemoteSurface();
   if (phone) return null;
   return (
-    <SelectRow
-      title={t('Session tabs')}
-      description={t('Show every open session as a tab, or only the current session.')}
-      showDescription
-      value={mode}
+    <ToggleRow
+      title={t('Single tab')}
+      checked={mode === 'single'}
       disabled={Boolean(pending)}
-      options={[
-        { value: 'multiple', label: t('Multiple tabs') },
-        { value: 'single', label: t('Single tab') },
-      ]}
-      onChange={(next) => setSessionTabMode(next as SessionTabMode)}
+      onChange={(single) => setSessionTabMode(single ? 'single' : 'multiple')}
     />
   );
 }
