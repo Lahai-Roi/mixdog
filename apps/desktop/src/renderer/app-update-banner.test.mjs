@@ -219,6 +219,11 @@ test('rail slot (desktop): reads the desktop updater', async (t) => {
   assert.deepEqual(opened, ['update']);
   await show({ status: 'downloading', version: '1.2.7' });
   assert.equal(slot().getAttribute('aria-label'), 'Mixdog v1.2.7 downloading');
+  await show({ status: 'available', version: '1.6.0' });
+  assert.equal(slot().getAttribute('aria-label'), 'Mixdog v1.6.0 update');
+  await act(async () => slot().click());
+  assert.deepEqual(opened, ['update', 'update']);
+  assert.deepEqual(calls, ['install']);
 });
 
 test('settings view mirrors the host updater rows', () => {

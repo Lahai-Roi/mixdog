@@ -48,7 +48,7 @@ export interface ToolApprovalResult {
 export type DesktopUpdaterState =
   | { status: 'disabled' | 'idle' | 'checking' | 'up-to-date' }
   | {
-      status: 'downloading' | 'ready' | 'installing';
+      status: 'available' | 'downloading' | 'ready' | 'installing';
       version: string;
       percent?: number;
       /** `ready` after an install was held back: agent tasks running (null = unknown). */

@@ -74,6 +74,13 @@ function useDesktopRailUpdate(
 ): RailUpdate | null {
   if (!state || !('version' in state)) return null;
   const app = 'Mixdog';
+  if (state.status === 'available') {
+    return {
+      kind: 'available',
+      label: railLabel(app, 'available', state.version),
+      press: () => openSettings('update'),
+    };
+  }
   if (state.status === 'downloading') {
     return {
       kind: 'downloading',

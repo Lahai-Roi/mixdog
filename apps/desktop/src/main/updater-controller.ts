@@ -94,6 +94,8 @@ export function createUpdaterController(input: {
   persistence: UpdaterPersistence;
   stop: () => Promise<void>;
   automaticAllowed?: () => Promise<AutoUpdatePreference>;
+  /** Notify on new releases without downloading or installing (prevents fork overwrite). */
+  notifyOnly?: boolean;
   /** The local core (LR §5.4). `running` is the work running now; `hold`
    *  defers new work and reports what runs in one step (0 = idle, the hold
    *  stays; a count = busy, the hold is released); `release` undoes a hold or
@@ -141,6 +143,7 @@ export function createUpdaterController(input: {
     if (pending) return pending;
     const before = state;
     const readyAtStart = before.status === 'ready' ? before : undefined;
+    const availableAtStart = before.status === 'available' ? before : undefined;
     let replacing = false;
     const preference = async (): Promise<AutoUpdatePreference> => {
       if (manualRequested || !input.automaticAllowed) return true;
@@ -155,6 +158,18 @@ export function createUpdaterController(input: {
 
     pending = Promise.resolve()
       .then(async () => {
+        if (input.notifyOnly) {
+          if (installing) return state;
+          if (!availableAtStart) transition({ status: 'checking' });
+          const result = await input.service.checkForUpdates();
+          if (installing) return state;
+          const version = result?.isUpdateAvailable ? result.updateInfo?.version : undefined;
+          await input.persistence.clear();
+          if (!version || version === input.currentVersion) {
+            return transition({ status: 'up-to-date' });
+          }
+          return transition({ status: 'available', version });
+        }
         const initial = await preference();
         if (!manualRequested && initial === false) return state;
         if (!manualRequested && initial === undefined && (readyAtStart || !(await pendingVersion()))) {
@@ -191,6 +206,12 @@ export function createUpdaterController(input: {
         return transition({ status: 'ready', version });
       })
       .catch((error: unknown) => {
+        if (availableAtStart) {
+          input.log?.('updater available recheck failed', {
+            message: error instanceof Error ? error.message : String(error),
+          });
+          return availableAtStart;
+        }
         if (readyAtStart && !replacing) {
           input.log?.('updater ready recheck failed', {
             message: error instanceof Error ? error.message : String(error),
@@ -279,6 +300,7 @@ export function createUpdaterController(input: {
     check,
     confirmBusy,
     async install(options: { confirmed?: boolean } = {}): Promise<void> {
+      if (input.notifyOnly) throw new Error('Upstream update install is blocked in Freedog.');
       if (state.status !== 'ready') throw new Error('Update is not ready to install');
       if (installing) throw new Error('Update install is already in progress');
       const version = state.version;

@@ -292,6 +292,8 @@ function ToolActivityExpansionGroup() {
 
 function updaterInstallLabel(state: PanelContext['updaterState']): string {
   switch (state.status) {
+    case 'available':
+      return t('Version {{version}} is available', { version: state.version });
     case 'ready':
       return t('Update to v{{version}}', { version: state.version });
     case 'installing':

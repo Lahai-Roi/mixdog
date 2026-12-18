@@ -567,3 +567,49 @@ test('packaged updater dev feeds are limited to credential-free loopback HTTP', 
   assert.equal(normalizeUpdaterDevFeed('http://127.0.0.1.example.test/feed'), null);
   assert.equal(normalizeUpdaterDevFeed('http://token@127.0.0.1:9123/feed'), null);
 });
+
+test('notifyOnly reports available updates without downloading or installing', async () => {
+  const calls = [];
+  let persisted = { version: '1.9.0' };
+  let shouldFail = false;
+  const controller = createUpdaterController({
+    enabled: true,
+    currentVersion: '1.5.7',
+    notifyOnly: true,
+    automaticAllowed: async () => false,
+    service: {
+      async checkForUpdates() {
+        calls.push('check');
+        if (shouldFail) throw new Error('offline');
+        return { isUpdateAvailable: true, updateInfo: { version: '1.6.0' } };
+      },
+      async downloadUpdate() {
+        calls.push('download');
+      },
+      quitAndInstall() {
+        calls.push('install');
+      },
+    },
+    persistence: {
+      get: () => persisted,
+      set(value) {
+        persisted = value;
+      },
+      clear() {
+        persisted = undefined;
+      },
+    },
+    stop: async () => {
+      calls.push('stop');
+    },
+  });
+
+  assert.deepEqual(await controller.start(), { status: 'available', version: '1.6.0' });
+  assert.equal(persisted, undefined);
+  assert.deepEqual(calls, ['check']);
+
+  shouldFail = true;
+  assert.deepEqual(await controller.check(true), { status: 'available', version: '1.6.0' });
+  await assert.rejects(() => controller.install({ confirmed: true }), /blocked in Freedog/i);
+  assert.deepEqual(calls, ['check', 'check']);
+});

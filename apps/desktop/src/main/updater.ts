@@ -140,6 +140,7 @@ export function startAutoUpdater(
         app.exit(0);
       },
       automaticAllowed,
+      notifyOnly: !devFeed,
       // The packaged app's own core (extraResources `core/`) reports the old core's exit.
       core: createCoreUpdateGate({
         waitExit: ctlWaitExit(
