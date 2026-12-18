@@ -1304,7 +1304,7 @@
   stroke-width: 3.6;
 }
 .session-context-indicator .context-usage-track {
-  stroke: var(--mx-text-faint);
+  stroke: color-mix(in srgb, var(--mx-text) 16%, transparent);
 }
 /* The filled arc is a meter, so it takes the accent until its tone turns. */
 .session-context-indicator .context-usage-value {
@@ -1316,10 +1316,10 @@
    context window that is running out reads at a glance. The popover's own
    percentage follows the ring. */
 .session-context-indicator[data-tone="warning"] .context-usage-value {
-  stroke: var(--mx-warning);
+  stroke: var(--mx-meter-warning, var(--mx-warning));
 }
 .session-context-indicator[data-tone="danger"] .context-usage-value {
-  stroke: var(--mx-danger);
+  stroke: var(--mx-meter-danger, var(--mx-danger));
 }
 .session-context-indicator[data-tone="warning"] .context-popover-header b {
   color: var(--mx-warning);

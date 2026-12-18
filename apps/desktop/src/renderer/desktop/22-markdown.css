@@ -1421,7 +1421,7 @@ html[data-mixdog-mobile-tabs] [data-component="text-shimmer"] [data-slot="text-s
   stroke-width: 2;
 }
 .context-usage-track {
-  stroke: var(--mx-border-strong);
+  stroke: color-mix(in srgb, var(--mx-text) 16%, transparent);
 }
 .context-usage-value {
   stroke: var(--mx-text-accent);

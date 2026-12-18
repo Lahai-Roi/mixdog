@@ -126,11 +126,11 @@ body {
 }
 /* Idle (no bubble): the pet lives a little. Transforms and opacity only, on
    cycles of different lengths so it never looks mechanical: breathing (the
-   body, not the feet, ~1px), a blink (the mascot's own closed-eye pixels;
-   other faces squash) and an ear twitch now and then. The eyes never move:
-   the pet always looks straight ahead. Every cycle steps (step-end): an
-   eased one recomposites the transparent pet window every vsync, a steady
-   GPU cost while the pet just sits there. */
+   body, not the feet, ~1px), a blink (the mascot's own closed-eye pixels)
+   and an ear twitch now and then. The eyes never move: the pet always looks
+   straight ahead. Every cycle steps (step-end): an eased one recomposites
+   the transparent pet window every vsync, a steady GPU cost while the pet
+   just sits there. */
 .skin-companion[data-idle] .mx-av .bob {
   animation: pet-breathe 4.6s step-end infinite;
 }
@@ -143,14 +143,8 @@ body {
 .skin-companion[data-idle] .mx-av .ear {
   animation: pet-twitch 17.9s step-end infinite;
 }
-.skin-companion[data-idle] .skin-companion-face > img,
-.skin-companion[data-idle] .skin-companion-face > svg:not(:has(.eyes-open)) {
-  transform-origin: bottom;
-  animation: pet-squash 7.3s step-end infinite;
-}
 /* Off screen: nothing runs (out-ranks the idle rules above). */
-.skin-companion[data-paused][data-idle] .skin-companion-face .mx-av *,
-.skin-companion[data-paused][data-idle] .skin-companion-face > :is(img, svg) {
+.skin-companion[data-paused][data-idle] .skin-companion-face .mx-av * {
   animation-play-state: paused;
 }
 @keyframes pet-breathe {
@@ -197,18 +191,6 @@ body {
   }
   89.6% {
     opacity: 0;
-  }
-}
-@keyframes pet-squash {
-  0%,
-  100% {
-    transform: none;
-  }
-  41% {
-    transform: scaleY(0.92);
-  }
-  42.6% {
-    transform: none;
   }
 }
 @keyframes pet-twitch {
