@@ -42,7 +42,7 @@
 }
 /* ── Transcript: KakaoTalk-style runs ── */
 .conversation[data-chat-mode="agent"] {
-  --mx-chat-face: 36px;
+  --mx-chat-face: 72px;
   /* The face slot starts 4px in from the composer bar's edge (the mascot's own
      transparent cells add the rest); the coding transcript's 16px text inset
      left a wide empty gutter beside the faces. */
@@ -62,7 +62,7 @@
   scroll-padding-top: 44px;
 }
 html[data-mixdog-mobile-tabs] .conversation[data-chat-mode="agent"] {
-  --mx-chat-face: 32px;
+  --mx-chat-face: 64px;
   --mx-agent-bubble-max: 86%;
   /* Bubbles sit 16px in from the composer bar's edge like the PC thread; the
      coding transcript's 12 + 12 text inset left a 24px gutter. */
@@ -92,11 +92,10 @@ html[data-mixdog-mobile-tabs] .conversation[data-chat-mode="agent"] {
   height: var(--mx-chat-face);
   flex: none;
 }
-/* The run's face keeps its 36px slot; the mascot inside is 32px, a whole
-   2px a cell. */
+/* Keep the mascot inset slightly inside the enlarged face slot. */
 .mx-chat-row > .mx-chat-face > svg.mx-av {
-  width: 32px;
-  height: 32px;
+  width: calc(var(--mx-chat-face) - 8px);
+  height: calc(var(--mx-chat-face) - 8px);
 }
 .mx-chat-column {
   display: flex;
