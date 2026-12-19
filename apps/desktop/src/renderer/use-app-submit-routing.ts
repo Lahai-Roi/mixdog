@@ -11,6 +11,7 @@ import type { NavigationSelection } from './navigation';
 import type { PaneLeaf } from './pane-layout';
 import { asRecord, navigationKey } from './text-format';
 import { noteDraftPromotion } from './composer-draft';
+import { retainDraftTitles, takeDraftTitle } from './draft-title-store';
 import { submittedDraftRoute } from './draft-pane-prefs-store';
 import type { ResolvedDraftPrefs } from './use-draft-pane-preferences';
 import { sendDraftWithWorktreeIntent } from './worktree-branch-model';
@@ -38,6 +39,15 @@ function cachedSubmit(cache: Map<string, SubmitFn>, key: string, make: SubmitFn)
     evictOldest(cache);
   }
   return fn;
+}
+
+/** Saves a draft's user title as the created session's name (`thread/name/set`),
+ *  which the core keeps over its own titles from then on. The session is already
+ *  created and shown under that title: a failed call leaves its promotion as it is. */
+function lockCreatedSessionTitle(host: NonNullable<Window['mixdogDesktop']>, sessionId: string, title: string): void {
+  void Promise.resolve()
+    .then(() => host.renameSession(sessionId, title))
+    .catch(() => undefined);
 }
 
 export function useAppSubmitRouting({
@@ -93,11 +103,15 @@ export function useAppSubmitRouting({
   // Drafts whose session is minted; their mapping is retired once the draft tab leaves every pane.
   const endedDrafts = useRef(new Set<string>());
   useEffect(() => {
+    const draftOpen = (draftKey: string) =>
+      paneLeavesRef.current.some((leaf) => leaf.tabs.some((tab) => navigationKey(tab) === draftKey));
     for (const draftKey of endedDrafts.current) {
-      if (paneLeavesRef.current.some((leaf) => leaf.tabs.some((tab) => navigationKey(tab) === draftKey))) continue;
+      if (draftOpen(draftKey)) continue;
       endedDrafts.current.delete(draftKey);
       draftSubmissions.current.delete(draftKey);
     }
+    // A closed draft takes the title it was given with it.
+    retainDraftTitles(draftOpen);
   });
   // biome-ignore lint/correctness/useExhaustiveDependencies: refs and stable setters are read at call time; the listed callbacks are the only inputs that change the identity
   const submitFromRoute = useCallback(
@@ -124,6 +138,8 @@ export function useAppSubmitRouting({
         navigationKey(selectionRef.current) === draftKey;
       let startedSessionId = '';
       let accepted: unknown;
+      // The title the user gave the draft before sending: it names the session.
+      let draftTitle = '';
       const submittedProjectPath =
         routeSelection.kind === 'new' ? effectiveDraftProjectPath(draftPrefs?.projectPath || '') : '';
       if (routeSelection.kind === 'new') {
@@ -158,6 +174,9 @@ export function useAppSubmitRouting({
             seedCreatedSessionLane(startedSessionId, result.snapshot);
             // The composer of this draft hands its late chips to exactly this session.
             noteDraftPromotion(draftPrefsKey, startedSessionId);
+            draftTitle = takeDraftTitle(draftKey);
+            // A user title locks the session's name: the core's auto-titling never replaces it.
+            if (draftTitle) lockCreatedSessionTitle(host, startedSessionId, draftTitle);
           }
           if (result.accepted && draftStillSelected()) {
             clearNewTaskPreferences(routeSelection);
@@ -174,13 +193,14 @@ export function useAppSubmitRouting({
       if (accepted === true) {
         if (routeSelection.kind === 'new' && draftRouteStillExists()) {
           if (startedSessionId) {
-            const title = promptTitle(content, options?.displayText || '') || 'New task';
+            const preview = promptTitle(content, options?.displayText || '') || 'New task';
+            const title = draftTitle || preview;
             const sessionSelection = { kind: 'session', id: startedSessionId } as const;
             const submittedAt = Number(options?.submittedAt);
             const activityAt = Number.isFinite(submittedAt) && submittedAt > 0 ? submittedAt : Date.now();
             stageCreatedSession({
               id: startedSessionId,
-              preview: title,
+              preview,
               title,
               updatedAt: activityAt,
               activityAt,

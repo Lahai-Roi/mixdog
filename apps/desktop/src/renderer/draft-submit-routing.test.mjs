@@ -14,6 +14,7 @@ installTestDom(null, {
 });
 
 const { useAppSubmitRouting } = await import('./use-app-submit-routing.ts');
+const { draftTitle, retainDraftTitles, setDraftTitle } = await import('./draft-title-store.ts');
 
 const DRAFT = { kind: 'new', draftId: 'd1' };
 
@@ -210,5 +211,91 @@ test('a draft whose creation failed still mints its session on retry', async () 
     assert.equal(calls.creations, 2);
   } finally {
     await mounted.cleanup();
+  }
+});
+
+const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+function namedDraftRun(renameSession) {
+  const calls = { renames: [], staged: [], activated: [] };
+  const mounted = mountRouting(
+    {
+      async submitNewTask() {
+        return { accepted: true, sessionId: 's4', snapshot: { sessionId: 's4' } };
+      },
+      async submitToSession() {
+        return true;
+      },
+      async renameSession(sessionId, title) {
+        calls.renames.push([sessionId, title]);
+        return renameSession?.();
+      },
+    },
+    NO_PICK,
+    {
+      stageCreatedSession: (session) => calls.staged.push([session.id, session.title, session.preview]),
+      activateSelection: (selection, title, replaceKey) => calls.activated.push([selection.id, title, replaceKey]),
+    }
+  );
+  return { calls, mounted };
+}
+
+test('a draft the user named sends its first prompt as that session, its name saved over auto-titling', async () => {
+  const { calls, mounted } = namedDraftRun();
+  try {
+    await mounted.render();
+    setDraftTitle('new:d1', 'Release plan');
+    assert.equal(await mounted.submitDraft('draft the release notes'), true);
+    await settle();
+    assert.deepEqual(calls.staged, [['s4', 'Release plan', 'draft the release notes']], 'staged under its name');
+    assert.deepEqual(calls.activated, [['s4', 'Release plan', 'new:d1']], 'the tab never shows the prompt as title');
+    assert.deepEqual(calls.renames, [['s4', 'Release plan']], 'the core saves the user title (titleLocked)');
+    assert.equal(draftTitle('new:d1'), '', 'the next draft on this key starts as New task');
+  } finally {
+    await mounted.cleanup();
+  }
+});
+
+test('a failed title save leaves the named session promoted', async () => {
+  const { calls, mounted } = namedDraftRun(() => {
+    throw new Error('rename refused');
+  });
+  try {
+    await mounted.render();
+    setDraftTitle('new:d1', 'Release plan');
+    assert.equal(await mounted.submitDraft('go'), true);
+    await settle();
+    assert.deepEqual(calls.renames, [['s4', 'Release plan']]);
+    assert.deepEqual(calls.activated, [['s4', 'Release plan', 'new:d1']]);
+  } finally {
+    await mounted.cleanup();
+  }
+});
+
+test('an unnamed draft keeps the prompt title and leaves titling to the core', async () => {
+  const { calls, mounted } = namedDraftRun();
+  try {
+    await mounted.render();
+    assert.equal(await mounted.submitDraft('plain prompt'), true);
+    await settle();
+    assert.deepEqual(calls.renames, [], 'no title is saved: auto-titling stays on');
+    assert.deepEqual(calls.staged, [['s4', 'plain prompt', 'plain prompt']]);
+    assert.deepEqual(calls.activated, [['s4', 'plain prompt', 'new:d1']]);
+  } finally {
+    await mounted.cleanup();
+  }
+});
+
+test('a draft whose tab left every pane drops its title; an open draft keeps it', async () => {
+  const { mounted } = namedDraftRun();
+  try {
+    setDraftTitle('new:d1', 'Kept');
+    setDraftTitle('new:closed', 'Gone');
+    await mounted.render();
+    assert.equal(draftTitle('new:d1'), 'Kept');
+    assert.equal(draftTitle('new:closed'), '');
+  } finally {
+    await mounted.cleanup();
+    retainDraftTitles(() => false);
   }
 });
