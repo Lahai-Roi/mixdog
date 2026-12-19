@@ -853,7 +853,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
     event.preventDefault();
     void send('', 'form-submit');
   };
-  const { selectMention, selectSkillMention, onKeyDown } = useComposerKeyboard({
+  const { selectMention, selectSkillMention, selectSlashSkill, onKeyDown } = useComposerKeyboard({
     draft: {
       value: draft,
       set: setDraft,
@@ -1089,9 +1089,10 @@ export const Composer = memo(function Composer(props: ComposerProps) {
           <SlashPalette
             anchor={paletteAnchor}
             panel={slash.palette}
-            commands={slash.commands}
+            rows={slash.rows}
             index={slash.index}
             setIndex={slash.setIndex}
+            onSelectSkill={selectSlashSkill}
             onSelect={(usage) => {
               // /btw needs a question (and /ask a member): complete the command instead of sending it bare.
               if (usage !== '/btw' && usage !== '/ask') return void send(usage);

@@ -10,6 +10,7 @@ import { isMobileDeviceSurface, isMobileRemoteSurface } from './mobile-surface';
 import type { SkillMentionResult } from './composer-skill-mentions';
 import type { ComposerImeNewline } from './use-composer-ime';
 import { leavePromptHistory, type PromptHistoryNavigation } from './use-composer-history';
+import type { SlashPaletteRow } from './use-composer-palettes';
 import { classifyPromptEscape } from '../../../../src/tui/components/prompt-input/escape-policy.mjs';
 import { paletteOwnsPromptVerticalArrow } from '../../../../src/tui/components/prompt-input/restore-policy.mjs';
 
@@ -63,6 +64,8 @@ interface ComposerKeyboardOptions {
   slash: {
     open: boolean;
     commands: ReadonlyArray<DesktopSlashCommand>;
+    /** Display order of commands and custom skills; absent, the commands alone. */
+    rows?: ReadonlyArray<SlashPaletteRow>;
     index: number;
     setIndex: Dispatch<SetStateAction<number>>;
     setDismissed(value: string): void;
@@ -156,10 +159,16 @@ export function useComposerKeyboard({
   actions,
 }: ComposerKeyboardOptions) {
   // A suggested command is not consent to replace a literal slash or path.
-  // Only arrow navigation explicitly selects a candidate for Enter.
-  const slashNavigation = useRef({ draft: draft.value, selected: false });
-  if (slashNavigation.current.draft !== draft.value) {
-    slashNavigation.current = { draft: draft.value, selected: false };
+  // Only arrow navigation explicitly selects a candidate for Enter, and only
+  // in the list it was made in: a skill list that reloads drops it.
+  const slashRows: ReadonlyArray<SlashPaletteRow> =
+    slash.rows ?? slash.commands.map((command) => ({ kind: 'command', command }));
+  const slashRowsKey = slashRows
+    .map((row) => (row.kind === 'skill' ? `$${row.skill.name}` : `/${row.command.name}`))
+    .join('\n');
+  const slashNavigation = useRef({ draft: draft.value, rows: slashRowsKey, selected: false });
+  if (slashNavigation.current.draft !== draft.value || slashNavigation.current.rows !== slashRowsKey) {
+    slashNavigation.current = { draft: draft.value, rows: slashRowsKey, selected: false };
   }
   const insertNewline = useCallback(
     (element: HTMLTextAreaElement) => {
@@ -217,6 +226,24 @@ export function useComposerKeyboard({
     [draft, history.navigation, history.attachmentsRef, skillMention]
   );
 
+  // A custom skill picked from the `/` list: the draft (only `/fragment`)
+  // becomes `$name `, the mention the runtime attaches the skill from.
+  const selectSlashSkill = useCallback(
+    (name: string) => {
+      const value = `$${name} `;
+      draft.ref.current = value;
+      draft.set(value);
+      draft.setCaretOffset(value.length);
+      leavePromptHistory(history.navigation, history.attachmentsRef.current);
+      window.setTimeout(() => {
+        draft.textarea.current?.focus();
+        draft.textarea.current?.setSelectionRange(value.length, value.length);
+        draft.setCaretOffset(value.length);
+      }, 0);
+    },
+    [draft, history.navigation, history.attachmentsRef]
+  );
+
   const navigateSkillMentionPalette = useCallback(
     (event: TextareaKeyEvent) => {
       if (!skillMention.open) return false;
@@ -249,17 +276,28 @@ export function useComposerKeyboard({
         runtime.escapeClearAt.current = 0;
         return true;
       }
-      const command = slash.commands[slash.index] || slash.commands[0];
-      if (!command) return false;
-      if (event.key === 'Enter') {
-        if (!slashNavigation.current.selected) return false;
+      const row = slashRows[slash.index] || slashRows[0];
+      if (!row) return false;
+      if (row.kind === 'skill' && (event.key === 'Enter' || event.key === 'Tab')) {
+        // Tab always completes. Enter completes an arrowed-to row, or a skill
+        // named exactly as typed; a phone's soft Enter keeps its line break.
+        if (event.key === 'Enter' && !slashNavigation.current.selected) {
+          const exact = draft.value.slice(1).toLowerCase() === row.skill.name.toLowerCase();
+          if (!exact || isMobileRemoteSurface() || isMobileDeviceSurface()) return false;
+        }
         event.preventDefault();
-        void actions.send(command.usage, 'keyboard-enter');
+        selectSlashSkill(row.skill.name);
         return true;
       }
-      if (event.key === 'Tab') {
+      if (event.key === 'Enter' && row.kind === 'command') {
+        if (!slashNavigation.current.selected) return false;
         event.preventDefault();
-        const value = `${command.usage} `;
+        void actions.send(row.command.usage, 'keyboard-enter');
+        return true;
+      }
+      if (event.key === 'Tab' && row.kind === 'command') {
+        event.preventDefault();
+        const value = `${row.command.usage} `;
         draft.ref.current = value;
         draft.set(value);
         draft.setCaretOffset(value.length);
@@ -267,19 +305,25 @@ export function useComposerKeyboard({
         window.setTimeout(() => draft.textarea.current?.setSelectionRange(value.length, value.length), 0);
         return true;
       }
-      if (
-        (event.key === 'ArrowUp' || event.key === 'ArrowDown') &&
-        paletteOwnsPromptVerticalArrow(slash.commands.length)
-      ) {
+      if ((event.key === 'ArrowUp' || event.key === 'ArrowDown') && paletteOwnsPromptVerticalArrow(slashRows.length)) {
         event.preventDefault();
         slashNavigation.current.selected = true;
         const direction = event.key === 'ArrowDown' ? 1 : -1;
-        slash.setIndex((index) => (index + direction + slash.commands.length) % slash.commands.length);
+        slash.setIndex((index) => (index + direction + slashRows.length) % slashRows.length);
         return true;
       }
       return false;
     },
-    [actions, draft, history.navigation, history.attachmentsRef, runtime.escapeClearAt, slash]
+    [
+      actions,
+      draft,
+      history.navigation,
+      history.attachmentsRef,
+      runtime.escapeClearAt,
+      selectSlashSkill,
+      slash,
+      slashRows,
+    ]
   );
 
   const navigateMentionPalette = useCallback(
@@ -565,5 +609,5 @@ export function useComposerKeyboard({
     ]
   );
 
-  return { selectMention, selectSkillMention, onKeyDown };
+  return { selectMention, selectSkillMention, selectSlashSkill, onKeyDown };
 }

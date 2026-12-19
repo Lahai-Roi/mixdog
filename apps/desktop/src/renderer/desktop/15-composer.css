@@ -3556,6 +3556,22 @@ html:not([data-mixdog-mobile-tabs]) form.composer.composer[data-card] .composer-
 .mention-palette button + header {
   margin-top: 4px;
 }
+/* A custom skill in the `/` list: the command grid plus a muted "Skill" chip
+   on the right, like the @ palette's Recent chips. */
+.slash-palette button.composer-slash-skill {
+  grid-template-columns: 136px minmax(0, 1fr) auto;
+}
+.slash-palette button .composer-slash-skill-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-micro);
+}
+.slash-palette button .composer-slash-skill-tag > svg {
+  flex: none;
+  color: var(--mx-icon-muted);
+}
 /* `$` skill mentions. A recognised token is accent ink on a soft accent
    fill, in the composer (painted on the layer behind the textarea) and in the
    sent user message alike. */
@@ -4135,6 +4151,9 @@ html[data-mixdog-mobile-tabs] .slash-palette.message-selector button {
   }
   html[data-mixdog-mobile-tabs] .slash-palette.mention-palette button.mention-recent {
     grid-template-columns: 18px minmax(0, 1fr) auto;
+  }
+  html[data-mixdog-mobile-tabs] .slash-palette button.composer-slash-skill {
+    grid-template-columns: 96px minmax(0, 1fr) auto;
   }
 }
 html[data-mixdog-mobile-tabs] .btw-icon {

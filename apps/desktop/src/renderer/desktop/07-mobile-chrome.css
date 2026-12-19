@@ -1747,6 +1747,57 @@ html[data-mixdog-mobile-tabs] .model-trigger,
 html[data-mixdog-mobile-tabs] .mx-select-root.route-select .mx-select-trigger {
   height: var(--mx-touch-main);
 }
+/* The card's row names the delegation mode alone; the workflow stays in the
+   label's title and in the route menu it opens. The mode takes at most half
+   the cluster, so a long one cannot take the model's room; squeezed past its
+   icon, the label clips it rather than paint it over the model. */
+html[data-mixdog-mobile-tabs] .composer-route-label-workflow {
+  display: none;
+}
+html[data-mixdog-mobile-tabs] .composer-footer .composer-route-label {
+  max-width: 50%;
+  overflow: hidden;
+}
+/* In the model pill the name ellipsizes first; the effort (and Blue / Fast)
+   stay whole. A grid, so a column's floor is the name's min-width, not its
+   unbreakable text. The gap stands for the word space the desktop's inline
+   label draws (0.25em in the UI font), outside the Persistent chip a skin
+   paints. */
+html[data-mixdog-mobile-tabs] .composer-footer .route-trigger-copy > .model-route-label {
+  display: grid;
+  grid-auto-flow: column;
+  grid-template-columns: minmax(auto, max-content);
+  grid-auto-columns: max-content;
+  align-items: baseline;
+  column-gap: 0.25em;
+}
+html[data-mixdog-mobile-tabs] .composer-footer .model-route-label > .model-route-label-model {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* Beside the mode the name gives way down to a glyph and its ellipsis, then
+   the mode does: the pill grows from nothing and is floored at its
+   min-content (the name's stub, the effort, Fast and the chevron). Only a row
+   too narrow even for that clips the pill, at the cluster's edge, never over
+   the mic. (The cluster holds no gauge beside the mode: the card's row shows
+   it for the "simple" style alone, which has no mode label.) */
+html[data-mixdog-mobile-tabs] .composer-footer > .composer-model-line-controls:has(> .composer-route-label) {
+  overflow: hidden;
+}
+html[data-mixdog-mobile-tabs] .composer-model-line-controls:has(> .composer-route-label) > .route-controls {
+  flex: 1 0 0;
+  min-width: min-content;
+}
+/* A max-content width would make the whole name part of that floor. */
+html[data-mixdog-mobile-tabs]
+  .composer-model-line-controls:has(> .composer-route-label)
+  :is(.route-editor, .model-trigger) {
+  width: auto;
+}
+html[data-mixdog-mobile-tabs] .composer-model-line-controls:has(> .composer-route-label) .model-route-label-model {
+  min-width: 2.5ch;
+}
 html[data-mixdog-mobile-tabs] .effort-control select {
   height: var(--mx-touch-main);
   line-height: var(--mx-touch-main);

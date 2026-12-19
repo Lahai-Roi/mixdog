@@ -2,9 +2,9 @@
 // the debounced project-file search, and keyboard-selection scrolling.
 import { useCallback, useEffect, useMemo, useRef, useState, type RefObject, type SetStateAction } from 'react';
 import { useMobileBack } from './mobile-back';
-import { desktopComposerSlashCommands } from './slash-commands';
+import { desktopComposerSlashCommands, resolveDesktopSlashCommand, type DesktopSlashCommand } from './slash-commands';
 import type { ComposerSkill } from './composer-skill';
-import { filterSkillMentions } from './composer-skill-mentions';
+import { filterSkillMentions, type SkillMentionResult } from './composer-skill-mentions';
 import { changedFilePaths, mentionedFilePaths, mentionItems, verifiedMentionedFiles } from './composer-mention-rows';
 import { isInMarkdownCode } from '../../../../packages/protocol-client/src/rows/skill-mentions.mjs';
 
@@ -48,6 +48,51 @@ export function skillMentionMatchAt(draft: string, caretOffset: number): Mention
   const start = match.index + match[1].length;
   if (isInMarkdownCode(draft, start)) return null;
   return { start, end: beforeCaret.length, query: match[2] };
+}
+
+/** One row of the `/` palette: a built-in command, or a custom skill that
+ *  completes the draft to `$name `. */
+export type SlashPaletteRow =
+  | { kind: 'command'; command: DesktopSlashCommand }
+  | ({ kind: 'skill' } & SkillMentionResult);
+
+/** Whether `/name` runs a command here: any registry command or alias (hidden
+ *  ones included) and, in a room, its own /ask. */
+function runsSlashCommand(name: string, room: boolean): boolean {
+  const usage = `/${name}`.toLowerCase();
+  return (
+    Boolean(resolveDesktopSlashCommand(name)) ||
+    desktopComposerSlashCommands(usage, room).some((command) => command.usage.toLowerCase() === usage)
+  );
+}
+
+/** The custom skills a draft of only `/fragment` lists, matched as `$fragment`
+ *  would be. A typed fragment that already names a command lists no skill, and
+ *  a skill whose `/name` runs a command is left out, so a typed command never
+ *  becomes a skill (it stays reachable as `$name`). */
+export function slashPaletteSkills(draft: string, skills: ComposerSkill[], room = false): SkillMentionResult[] {
+  const match = /^\/([a-z0-9-]*)$/i.exec(draft);
+  if (!match) return [];
+  const query = match[1].toLowerCase();
+  if (query && runsSlashCommand(query, room)) return [];
+  return filterSkillMentions(skills, query).filter(({ skill }) => !runsSlashCommand(skill.name, room));
+}
+
+/** Built-in commands keep their order; a skill named exactly as typed leads,
+ *  the other matching skills follow the commands. */
+export function slashPaletteRows(
+  draft: string,
+  commands: ReadonlyArray<DesktopSlashCommand>,
+  skills: SkillMentionResult[]
+): SlashPaletteRow[] {
+  const typed = draft.slice(1).toLowerCase();
+  const exact = skills.filter(({ skill }) => skill.name.toLowerCase() === typed);
+  const rest = skills.filter((result) => !exact.includes(result));
+  return [
+    ...exact.map((result): SlashPaletteRow => ({ kind: 'skill', ...result })),
+    ...commands.map((command): SlashPaletteRow => ({ kind: 'command', command })),
+    ...rest.map((result): SlashPaletteRow => ({ kind: 'skill', ...result })),
+  ];
 }
 
 function useMentionRecentFiles(
@@ -141,6 +186,11 @@ export function useComposerPalettes({
     () => desktopComposerSlashCommands(draft, room, notApplicable),
     [draft, room, notApplicable]
   );
+  const slashSkills = useMemo(() => slashPaletteSkills(draft, skills, room), [draft, skills, room]);
+  const slashRows = useMemo(
+    () => slashPaletteRows(draft, slashCommands, slashSkills),
+    [draft, slashCommands, slashSkills]
+  );
   const slashOpen = Boolean(
     !plain &&
       composerFocused &&
@@ -149,8 +199,24 @@ export function useComposerPalettes({
       !transitioning &&
       caretOffset === draft.length &&
       slashDismissed !== draft &&
-      slashCommands.length
+      slashRows.length
   );
+  // A skill list that reloads under an unchanged draft can shrink below the
+  // highlighted row: one clamped value for rendering, aria and the keyboard.
+  const slashLast = Math.max(slashRows.length - 1, 0);
+  const slashSelected = Math.min(slashIndex, slashLast);
+  const slashLastRef = useRef(slashLast);
+  slashLastRef.current = slashLast;
+  const moveSlashIndex = useCallback((update: SetStateAction<number>) => {
+    setSlashIndex((index) => {
+      const selected = Math.min(index, slashLastRef.current);
+      return typeof update === 'function' ? update(selected) : update;
+    });
+  }, []);
+  const slashHasRows = slashRows.length > 0;
+  useEffect(() => {
+    if (slashHasRows) setSlashIndex((index) => Math.min(index, slashLast));
+  }, [slashHasRows, slashLast]);
   const mentionMatch = useMemo(() => mentionMatchAt(draft, caretOffset), [caretOffset, draft]);
   const mentionSignature = mentionMatch ? `${mentionMatch.start}:${mentionMatch.end}:${mentionMatch.query}` : '';
   const mentionOpen = Boolean(
@@ -245,10 +311,10 @@ export function useComposerPalettes({
   useEffect(() => {
     if (mentionHasRows) setMentionIndex((index) => Math.min(index, mentionLast));
   }, [mentionHasRows, mentionLast]);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: slashIndex and slashCommands are the triggers that re-scroll the selected option into view
+  // biome-ignore lint/correctness/useExhaustiveDependencies: slashSelected and slashRows are the triggers that re-scroll the selected option into view
   useEffect(() => {
     if (slashOpen) scrollSelectedOptionIntoView(slashPalette);
-  }, [slashIndex, slashOpen, slashCommands]);
+  }, [slashSelected, slashOpen, slashRows]);
   // biome-ignore lint/correctness/useExhaustiveDependencies: mentionSelected and mentionRows are the triggers that re-scroll the selected option into view
   useEffect(() => {
     if (mentionOpen) scrollSelectedOptionIntoView(mentionPalette);
@@ -276,7 +342,7 @@ export function useComposerPalettes({
   else if (mentionOpen) paletteId = 'composer-mention-palette';
   else if (skillOpen) paletteId = 'composer-skill-mention-palette';
   let activeDescendant: string | undefined;
-  if (slashOpen) activeDescendant = `composer-slash-option-${slashIndex}`;
+  if (slashOpen) activeDescendant = `composer-slash-option-${slashSelected}`;
   else if (mentionOpen && mentionRows.length) activeDescendant = `composer-mention-option-${mentionSelected}`;
   else if (skillOpen && skillResults.length) activeDescendant = `composer-skill-mention-option-${skillIndex}`;
   return {
@@ -289,8 +355,10 @@ export function useComposerPalettes({
     slash: {
       open: slashOpen,
       commands: slashCommands,
-      index: slashIndex,
-      setIndex: setSlashIndex,
+      /** Built-in commands and matching custom skills, in display order. */
+      rows: slashRows,
+      index: slashSelected,
+      setIndex: moveSlashIndex,
       dismissed: slashDismissed,
       setDismissed: setSlashDismissed,
       palette: slashPalette,

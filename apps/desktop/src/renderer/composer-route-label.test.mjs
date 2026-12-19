@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test, { after } from 'node:test';
 import React, { act } from 'react';
 import { installTestDom } from './test-support/test-dom.mjs';
@@ -85,6 +86,34 @@ test('route label: on shows "workflow · mode", mode alone for one workflow, not
   const none = await mount({ choices: [choice('workflow', 'Review')] });
   assert.equal(none.host.querySelector('.composer-route-label'), null);
   await none.unmount();
+});
+
+// A phone's card row names the delegation mode alone (07-mobile-chrome.css); the label still names the workflow in its
+// title and opens the same route menu. The browser layout is checked in composer-route-label-mobile.slow.test.mjs.
+test('route label on a phone: the workflow name is hidden, the mode, title and menu stay; desktop unchanged', async (t) => {
+  t.after(() => setComposerStyle('basic'));
+  setComposerStyle('detail');
+  const style = document.createElement('style');
+  style.textContent = ['15-composer.css', '07-mobile-chrome.css']
+    .map((file) => readFileSync(new URL(`./desktop/${file}`, import.meta.url), 'utf8'))
+    .join('\n');
+  document.head.append(style);
+  t.after(() => {
+    style.remove();
+    document.documentElement.removeAttribute('data-mixdog-mobile-tabs');
+  });
+  const view = await mount({ choices: BOTH });
+  const label = view.host.querySelector('.composer-route-label');
+  const workflow = label.querySelector('.composer-route-label-workflow');
+  assert.notEqual(getComputedStyle(workflow).display, 'none', 'desktop shows "workflow · mode"');
+  document.documentElement.setAttribute('data-mixdog-mobile-tabs', '');
+  assert.equal(getComputedStyle(workflow).display, 'none', 'the phone hides the workflow name');
+  assert.equal(label.title, 'Review · Swarm', 'the title still names both');
+  assert.match(label.getAttribute('aria-label'), /Review · Swarm$/);
+  opened = 0;
+  await act(async () => label.click());
+  assert.equal(opened, 1, 'a tap opens the model trigger’s menu, where the workflow can still be changed');
+  await view.unmount();
 });
 
 test('composer style: the earlier route-label switch is cleared on the first save', () => {

@@ -10,6 +10,7 @@ import { CapabilityIcon } from './CapabilityIcon';
 import type { FileMatch } from '../shared/file-match';
 import type { MentionItem } from './composer-mention-rows';
 import type { SkillMentionResult } from './composer-skill-mentions';
+import type { SlashPaletteRow } from './use-composer-palettes';
 import { readParkedPayload } from './composer-draft';
 import { attachmentUnread, type ComposerAttachment } from './composer-support';
 import { ComposerPalette } from './ComposerPalette';
@@ -19,7 +20,7 @@ import { MxIcon } from './MxIcon';
 import { ProgressSpinner } from './ProgressSpinner';
 import { TOUCH_LONG_PRESS_MS, TOUCH_SLOP_PX } from './remote-touch-gestures';
 import { isContextMenuKey, ScmContextMenu, type ScmContextMenuState } from './ScmContextMenu';
-import { type desktopComposerSlashCommands, desktopSlashCommandDescription } from './slash-commands';
+import { desktopSlashCommandDescription } from './slash-commands';
 import { announceStatus } from './status-announcer';
 import { useSurfaceInteractive } from './surface-activity';
 import { holdFieldFocusOnPress } from './surface-input-focus';
@@ -106,38 +107,65 @@ export function MessageSelectorPalette({
 export function SlashPalette({
   anchor,
   panel,
-  commands,
+  rows,
   index,
   setIndex,
   onSelect,
+  onSelectSkill,
 }: {
   anchor: Anchor;
   panel: Panel;
-  commands: ReturnType<typeof desktopComposerSlashCommands>;
+  /** Built-in commands and matching custom skills, in display order. */
+  rows: ReadonlyArray<SlashPaletteRow>;
   index: number;
   setIndex: (index: number) => void;
   onSelect: (usage: string) => void;
+  /** A custom skill row: completes the draft to `$name `. */
+  onSelectSkill: (name: string) => void;
 }) {
   return (
     <ComposerPalette anchor={anchor} panel={panel} id="composer-slash-palette" label={t('Slash commands')}>
       <header>
         <span>{t('Commands')}</span>
       </header>
-      {commands.map((command, rowIndex) => (
-        <button
-          type="button"
-          role="option"
-          aria-selected={rowIndex === index}
-          key={command.name}
-          id={`composer-slash-option-${rowIndex}`}
-          onMouseDown={preventFocusSteal}
-          onMouseEnter={() => setIndex(rowIndex)}
-          onClick={() => onSelect(command.usage)}
-        >
-          <code>{command.usage}</code>
-          <span>{desktopSlashCommandDescription(command)}</span>
-        </button>
-      ))}
+      {rows.map((row, rowIndex) =>
+        row.kind === 'command' ? (
+          <button
+            type="button"
+            role="option"
+            aria-selected={rowIndex === index}
+            key={row.command.name}
+            id={`composer-slash-option-${rowIndex}`}
+            onMouseDown={preventFocusSteal}
+            onMouseEnter={() => setIndex(rowIndex)}
+            onClick={() => onSelect(row.command.usage)}
+          >
+            <code>{row.command.usage}</code>
+            <span>{desktopSlashCommandDescription(row.command)}</span>
+          </button>
+        ) : (
+          <button
+            type="button"
+            role="option"
+            aria-selected={rowIndex === index}
+            key={`skill:${row.skill.name}`}
+            id={`composer-slash-option-${rowIndex}`}
+            className="composer-slash-skill"
+            data-skill={row.skill.name}
+            title={row.skill.description ? `$${row.skill.name} — ${row.skill.description}` : `$${row.skill.name}`}
+            onMouseDown={preventFocusSteal}
+            onMouseEnter={() => setIndex(rowIndex)}
+            onClick={() => onSelectSkill(row.skill.name)}
+          >
+            <code>/{row.skill.name}</code>
+            <span className="composer-slash-skill-description">{row.skill.description}</span>
+            <span className="composer-slash-skill-tag">
+              <CapabilityIcon name="skill" size={12} />
+              {t('Skill')}
+            </span>
+          </button>
+        )
+      )}
     </ComposerPalette>
   );
 }
