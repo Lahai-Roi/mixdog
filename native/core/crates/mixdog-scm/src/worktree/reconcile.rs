@@ -433,9 +433,8 @@ impl Worktrees {
             let mut remaining: Vec<mixdog_protocol::RemovalRemnant> =
                 deleting.get("remaining").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
             remaining.append(&mut not_restored);
-            let kept_remaining = remaining.clone();
-            self.keep_incomplete_removal(record, remaining, "interrupted", cancel).await?;
-            report.kept.push(json!({ "id": record.id, "reason": "incomplete", "remaining": kept_remaining }));
+            let deletion = self.keep_incomplete_removal(record, remaining, "interrupted", cancel).await?;
+            Self::report_deletion(report, record, &deletion);
             return Ok(());
         }
         let deletion = self.finish_deletion(record, cancel).await?;

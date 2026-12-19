@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
+import sharp from 'sharp';
 
-import { MAX_INLINE_ONLY_SCREENSHOT_BYTES, MAX_INLINE_SCREENSHOT_BYTES, registerScreenshot } from './screenshot.ts';
+import { shutdownCaptureImageWorker } from '../../capture-image-worker.ts';
+import { MAX_INLINE_RESULT_BYTES } from './blob-upload.ts';
+import { MAX_INLINE_SCREENSHOT_BYTES, registerScreenshot } from './screenshot.ts';
 
 function jpegOf(bytes) {
   const body = Buffer.alloc(bytes, 7);
@@ -13,7 +16,7 @@ function jpegOf(bytes) {
   return body;
 }
 
-function harness({ size = 1000, withheld = false, snapshotId = 'p1-s2', partialCrop = false, scaledFrom } = {}) {
+function harness({ size = 1000, bytes = jpegOf(size), withheld = false, snapshotId = 'p1-s2', partialCrop = false, scaledFrom } = {}) {
   const handlers = new Map();
   const puts = [];
   const connection = {
@@ -33,7 +36,8 @@ function harness({ size = 1000, withheld = false, snapshotId = 'p1-s2', partialC
   };
   const calls = [];
   const shot = (extra) => ({
-    bytes: jpegOf(size),
+    bytes,
+    base64: bytes.toString('base64'),
     width: 800,
     height: 600,
     mimeType: 'image/jpeg',
@@ -172,17 +176,45 @@ test('a capture the privacy check withholds is refused with its message and noth
   assert.deepEqual(h.puts, []);
 });
 
-test('inlineOnly screenshots over 128 KiB return inline data and never write to blob/put', async () => {
-  const size = MAX_INLINE_SCREENSHOT_BYTES + 1024;
-  const h = harness({ size });
-  const result = await h.call({ format: 'jpeg', inlineOnly: true });
-  assert.equal(result.data, jpegOf(size).toString('base64'));
+test('a 160 KiB inlineOnly screenshot is resized to a decodable preview without blob/put', async (t) => {
+  t.after(shutdownCaptureImageWorker);
+  const jpeg = await sharp({ create: { width: 800, height: 600, channels: 3, background: 'red' } }).jpeg().toBuffer();
+  const bytes = Buffer.alloc(160 * 1024);
+  jpeg.copy(bytes);
+  const h = harness({ bytes });
+  const result = await h.call({ format: 'jpeg', quality: 75, inlineOnly: true });
+  assert.equal(h.puts.length, 0);
   assert.equal(result.blob, undefined);
-  assert.deepEqual(h.puts, [], 'inlineOnly capture must never spill to blob/put');
+  assert.ok(Buffer.byteLength(JSON.stringify(result)) <= MAX_INLINE_RESULT_BYTES);
+  const preview = Buffer.from(result.data, 'base64');
+  assert.ok(preview.length <= MAX_INLINE_SCREENSHOT_BYTES);
+  const { width, height, format } = await sharp(preview).metadata();
+  assert.deepEqual([width, height, format], [result.width, result.height, 'jpeg']);
+  assert.ok(width < 800 && height < 600);
+  assert.equal('scaledFrom' in result, false);
+});
 
-  const huge = harness({ size: MAX_INLINE_ONLY_SCREENSHOT_BYTES + 1 });
-  const oversized = await huge.call({ format: 'jpeg', inlineOnly: true });
-  assert.equal(oversized.data, undefined, 'oversized inlineOnly capture omits inline bytes');
-  assert.equal(oversized.blob, undefined, 'oversized inlineOnly capture never returns a blob ref');
-  assert.deepEqual(huge.puts, [], 'oversized inlineOnly capture never spills to blob/put');
+test('a detailed inlineOnly JPEG keeps a preview and reports the original full-page size', async (t) => {
+  t.after(shutdownCaptureImageWorker);
+  const raw = { width: 200, height: 150, channels: 3 };
+  const pixels = createHash('shake256', { outputLength: raw.width * raw.height * raw.channels }).update('pixels').digest();
+  const bytes = await sharp(pixels, { raw }).resize(800, 600, { kernel: 'nearest' }).jpeg({ quality: 75 }).toBuffer();
+  assert.ok(bytes.length > MAX_INLINE_SCREENSHOT_BYTES);
+  const h = harness({ bytes, scaledFrom: { width: 1600, height: 1200, scale: 0.5 } });
+  const result = await h.call({ format: 'jpeg', quality: 75, inlineOnly: true, fullPage: true });
+  assert.ok(result.data, 'a detailed page still has an approval preview');
+  assert.ok(Buffer.from(result.data, 'base64').length <= MAX_INLINE_SCREENSHOT_BYTES);
+  assert.deepEqual(result.scaledFrom, { width: 1600, height: 1200, scale: result.width / 1600 });
+  assert.equal(h.puts.length, 0);
+});
+
+test('an unencodable 512 KiB inlineOnly screenshot returns metadata without data or blob/put', async (t) => {
+  t.after(shutdownCaptureImageWorker);
+  const h = harness({ size: 512 * 1024 });
+  const result = await h.call({ format: 'jpeg', inlineOnly: true });
+  assert.equal(h.puts.length, 0);
+  assert.equal(result.data, undefined);
+  assert.equal(result.blob, undefined);
+  assert.deepEqual([result.mimeType, result.width, result.height], ['image/jpeg', 800, 600]);
+  assert.ok(Buffer.byteLength(JSON.stringify(result)) <= MAX_INLINE_RESULT_BYTES);
 });

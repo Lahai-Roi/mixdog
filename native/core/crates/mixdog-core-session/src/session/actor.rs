@@ -3594,6 +3594,7 @@ impl SessionActor {
                 self.clear_holds = self.clear_holds.saturating_sub(1);
                 if self.clear_holds == 0 && !self.deleting {
                     self.start_next_queued();
+                    self.try_unload();
                 }
             }
             JobDone::UndoFlightEnded => self.undo_flight_ended(),

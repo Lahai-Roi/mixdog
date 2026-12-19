@@ -16,7 +16,7 @@ use super::common::fail;
 use super::hints::nearest_line;
 
 pub(super) fn same_strings_error(shown: Option<&str>, content: &str, old: &str) -> ToolError {
-    let Plan { old: target, positions, .. } = plan_eol(content, old, old);
+    let Plan { old: target, positions, .. } = plan_eol(content, old);
     let place = shown.map(|s| format!(" in {s}")).unwrap_or_default();
     let detail = match positions.len() {
         0 => format!("old_string is not present{place}"),
@@ -311,19 +311,19 @@ pub(super) fn replace(
         replaced.typographic |= dialect_typographic;
         Ok(replaced)
     };
-    let exact = |old: &str, new: &str| !plan_eol(content, old, new).positions.is_empty();
+    let exact = |old: &str| !plan_eol(content, old).positions.is_empty();
     // While views are shown, a `[path#TAG]` line above numbered rows names the view they came from: it goes with their
     // prefixes, or stays text.
     fn headless(text: &str) -> Option<&str> {
         text.split_once('\n').filter(|(first, _)| super::view::is_view_header(first)).map(|(_, rest)| rest)
     }
     let (rows_old, rows_new) = match headless(old) {
-        Some(rest) if views && !exact(old, new) => (rest, headless(new).unwrap_or(new)),
+        Some(rest) if views && !exact(old) => (rest, headless(new).unwrap_or(new)),
         _ => (old, new),
     };
     let (old_body, new_body) = (rows_old.strip_suffix('\n').unwrap_or(rows_old), rows_new.strip_suffix('\n').unwrap_or(rows_new));
     let lines: Vec<(Side, &str)> = old_body.split('\n').map(|l| (Side::Old, l)).chain(new_body.split('\n').map(|l| (Side::New, l))).collect();
-    match unnumbered(&lines, |_| exact(old, new) || exact(rows_old, rows_new)) {
+    match unnumbered(&lines, |_| exact(old) || exact(rows_old)) {
         None => attempt(old, new),
         Some(Err(why)) => Err(super::common::invalid("new_string", "line_numbers", format!("Error: {why}"))),
         Some(Ok(texts)) => {
@@ -409,45 +409,39 @@ fn splits_crlf(content: &str, at: usize, len: usize) -> bool {
     (slice.first() == Some(&b'\n') && at > 0 && bytes[at - 1] == b'\r') || (slice.last() == Some(&b'\r') && bytes.get(at + len) == Some(&b'\n'))
 }
 
-fn find_occurrences(content: &str, needle: &str) -> Vec<usize> {
-    let mut out = Vec::new();
-    if needle.is_empty() {
-        return out;
-    }
+fn occurrences<'a>(content: &'a str, needle: &'a str, overlaps: bool) -> impl Iterator<Item = usize> + 'a {
     let protect_crlf = needle != "\r";
-    let step = needle.chars().next().map_or(1, char::len_utf8);
+    let step = needle.chars().next().map(char::len_utf8);
     let mut from = 0;
-    while let Some(rel) = content[from..].find(needle) {
-        let at = from + rel;
-        if protect_crlf && splits_crlf(content, at, needle.len()) {
-            from = at + step;
-            continue;
+    std::iter::from_fn(move || {
+        let step = step?;
+        loop {
+            let at = from + content[from..].find(needle)?;
+            let split = protect_crlf && splits_crlf(content, at, needle.len());
+            from = at + if split || overlaps { step } else { needle.len() };
+            if !split {
+                return Some(at);
+            }
         }
-        out.push(at);
-        from = at + needle.len();
-    }
-    out
+    })
 }
 
 struct Plan {
     old: String,
     rebased: bool,
     positions: Vec<usize>,
-    replacements: Vec<String>,
-    uniform: bool,
 }
 
-/// `old` is rebased onto the file's own line endings for matching only, and every occurrence gets
-/// its own replacement speaking that occurrence's local convention.
-fn plan_eol(content: &str, old: &str, new: &str) -> Plan {
+/// `old` is rebased onto the file's own line endings for matching only.
+fn plan_eol(content: &str, old: &str) -> Plan {
     let mut match_old = old.to_owned();
     let mut rebased = false;
-    let mut positions = find_occurrences(content, &match_old);
+    let mut positions: Vec<_> = occurrences(content, &match_old, false).collect();
     if positions.is_empty() && has_eol(&match_old) {
         for eol in ["\r\n", "\n", "\r"] {
             let candidate = convert_eol(&match_old, eol);
             if candidate != match_old {
-                let found = find_occurrences(content, &candidate);
+                let found: Vec<_> = occurrences(content, &candidate, false).collect();
                 if !found.is_empty() {
                     match_old = candidate;
                     positions = found;
@@ -457,20 +451,15 @@ fn plan_eol(content: &str, old: &str, new: &str) -> Plan {
             }
         }
     }
-    let replacements: Vec<String> = positions
-        .iter()
-        .map(|&at| {
-            if !has_eol(new) {
-                return new.to_owned();
-            }
-            match surrounding_eol(content, at, at + match_old.len(), &match_old) {
-                Some(eol) => convert_eol(new, eol),
-                None => new.to_owned(),
-            }
-        })
-        .collect();
-    let uniform = replacements.iter().all(|r| r == new);
-    Plan { old: match_old, rebased, positions, replacements, uniform }
+    Plan { old: match_old, rebased, positions }
+}
+
+fn normalized_bytes(text: &str) -> impl Iterator<Item = u8> + '_ {
+    text.bytes().enumerate().filter_map(move |(i, byte)| match byte {
+        b'\r' if text.as_bytes().get(i + 1) == Some(&b'\n') => None,
+        b'\r' => Some(b'\n'),
+        _ => Some(byte),
+    })
 }
 
 /// The edit of `content`, or the model-facing failure. `utf8` is false for a UTF-16 file, which only the exact applier
@@ -488,34 +477,54 @@ pub(super) fn apply(
     occupation: Option<EditOccurrence>,
     shown: Option<&str>,
 ) -> Result<Replaced, ToolError> {
-    let plan = plan_eol(content, old, new);
-    if !plan.positions.is_empty() && plan.replacements.iter().all(|r| *r == plan.old) {
+    let plan = plan_eol(content, old);
+    let unchanged = match first_eol(&plan.old) {
+        None => plan.old == new,
+        Some(eol) => plan.old.split(eol).all(|part| !has_eol(part)) && normalized_bytes(&plan.old).eq(normalized_bytes(new)),
+    };
+    if !plan.positions.is_empty() && unchanged {
         return Err(same_strings_error(shown, content, &plan.old));
     }
+    let new_eol = first_eol(new).filter(|_| has_eol(content));
+    let local = |at| new_eol.and_then(|_| surrounding_eol(content, at, at + plan.old.len(), &plan.old));
     if let Some(occ) = occupation
         && !replace_all
     {
         let needed = (occ.skip as usize).saturating_add(occ.expected as usize);
         if occ.expected >= 1 && needed >= 2 && plan.positions.len() == needed {
-            let idx = occ.skip as usize;
-            let at = plan.positions[idx];
-            let text = format!("{}{}{}", &content[..at], plan.replacements[idx], &content[at + plan.old.len()..]);
-            return Ok(Replaced { text, count: 1, typographic: false, splices: vec![(at, at + plan.old.len(), plan.replacements[idx].len())] });
+            let at = plan.positions[occ.skip as usize];
+            let converted = local(at).map(|eol| convert_eol(new, eol));
+            let replacement = converted.as_deref().unwrap_or(new);
+            let text = format!("{}{}{}", &content[..at], replacement, &content[at + plan.old.len()..]);
+            return Ok(Replaced { text, count: 1, typographic: false, splices: vec![(at, at + plan.old.len(), replacement.len())] });
         }
         if occ.skip > 0 && plan.positions.len() <= occ.skip as usize {
             return Err(edit_failed(0, "old_string not found", content, &plan.old));
         }
     }
     let absorb = occupation.is_none();
-    if !utf8 || plan.rebased || !plan.uniform {
-        return apply_exact(content, &plan, replace_all, absorb);
+    let changes_eol = || {
+        new_eol.is_some_and(|eol| {
+            let mixed = new.split(eol).any(has_eol);
+            plan.positions.iter().any(|&at| local(at).is_some_and(|style| mixed || style != eol))
+        })
+    };
+    if !utf8 || plan.rebased || changes_eol() {
+        return apply_exact(content, &plan, new, replace_all, absorb, local);
     }
     apply_tiered(content, &plan.old, new, replace_all, absorb)
 }
 
 #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
-fn apply_exact(content: &str, plan: &Plan, replace_all: bool, absorb: bool) -> Result<Replaced, ToolError> {
-    let n = plan.positions.len();
+fn apply_exact(
+    content: &str,
+    plan: &Plan,
+    new: &str,
+    replace_all: bool,
+    absorb: bool,
+    local: impl Fn(usize) -> Option<&'static str>,
+) -> Result<Replaced, ToolError> {
+    let n = if replace_all { plan.positions.len() } else { occurrences(content, &plan.old, true).count() };
     if n == 0 {
         return Err(edit_failed(0, "old_string not found", content, &plan.old));
     }
@@ -531,19 +540,23 @@ fn apply_exact(content: &str, plan: &Plan, replace_all: bool, absorb: bool) -> R
         ));
     }
     let bytes = content.as_bytes();
-    let count = if replace_all { n } else { 1 };
+    let count = plan.positions.len();
+    let mut converted = std::collections::HashMap::new();
     let mut out = String::with_capacity(content.len());
     let mut splices = Vec::with_capacity(count);
     let mut cursor = 0;
-    for k in 0..count {
-        let at = plan.positions[k];
+    for &at in &plan.positions {
+        let replacement = match local(at) {
+            Some(eol) => converted.entry(eol).or_insert_with(|| convert_eol(new, eol)).as_str(),
+            None => new,
+        };
         let mut end = at + plan.old.len();
-        if absorb && plan.replacements[k].is_empty() {
+        if absorb && replacement.is_empty() {
             end = absorb_eol(bytes, at, end);
         }
         out.push_str(&content[cursor..at]);
-        out.push_str(&plan.replacements[k]);
-        splices.push((at, end, plan.replacements[k].len()));
+        out.push_str(replacement);
+        splices.push((at, end, replacement.len()));
         cursor = end;
     }
     out.push_str(&content[cursor..]);
@@ -575,15 +588,17 @@ fn apply_tiered(content: &str, old: &str, new: &str, replace_all: bool, absorb: 
     let count = spans.len();
     let mut splices = Vec::with_capacity(count);
     let loose = !matches!(tier, Tier::Exact);
+    let exact = (!loose && !new.is_empty()).then(|| preserve_eol(new, old.as_bytes(), bytes));
     for (start, mut end) in spans {
         if absorb && new.is_empty() {
             end = absorb_eol(bytes, start, end);
         }
         out.extend_from_slice(&bytes[cursor..start]);
         let written = out.len();
-        if !new.is_empty() {
-            let replacement = if loose { restore_loose(&content[start..end], old, new, tier, bytes) } else { preserve_eol(new, &bytes[start..end], bytes) };
-            out.extend_from_slice(&replacement);
+        if let Some(replacement) = &exact {
+            out.extend_from_slice(replacement);
+        } else if !new.is_empty() {
+            out.extend_from_slice(&restore_loose(&content[start..end], old, new, tier, bytes));
         }
         splices.push((start, end, out.len() - written));
         cursor = end;
@@ -845,7 +860,7 @@ fn format_line_hint(lines: &[usize], total: usize) -> String {
 
 /// ` at lines 1, 3` for the first eight non-overlapping occurrences, `, …` when there are more.
 fn match_line_hint(content: &str, old: &str) -> String {
-    let positions = find_occurrences(content, old);
+    let positions: Vec<_> = occurrences(content, old, false).collect();
     let lines: Vec<usize> = positions.iter().take(8).map(|p| content[..*p].matches('\n').count() + 1).collect();
     format_line_hint(&lines, positions.len())
 }
@@ -963,6 +978,43 @@ mod tests {
     fn delete_rejects_ambiguous_occurrences_when_only_one_ends_a_line() {
         let err = run("foo bar\nfoo\n", false, "foo", "", false).unwrap_err();
         assert_eq!(err.code, ToolErrorCode::Conflict { matches: 2 });
+    }
+
+    #[test]
+    fn overlaps_count_for_ambiguity_but_not_for_bulk_or_explicit_selection() {
+        for (eol, utf8) in [("\n", true), ("\r\n", true), ("\n", false), ("\r\n", false)] {
+            let content = ["a", "a", "a"].join(eol);
+            let err = apply(&content, "a\na", "X", false, utf8, None, None).unwrap_err();
+            assert_eq!(err.code, ToolErrorCode::Conflict { matches: 2 });
+            let done = apply(&content, "a\na", "X", true, utf8, None, None).unwrap();
+            assert_eq!((done.text, done.count), (format!("X{eol}a"), 1));
+        }
+        let occ = EditOccurrence { expected: 1, skip: 1 };
+        let done = apply("éééé", "éé", "X", false, false, Some(occ), None).unwrap();
+        assert_eq!(done.text, "ééX");
+        let aligned = apply("a\r\na\ra\r\n", "a\r", "X", false, false, None, None).unwrap();
+        assert_eq!(aligned.text, "a\r\nXa\r\n");
+    }
+
+    #[test]
+    fn repeated_matches_do_not_allocate_a_replacement_per_hit() {
+        use crate::fs::grep_context::thread_alloc_count;
+
+        let content = "x".repeat(4096);
+        let payload = "y".repeat(8192);
+        for utf8 in [true, false] {
+            let before = thread_alloc_count();
+            let err = apply(&content, "x", &payload, false, utf8, None, None).unwrap_err();
+            let allocations = thread_alloc_count() - before;
+            assert_eq!(err.code, ToolErrorCode::Conflict { matches: 4096 });
+            assert!(allocations < content.len(), "{allocations} allocations for {} matches", content.len());
+        }
+        let mixed = "x\r\nx\nx\r".repeat(512);
+        let before = thread_alloc_count();
+        let done = apply(&mixed, "x", "a\nb", true, false, None, None).unwrap();
+        let allocations = thread_alloc_count() - before;
+        assert_eq!(done.text, "a\r\nb\r\na\nb\na\rb\r".repeat(512));
+        assert!(allocations < done.count, "{allocations} allocations for {} matches", done.count);
     }
 
     #[test]

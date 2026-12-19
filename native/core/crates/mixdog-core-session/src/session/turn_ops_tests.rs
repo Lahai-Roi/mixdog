@@ -1339,7 +1339,7 @@ async fn callers_held_by_a_running_compaction_are_answered_when_the_session_is_d
 }
 /// A thread whose scheduled compaction runs (held by the returned signal) after a first turn "work", with its runs logged
 /// (`logged`): the point from which a person's clear waits at the gate.
-async fn compacting_after_work(
+pub(super) async fn compacting_after_work(
     rig: &Rig,
     directory: &SessionDirectory,
 ) -> (Arc<SessionHandle>, Arc<tokio::sync::Notify>, Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>) {

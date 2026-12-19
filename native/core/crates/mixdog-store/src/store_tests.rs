@@ -56,6 +56,7 @@ struct Faults {
     write: usize,
     sync: usize,
     truncate: usize,
+    fence_at_size: Option<Arc<MockOwnership>>,
 }
 
 /// `OsIo` with injected failures of the next N writes / syncs / truncates.
@@ -86,6 +87,9 @@ impl LogFile for FaultFile {
         self.0.truncate(len)
     }
     fn size(&mut self) -> io::Result<u64> {
+        if let Some(owner) = self.1.lock().unwrap().fence_at_size.take() {
+            owner.lose(mixdog_core_api::domain::ownership::FenceReason::LockLost);
+        }
         self.0.size()
     }
 }
@@ -989,6 +993,86 @@ async fn a_segment_after_a_gap_is_damage_not_a_group() {
     assert_eq!(recovered(&env, "s1"), (rows_before, ForwardEnd::Damaged(Damage { file_no: 2, offset: 0, ordinal })));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repair_moves_a_rotated_segment_with_a_damaged_anchor_but_refuses_to_cut_the_session_frame() {
+    let env = Env::new();
+    let mut w = env.create("s1", None).await;
+    w.set_rotate_at(0);
+    let (w, ack) = env.append(w, vec![item("rotated")]).await;
+    ack.unwrap();
+    drop(w);
+    let dir = env.dir("s1");
+    assert_eq!(list_logs(&dir).unwrap(), [0, 1]);
+    let path = dir.join(log_name(1));
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[0] = b'!';
+    std::fs::write(&path, &bytes).unwrap();
+    let ForwardEnd::Damaged(damage) = recovered(&env, "s1").1 else { panic!("damaged checkpoint") };
+    assert_eq!(damage, Damage { file_no: 1, offset: 0, ordinal: 1 });
+    let data = env.data.clone();
+    let quarantine = on_lane(move |l| repair_damage(l, &data, "s1", damage).unwrap()).await;
+    assert_eq!(std::fs::read(quarantine.join(log_name(1))).unwrap(), bytes);
+    assert_eq!(list_logs(&dir).unwrap(), [0]);
+    let (opened, deps) = (env.reopen("s1").await, env.deps());
+    let w = on_lane(move |l| LogWriter::open(l, opened, deps).unwrap()).await;
+    let (w, ordinals) = env.commit(w, vec![item("next")]).await;
+    drop(w);
+    assert_eq!(ordinals, [1]);
+
+    let original = std::fs::read(dir.join(log_name(0))).unwrap();
+    let data = env.data.clone();
+    let first = Damage { file_no: 0, offset: 0, ordinal: 0 };
+    assert!(on_lane(move |l| repair_damage(l, &data, "s1", first)).await.is_err());
+    assert_eq!(std::fs::read(dir.join(log_name(0))).unwrap(), original);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_interrupted_repair_moves_newer_segments_before_the_damaged_anchor() {
+    let env = Env::new();
+    let mut w = env.create("s1", None).await;
+    w.set_rotate_at(0);
+    let (w, _) = env.commit(w, vec![item("first")]).await;
+    drop(env.commit(w, vec![item("second")]).await);
+    let dir = env.dir("s1");
+    assert_eq!(list_logs(&dir).unwrap(), [0, 1, 2]);
+    let newest = std::fs::read(dir.join(log_name(2))).unwrap();
+    std::fs::write(dir.join(log_name(1)), b"!").unwrap();
+    let ForwardEnd::Damaged(damage) = recovered(&env, "s1").1 else { panic!("damaged checkpoint") };
+    assert_eq!((damage.file_no, damage.offset), (1, 0));
+
+    let data = env.data.clone();
+    let quarantine = data.join(crate::schema::migration::QUARANTINE_DIR).join("session_damage").join(escape_key("damage/s1/1/0"));
+    // A directory at the target refuses the rename of segment 1.
+    std::fs::create_dir_all(quarantine.join(log_name(1))).unwrap();
+    let error = on_lane(move |l| repair_damage(l, &data, "s1", damage).unwrap_err()).await;
+    assert_eq!(error.op, crate::fsio::IoOp::Rename);
+    assert_eq!(list_logs(&dir).unwrap(), [0, 1]);
+    assert_eq!(std::fs::read(quarantine.join(log_name(2))).unwrap(), newest);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forward_recovery_only_accepts_a_torn_tail_in_the_newest_segment() {
+    let env = Env::new();
+    let w = env.create("s1", None).await;
+    let first = w.end().unwrap();
+    let (mut w, _) = env.commit(w, vec![item("first")]).await;
+    w.set_rotate_at(0);
+    let (w, ack) = env.append(w, vec![item("last")]).await;
+    let last = ack.unwrap().positions[0];
+    drop(w);
+    assert_eq!(last.file_no, 1);
+    let cut = |n| {
+        let path = env.dir("s1").join(log_name(n));
+        let mut bytes = std::fs::read(&path).unwrap();
+        assert_eq!(bytes.pop(), Some(b'\n'));
+        std::fs::write(path, bytes).unwrap();
+    };
+    cut(1);
+    assert_eq!(recovered(&env, "s1").1, ForwardEnd::Done { file_no: 1, end: last.offset, torn: true });
+    cut(0);
+    assert_eq!(recovered(&env, "s1").1, ForwardEnd::Damaged(Damage { file_no: 0, offset: first.offset, ordinal: first.ordinal }));
+}
+
 /// `session.repair` of a damaged group file (FORMAT.md §3.4, §3.6) moves the file whole to quarantine, wherever in it
 /// the damage is: the session then opens clean with exactly what it held before the group, and its next write goes on
 /// from the segment.
@@ -1384,6 +1468,48 @@ async fn second_fault_is_indeterminate_until_rollback_succeeds() {
     drop(w);
     let opened = env.reopen("s1").await;
     assert_eq!((opened.status, opened.fold.rows), (LogStatus::Clean, 1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opening_a_log_rejects_a_lost_owner_and_a_stale_length_before_sweep_or_truncation() {
+    use mixdog_core_api::domain::ownership::FenceReason;
+    let env = Env::new();
+    drop(env.create("s1", None).await);
+    let clean = env.reopen("s1").await;
+    let path = env.dir("s1").join(log_name(0));
+    let mut bytes = std::fs::read(&path).unwrap();
+    let offset = bytes.len() as u64;
+    crate::framing::encode_into(&mut bytes, 1, &item("next").payload);
+    std::fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+    let opened = env.reopen("s1").await;
+    assert_eq!(opened.status, LogStatus::Torn { offset });
+    let tmp = crate::fsio::tmp_path(&path);
+    std::fs::write(&tmp, b"publishing").unwrap();
+    let owned = Arc::new(MockOwnership::default());
+    owned.lose(FenceReason::LockLost);
+    let deps = WriterDeps { ownership: owned, ..env.deps() };
+    let refused = on_lane(move |l| LogWriter::open(l, opened, deps)).await;
+    assert!(matches!(refused, Err(OpenAppendError::Fenced(FenceReason::LockLost))));
+    assert_eq!(std::fs::read(&tmp).unwrap(), b"publishing");
+    assert_eq!(std::fs::read(&path).unwrap(), &bytes[..bytes.len() - 1]);
+
+    let opened = env.reopen("s1").await;
+    let owned = Arc::new(MockOwnership::default());
+    env.io.0.lock().unwrap().fence_at_size = Some(owned.clone());
+    let deps = WriterDeps { ownership: owned, ..env.deps() };
+    let refused = on_lane(move |l| LogWriter::open(l, opened, deps)).await;
+    assert!(matches!(refused, Err(OpenAppendError::Fenced(FenceReason::LockLost))));
+    assert_eq!(std::fs::read(&tmp).unwrap(), b"publishing");
+    assert_eq!(std::fs::read(&path).unwrap(), &bytes[..bytes.len() - 1]);
+
+    let torn = env.reopen("s1").await;
+    std::fs::write(&path, &bytes).unwrap();
+    for stale in [torn, clean] {
+        let deps = env.deps();
+        assert!(matches!(on_lane(move |l| LogWriter::open(l, stale, deps)).await, Err(OpenAppendError::Io(_))));
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"publishing");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3004,6 +3130,49 @@ async fn an_index_of_the_previous_shape_is_rebuilt_from_the_logs() {
     }
     assert_eq!(rebuilt.len(), want.len());
     drop(store);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_first_log_probe_preserves_the_session_for_the_next_start() {
+    let env = Env::new();
+    let w = env.create("s1", None).await;
+    drop(env.commit(w, vec![item("kept")]).await);
+    env.store.close();
+    let path = env.dir("s1").join(log_name(0));
+    let bytes = std::fs::read(&path).unwrap();
+    fail_session_metadata(&path);
+    assert!(matches!(open_index(&env.data), Err(DbError::Write(_))));
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+    let next = open_index(&env.data).unwrap();
+    assert_eq!(iids(&next.history_page(lineage(&[("s1", None)]), None, None, 10).await.unwrap().0), ["kept"]);
+    next.close();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_fork_directory_probe_keeps_rebuild_debt_and_the_deleted_base() {
+    let env = Env::new();
+    let p = env.create("p0", None).await;
+    let (p, _) = env.commit(p, vec![item("inherited")]).await;
+    drop(env.create("c0", Some(("p0", 2))).await);
+    drop(env.commit(p, vec![rec(json!({"k":"meta","change":{"inline":{"set":{"deleted":true},"unset":[]}}}))]).await);
+    let other = tempfile::tempdir().unwrap();
+    let sessions = other.path().join("sessions");
+    copy_tree(&env.data.join("sessions"), &sessions);
+    fail_session_metadata(&sessions.join("c0"));
+    let failed = open_index(other.path()).unwrap();
+    assert!(matches!(failed.reconciled().await, Err(DbError::Recovery { session, .. }) if session == "c0"));
+    assert_eq!(failed.deleted("p0").await.unwrap(), Some(true));
+    failed.close();
+
+    let next = open_index(other.path()).unwrap();
+    next.reconciled().await.unwrap();
+    assert!(next.summary("c0").await.unwrap().is_some());
+    next.close();
+    let reopened = open_index(other.path()).unwrap();
+    assert!(sessions.join("p0").join(log_name(0)).is_file());
+    let fork = lineage(&[("c0", None), ("p0", Some(2))]);
+    assert_eq!(iids(&reopened.history_page(fork, None, None, 10).await.unwrap().0), ["inherited"]);
+    reopened.close();
 }
 
 /// A rebuild over one log without a readable `session` frame and one with a bad frame in

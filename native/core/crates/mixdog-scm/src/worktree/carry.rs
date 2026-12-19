@@ -15,9 +15,9 @@
 //!      HEAD and whose second parent is the commit of the index);
 //!   3. write it into the fresh worktree and verify the worktree snapshots identically;
 //!   4. re-snapshot the project checkout (unchanged since 2, else refuse), then clear it:
-//!      `reset --hard` and delete exactly its untracked files; verify it is clean.
+//!      delete exactly its untracked files and `reset --hard`; verify it is clean.
 //!
-//! A failure restores the project checkout from the snapshot and reports `WORKTREE_DIRTY`
+//! A failure restores the project checkout unless new edits intervene and reports `WORKTREE_DIRTY`
 //! (`carry-failed`) with the kept ref. A success returns the ref too: the caller drops it once
 //! the whole session move is committed, and restores from it if anything after the carry fails.
 //!
@@ -27,6 +27,7 @@
 
 #![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "every blocking std::fs call in this module is the body of a lane job")]
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
@@ -42,6 +43,7 @@ use crate::repo::on_lane;
 use crate::repo::operation_in_progress;
 use crate::repo::operation_verb;
 use crate::worktree::errors::DirtyDetail;
+use crate::worktree::include;
 use crate::worktree::manager::Worktrees;
 
 const IDENTITY_PATH: &str = ".mixdog/project.id";
@@ -216,9 +218,220 @@ fn parse_ls_files_v_debug_z(raw: &str) -> (Vec<String>, Vec<String>, Vec<String>
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
+/// Only a target's first non-directory ancestor or the existing target itself can obstruct it.
+fn existing_obstructions(root: &Path, paths: &str) -> std::io::Result<(BTreeSet<String>, BTreeSet<String>)> {
+    let mut files = BTreeSet::new();
+    let mut dirs = BTreeSet::new();
+    for path in nul_records(paths) {
+        for end in path.match_indices('/').map(|(at, _)| at).chain(std::iter::once(path.len())) {
+            let rel = &path[..end];
+            let meta = match root.join(rel).symlink_metadata() {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(error) => return Err(error),
+            };
+            if !meta.is_dir() || meta.is_symlink() || include::is_junction(&meta) {
+                files.insert(rel.to_owned());
+                break;
+            }
+            if end == path.len() {
+                dirs.insert(format!("{rel}/"));
+            }
+        }
+    }
+    Ok((files, dirs))
+}
+
+impl crate::engine::Scm {
+    pub(super) async fn ignored_obstructions(&self, top: &Path, tree: &str, cancel: &CancellationToken) -> Result<Vec<String>, ScmFailure> {
+        // From the destination tree to the current checkout: additions are absent from the destination.
+        let args = ["--no-optional-locks", "diff", "--no-ext-diff", "--no-renames", "--name-only", "--diff-filter=DMT", "-z", tree, "--"];
+        let paths = self.git.read(cancel, top, &args).await?;
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let root = top.to_owned();
+        let (files, dirs) = on_lane(self.lane, cancel, move || existing_obstructions(&root, &paths)).await??;
+        let mut ignored = Vec::new();
+        if !files.is_empty() {
+            // check-ignore rejects literal pathspec magic; "./" protects leading colons.
+            let mut input = Vec::new();
+            for path in files {
+                input.extend_from_slice(b"./");
+                input.extend_from_slice(path.as_bytes());
+                input.push(0);
+            }
+            let options = RunOptions { input: Some(input), ..RunOptions::read() };
+            let out = self.git.outcome(cancel, top, &["check-ignore", "--stdin", "-z"], &options).await?;
+            if !matches!(out.code, Some(0 | 1)) {
+                return Err(ScmFailure::git(format!("git check-ignore failed: {}", out.stderr_text().trim())));
+            }
+            ignored.extend(nul_records(&out.stdout_text()).map(|path| path.strip_prefix("./").unwrap_or(path).to_owned()));
+        }
+        // Only descend into directories which would themselves be replaced by a file.
+        for dir in dirs {
+            let args = ["--literal-pathspecs", "ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", &dir];
+            let listing = self.git.read(cancel, top, &args).await?;
+            ignored.extend(nul_records(&listing).map(str::to_owned));
+        }
+        Ok(ignored)
+    }
+}
+
+fn checked_untracked_path(root: &Path, rel: &Path) -> std::io::Result<PathBuf> {
+    let mut path = root.to_path_buf();
+    let mut parts = rel.components().peekable();
+    while let Some(part) = parts.next() {
+        let std::path::Component::Normal(name) = part else {
+            return Err(std::io::Error::other("invalid untracked path"));
+        };
+        path.push(name);
+        if !path.starts_with(root) {
+            return Err(std::io::Error::other("untracked path outside checkout"));
+        }
+        if parts.peek().is_some() {
+            let meta = path.symlink_metadata()?;
+            if !meta.is_dir() || meta.is_symlink() || include::is_junction(&meta) {
+                return Err(std::io::Error::other("untracked path traverses a link or non-directory"));
+            }
+        }
+    }
+    Ok(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::golden_tests::git;
+    use crate::worktree::manager::lifecycle_fixture;
+
+    #[tokio::test]
+    async fn ignored_replacement_blocks_carry_before_either_checkout_changes() {
+        let (_dir, repo, wt, request) = lifecycle_fixture();
+        let cancel = CancellationToken::new();
+        let record = wt.create(request, &cancel).await.unwrap();
+        let work = Path::new(&record.path);
+        git(&repo, &["rm", "--cached", "a.txt"]);
+        std::fs::write(repo.join(".git/info/exclude"), "a.txt\n").unwrap();
+        std::fs::write(repo.join("a.txt"), "local only").unwrap();
+        let index = git(&repo, &["write-tree"]);
+        let base = git(work, &["rev-parse", "HEAD"]);
+        let snapshot = wt.check_carryable_with_limits(&repo, "", UNTRACKED_MAX_FILES, UNTRACKED_MAX_BYTES, &cancel).await.unwrap();
+        assert_eq!(snapshot.files, ["a.txt"]);
+        let error = wt.carry_uncommitted_changes(&repo, "", work, &base, "topic", &cancel).await.unwrap_err();
+        assert_eq!(error.code(), Some("WORKTREE_DIRTY"));
+        assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "local only");
+        assert_eq!(git(&repo, &["write-tree"]), index);
+        assert!(git(work, &["status", "--porcelain"]).is_empty());
+        assert!(git(&repo, &["for-each-ref", RECOVERY_REF_PREFIX]).is_empty());
+    }
+
+    #[test]
+    fn obstruction_candidates_stop_at_files_and_skip_unrelated_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("node_modules")).unwrap();
+        std::fs::create_dir(root.join("replacement")).unwrap();
+        std::fs::write(root.join("node_modules/cache"), "unrelated").unwrap();
+        std::fs::write(root.join("blocker"), "local").unwrap();
+        let (files, dirs) = existing_obstructions(root, "blocker/child\0replacement\0node_modules/missing\0").unwrap();
+        assert_eq!(files, BTreeSet::from(["blocker".to_owned()]));
+        assert_eq!(dirs, BTreeSet::from(["replacement/".to_owned()]));
+    }
+
+    #[tokio::test]
+    async fn clearing_before_restoring_a_directory_link_never_unlinks_the_external_file() {
+        let (dir, repo, wt, _) = lifecycle_fixture();
+        let outside = dir.path().join("external");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("draft"), "external").unwrap();
+        let assets = repo.join("assets");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &assets).unwrap();
+        #[cfg(windows)]
+        {
+            if let Err(error) = std::os::windows::fs::symlink_dir(&outside, &assets) {
+                if error.raw_os_error() == Some(1314) {
+                    return; // No symlink privilege.
+                }
+                panic!("directory symlink: {error}");
+            }
+            git(&repo, &["config", "core.symlinks", "true"]);
+        }
+        assert!(checked_untracked_path(&repo, Path::new("assets/draft")).is_err());
+        wt.clear_checkout(&repo, &["assets".into()], &CancellationToken::new()).await.unwrap();
+        assert!(assets.symlink_metadata().is_err());
+        assert_eq!(std::fs::read_to_string(outside.join("draft")).unwrap(), "external");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &assets).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(&outside, &assets).unwrap();
+        git(&repo, &["add", "assets"]);
+        git(&repo, &["commit", "-qm", "link"]);
+        git(&repo, &["rm", "assets"]);
+        std::fs::create_dir(&assets).unwrap();
+        std::fs::write(assets.join("draft"), "internal").unwrap();
+        wt.clear_checkout(&repo, &["assets/draft".into()], &CancellationToken::new()).await.unwrap();
+        assert_eq!(std::fs::read_to_string(outside.join("draft")).unwrap(), "external");
+        assert!(git(&repo, &["status", "--porcelain"]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn partial_clear_restores_deleted_untracked_files_while_the_checkout_is_still_dirty() {
+        let (_dir, repo, wt, _) = lifecycle_fixture();
+        let cancel = CancellationToken::new();
+        std::fs::write(repo.join("a.txt"), "tracked edit").unwrap();
+        std::fs::write(repo.join("draft"), "must come back").unwrap();
+        std::fs::write(repo.join("remaining"), "still here").unwrap();
+        let checkout = wt.inspect_checkout(&repo, "", &cancel).await.unwrap();
+        let snap = wt.checkout_snapshot(&repo, None, &cancel).await.unwrap();
+        let reference = wt.keep_recovery_ref(&repo, &snap, "topic", &cancel).await.unwrap();
+        std::fs::create_dir(repo.join("blocked")).unwrap();
+        let cleared = wt.clear_checkout(&repo, &["draft".into(), "blocked".into(), "remaining".into()], &cancel).await;
+        assert!(cleared.is_err());
+        assert!(!repo.join("draft").exists());
+        assert!(repo.join("blocked").is_dir());
+        cancel.cancel();
+        let failure = wt.finish_carry(&repo, "", &reference, (&checkout, &snap), cleared, &cancel).await.unwrap_err();
+        assert!(matches!(failure.detail(), Some(mixdog_protocol::DomainErrorDetail::WorktreeDirty { restored: Some(true), .. })));
+        assert_eq!(std::fs::read_to_string(repo.join("draft")).unwrap(), "must come back");
+        assert_eq!(wt.checkout_snapshot(&repo, None, &CancellationToken::new()).await.unwrap(), snap);
+    }
+
+    #[tokio::test]
+    async fn a_post_clear_save_survives_and_the_carried_version_remains_recoverable() {
+        let (_dir, repo, wt, _) = lifecycle_fixture();
+        let cancel = CancellationToken::new();
+        std::fs::write(repo.join("a.txt"), "carried").unwrap();
+        let checkout = wt.inspect_checkout(&repo, "", &cancel).await.unwrap();
+        let snap = wt.checkout_snapshot(&repo, None, &cancel).await.unwrap();
+        let reference = wt.keep_recovery_ref(&repo, &snap, "topic", &cancel).await.unwrap();
+        wt.clear_checkout(&repo, &[], &cancel).await.unwrap();
+        std::fs::write(repo.join("a.txt"), "editor save").unwrap();
+        let failure = wt.finish_carry(&repo, "", &reference, (&checkout, &snap), Ok(()), &cancel).await.unwrap_err();
+        let Some(mixdog_protocol::DomainErrorDetail::WorktreeDirty { recovery_ref, restored: Some(false), .. }) = failure.detail() else {
+            panic!("{failure}");
+        };
+        assert_eq!(recovery_ref.as_ref(), Some(&reference));
+        assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "editor save");
+        assert_eq!(git(&repo, &["show", &format!("{reference}:a.txt")]), "carried");
+    }
+
+    #[tokio::test]
+    async fn cancellation_at_post_clear_inspection_restores_the_original_snapshot() {
+        let (_dir, repo, wt, _) = lifecycle_fixture();
+        let cancel = CancellationToken::new();
+        std::fs::write(repo.join("a.txt"), "carried").unwrap();
+        std::fs::write(repo.join("draft"), "draft").unwrap();
+        let checkout = wt.inspect_checkout(&repo, "", &cancel).await.unwrap();
+        let snap = wt.checkout_snapshot(&repo, None, &cancel).await.unwrap();
+        let reference = wt.keep_recovery_ref(&repo, &snap, "topic", &cancel).await.unwrap();
+        wt.clear_checkout(&repo, &["draft".into()], &cancel).await.unwrap();
+        cancel.cancel();
+        let error = wt.finish_carry(&repo, "", &reference, (&checkout, &snap), Ok(()), &cancel).await.unwrap_err();
+        assert!(matches!(error.detail(), Some(mixdog_protocol::DomainErrorDetail::WorktreeDirty { restored: Some(true), .. })));
+        assert_eq!(wt.checkout_snapshot(&repo, None, &CancellationToken::new()).await.unwrap(), snap);
+    }
 
     #[test]
     fn status_v2_rows_know_untracked_unmerged_and_submodules() {
@@ -271,7 +484,7 @@ impl Worktrees {
     }
 
     pub(crate) async fn inspect_checkout(&self, top: &Path, subdir: &str, cancel: &CancellationToken) -> Result<Checkout, ScmFailure> {
-        let status = self.gtext(top, &["status", "--porcelain=v2", "-z", "--untracked-files=all"], &RunOptions::read(), cancel).await?;
+        let status = self.gtext(top, &["--no-optional-locks", "status", "--porcelain=v2", "-z", "--untracked-files=all"], &RunOptions::read(), cancel).await?;
         let identity = identity_path(subdir);
         let all = parse_status_v2(&status);
         let rows: Vec<StatusRow> = all.iter().filter(|r| !(r.untracked && r.path == identity)).cloned().collect();
@@ -322,7 +535,11 @@ impl Worktrees {
     /// `WORKTREE_DIRTY` (with a `reason`) when the checkout's changes cannot be carried
     /// faithfully. Resolves the status read the checks were made on.
     async fn check_carryable(&self, top: &Path, subdir: &str, cancel: &CancellationToken) -> Result<Checkout, ScmFailure> {
-        self.check_carryable_with_limits(top, subdir, UNTRACKED_MAX_FILES, UNTRACKED_MAX_BYTES, cancel).await
+        let checkout = self.check_carryable_with_limits(top, subdir, UNTRACKED_MAX_FILES, UNTRACKED_MAX_BYTES, cancel).await?;
+        if !checkout.files.is_empty() {
+            self.check_reset_obstructions(top, cancel).await?;
+        }
+        Ok(checkout)
     }
 
     pub(crate) async fn check_carryable_with_limits(
@@ -363,6 +580,11 @@ impl Worktrees {
         let filtered = self.filtered_paths(top, &checkout.files, cancel).await?;
         refuse_paths("filtered-paths", "Changed files use a git filter (such as Git LFS), which a carry cannot reproduce exactly.", &filtered)?;
         Ok(checkout)
+    }
+
+    async fn check_reset_obstructions(&self, top: &Path, cancel: &CancellationToken) -> Result<(), ScmFailure> {
+        let ignored = self.scm().ignored_obstructions(top, "HEAD", cancel).await?;
+        refuse_paths("ignored-obstruction", "Restoring HEAD would overwrite ignored files.", &ignored)
     }
 
     async fn assert_untracked_fit(
@@ -513,7 +735,7 @@ impl Worktrees {
         }
         .await;
         let leftovers = [captured, staged, tree_index];
-        let _ = on_lane(self.scm().lane, cancel, move || {
+        let _ = on_lane(self.scm().lane, &CancellationToken::new(), move || {
             for file in leftovers {
                 let _ = std::fs::remove_file(&file);
                 let _ = std::fs::remove_file(format!("{}.lock", file.display()));
@@ -586,15 +808,18 @@ impl Worktrees {
         Some(failure.map_or_else(|| "the project folder does not match the snapshot after the restore".to_owned(), |f| f.to_string()))
     }
 
-    /// Tracked files back to HEAD, then exactly `untracked` deleted (and the folders they leave empty).
+    /// Never resolve an old untracked path through a link restored by reset.
     async fn clear_checkout(&self, top: &Path, untracked: &[String], cancel: &CancellationToken) -> Result<(), ScmFailure> {
-        self.gtext(top, &["reset", "--hard", "--quiet", "HEAD"], &RunOptions::default(), cancel).await?;
         let (root, files) = (top.to_path_buf(), untracked.to_vec());
-        on_lane(self.scm().lane, cancel, move || {
+        on_lane(self.scm().lane, cancel, move || -> std::io::Result<()> {
             let mut folders: Vec<PathBuf> = Vec::new();
             for rel in &files {
-                let path = rel.split('/').fold(root.clone(), |p, s| p.join(s));
-                let _ = std::fs::remove_file(&path);
+                let path = checked_untracked_path(&root, Path::new(rel))?;
+                if include::is_directory_link(&path.symlink_metadata()?) {
+                    std::fs::remove_file(&path).or_else(|_| std::fs::remove_dir(&path))?;
+                } else {
+                    std::fs::remove_file(&path)?;
+                }
                 let mut dir = path.parent().map(Path::to_path_buf);
                 while let Some(current) = dir {
                     if current.as_os_str().len() <= root.as_os_str().len() || !current.starts_with(&root) {
@@ -608,11 +833,54 @@ impl Worktrees {
             }
             folders.sort_by_key(|f| std::cmp::Reverse(f.as_os_str().len()));
             for dir in folders {
+                checked_untracked_path(&root, dir.strip_prefix(&root).expect("checkout folder"))?;
                 let _ = std::fs::remove_dir(dir);
             }
+            Ok(())
         })
-        .await?;
+        .await??;
+        self.gtext(top, &["reset", "--hard", "--quiet", "HEAD"], &RunOptions::default(), cancel).await?;
         Ok(())
+    }
+
+    async fn finish_carry(
+        &self,
+        top: &Path,
+        subdir: &str,
+        reference: &str,
+        (checkout, snap): (&Checkout, &Snap),
+        cleared: Result<(), ScmFailure>,
+        cancel: &CancellationToken,
+    ) -> Result<(), ScmFailure> {
+        let cleanup = CancellationToken::new();
+        let (error, restore_error) = match cleared {
+            Ok(()) => match self.inspect_checkout(top, subdir, cancel).await {
+                Ok(left) if left.files.is_empty() => return Ok(()),
+                Ok(left) => {
+                    return Err(DirtyDetail {
+                        reason: Some("carry-restore-refused".into()),
+                        recovery_ref: Some(reference.to_owned()),
+                        restored: Some(false),
+                        count: Some(left.files.len() as u64),
+                        cause: Some("Recovery conflict: the project folder changed after cleanup. New edits were left intact.".into()),
+                        ..DirtyDetail::default()
+                    }
+                    .failure());
+                }
+                Err(error) => (error, self.restore_from_recovery_ref(top, subdir, reference, &cleanup).await.err().map(|e| e.to_string())),
+            },
+            Err(error) => (error, self.restore_snapshot(top, checkout.identity.as_deref(), snap, &cleanup).await),
+        };
+        Err(DirtyDetail {
+            reason: Some("carry-failed".into()),
+            recovery_ref: Some(reference.to_owned()),
+            restored: Some(restore_error.is_none()),
+            count: Some(checkout.files.len() as u64),
+            cause: Some(error.to_string()),
+            restore_error,
+            ..DirtyDetail::default()
+        }
+        .failure())
     }
 
     fn recovery_hint(reference: &str) -> String {
@@ -646,7 +914,6 @@ impl Worktrees {
         }
         // The recovery ref is written before anything in the project folder is touched.
         let reference = self.keep_recovery_ref(top, &snap, label, cancel).await?;
-        let mut touched = false;
         let moved: Result<(), String> = async {
             self.write_snapshot(worktree_path, &snap, None, false, cancel).await.map_err(|e| e.to_string())?;
             if self.checkout_snapshot(worktree_path, identity.as_deref(), cancel).await.map_err(|e| e.to_string())? != snap {
@@ -655,28 +922,24 @@ impl Worktrees {
             if self.checkout_snapshot(top, identity.as_deref(), cancel).await.map_err(|e| e.to_string())? != snap {
                 return Err("the project folder changed while its changes were being moved".into());
             }
-            touched = true;
-            self.clear_checkout(top, &checkout.untracked, cancel).await.map_err(|e| e.to_string())?;
-            let left = self.inspect_checkout(top, subdir, cancel).await.map_err(|e| e.to_string())?.files;
-            if !left.is_empty() {
-                return Err(format!("{} changed path(s) could not be cleared from the project folder", left.len()));
-            }
+            self.check_reset_obstructions(top, cancel).await.map_err(|e| e.to_string())?;
             Ok(())
         }
         .await;
         if let Err(cause) = moved {
-            let restore_error = if touched { self.restore_snapshot(top, identity.as_deref(), &snap, cancel).await } else { None };
             return Err(DirtyDetail {
                 reason: Some("carry-failed".into()),
                 recovery_ref: Some(reference),
-                restored: Some(restore_error.is_none()),
+                restored: Some(true),
                 count: Some(checkout.files.len() as u64),
                 cause: Some(cause),
-                restore_error,
                 ..DirtyDetail::default()
             }
             .failure());
         }
+        // Finish the destructive step even if cancelled, then compensate from a known clean state.
+        let cleared = self.clear_checkout(top, &checkout.untracked, &CancellationToken::new()).await;
+        self.finish_carry(top, subdir, &reference, (&checkout, &snap), cleared, cancel).await?;
         Ok((checkout.files.len(), Some(reference)))
     }
 
@@ -704,7 +967,7 @@ impl Worktrees {
         };
         let head = rev("HEAD^{commit}".into()).await?;
         let checkout = self.inspect_checkout(top, subdir, cancel).await?;
-        if head != snap.head || !checkout.files.is_empty() {
+        if head != snap.head || !checkout.files.is_empty() || !self.scm().ignored_obstructions(top, &snap.tree, cancel).await?.is_empty() {
             return Err(DirtyDetail {
                 reason: Some("carry-restore-refused".into()),
                 recovery_ref: Some(reference.to_owned()),
@@ -717,7 +980,7 @@ impl Worktrees {
             }
             .failure());
         }
-        if let Some(failure) = self.restore_snapshot(top, checkout.identity.as_deref(), &snap, cancel).await {
+        if let Some(failure) = self.restore_snapshot(top, checkout.identity.as_deref(), &snap, &CancellationToken::new()).await {
             return Err(DirtyDetail {
                 reason: Some("carry-restore-failed".into()),
                 recovery_ref: Some(reference.to_owned()),

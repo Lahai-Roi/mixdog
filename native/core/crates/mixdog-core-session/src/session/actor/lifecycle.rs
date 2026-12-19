@@ -169,12 +169,14 @@ impl SessionActor {
 
     /// Node's `sessionTurnBusy` (`busy.mjs` `stateBusy`: `busy`, `commandBusy`, `queued`) as the core's lifecycle counts the session
     /// ([`SessionDeps::core_work`]): a turn runs, starts, settles or waits to start, a Goal continuation is decided or its entry
-    /// checked, a compaction runs, or any input is queued (`queued.length > 0`: one waiting for the previous turn to land, for the
+    /// checked, a compaction, undo or clear runs, or any input is queued (`queued.length > 0`: one waiting for the previous turn to land, for the
     /// scheduled compaction to end or for a quota resume, which keeps Node's daemon up until the resume). The one input not counted
     /// is what the core's own hold keeps queued once nothing but the hold keeps it from starting: under Node's hold a client's submit
     /// is refused and nothing queues, and counting it would hold the core the drain waits to see idle.
     pub(super) fn core_busy(&self) -> bool {
         self.turn_held()
+            || self.undo_in_flight
+            || self.clear_holds > 0
             || self.goal_checking
             || self.goal_scheduled
             || self.compactions > 0
@@ -208,9 +210,11 @@ impl SessionActor {
     }
 
     /// Work that ends by itself is still under way: a delete, a turn's settle, a start, a Goal check, the run, a Project move
-    /// being carried out.
+    /// being carried out, an undo driver or a clear hold. NeedsAttention without a driver waits for the user, not the actor.
     pub(super) fn finishing(&self) -> bool {
         self.deleting
+            || self.undo_in_flight
+            || self.clear_holds > 0
             || self.settling
             || self.quota.settling > 0
             || !self.settling_retries.is_empty()
@@ -231,15 +235,8 @@ impl SessionActor {
     /// Nothing is live: not deleting or settling, no run, no Project move being carried out, no queued input, no pending
     /// approval, no feed subscriber.
     pub(super) fn quiet(&self) -> bool {
-        !(self.deleting
-            || self.carrying()
-            || self.settling
-            || self.quota.settling > 0
-            || !self.settling_retries.is_empty()
-            || self.starting
-            || self.goal_checking
+        !(self.finishing()
             || self.cell.attached() != 0
-            || self.run.is_some()
             || !self.sending_steers.is_empty()
             || (!self.restored_queue && self.queue_holds_work())
             || !self.projected.approvals.is_empty())
@@ -436,7 +433,7 @@ impl SessionActor {
         [
             (self.deleting, "deleting"),
             (self.carrying(), "carrying"),
-            (self.settling, "settling"),
+            (self.settling || self.quota.settling > 0 || !self.settling_retries.is_empty(), "settling"),
             (self.starting, "starting"),
             (self.goal_checking, "goal-checking"),
             (self.cell.attached() != 0, "attached"),
@@ -445,7 +442,8 @@ impl SessionActor {
             (!self.restored_queue && self.queue_holds_work(), "queued"),
             (!self.projected.approvals.is_empty(), "approvals"),
             (self.turn_busy(), "turn-busy"),
-            (self.pending_undo_blocking(), "pending-undo"),
+            (self.undo_in_flight, "pending-undo"),
+            (self.clear_holds > 0, "clear-hold"),
             (self.goal_scheduled, "goal-scheduled"),
             (self.compactions > 0, "compacting"),
             (self.compaction_held(), "compaction-held"),

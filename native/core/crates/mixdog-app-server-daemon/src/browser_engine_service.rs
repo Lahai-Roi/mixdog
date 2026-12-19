@@ -48,6 +48,13 @@ pub trait ClaimantProbe: Send + Sync {
     fn is_claimant(&self, connection: ConnectionId) -> bool;
 }
 
+#[cfg(test)]
+impl ClaimantProbe for ConnectionId {
+    fn is_claimant(&self, connection: ConnectionId) -> bool {
+        *self == connection
+    }
+}
+
 /// Runs one browser tool call of a thread through the engine, outside a model turn (the engine's `run` with a turn-less caller):
 /// the answer is the tool's reply, a failure of the call is `is_error`.
 #[cfg(feature = "test-hooks")]

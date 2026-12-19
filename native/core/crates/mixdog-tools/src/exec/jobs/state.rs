@@ -291,6 +291,10 @@ impl Job {
         !self.state().finished
     }
 
+    pub(in crate::exec) fn has_survivor_successor(&self) -> bool {
+        self.state().survivor_successor.is_some()
+    }
+
     /// The cause a failed job ended with (`task.error` of the task list); `None` for any other end.
     pub fn failure_error(&self) -> Option<String> {
         let state = self.state();

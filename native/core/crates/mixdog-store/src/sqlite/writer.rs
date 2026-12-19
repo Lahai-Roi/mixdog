@@ -148,6 +148,35 @@ pub(super) fn remove_session_dir(_lane: &InLane<MaintenanceIo>, dir: &Path) -> R
     crate::fsio::sync_dir(parent).map_err(|e| DbError::Write(e.to_string()))
 }
 
+#[cfg(test)]
+static METADATA_FAILURES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn fail_session_metadata(path: &Path) {
+    METADATA_FAILURES.lock().unwrap().push(path.to_path_buf());
+}
+
+#[allow(clippy::disallowed_methods, reason = "runs on the maintenance lane or the repair thread")]
+fn probe_metadata(path: &Path) -> std::io::Result<std::fs::Metadata> {
+    #[cfg(test)]
+    {
+        let mut failures = METADATA_FAILURES.lock().unwrap();
+        if let Some(at) = failures.iter().position(|p| p == path) {
+            failures.swap_remove(at);
+            return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        }
+    }
+    std::fs::metadata(path)
+}
+
+pub(super) fn session_metadata(path: &Path) -> Result<Option<std::fs::Metadata>, String> {
+    match probe_metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
 /// Removes folders without a first log. Only a rebuild needs the ids of the complete folders;
 /// gather those during this same walk rather than repeating the directory and log-file probes.
 #[allow(clippy::disallowed_methods, reason = "runs on the maintenance lane job (lane proof argument)")]
@@ -164,12 +193,16 @@ pub(super) fn scan_session_dirs(lane: &InLane<MaintenanceIo>, sessions: &Path, r
         let entry = entry.map_err(|e| DbError::Write(format!("{}: {e}", sessions.display())))?;
         let Ok(name) = entry.file_name().into_string() else { continue };
         let dir = entry.path();
-        if dir.join(&first_log).is_file() {
-            if rebuilding {
-                complete.push(name);
-            }
-        } else if dir.is_dir() {
-            incomplete.push(name);
+        let kind = entry.file_type().map_err(|e| DbError::Write(format!("{}: {e}", dir.display())))?;
+        if !kind.is_dir() && !kind.is_symlink() {
+            continue;
+        }
+        let first = dir.join(&first_log);
+        match session_metadata(&first).map_err(DbError::Write)? {
+            Some(meta) if !meta.is_file() => return Err(DbError::Write(format!("{}: not a log file", first.display()))),
+            Some(_) if rebuilding => complete.push(name),
+            None if session_metadata(&dir).map_err(DbError::Write)?.is_some_and(|meta| meta.is_dir()) => incomplete.push(name),
+            _ => {}
         }
     }
     incomplete.sort();

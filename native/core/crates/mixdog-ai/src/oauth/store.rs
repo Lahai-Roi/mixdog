@@ -155,13 +155,32 @@ pub type CurrentPath = std::sync::Arc<dyn Fn() -> futures::future::BoxFuture<'st
 
 type Document = Map<String, Value>;
 
+#[cfg(any(windows, test))]
+fn read_windows(path: &Path, mut read: impl FnMut() -> io::Result<Vec<u8>>) -> io::Result<Vec<u8>> {
+    // Same rename-over window as mixdog-statefile's read_or_null, on the caller's I/O lane.
+    let mut retries = 0;
+    loop {
+        match read() {
+            Err(error) if matches!(error.raw_os_error(), Some(5 | 32 | 33)) && retries < 20 && !path.is_dir() => {
+                retries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            result => return result,
+        }
+    }
+}
+
 /// The file's document, with what [`Probe::Unreadable`] holds told apart: `Ok(Probe::Unreadable)` is content that was
 /// read and is broken (not JSON, or not a JSON object), `Err` a file that could not be read at all now (a sharing
 /// violation, a permission error), which may pass.
 fn read_checked(path: &Path) -> io::Result<Probe<Document>> {
     #[cfg(feature = "count-work")]
     crate::work::credential_read();
-    match fs::read(path) {
+    #[cfg(windows)]
+    let read = read_windows(path, || fs::read(path));
+    #[cfg(not(windows))]
+    let read = fs::read(path);
+    match read {
         Ok(bytes) => Ok(match mixdog_statefile::parse_json_text(&bytes) {
             Ok(Value::Object(map)) => Probe::Present(map),
             _ => Probe::Unreadable,
@@ -199,13 +218,14 @@ fn lock_error(error: mixdog_statefile::LockError) -> io::Error {
 
 /// The merged document: `update`'s fields over what is stored, so fields this
 /// code does not know stay.
-fn merged(path: &Path, update: Document) -> Document {
-    let mut stored = match read_document(path) {
+fn merged(path: &Path, update: Document) -> io::Result<Document> {
+    let mut stored = match read_checked(path)? {
         Probe::Present(map) => map,
-        _ => Document::new(),
+        Probe::Absent => Document::new(),
+        Probe::Unreadable => return Err(io::Error::from(io::ErrorKind::InvalidData)),
     };
     stored.extend(update);
-    stored
+    Ok(stored)
 }
 
 impl CredentialFile {
@@ -339,7 +359,7 @@ impl CredentialFile {
         let Value::Object(update) = serde_json::to_value(value).map_err(io::Error::other)? else {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
         };
-        self.write_job(move |lane, path| publish(lane, path, &merged(path, update))).await
+        self.write_job(move |lane, path| publish(lane, path, &merged(path, update)?)).await
     }
 
     /// Stores `document` as the whole file, dropping the fields it lacks (Node's `forget…` writes
@@ -394,7 +414,7 @@ impl CredentialFile {
         update: Document,
         without: &[&str],
     ) -> io::Result<bool> {
-        let mut current = match read_document(path) {
+        let mut current = match read_checked(path)? {
             Probe::Present(map) => map,
             Probe::Absent => Document::new(),
             Probe::Unreadable => return Err(io::Error::from(io::ErrorKind::InvalidData)),
@@ -431,7 +451,7 @@ impl CredentialFile {
     /// document (the generation the refresh exchanged is still the one stored). Returns whether it published.
     pub async fn replace_refreshed(&self, unchanged: impl FnOnce(&Document) -> bool + Send + 'static, document: Document) -> io::Result<bool> {
         self.write_job(move |lane, path| {
-            let current = match read_document(path) {
+            let current = match read_checked(path)? {
                 Probe::Present(map) => map,
                 Probe::Absent => Document::new(),
                 Probe::Unreadable => return Err(io::Error::from(io::ErrorKind::InvalidData)),
@@ -472,12 +492,47 @@ mod tests {
         CredentialFile::new(dir.path().join("x-oauth.json"), CredentialIo { read: tokens.interactive_io, write: tokens.durability_io })
     }
 
+    #[test]
+    fn windows_read_retries_rename_conflicts_but_not_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("account.json");
+        fs::write(&path, r#"{"future":true}"#).unwrap();
+        let mut failures = [5, 32, 33].into_iter();
+        let bytes = read_windows(&path, || match failures.next() {
+            Some(code) => Err(io::Error::from_raw_os_error(code)),
+            None => fs::read(&path),
+        })
+        .unwrap();
+        assert_eq!(bytes.as_slice(), br#"{"future":true}"#);
+        let mut calls = 0;
+        let error = read_windows(dir.path(), || {
+            calls += 1;
+            Err(io::Error::from_raw_os_error(5))
+        })
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(5));
+        assert_eq!(calls, 1);
+    }
+
+    #[tokio::test]
+    async fn writes_propagate_the_os_read_failure_instead_of_reporting_broken_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = file(&dir);
+        fs::create_dir(f.path()).unwrap();
+        let expected = fs::read(f.path()).unwrap_err().kind();
+        assert_ne!(expected, io::ErrorKind::InvalidData);
+        assert_eq!(f.save(&json!({"revision": 2})).await.unwrap_err().kind(), expected);
+        assert_eq!(f.replace_if(|_| true, Map::new()).await.unwrap_err().kind(), expected);
+        assert_eq!(f.replace_refreshed(|_| true, Map::new()).await.unwrap_err().kind(), expected);
+        assert!(f.path().is_dir());
+    }
+
     #[tokio::test]
     async fn save_keeps_unknown_fields_and_load_is_tri_state() {
         let dir = tempfile::tempdir().unwrap();
         let f = file(&dir);
         assert_eq!(f.load::<Tokens>().await, Probe::Absent);
-        fs::write(f.path(), r#"{"access":"a","refresh":"r","future":{"k":1}}"#).unwrap();
+        f.save(&json!({"access":"a","refresh":"r","future":{"k":1}})).await.unwrap();
         f.save(&Tokens { access: "a2".into(), refresh: "r2".into() }).await.unwrap();
         let Probe::Present(doc) = f.load_document().await else { panic!("present") };
         assert_eq!(doc["future"], json!({"k": 1}));
@@ -485,6 +540,8 @@ mod tests {
         assert_eq!(f.load::<Tokens>().await, Probe::Present(Tokens { access: "a2".into(), refresh: "r2".into() }));
         fs::write(f.path(), "{ half").unwrap();
         assert_eq!(f.load::<Tokens>().await, Probe::Unreadable);
+        assert_eq!(f.save(&json!({"revision":2})).await.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read_to_string(f.path()).unwrap(), "{ half");
         assert!(f.replace_if(|_| true, Map::new()).await.is_err(), "an unreadable file is never overwritten as if absent");
     }
 

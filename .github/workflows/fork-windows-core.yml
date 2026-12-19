@@ -108,7 +108,7 @@ jobs:
             --config-file native/core/.config/nextest.toml --profile ci \
             --retries 2 \
             --no-tests=fail \
-            --features mixdog-core/count-work,mixdog-core/replay-bytes,mixdog-core/test-support,mixdog-ai/count-work,mixdog-ai/replay-bytes,mixdog-ai/test-support,mixdog-ai/virtual-clock,mixdog-core-session/crash-gates,mixdog-core-session/replay-settled,mixdog-core-session/test-support,mixdog-core-session/virtual-clock \
+            --features mixdog-core/count-work,mixdog-core/replay-bytes,mixdog-core/test-support,mixdog-ai/count-work,mixdog-ai/replay-bytes,mixdog-ai/test-support,mixdog-ai/virtual-clock,mixdog-core-session/crash-gates,mixdog-core-session/replay-settled,mixdog-core-session/test-support,mixdog-core-session/virtual-clock,mixdog-mcp/test-support \
             -p mixdog-acp \
             -p mixdog-agent \
             -p mixdog-ai \
@@ -122,6 +122,7 @@ jobs:
             -p mixdog-core-domains \
             -p mixdog-core-run \
             -p mixdog-core-session \
+            -p mixdog-mcp \
             -p mixdog-store
 
       # The shell delivery cap, the shell file-read note and grep's inline limit take the Freedog knobs (Phase 2b).
@@ -145,7 +146,7 @@ jobs:
             --config-file native/.config/nextest-standalone.toml --profile ci \
             --features core-test \
             --no-tests=fail \
-            -E 'binary(atomic_job) | test(/winspawn/)'
+            -E 'binary(atomic_job) | test(/winspawn|deadline/)'
 
       # mixdog-scm carries one Windows link fix the mixdog-core-session tests above exercise; its own suite has never run on a
       # hosted Windows runner, so it reports here without holding the build.

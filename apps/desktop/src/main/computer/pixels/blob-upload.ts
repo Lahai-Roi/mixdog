@@ -14,12 +14,18 @@ export function blobChunkBytes(chunkBytes: number = BLOB_PUT_CHUNK_BYTES): numbe
   return Math.max(3, bounded - (bounded % 3));
 }
 
-export async function uploadBlob(callCore: CallCore, bytes: Uint8Array, chunkBytes?: number): Promise<UploadedBlob> {
+export async function uploadBlob(
+  callCore: CallCore,
+  bytes: Uint8Array,
+  chunkBytes?: number,
+  commit?: () => void
+): Promise<UploadedBlob> {
   const digest = blobDigestOf(bytes);
   const step = blobChunkBytes(chunkBytes);
   let offset = 0;
   do {
     const chunk = bytes.subarray(offset, offset + step);
+    commit?.();
     await callCore('blob/put', {
       digest,
       offset,

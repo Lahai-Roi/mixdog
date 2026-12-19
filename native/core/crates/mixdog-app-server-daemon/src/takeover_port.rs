@@ -23,6 +23,8 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::PoisonError;
+use std::sync::atomic::Ordering;
+use std::sync::atomic::fence;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -173,6 +175,7 @@ impl CoreTakeover {
         let mut seen = false;
         loop {
             let hold = self.shared.hold(session_id);
+            fence(Ordering::SeqCst);
             let held = hold.held && hold.id.as_deref().is_none_or(|id| id == takeover_id);
             seen |= held;
             if held && self.shared.running(session_id) == 0 {
@@ -239,19 +242,22 @@ fn watch_operations(shared: Arc<Shared>) {
 impl TakeoverPort for CoreTakeover {
     /// Needs a tokio runtime: the command is watched for its session's takeover.
     fn begin(&self, session_id: &str) -> Result<TakeoverGuard, String> {
-        let hold = self.shared.holds.hold(&ThreadId::from(session_id));
-        if hold.held {
-            return Err(refusal(hold.step));
-        }
         let token = CancellationToken::new();
-        let (id, spawn) = {
+        let id = {
             let mut state = self.shared.state();
             state.next += 1;
             let id = state.next;
             state.operations.insert(id, (session_id.to_owned(), token.clone()));
-            (id, !std::mem::replace(&mut state.watching, true))
+            id
         };
-        if spawn {
+        // Either this read sees the takeover or ready's running count includes this operation.
+        fence(Ordering::SeqCst);
+        let hold = self.shared.hold(session_id);
+        if hold.held {
+            self.shared.state().operations.remove(&id);
+            return Err(refusal(hold.step));
+        }
+        if !std::mem::replace(&mut self.shared.state().watching, true) {
             watch_operations(self.shared.clone());
         }
         let shared = self.shared.clone();
@@ -319,6 +325,7 @@ mod tests {
         let (holds, owner) = owner();
         holds.take("s1", Some("sign-in on example.com"));
         let refused = owner.begin("s1").unwrap_err();
+        assert_eq!(owner.running("s1"), 0, "a refused operation must not hold up readiness");
         assert!(refused.starts_with("Browser Use is paused for this session: the user has taken over (sign-in on example.com)"), "{refused}");
         assert!(refused.contains("Wait for the handoff_user result"));
         assert!(owner.begin("s2").is_ok(), "another session's takeover never blocks");
@@ -326,6 +333,39 @@ mod tests {
         assert!(owner.begin("s3").unwrap_err().contains("(a step only the user can do)"));
         holds.end("s1");
         assert!(owner.begin("s1").is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ready_cannot_pass_a_begin_that_just_sampled_an_open_gate() {
+        use futures::FutureExt;
+
+        struct RacingHold {
+            holds: Holds,
+            owner: std::sync::Weak<CoreTakeover>,
+        }
+        impl TakeoverHolds for RacingHold {
+            fn hold(&self, thread: &ThreadId) -> TakeoverHold {
+                let snapshot = self.holds.hold(thread);
+                if !snapshot.held {
+                    self.holds.take(thread.as_str(), None);
+                    let owner = self.owner.upgrade().unwrap();
+                    assert_eq!(owner.ready(thread.as_str(), "t1").now_or_never(), None, "begin has not returned its guard yet");
+                }
+                snapshot
+            }
+
+            fn screen(&self) -> Option<String> {
+                None
+            }
+        }
+
+        let owner = Arc::new_cyclic(|owner| CoreTakeover::new(Arc::new(RacingHold { holds: Holds::default(), owner: owner.clone() })));
+        let guard = owner.begin("s1").unwrap();
+        assert!(owner.begin("s1").is_err());
+        assert_eq!(owner.running("s1"), 1);
+        assert_eq!(owner.ready("s1", "t1").now_or_never(), None);
+        drop(guard);
+        assert!(owner.ready("s1", "t1").await);
     }
 
     #[tokio::test(start_paused = true)]

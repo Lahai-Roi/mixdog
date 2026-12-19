@@ -248,7 +248,7 @@ pub struct McpServer {
     /// The connection an explicit reconnect ended to start the server's process again.
     restarted: ArcSwapOption<RpcClient>,
     /// The closing of each connection a reconnect replaced, which a close of the server waits for.
-    retired: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    retired: Mutex<Vec<CancellationToken>>,
     /// Test seam: the transport that serves a server whose identity (`config`) is a remote one, so a replay can drive the real
     /// call path of a server the core never reaches over the network.
     #[cfg(feature = "test-support")]
@@ -447,6 +447,7 @@ mod retire_tests {
 
     struct Counted {
         closes: AtomicUsize,
+        release: CancellationToken,
         _incoming: crate::transport::IncomingTx,
     }
 
@@ -456,21 +457,18 @@ mod retire_tests {
             Ok(())
         }
         async fn close(&self) {
+            self.release.cancelled().await;
             self.closes.fetch_add(1, Ordering::SeqCst);
         }
     }
 
-    /// The close of a server began (its first step: the shutdown is signalled) before a reconnect of the ready server
-    /// reached the point where it would start closing the connection it replaces. The reconnect starts no closing: none
-    /// can then be pending when the close, which ends the connection itself, says the server stopped.
-    #[tokio::test]
-    async fn a_reconnect_that_comes_once_the_close_began_starts_no_closing_of_its_own() {
+    fn ready_server(entry: Value) -> (Arc<McpServer>, Arc<Counted>) {
         let tokens = mixdog_rt::testing::tokens();
         let io = McpIo { spawn: tokens.spawn_io, durability: tokens.durability_io, cpu: tokens.cpu_bulk };
-        let config = McpServerConfig::from_entry("fx", &json!({"url": "http://127.0.0.1:9/mcp"}), &Default::default()).unwrap();
+        let config = McpServerConfig::from_entry("fx", &entry, &Default::default()).unwrap();
         let server = McpServer::new(config, io, Spiller::new(std::env::temp_dir(), io.durability), OutputPolicy::default(), None);
         let (incoming, rx) = tokio::sync::mpsc::unbounded_channel();
-        let transport = Arc::new(Counted { closes: AtomicUsize::new(0), _incoming: incoming });
+        let transport = Arc::new(Counted { closes: AtomicUsize::new(0), release: CancellationToken::new(), _incoming: incoming });
         let ready = Ready {
             client: RpcClient::start(transport.clone(), rx),
             catalog: Arc::new(build_catalog("fx", &[], &json!({}))),
@@ -481,7 +479,46 @@ mod retire_tests {
             calls: Calls::default(),
         };
         server.state.send_replace(Arc::new(ServerState::Ready(Arc::new(ready))));
+        (server, transport)
+    }
 
+    #[tokio::test]
+    async fn close_waits_for_a_process_even_if_the_retiring_reconnect_is_dropped() {
+        let (server, transport) = ready_server(json!({"command": "fx"}));
+        let mut reconnect = Box::pin(server.reconnect());
+        assert!(futures::poll!(&mut reconnect).is_pending());
+        assert!(matches!(*server.state(), ServerState::Starting));
+        let mut closing = Box::pin(server.close());
+        assert!(futures::poll!(&mut closing).is_pending());
+        drop(reconnect);
+        assert!(futures::poll!(&mut closing).is_pending());
+        assert!(!server.stopped().is_cancelled());
+        transport.release.cancel();
+        closing.await;
+        assert!(server.stopped().is_cancelled());
+        assert_eq!(transport.closes.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn close_owns_a_claim_abandoned_while_waiting_for_the_connect_gate() {
+        let (server, transport) = ready_server(json!({"url": "http://127.0.0.1:9/mcp"}));
+        let gate = server.connecting.acquire().await.unwrap();
+        let mut reconnect = Box::pin(server.reconnect());
+        assert!(futures::poll!(&mut reconnect).is_pending());
+        assert!(matches!(*server.state(), ServerState::Starting));
+        drop(reconnect);
+        drop(gate);
+        let mut closing = Box::pin(server.close());
+        assert!(futures::poll!(&mut closing).is_pending());
+        transport.release.cancel();
+        closing.await;
+        assert_eq!(transport.closes.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_reconnect_that_comes_once_the_close_began_starts_no_closing_of_its_own() {
+        let (server, transport) = ready_server(json!({"url": "http://127.0.0.1:9/mcp"}));
+        transport.release.cancel();
         server.shutdown.cancel();
         let reconnected = server.reconnect().await;
         assert!(matches!(reconnected, Err(ConnectError::Closed)), "{reconnected:?}");
@@ -608,6 +645,8 @@ mod catalog_tests {
 struct Attempts {
     /// Ends with the running attempt; `None`: none runs.
     running: Option<CancellationToken>,
+    /// Still owned here if the claimant drops or loses the connect gate to shutdown.
+    retiring: Option<Arc<Ready>>,
     /// The scheduled starts the running attempt answers.
     answers: Vec<CancellationToken>,
 }
@@ -931,7 +970,7 @@ impl McpServer {
             Join(CancellationToken),
             Closed,
             Answered,
-            Begun(CancellationToken, u64, Option<Arc<Ready>>),
+            Begun(CancellationToken, u64),
         }
         let claimed = {
             let mut attempts = self.attempts();
@@ -957,22 +996,34 @@ impl McpServer {
                 let ended = CancellationToken::new();
                 attempts.running = Some(ended.clone());
                 attempts.answers.extend(start);
-                Claim::Begun(ended, self.restart_locked(), ready.cloned())
+                if let Some(ready) = ready {
+                    attempts.retiring = Some(Arc::clone(ready));
+                }
+                Claim::Begun(ended, self.restart_locked())
             }
         };
-        let (ended, mut generation, retired) = match claimed {
-            Claim::Begun(ended, generation, retired) => (ended, generation, retired),
+        let (ended, mut generation) = match claimed {
+            Claim::Begun(ended, generation) => (ended, generation),
             Claim::Join(running) => return Self::join_attempt(&self.subscribe(), &running).await,
             Claim::Closed => return Err(ConnectError::Closed),
             Claim::Answered => return Ok(()),
         };
         // An attempt that leaves without an outcome (closed meanwhile) still ends, so nothing waits on it.
         let _ended = AttemptEnded { server: self, ended };
-        let _swapped = match retired {
-            Some(ready) => self.retire(ready).await?,
-            None => None,
-        };
         let _attempt = self.connecting.acquire().await.expect("the connect gate is never closed");
+        #[cfg(feature = "test-support")]
+        {
+            let retiring = self.attempts().retiring.is_some();
+            if retiring {
+                self.hold(ConnectStep::Retiring).await;
+            }
+        }
+        let retiring = self.attempts().retiring.take();
+        let _swapped = retiring.and_then(|ready| self.retire(ready));
+        if self.runs_a_process() {
+            // Includes the close started by a previous attempt dropped while waiting here.
+            self.wait_retired().await;
+        }
         if self.shutdown.is_cancelled() {
             return Err(ConnectError::Closed);
         }
@@ -1091,42 +1142,45 @@ impl McpServer {
 
     /// The ready connection `ready` left the state in the claim of this caller's attempt, which closes it: a server this
     /// process runs at once (a call it cut says the server was restarted), any other once the calls on it ended, the
-    /// guard returned marking the replacement made. Shut down meanwhile: it is closed now, and the attempt ends.
-    async fn retire(&self, ready: Arc<Ready>) -> Result<Option<tokio_util::sync::DropGuard>, ConnectError> {
-        #[cfg(feature = "test-support")]
-        self.hold(ConnectStep::Retiring).await;
-        if self.runs_a_process() {
-            // A connection that already ended by itself was not restarted by this caller.
-            if !ready.client.is_closed() {
-                self.restarted.store(Some(Arc::clone(&ready.client)));
-            }
-            ready.client.close().await;
-            return Ok(None);
+    /// guard returned marking the replacement made. Only the connect gate's owner registers or waits for closes.
+    fn retire(&self, ready: Arc<Ready>) -> Option<tokio_util::sync::DropGuard> {
+        let process = self.runs_a_process();
+        if process && !ready.client.is_closed() {
+            self.restarted.store(Some(Arc::clone(&ready.client)));
         }
-        // The closing is started and listed under the list's lock, which a close of the server takes after it began: a
-        // close finds every closing a reconnect started, and a reconnect that comes once the close began closes its own.
-        let swapped = CancellationToken::new();
+        let swapped = (!process).then(CancellationToken::new);
+        let replaced = swapped.clone();
+        let shutdown = self.shutdown.clone();
+        let done = CancellationToken::new();
+        let finished = done.clone().drop_guard();
         {
             let mut retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
-            if !self.shutdown.is_cancelled() {
-                let (shutdown, replaced) = (self.shutdown.clone(), swapped.clone());
-                retired.retain(|task| !task.is_finished());
-                retired.push(mixdog_rt::spawn("mcp.server.retire", TaskClass::Work, async move {
-                    let drained = async {
-                        replaced.cancelled().await;
-                        ready.calls.ended().await;
-                    };
-                    tokio::select! {
-                        () = drained => {}
-                        () = shutdown.cancelled() => {}
-                    }
-                    ready.client.close().await;
-                }));
-                return Ok(Some(swapped.drop_guard()));
-            }
+            retired.retain(|done| !done.is_cancelled());
+            retired.push(done);
         }
-        ready.client.close().await;
-        Err(ConnectError::Closed)
+        mixdog_rt::spawn("mcp.server.retire", TaskClass::Work, async move {
+            let _finished = finished;
+            if let Some(replaced) = replaced {
+                let drained = async {
+                    replaced.cancelled().await;
+                    ready.calls.ended().await;
+                };
+                tokio::select! {
+                    () = drained => {}
+                    () = shutdown.cancelled() => {}
+                }
+            }
+            ready.client.close().await;
+        });
+        swapped.map(CancellationToken::drop_guard)
+    }
+
+    async fn wait_retired(&self) {
+        let retired = self.retired.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for done in retired {
+            done.cancelled().await;
+        }
+        self.retired.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     /// Whether `client`'s connection was opened as a sign-in that is not the stored one any more.
@@ -1455,10 +1509,15 @@ impl McpServer {
         let _attempt = self.connecting.acquire().await.expect("the connect gate is never closed");
         // Under the attempt lock: an attempt that begins after this step finds the server shut down, and one that began
         // before it published its `Starting` first.
-        let attempts = self.attempts();
-        self.generation.fetch_add(1, Ordering::AcqRel);
-        let previous = self.state.send_replace(Arc::new(ServerState::Closed));
-        drop(attempts);
+        let (previous, retiring) = {
+            let mut attempts = self.attempts();
+            self.generation.fetch_add(1, Ordering::AcqRel);
+            let previous = self.state.send_replace(Arc::new(ServerState::Closed));
+            (previous, attempts.retiring.take())
+        };
+        if let Some(ready) = retiring {
+            drop(self.retire(ready));
+        }
         // A closed server lists nothing: the connection that ended by itself goes too.
         self.died.store(None);
         let opening = self.opening.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -1477,10 +1536,7 @@ impl McpServer {
         if let ServerState::Ready(ready) = &*previous {
             ready.client.close().await;
         }
-        let retired = std::mem::take(&mut *self.retired.lock().unwrap_or_else(|e| e.into_inner()));
-        for closing in retired {
-            let _ = closing.await;
-        }
+        self.wait_retired().await;
         self.stopped.cancel();
     }
 

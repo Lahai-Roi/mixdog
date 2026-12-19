@@ -140,6 +140,23 @@ test('every string of a result and of an error is masked with what the page know
   });
 });
 
+test('inlineOnly forbids spilling even when the facts push a payload over the response limit', async () => {
+  const h = harness();
+  registerEngineMethod(h.connection, h.ctx, 'host/browser/shot', async () => ({
+    mimeType: 'image/jpeg',
+    data: 'A'.repeat(MAX_INLINE_RESULT_BYTES - 64),
+  }));
+  const result = await h.call('host/browser/shot', { pageId: 'p1', inlineOnly: true });
+  assert.equal(h.puts.length, 0);
+  assert.equal(result.data, undefined);
+  assert.equal(result.blob, undefined);
+  assert.equal(result.facts.pageId, 'p1');
+  assert.ok(Buffer.byteLength(JSON.stringify(result)) <= MAX_INLINE_RESULT_BYTES);
+  h.ctx.events.facts = () => ({ title: 'x'.repeat(MAX_INLINE_RESULT_BYTES) });
+  await assert.rejects(h.call('host/browser/shot', { pageId: 'p1', inlineOnly: true }), /larger than/);
+  assert.equal(h.puts.length, 0);
+});
+
 test('a base64 payload over 192 KiB moves to blob/put and the result carries the ref', async () => {
   const h = harness();
   const bytes = Buffer.alloc(MAX_INLINE_RESULT_BYTES, 7);

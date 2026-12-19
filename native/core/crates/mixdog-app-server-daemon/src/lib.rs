@@ -248,15 +248,36 @@ async fn serve(executors: &Arc<Executors>, tokens: LaneTokens, desktop_confirmat
     )
     .await?;
     let boot_begun = std::time::Instant::now();
-    let boot::Begun { started, booting, watch, behind } = begun;
+    let boot::Begun { started, mut booting, watch, behind } = begun;
+    let exited = booting.exited();
+    let flight = booting.composition()?;
+    if serving::releasing(&booting.lifecycle) {
+        boot::abandon(&tokens, None, behind).await;
+        drop(booting);
+        drop(flight);
+        exited.cancelled().await;
+        return Ok(());
+    }
+    let interrupt = flight.interrupt.clone();
     // Until the core serves, a start that fails gives back what the boot published and started (`boot::abandon`).
     let published = booting.discovery.clone();
+    let lifecycle = booting.lifecycle.clone();
+    let failed = async |tokens: &LaneTokens, flight: Arc<serving::BootFlight>, behind: Option<boot::Behind>, error: ServeError| {
+        let discovery = (!serving::releasing(&lifecycle)).then_some(published);
+        boot::abandon(tokens, discovery, behind).await;
+        drop(flight);
+        if serving::releasing(&lifecycle) {
+            exited.cancelled().await;
+            Ok(())
+        } else {
+            Err(error)
+        }
+    };
     let catalog_http = match catalog::production_http() {
         Ok(http) => http,
         Err(error) => {
             drop(booting);
-            boot::abandon(&tokens, Some(published), behind).await;
-            return Err(compose::ComposeError::Catalog(error).into());
+            return failed(&tokens, flight, behind, compose::ComposeError::Catalog(error).into()).await;
         }
     };
     let ownership: std::sync::Arc<dyn mixdog_core_api::domain::ownership::Ownership> = started.ownership().clone();
@@ -290,7 +311,6 @@ async fn serve(executors: &Arc<Executors>, tokens: LaneTokens, desktop_confirmat
     };
     // A stop that arrives while the core composes (the stop watcher is the one installed at boot) cancels the composition's slow waits, and the composition then fails
     // through its own cleanup: what it had acquired (PostgreSQL) is given back before the error returns. The composition is never dropped half done.
-    let interrupt = tokio_util::sync::CancellationToken::new();
     let sessions_bound = tokio_util::sync::CancellationToken::new();
     let cutover = behind.as_ref().map(|back| compose::Cutover { legacy_homes: back.legacy_homes.clone(), sessions_bound: sessions_bound.clone() });
     let composed = watch.drive(compose::compose_for_cutover(&tokens, config, interrupt.clone(), cutover), || interrupt.cancel()).await;
@@ -305,8 +325,7 @@ async fn serve(executors: &Arc<Executors>, tokens: LaneTokens, desktop_confirmat
                 None => error.into(),
             };
             drop(booting);
-            boot::abandon(&tokens, Some(published), behind).await;
-            return Err(error);
+            return failed(&tokens, flight, behind, error).await;
         }
     };
     tracing::info!("core composed");
@@ -347,20 +366,29 @@ async fn serve(executors: &Arc<Executors>, tokens: LaneTokens, desktop_confirmat
     sessions_bound.cancel();
     ready_log.boot_mark("sessions-bound");
     // From here the core's own stop procedure gives everything back: a failure before the core serves runs it with Node's boot-error reason (`daemon.mjs:1347`).
-    let served = async {
-        let serving = serving::attach(booting, core.clone(), outgoing).await?;
-        serving.lifecycle.set_serving()?;
-        Ok::<_, ServeError>(serving)
-    }
-    .await;
-    let serving = match served {
+    let serving = match serving::attach(booting, core.clone(), outgoing).await {
         Ok(serving) => serving,
         Err(error) => {
-            core.stop("fatal boot error").await;
-            boot::abandon(&tokens, Some(published), behind).await;
-            return Err(error);
+            let reason = flight.release_reason();
+            core.stop(reason.as_deref().unwrap_or("fatal boot error")).await;
+            return failed(&tokens, flight, behind, error.into()).await;
         }
     };
+    // Once attached only the lifecycle owns teardown, including a stop that won the race to set_serving.
+    let serving_result = match serving.lifecycle.set_serving() {
+        Ok(()) | Err(lifecycle::CommandError::WindingDown | lifecycle::CommandError::Stopped) => Ok(()),
+        Err(error) => {
+            serving.lifecycle.fail_boot();
+            Err(ServeError::Lifecycle(error))
+        }
+    };
+    // A drain still waiting for work can be cancelled back to serving.
+    if serving::releasing(&lifecycle) {
+        boot::abandon(&tokens, None, behind).await;
+        drop(flight);
+        exited.cancelled().await;
+        return serving_result;
+    }
     core.start_archive_projection();
     if desktop_confirmation_pipe {
         desktop_confirmation::start(core.clone(), executors.handle(TaskClass::Work));
@@ -385,6 +413,7 @@ async fn serve(executors: &Arc<Executors>, tokens: LaneTokens, desktop_confirmat
     });
     // The report-only stall monitor (LR §5.4): the runtime probe and the lanes' wedge watch. It lives as long as the process serves.
     let _stall_monitor = serving.watch_stalls(executors.clone(), core.stall_description());
+    drop(flight);
     // A stop that arrived on the way is handed over now: the watcher has been live since boot.
     let signal = watch.wait().await.map_err(ServeError::Signal)?;
     signals::stop_for(&serving.lifecycle, signal);

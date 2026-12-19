@@ -22,6 +22,8 @@ use tokio::io::BufReader;
 use tokio::process::Child;
 use tokio::process::Command;
 use tokio::sync::mpsc;
+use tokio::sync::oneshot;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::LogQueue;
@@ -56,8 +58,15 @@ pub struct StdioSpec<'a> {
     pub log: Option<Arc<LogQueue>>,
 }
 
+struct Outgoing {
+    bytes: Vec<u8>,
+    queued: Instant,
+    deadline: Option<Duration>,
+    started: oneshot::Sender<Result<(), mixdog_rt::Expired>>,
+}
+
 pub struct StdioTransport {
-    outgoing: mpsc::UnboundedSender<Vec<u8>>,
+    outgoing: mpsc::UnboundedSender<Outgoing>,
     shutdown: CancellationToken,
     stopped: CancellationToken,
     tail: Arc<Mutex<String>>,
@@ -228,8 +237,10 @@ impl StdioTransport {
         let close_stdin = CancellationToken::new();
         let tail = Arc::new(Mutex::new(String::new()));
 
-        let writer = stdin.map(|stdin| mixdog_rt::spawn("mcp.stdio.write", TaskClass::Work, write_loop(stdin, outgoing_rx, close_stdin.clone())));
-        let reader = stdout.map(|out| mixdog_rt::spawn("mcp.stdio.read", TaskClass::Work, read_loop(out, incoming_tx.clone())));
+        let writer = stdin.map(|stdin| {
+            mixdog_rt::spawn("mcp.stdio.write", TaskClass::Work, write_loop(stdin, outgoing_rx, close_stdin.clone(), shutdown.clone()))
+        });
+        let reader = stdout.map(|out| mixdog_rt::spawn("mcp.stdio.read", TaskClass::Work, read_loop(out, incoming_tx.clone(), shutdown.clone())));
         let stderr_reader = stderr.map(|err| {
             let sink = StderrSink::new(spec.name, spec.secrets.to_vec(), tail.clone(), spec.log.clone());
             mixdog_rt::spawn("mcp.stdio.stderr", TaskClass::Work, stderr_loop(err, sink))
@@ -257,23 +268,40 @@ impl StdioTransport {
 /// Writes what is sent until `close` is raised, which ends a write in progress too: a server that reads its stdin then
 /// reaches its end after what the pipe holds. Whatever ends the writing first, stdin is held until then, so the stop has
 /// listed the tree before the server can see the end.
-async fn write_loop(mut stdin: tokio::process::ChildStdin, mut rx: mpsc::UnboundedReceiver<Vec<u8>>, close: CancellationToken) {
+async fn write_loop(
+    mut stdin: impl tokio::io::AsyncWrite + Unpin,
+    mut rx: mpsc::UnboundedReceiver<Outgoing>,
+    close: CancellationToken,
+    shutdown: CancellationToken,
+) {
     loop {
         let line = tokio::select! {
             biased;
+            () = shutdown.cancelled() => break,
             () = close.cancelled() => return,
             line = rx.recv() => line,
         };
         let Some(line) = line else { break };
+        if let Some(after) = line.deadline
+            && line.queued.elapsed() >= after
+        {
+            let _ = line.started.send(Err(mixdog_rt::Expired { after }));
+            continue;
+        }
+        // A dropped send withdraws a queued line. Once handed off, only transport shutdown can cut the frame.
+        if line.started.send(Ok(())).is_err() {
+            continue;
+        }
         let written = tokio::select! {
             biased;
             () = close.cancelled() => return,
             written = async {
-                stdin.write_all(&line).await?;
+                stdin.write_all(&line.bytes).await?;
                 stdin.flush().await
             } => written,
         };
         if written.is_err() {
+            shutdown.cancel();
             break;
         }
     }
@@ -295,12 +323,15 @@ async fn read_next_line<R: tokio::io::AsyncRead + Unpin>(reader: &mut BufReader<
     reader.read_until(b'\n', line).await
 }
 
-async fn read_loop(stdout: tokio::process::ChildStdout, tx: IncomingTx) {
+async fn read_loop(stdout: tokio::process::ChildStdout, tx: IncomingTx, shutdown: CancellationToken) {
     let mut reader = BufReader::new(stdout);
     let mut line = Vec::new();
     loop {
         match read_next_line(&mut reader, &mut line).await {
-            Ok(0) | Err(_) => return,
+            Ok(0) | Err(_) => {
+                shutdown.cancel();
+                return;
+            }
             Ok(_) => {}
         }
         let trimmed = line.trim_ascii();
@@ -646,8 +677,11 @@ async fn observed_exit(child: &mut Child, containment: &Containment) -> bool {
 
 async fn drain_readers(reader: Option<tokio::task::JoinHandle<()>>, stderr_reader: Option<tokio::task::JoinHandle<()>>, grace: Duration) {
     // Messages the child wrote before exiting are delivered before `Closed`.
-    if let Some(reader) = reader {
-        let _ = mixdog_rt::time::timeout(grace, reader).await;
+    if let Some(mut reader) = reader
+        && mixdog_rt::time::timeout(grace, &mut reader).await.is_err()
+    {
+        reader.abort();
+        let _ = reader.await;
     }
     // The tail is complete only once stderr was read to its end. A descendant that keeps the pipe open ends the wait by
     // abort, so the reader neither outlives this task nor races the snapshot below; the reader never blocks (its log
@@ -668,15 +702,19 @@ impl Drop for StdioTransport {
 
 #[async_trait]
 impl Transport for StdioTransport {
-    async fn send(&self, message: Value, _liveness: Liveness) -> Result<(), TransportError> {
+    async fn send(&self, message: Value, liveness: Liveness) -> Result<(), TransportError> {
         let mut bytes = serde_json::to_vec(&message).map_err(|e| TransportError::Request(e.to_string()))?;
         bytes.push(b'\n');
-        self.outgoing.send(bytes).map_err(|_| match self.ended.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        let closed = || match self.ended.lock().unwrap_or_else(|e| e.into_inner()).clone() {
             Some(reason) => TransportError::Other(reason),
             None if self.shutdown.is_cancelled() => TransportError::Closed,
             // The queue went before the process's end was read: the supervisor's task was dropped unrun.
             None => TransportError::Other("transport closed: the server's supervisor did not run".to_owned()),
-        })
+        };
+        let (started, receipt) = oneshot::channel();
+        let line = Outgoing { bytes, queued: Instant::now(), deadline: liveness.head_deadline(), started };
+        self.outgoing.send(line).map_err(|_| closed())?;
+        liveness.bound_head(receipt).await.map_err(crate::deadlines::expired)?.map_err(|_| closed())?.map_err(crate::deadlines::expired)
     }
 
     async fn close(&self) {
@@ -906,6 +944,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_stalled_writer_skips_withdrawn_and_expired_lines_but_finishes_the_started_frame() {
+        let (stdin, reader) = tokio::io::duplex(1);
+        let (outgoing, rx) = mpsc::unbounded_channel();
+        let close = CancellationToken::new();
+        let transport = StdioTransport {
+            outgoing,
+            shutdown: CancellationToken::new(),
+            stopped: CancellationToken::new(),
+            tail: Arc::default(),
+            ended: Arc::default(),
+        };
+        let writer = write_loop(stdin, rx, close.clone(), transport.shutdown.clone());
+        let exercise = async {
+            let mut reader = BufReader::new(reader);
+            let mut first = transport.send(Value::from("first"), Liveness::cancel_only());
+            assert!(futures::poll!(&mut first).is_pending());
+            let mut byte = [0];
+            reader.read_exact(&mut byte).await.unwrap();
+            drop(first);
+            let mut queued = transport.send(Value::from("cancelled"), Liveness::cancel_only());
+            assert!(futures::poll!(&mut queued).is_pending());
+            drop(queued);
+            let expired = transport.send(Value::from("expired"), Liveness::unary(Duration::ZERO)).await;
+            assert!(matches!(expired, Err(TransportError::Request(_))));
+            let mut line = String::from_utf8(byte.to_vec()).unwrap();
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "\"first\"\n");
+            transport.send(Value::from("next"), Liveness::cancel_only()).await.unwrap();
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "\"next\"\n");
+            close.cancel();
+        };
+        mixdog_rt::time::timeout(Duration::from_secs(10), async { tokio::join!(exercise, writer) }).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn stdio_line_buffer_returns_capacity_after_an_oversized_line() {
         let huge = format!("{{\"payload\":\"{}\"}}\n{{\"ok\":true}}\n", "a".repeat(512 * 1024));
         let mut reader = BufReader::new(std::io::Cursor::new(huge.into_bytes()));
@@ -1044,6 +1119,28 @@ mod tests {
         StdioTransport::spawn(mixdog_rt::testing::tokens().spawn_io, spec).await.expect("the server starts")
     }
 
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_broken_pipe_stops_a_live_child_and_closes_once_after_its_last_message() {
+        for (script, write) in [
+            ("echo true; exec 1>&-; read line", false),
+            ("exec 0<&-; echo true; exec sleep 100", true),
+        ] {
+            let (transport, mut incoming) = sh_server_with_grace(script, Duration::from_secs(1)).await;
+            mixdog_rt::time::timeout(Duration::from_secs(30), async {
+                assert!(matches!(incoming.recv().await, Some(Incoming::Message(Value::Bool(true)))));
+                if write {
+                    transport.send(Value::Null, Liveness::cancel_only()).await.unwrap();
+                }
+                assert!(matches!(incoming.recv().await, Some(Incoming::Closed(_))));
+                transport.stopped.cancelled().await;
+                assert!(incoming.recv().await.is_none());
+            })
+            .await
+            .expect("the child must not stay alive waiting for an explicit close");
+        }
+    }
+
     /// Waits until the server's stderr says `text`.
     #[cfg(unix)]
     async fn says(transport: &StdioTransport, text: &str) {
@@ -1132,7 +1229,7 @@ mod tests {
             let fifo = self.fifo.to_str().expect("a UTF-8 path");
             format!(
                 "perl -MPOSIX -e 'POSIX::setsid() or die; open(my $life, \"<\", $ARGV[0]) or die; 1 while sysread($life, my $byte, 1)' \
-                 '{fifo}' </dev/null >/dev/null 2>&1 & exec cat >/dev/null"
+                 '{fifo}' </dev/null >/dev/null 2>&1 & exec cat"
             )
         }
 

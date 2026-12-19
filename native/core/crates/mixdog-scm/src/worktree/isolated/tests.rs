@@ -854,6 +854,120 @@ async fn startup_recovery_never_writes_destination_even_with_legacy_journal() {
     assert!(!repo.join("phantom.txt").exists(), "startup recovery must NEVER create files in Lead's working tree");
 }
 
+async fn integrate_behind_lock(
+    iso: &IsolatedWorkers,
+    request: IntegrateWorkerRequest,
+    lock_root: &Path,
+    when_queued: impl FnOnce(),
+) -> super::IntegrateResult {
+    let cancel = CancellationToken::new();
+    let repo = iso.worktrees.scm().open(lock_root, &cancel).await.unwrap();
+    let held = repo.lock_work_tree().await.unwrap();
+    let integration = iso.integrate_worker(request, &cancel);
+    tokio::pin!(integration);
+    mixdog_rt::time::timeout(std::time::Duration::from_secs(60), async {
+        tokio::select! {
+            result = &mut integration => panic!("integration did not wait for the held lock: {result:?}"),
+            () = repo.scm.locks.wait_until_queued(&repo.identity.common_dir, 1) => when_queued(),
+        }
+        drop(held);
+        integration.await.unwrap()
+    })
+    .await
+    .expect("integration must release the work-tree lock before taking the repository lock")
+}
+
+#[tokio::test]
+async fn integration_waits_for_leads_work_tree_and_releases_it_before_removal() {
+    let (tmp, root, _) = crate::golden_tests::fixture_repo();
+    let iso = make_engine(&tmp.path().join("data"));
+    let cancel = CancellationToken::new();
+    let worker = iso
+        .create_worker(
+            CreateWorkerRequest { lead_cwd: root.clone(), owner_session_id: "lead".into(), worker_tag: "locked".into(), limits: IsolationLimits::default() },
+            &cancel,
+        )
+        .await
+        .unwrap();
+    write_file(&Path::new(&worker.worktree_root).join("added.txt"), "worker\n");
+    let request = IntegrateWorkerRequest { worker_id: worker.id, lead_cwd: root.clone(), owner_session_id: None };
+    let result = integrate_behind_lock(&iso, request, &root, || assert!(!root.join("added.txt").exists())).await;
+    assert!(result.copy_removed);
+    assert_eq!(std::fs::read_to_string(root.join("added.txt")).unwrap(), "worker\n");
+}
+
+#[tokio::test]
+async fn worker_save_while_integration_waits_to_remove_the_copy_is_preserved() {
+    let (tmp, root, _) = crate::golden_tests::fixture_repo();
+    let iso = make_engine(&tmp.path().join("data"));
+    let cancel = CancellationToken::new();
+    let worker = iso
+        .create_worker(
+            CreateWorkerRequest { lead_cwd: root.clone(), owner_session_id: "lead".into(), worker_tag: "late".into(), limits: IsolationLimits::default() },
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let wt = Path::new(&worker.worktree_root);
+    write_file(&wt.join("added.txt"), "integrated\n");
+    let request = IntegrateWorkerRequest { worker_id: worker.id.clone(), lead_cwd: root.clone(), owner_session_id: None };
+    let result = integrate_behind_lock(&iso, request, wt, || {
+        assert_eq!(std::fs::read_to_string(root.join("added.txt")).unwrap(), "integrated\n");
+        write_file(&wt.join("late.txt"), "saved after apply\n");
+    })
+    .await;
+    assert!(!result.copy_removed);
+    assert!(iso.get_worker(&worker.id, &cancel).await.unwrap().is_some());
+    assert_eq!(std::fs::read_to_string(wt.join("late.txt")).unwrap(), "saved after apply\n");
+    assert!(!root.join("late.txt").exists());
+}
+
+#[tokio::test]
+async fn noop_integration_rechecks_ignored_includes_before_removal() {
+    let (tmp, root, _) = crate::golden_tests::fixture_repo();
+    write_file(&root.join(".gitignore"), ".env.local\n");
+    write_file(&root.join(".env.local"), "one\n");
+    let iso = make_engine(&tmp.path().join("data"));
+    let cancel = CancellationToken::new();
+    let worker = iso
+        .create_worker(
+            CreateWorkerRequest { lead_cwd: root.clone(), owner_session_id: "lead".into(), worker_tag: "noop".into(), limits: IsolationLimits::default() },
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let wt = Path::new(&worker.worktree_root);
+    let request = IntegrateWorkerRequest { worker_id: worker.id, lead_cwd: root.clone(), owner_session_id: None };
+    let result = integrate_behind_lock(&iso, request, wt, || write_file(&wt.join(".env.local"), "two\n")).await;
+    assert!(result.touched_paths.is_empty());
+    assert!(!result.copy_removed);
+    assert_eq!(std::fs::read_to_string(wt.join(".env.local")).unwrap(), "two\n");
+}
+
+#[tokio::test]
+async fn integration_keeps_a_worker_when_its_index_can_no_longer_be_verified() {
+    let (tmp, root, _) = crate::golden_tests::fixture_repo();
+    let iso = make_engine(&tmp.path().join("data"));
+    let cancel = CancellationToken::new();
+    let worker = iso
+        .create_worker(
+            CreateWorkerRequest { lead_cwd: root.clone(), owner_session_id: "lead".into(), worker_tag: "hidden".into(), limits: IsolationLimits::default() },
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let wt = Path::new(&worker.worktree_root);
+    let request = IntegrateWorkerRequest { worker_id: worker.id, lead_cwd: root, owner_session_id: None };
+    let result = integrate_behind_lock(&iso, request, wt, || {
+        git(wt, &["update-index", "--assume-unchanged", "src/b.mjs"]);
+        write_file(&wt.join("src/b.mjs"), "hidden edit\n");
+    })
+    .await;
+    assert!(!result.copy_removed);
+    assert!(result.note.is_some());
+    assert_eq!(std::fs::read_to_string(wt.join("src/b.mjs")).unwrap(), "hidden edit\n");
+}
+
 /// Concurrent integrations targeting the same destination contend on the destination gate lock and
 /// serialize cleanly: the first lands and removes its copy, the second detects `PatchMismatch`,
 /// writes nothing, and keeps its copy. A pre-cancelled integration writes nothing and keeps the copy.

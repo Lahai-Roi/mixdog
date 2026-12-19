@@ -10,7 +10,7 @@
  *  - every string of a result, the facts included, has the secrets known to
  *    the page masked (`redactKnown`): no handler does this itself;
  *  - a result over 192 KiB serialized is not sent: a base64 `data` payload
- *    moves to `blob/put` (the result then carries `blob`), anything else
+ *    moves to `blob/put` (or is omitted for `inlineOnly`), anything else
  *    fails with a plain error.
  */
 import type { BrowserBlobRef, PageFacts, Precondition } from '../../../../../../packages/protocol/src/index.ts';
@@ -48,14 +48,18 @@ function sizeOf(value: unknown): number {
 }
 
 /** Brings a result under the response limit, or fails it. */
-async function fitResult(connection: HostConnection, method: string, result: unknown): Promise<unknown> {
+async function fitResult(connection: HostConnection, method: string, result: unknown, inlineOnly: boolean): Promise<unknown> {
   if (sizeOf(result) <= MAX_INLINE_RESULT_BYTES) return result;
   if (isPlainObject(result) && typeof result.data === 'string' && result.blob === undefined) {
     const { data, ...rest } = result;
-    const mimeType = typeof rest.mimeType === 'string' ? rest.mimeType : 'application/octet-stream';
-    const blob: BrowserBlobRef = await uploadBlob(connection, Buffer.from(data, 'base64'), mimeType);
-    const moved = { ...rest, blob };
-    if (sizeOf(moved) <= MAX_INLINE_RESULT_BYTES) return moved;
+    if (inlineOnly) {
+      if (sizeOf(rest) <= MAX_INLINE_RESULT_BYTES) return rest;
+    } else {
+      const mimeType = typeof rest.mimeType === 'string' ? rest.mimeType : 'application/octet-stream';
+      const blob: BrowserBlobRef = await uploadBlob(connection, Buffer.from(data, 'base64'), mimeType);
+      const moved = { ...rest, blob };
+      if (sizeOf(moved) <= MAX_INLINE_RESULT_BYTES) return moved;
+    }
   }
   throw new HostRpcError(ENGINE_ERROR.failed, `${method} result is larger than ${MAX_INLINE_RESULT_BYTES} bytes.`);
 }
@@ -85,6 +89,7 @@ function serve(
 ): void {
   connection.handleRequest(method, async (params, signal) => {
     const fields = objectParams(params, method) as EngineParams;
+    const inlineOnly = fields.inlineOnly === true;
     let redact: (text: string) => string = redactBrowserText;
     let recorded = false;
     const recordIn = () => {
@@ -99,7 +104,8 @@ function serve(
       const out = await fitResult(
         connection,
         method,
-        redactLeaves(call.finish ? call.finish(settled) : settled, redact)
+        redactLeaves(call.finish ? call.finish(settled) : settled, redact),
+        inlineOnly
       );
       ctx.transcript?.record({ dir: 'out', method, result: out });
       return out;

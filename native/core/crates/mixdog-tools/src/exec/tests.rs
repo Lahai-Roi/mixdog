@@ -589,7 +589,7 @@ impl FakeAgentTasks {
     }
 }
 
-fn rig() -> Rig {
+pub(super) fn rig() -> Rig {
     rig_with(Arc::new(OsPromptElevation))
 }
 fn rig_with(elevation: Arc<dyn ElevationGate>) -> Rig {
@@ -4580,6 +4580,7 @@ mod undo_provenance_tests {
     use std::collections::{HashMap, HashSet};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     use async_trait::async_trait;
     use mixdog_core_api::work_provenance::{
@@ -4605,11 +4606,18 @@ mod undo_provenance_tests {
         runtime_id: String,
         state: Mutex<TestProvenanceState>,
         admitted: Notify,
+        pause_admission: Option<(Notify, Notify)>,
     }
 
     impl TestProvenance {
         fn new(runtime_id: &str) -> Arc<Self> {
-            Arc::new(Self { runtime_id: runtime_id.to_owned(), state: Mutex::default(), admitted: Notify::new() })
+            Arc::new(Self { runtime_id: runtime_id.to_owned(), state: Mutex::default(), admitted: Notify::new(), pause_admission: None })
+        }
+
+        fn paused() -> Arc<Self> {
+            let mut prov = Self::new("paused");
+            Arc::get_mut(&mut prov).unwrap().pause_admission = Some((Notify::new(), Notify::new()));
+            prov
         }
     }
 
@@ -4630,6 +4638,10 @@ mod undo_provenance_tests {
         }
 
         async fn admit(&self, mut record: LaunchProvenance) -> Result<WorkLease, AdmitError> {
+            if let Some((entered, resume)) = &self.pause_admission {
+                entered.notify_one();
+                resume.notified().await;
+            }
             let task_id = record.task_id.clone();
             {
                 let mut st = self.state.lock().unwrap();
@@ -4804,6 +4816,85 @@ mod undo_provenance_tests {
             self.notified.notify_waiters();
             true
         }
+    }
+
+    #[tokio::test]
+    async fn refused_background_admission_leaves_the_standby_parked() {
+        let r = rig();
+        let runtime = ExecRuntime::new(ExecConfig { powershell: true, warm_standby: true, ..r.runtime.config.clone() });
+        let prov = TestProvenance::paused();
+        runtime.set_provenance(prov.clone());
+        let c = ctx(&r, "fenced");
+        let pool = &runtime.standby;
+        assert!(pool.take(&c.processes, "pwsh.exe", &EnvSpec::default()).is_none());
+        let parked = mixdog_rt::time::timeout(Duration::from_secs(5), pool.wait_parked()).await.unwrap();
+        let shell = ShellTool::with_background(runtime.clone(), true);
+        let run = mixdog_rt::spawn("test-fenced-shell", mixdog_rt::TaskClass::Work, async move {
+            shell.call(&c, serde_json::json!({ "command": "Write-Output hi", "background": true })).await
+        });
+        let (entered, resume) = prov.pause_admission.as_ref().unwrap();
+        mixdog_rt::time::timeout(Duration::from_secs(5), entered.notified()).await.unwrap();
+        assert_eq!(pool.parked().as_ref(), Some(&parked));
+        let _fence = prov.acquire_fence("t", &["r".into()]);
+        resume.notify_one();
+        let result = mixdog_rt::time::timeout(Duration::from_secs(5), run).await.unwrap().unwrap();
+        assert!(matches!(result, Err(error) if error.code == ToolErrorCode::Cancelled));
+        assert_eq!(pool.parked(), Some(parked));
+        pool.end();
+    }
+
+    #[tokio::test]
+    async fn exit_during_promotion_cannot_leave_a_running_record() {
+        check_exit_during_promotion(None).await;
+    }
+
+    #[tokio::test]
+    async fn exit_during_promotion_stays_running_until_survivors_are_gone() {
+        check_exit_during_promotion(Some(ControlledSurvivors::new(true))).await;
+    }
+
+    async fn check_exit_during_promotion(survivors: Option<Arc<ControlledSurvivors>>) {
+        let r = rig();
+        let runtime = match &survivors {
+            Some(watch) => ExecRuntime::new(ExecConfig { survivors: Some(watch.clone()), ..r.runtime.config.clone() }),
+            None => r.runtime.clone(),
+        };
+        let prov = TestProvenance::paused();
+        runtime.set_provenance(prov.clone());
+        let c = ctx(&r, "race");
+        runtime.config.wake.user_input(&c.thread_id);
+        let shell = ShellTool::with_background(runtime.clone(), true);
+        let run = mixdog_rt::spawn("test-promotion-exit", mixdog_rt::TaskClass::Work, async move {
+            shell.call(&c, serde_json::json!({ "command": "long-running-server", "wait_ms": 60_000 })).await
+        });
+        let (entered, resume) = prov.pause_admission.as_ref().unwrap();
+        mixdog_rt::time::timeout(Duration::from_secs(5), entered.notified()).await.unwrap();
+        let job = runtime.get(&ThreadId::from("t"), "task-race").unwrap();
+        {
+            let mut senders = r.processes.senders.lock().unwrap();
+            let (tx, seq) = senders.get_mut(&job.handle).unwrap();
+            print_chunked(tx, seq, b"done\n");
+            send(tx, seq, |seq| ProcessEvent::Exited { seq, exit: ProcessExit { status: ExitStatus::Code(0), killed: None } });
+        }
+        mixdog_rt::time::timeout(Duration::from_secs(5), job.settled()).await.unwrap();
+        assert!(prov.get(&job.id).is_none());
+        resume.notify_one();
+        if survivors.is_some() {
+            mixdog_rt::time::timeout(Duration::from_secs(5), entered.notified()).await.expect("survivor admission started");
+            assert_eq!(prov.get(&job.id).unwrap().state, WorkState::Running);
+            resume.notify_one();
+        }
+        let result = mixdog_rt::time::timeout(Duration::from_secs(5), run).await.unwrap().unwrap();
+        assert!(result.unwrap().parts.iter().any(|p| matches!(p, ToolPart::Text(t) if t.contains("done"))));
+        if let Some(watch) = survivors {
+            let record = prov.get(&job.id).unwrap();
+            assert_eq!(record.state, WorkState::Running);
+            assert!(record.has_survivors);
+            let tracked = runtime.get_by_id(&job.id).unwrap();
+            assert!(watch.kill(&job.handle).await);
+            mixdog_rt::time::timeout(Duration::from_secs(5), tracked.settled()).await.unwrap();
+        }
+        assert_eq!(prov.get(&job.id).unwrap().state, WorkState::Completed);
     }
 
     /// Foreground shell command promoted to background carries durable provenance (`promoted: true`)

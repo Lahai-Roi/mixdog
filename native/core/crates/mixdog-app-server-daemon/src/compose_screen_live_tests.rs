@@ -213,13 +213,36 @@ async fn a_geometry_the_contract_refuses_is_no_geometry() {
 }
 
 #[tokio::test]
+async fn closing_a_feed_or_dropping_the_live_view_stops_the_capture_task() {
+    for close_feed in [true, false] {
+        let (live, _env) = live(Screens::capturing(vec![picture(8, 4, [1, 2, 3])]));
+        live.sink().geometry_changed(KEY, Some(geometry(8, 4)));
+        let shared = until(|| live.track(KEY).ok()).await;
+        shot(&shared).await;
+        let mut shots = shared.subscribe();
+        drop(shared);
+        let _worker = live.core.clone();
+        if close_feed {
+            live.closed(KEY, None);
+        } else {
+            drop(live);
+        }
+        assert!(mixdog_rt::time::timeout(Duration::from_secs(5), shots.changed()).await.expect("capture stopped").is_err());
+    }
+}
+
+#[tokio::test]
 async fn the_end_of_a_screen_ends_its_track_and_tells_the_host() {
     let (live, env) = live(Screens::capturing(vec![picture(8, 4, [1, 2, 3])]));
     live.sink().geometry_changed(KEY, Some(geometry(8, 4)));
-    until(|| live.track(KEY).ok()).await;
+    let shared = until(|| live.track(KEY).ok()).await;
+    shot(&shared).await;
+    let mut shots = shared.subscribe();
+    drop(shared);
     live.sink().geometry_changed(KEY, None);
     until(|| lock(&env.closed).contains(&KEY.to_owned()).then_some(())).await;
     assert!(live.track(KEY).is_err());
+    assert!(mixdog_rt::time::timeout(Duration::from_secs(5), shots.changed()).await.expect("capture stopped").is_err());
 }
 
 #[tokio::test]
@@ -521,10 +544,14 @@ async fn a_fresh_session_takes_its_own_geometry_not_the_size_of_the_session_befo
     screens.sources.grant(&client, &client, "Phone").expect("granted again");
     let next = until(|| screens.sources.resolve("0", &client, true).filter(|viewer| viewer.id() != first)).await;
     // Under the host turn no queued event of either session is applied: the feed still holds the first session's size.
+    let shared = SharedSource::start(Box::new(Pictures(VecDeque::new())));
+    let mut shots = shared.subscribe();
     live.core.host.screen_event(|| {
-        lock(&live.core.feeds).insert(KEY.to_owned(), Feed { size: Some(LockedSize { width: 8, height: 4 }), viewer: Some(previous), ..Feed::default() });
+        let prior = Feed { size: Some(LockedSize { width: 8, height: 4 }), viewer: Some(previous), shared: Some(shared), drawn: None };
+        lock(&live.core.feeds).insert(KEY.to_owned(), prior);
         let page = live.source("0", PHONE, true).expect("the next session");
         assert_eq!(page.screen_session(), Some(next.id()));
         assert_eq!(size_of(&live), Some(LockedSize { width: 1920, height: 1080 }));
     });
+    assert!(mixdog_rt::time::timeout(Duration::from_secs(5), shots.changed()).await.expect("old capture stopped").is_err());
 }

@@ -337,6 +337,10 @@ impl JobStatus {
             Self::Cancelled => SpawnStatus::Cancelled,
         }
     }
+
+    pub(super) fn work_state(self) -> mixdog_core_api::work_provenance::WorkState {
+        work_state(self.task_status())
+    }
 }
 
 fn work_state(status: SpawnStatus) -> mixdog_core_api::work_provenance::WorkState {

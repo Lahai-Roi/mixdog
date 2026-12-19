@@ -1341,6 +1341,13 @@ struct QueuedShell {
     plan: RunPlan,
 }
 
+fn arm_background_limit(processes: &dyn ProcessManager, job: &Job, now_ms: u64) {
+    let remaining = job.remaining_time_limit_ms(now_ms);
+    if let Err(error) = processes.arm_time_limit(&job.handle, Duration::from_millis(remaining)) {
+        tracing::warn!(task_id = %job.id, %error, "[shell] failed to arm background time limit");
+    }
+}
+
 async fn run_queued_shell(q: QueuedShell) {
     let lease = match q.admission.acquire_shell(q.thread_id.as_str(), &q.queued_cancel).await {
         Ok(lease) => lease,
@@ -1418,8 +1425,7 @@ async fn run_queued_shell(q: QueuedShell) {
             () = mixdog_rt::time::sleep(Duration::from_millis(q.plan.hold)) => {
                 drop(lease);
                 if q.plan.background_limit > 0 {
-                    let remaining = q.job.remaining_time_limit_ms(q.runtime.now_ms());
-                    let _ = q.processes.arm_time_limit(&q.job.handle, Duration::from_millis(remaining));
+                    arm_background_limit(q.processes.as_ref(), &q.job, q.runtime.now_ms());
                 }
                 if process_env(mixdog_spawn::priority::BG_PRIORITY_ENV).as_deref() != Some("0") {
                     let _ = q.processes.lower_priority(&q.job.handle);
@@ -1839,15 +1845,7 @@ impl ShellTool {
             time_limit: (time_limit > 0).then(|| Duration::from_millis(time_limit)),
             no_child_processes: false,
         };
-        // A PowerShell script runs in the parked warm standby when it matches (`takeStandby`, `shell-run-spawn.mjs`),
-        // fed what the hand-off sets first; any miss spawns.
         let fresh = request.handle.clone();
-        let standby = match (&fed_script, &request.command) {
-            (Some(_), CommandSpec::Shell { shell: Some(program), .. }) if runtime.config.warm_standby => {
-                runtime.standby.take(&ctx.processes, program, &request.env)
-            }
-            _ => None,
-        };
         let hand_off = super::standby::hand_off_prelude(&request.env, &request.cwd.as_path().to_string_lossy());
         let start_limit = Some(spawn_limit(time_limit, background_limit, ctx.options.answer_by));
         let prov_store = runtime.provenance();
@@ -1871,11 +1869,19 @@ impl ShellTool {
                 return Err(admit_error_outcome(error));
             }
         };
+        // A PowerShell script runs in the parked warm standby when it matches (`takeStandby`, `shell-run-spawn.mjs`),
+        // fed what the hand-off sets first; any miss spawns.
+        let standby = match (&fed_script, &request.command) {
+            (Some(_), CommandSpec::Shell { shell: Some(program), .. }) if runtime.config.warm_standby => {
+                runtime.standby.take(&ctx.processes, program, &request.env)
+            }
+            _ => None,
+        };
         let started = runtime
             .start(
                 &ctx.processes,
                 request,
-                standby,
+                standby.map(super::standby::TakenStandby::disarm),
                 task_id,
                 command.clone(),
                 ctx.thread_id.clone(),
@@ -2000,7 +2006,10 @@ impl ShellTool {
         // The hold's wake registration ends with the hold, before the promotion.
         drop(wait);
         let promoted = runtime.now_ms();
-        if let Some(prov) = runtime.provenance() {
+        let mut prov_admitted = None;
+        if job.is_running()
+            && let Some(prov) = runtime.provenance()
+        {
             let mut promoted_prov = job.provenance().unwrap_or_else(|| {
                 build_shell_provenance(
                     Some(prov.as_ref()),
@@ -2018,7 +2027,10 @@ impl ShellTool {
             promoted_prov.promoted = true;
             promoted_prov.state = mixdog_core_api::work_provenance::WorkState::Running;
             match prov.admit_or_promote_shell(promoted_prov).await {
-                Ok(work_lease) => job.hold(work_lease),
+                Ok(work_lease) => {
+                    job.hold(work_lease);
+                    prov_admitted = Some(prov);
+                }
                 Err(_) => {
                     cancel_foreground(runtime, ctx, &job).await;
                     drop(lease);
@@ -2031,9 +2043,7 @@ impl ShellTool {
             // background jobs never count toward the concurrency limit.
             drop(lease);
             if background_limit > 0 {
-                let remaining = job.remaining_time_limit_ms(promoted);
-                // The process may exit between detach and arming the limit.
-                let _ = ctx.processes.arm_time_limit(&job.handle, Duration::from_millis(remaining));
+                arm_background_limit(ctx.processes.as_ref(), &job, promoted);
             }
             runtime.promote(&job.id);
             if env(mixdog_spawn::priority::BG_PRIORITY_ENV).as_deref() != Some("0") {
@@ -2047,7 +2057,13 @@ impl ShellTool {
         } else {
             drop(lease);
             runtime.release(&job);
-            finish().await
+            let result = finish().await;
+            if let Some(prov) = prov_admitted
+                && !job.has_survivor_successor()
+            {
+                prov.mark_settled(&job.id, job.status().work_state(), runtime.now_ms()).await;
+            }
+            result
         }
     }
 }

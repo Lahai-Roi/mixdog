@@ -613,7 +613,9 @@ struct Inner {
     shutdown: tokio::sync::Mutex<()>,
     live: AtomicU32,
     exit_counter: AtomicU64,
-    deadlines: OnceLock<Arc<Deadlines>>,
+    deadlines: Mutex<Option<Arc<Deadlines>>>,
+    #[cfg(test)]
+    fail_deadline_start: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     force_surviving_descendant: std::sync::atomic::AtomicBool,
 }
@@ -714,8 +716,22 @@ impl Inner {
         }
     }
 
-    fn deadlines(&self) -> &Arc<Deadlines> {
-        self.deadlines.get_or_init(Deadlines::start)
+    fn deadlines(&self) -> Result<Arc<Deadlines>, ProcessError> {
+        let mut slot = self.deadlines.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(worker) = slot.as_ref() {
+            return Ok(Arc::clone(worker));
+        }
+        let worker = Deadlines::start(
+            #[cfg(test)]
+            self.fail_deadline_start.swap(false, Ordering::AcqRel),
+        )
+        .map_err(|error| io_error(&error))?;
+        *slot = Some(Arc::clone(&worker));
+        Ok(worker)
+    }
+
+    fn deadlines_for_live(&self, proc: &Proc) -> Result<Arc<Deadlines>, ProcessError> {
+        self.deadlines().inspect_err(|_| kill_proc_on_cancel(proc))
     }
 }
 
@@ -729,7 +745,7 @@ impl Drop for Inner {
                 }
             }
         }
-        if let Some(deadlines) = self.deadlines.get() {
+        if let Some(deadlines) = self.deadlines.get_mut().unwrap_or_else(|e| e.into_inner()) {
             deadlines.close();
         }
     }
@@ -822,12 +838,15 @@ struct DeadlineState {
 }
 
 impl Deadlines {
-    fn start() -> Arc<Self> {
+    fn start(#[cfg(test)] fail: bool) -> std::io::Result<Arc<Self>> {
         let deadlines = Arc::new(Self { state: Mutex::new(DeadlineState { entries: Vec::new(), closed: false }), wake: Condvar::new() });
         let worker = Arc::clone(&deadlines);
-        // Without its thread the run limits cannot fire; spawn failure is not recoverable here.
-        let _ = thread::Builder::new().name("process-deadlines".to_owned()).spawn(move || worker.run());
-        deadlines
+        #[cfg(test)]
+        if fail {
+            return Err(std::io::Error::other("deadline worker creation failed"));
+        }
+        thread::Builder::new().name("process-deadlines".to_owned()).spawn(move || worker.run()).map(drop)?;
+        Ok(deadlines)
     }
 
     fn lock(&self) -> MutexGuard<'_, DeadlineState> {
@@ -1256,6 +1275,7 @@ fn launch_process(
     if !request.cwd.as_path().is_dir() {
         return Err(ProcessError::Io { os_code: Some(if cfg!(windows) { 3 } else { 2 }) });
     }
+    let deadline = request.time_limit.map(|limit| inner.deadlines().map(|worker| (worker, limit))).transpose()?;
     let containment = Containment::create(crate::contain::breakaway_ok(&request.owner), request.no_child_processes).map_err(|e| io_error(&e))?;
     let scope = match &request.owner {
         ProcessOwner::ComputerHelper { scope: Some(scope) } => Some(Arc::clone(&scope.0)),
@@ -1354,8 +1374,8 @@ fn launch_process(
         abort_start(root);
         return Err(io_error(&error));
     }
-    if let Some(limit) = request.time_limit {
-        inner.deadlines().add(Instant::now() + limit, &proc);
+    if let Some((worker, limit)) = deadline {
+        worker.add(Instant::now() + limit, &proc);
     }
     let handle = request.handle;
     admission.commit(&proc);
@@ -1478,7 +1498,9 @@ impl LocalProcessManager {
                 shutdown: tokio::sync::Mutex::new(()),
                 live: AtomicU32::new(0),
                 exit_counter: AtomicU64::new(0),
-                deadlines: OnceLock::new(),
+                deadlines: Mutex::new(None),
+                #[cfg(test)]
+                fail_deadline_start: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(test)]
                 force_surviving_descendant: std::sync::atomic::AtomicBool::new(false),
             }),
@@ -1987,6 +2009,7 @@ impl ProcessManager for LocalProcessManager {
 
     fn claim(&self, handle: &ProcessHandle, owner: ProcessOwner, time_limit: Option<Duration>) -> Result<(), ProcessError> {
         let proc = self.inner.lookup(handle)?;
+        let deadline = time_limit.map(|limit| self.inner.deadlines_for_live(&proc).map(|worker| (worker, limit))).transpose()?;
         // Under the lifecycle lock: a process whose exit is final is not handed over.
         let life = proc.life();
         if life.finalized || !life.running {
@@ -1994,15 +2017,15 @@ impl ProcessManager for LocalProcessManager {
         }
         *proc.owner() = owner;
         drop(life);
-        if let Some(limit) = time_limit {
-            self.inner.deadlines().add(Instant::now() + limit, &proc);
+        if let Some((worker, limit)) = deadline {
+            worker.add(Instant::now() + limit, &proc);
         }
         Ok(())
     }
 
     fn arm_time_limit(&self, handle: &ProcessHandle, limit: Duration) -> Result<(), ProcessError> {
         let proc = self.inner.lookup(handle)?;
-        self.inner.deadlines().add(Instant::now() + limit, &proc);
+        self.inner.deadlines_for_live(&proc)?.add(Instant::now() + limit, &proc);
         Ok(())
     }
 
@@ -2412,6 +2435,52 @@ mod spawn_cancellable_tests {
 
     fn spawn_request(handle: &ProcessHandle) -> SpawnRequest {
         spawn_request_with_command(handle, long_sleep_command())
+    }
+
+    async fn wait_for_deadline_exit(manager: &LocalProcessManager, handle: &ProcessHandle) -> ProcessExit {
+        let proc = manager.inner.lookup(handle).unwrap();
+        let mut done = proc.done.subscribe();
+        let reaped = tokio::time::timeout(Duration::from_secs(10), done.wait_for(Option::is_some)).await.expect("process reaped").unwrap();
+        assert_eq!(*reaped, Some(true));
+        *proc.exit.get().expect("exit published before reaping notification")
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn failed_deadline_worker_refuses_timed_spawn_and_next_launch_enforces_its_limit() {
+        let manager = LocalProcessManager::new(mixdog_rt::testing::tokens().spawn_io, ProcessConfig { max_processes: 1, ..ProcessConfig::default() });
+        let handle = ProcessHandle::from("deadline-retry");
+        let mut request = spawn_request(&handle);
+        request.time_limit = Some(Duration::ZERO);
+        manager.inner.fail_deadline_start.store(true, Ordering::Release);
+        assert_eq!(manager.spawn(request.clone()).await, Err(ProcessError::Io { os_code: None }));
+        assert_eq!(manager.live(), 0);
+        assert!(manager.list().is_empty());
+
+        manager.spawn(request).await.expect("the handle, slot and deadline worker are retryable");
+        let exit = wait_for_deadline_exit(&manager, &handle).await;
+        manager.shutdown().await;
+        assert_eq!(exit.killed, Some(KillReason::TimeLimit));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn failed_deadline_worker_stops_existing_process_without_transferring_ownership() {
+        let manager = LocalProcessManager::new(mixdog_rt::testing::tokens().spawn_io, ProcessConfig::default());
+        for claim in [true, false] {
+            let handle = ProcessHandle::from(if claim { "deadline-claim" } else { "deadline-arm" });
+            manager.inner.fail_deadline_start.store(true, Ordering::Release);
+            manager.spawn(spawn_request(&handle)).await.expect("untimed launch needs no worker");
+            let result = if claim {
+                let owner = ProcessOwner::Tool { thread_id: "t".into(), tool_call_id: "call".into() };
+                manager.claim(&handle, owner, Some(Duration::ZERO))
+            } else {
+                manager.arm_time_limit(&handle, Duration::ZERO)
+            };
+            assert_eq!(result, Err(ProcessError::Io { os_code: None }));
+            assert!(wait_for_deadline_exit(&manager, &handle).await.killed.is_some());
+            assert_eq!(manager.info(&handle).unwrap().owner, ProcessOwner::Internal);
+            assert_eq!(manager.live(), 0);
+        }
+        manager.shutdown().await;
     }
 
     #[test]

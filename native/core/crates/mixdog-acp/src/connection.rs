@@ -715,8 +715,8 @@ impl Connection {
         match self.put_inner(line_of(&message), Some(waiter), None, permit) {
             Ok(Written::Behind) => tokio::select! {
                 biased;
-                () = self.root_exited.cancelled() => Err(self.closed()),
                 written = written => written.unwrap_or(Err(ProcessError::StdinClosed)).map_err(|error| self.input_fault(error)),
+                () = self.root_exited.cancelled() => Err(self.closed()),
             },
             Ok(_) => Ok(()),
             Err(error) => Err(self.input_fault(error)),
@@ -854,9 +854,14 @@ impl Connection {
         }
         let mut guard = RequestGuard { connection: self, id, answer: Some(rx), hands_on };
         if let Err(fault) = self.write(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })).await {
-            // Never written whole: there is no answer to come.
-            guard.answer = None;
+            let mut answer = guard.answer.take().expect("held until the answer is taken");
             lock(&self.requests).waiting.remove(&id);
+            // The reader can deliver the final response before stdin fails or the process exits.
+            if matches!(fault, Fault::Closed(_) | Fault::Input(_))
+                && let Ok(response @ (Ok(_) | Err(Fault::Rpc(_)))) = answer.try_recv()
+            {
+                return response;
+            }
             return Err(fault);
         }
         let answer = guard.answer.as_mut().expect("held until the answer is taken");
@@ -1463,6 +1468,80 @@ mod tests {
         event_tx.send(ProcessEvent::Exited { seq: 0, exit }).expect("the exit");
         assert_eq!(answered.await.expect("the answer written before the end")["sessionId"], "sess-last");
         assert!(matches!(lost.await, Err(Fault::Closed(_))), "a request the process never answered ends with the process");
+    }
+
+    #[tokio::test]
+    async fn queued_writes_keep_ready_acks_and_final_answers_when_exit_wins_the_race() {
+        let _ = mixdog_rt::testing::tokens();
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let processes = Arc::new(ScriptedProcesses { events: Mutex::new(Some(event_rx)), killed: Arc::default() });
+        let cwd = AbsPath::new(std::env::temp_dir()).expect("an absolute folder");
+        let launch = Launch { program: "agent".into(), args: Vec::new(), env: Vec::new(), env_remove: Vec::new(), cwd, no_child_processes: false };
+        let (connection, _incoming) = Connection::start(processes, launch).await.expect("starts");
+        lock(&connection.outbox).writing = true;
+        let mut notice = Box::pin(connection.notify("session/cancel", json!({})));
+        let mut answered = Box::pin(connection.request("session/new", json!({})));
+        let mut lost = Box::pin(connection.request("session/new", json!({})));
+        let mut refused = Box::pin(connection.request("session/new", json!({})));
+        std::future::poll_fn(|cx| {
+            assert!(notice.as_mut().poll(cx).is_pending());
+            assert!(answered.as_mut().poll(cx).is_pending());
+            assert!(lost.as_mut().poll(cx).is_pending());
+            assert!(refused.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        // The last line reached the agent, but its writer has not yet sent the acknowledgement.
+        let delayed = lock(&connection.outbox).behind.back_mut().unwrap().waiter.take().unwrap();
+        write_behind(connection.processes.clone(), connection.handle.clone(), connection.outbox.clone(), None).await;
+        let line = |message: Value| ProcessEvent::Output { seq: 0, stream: OutputStream::Stdout, bytes: line_of(&message) };
+        event_tx.send(line(json!({ "jsonrpc": "2.0", "id": 1, "result": { "sessionId": "last" } }))).unwrap();
+        event_tx.send(line(json!({ "jsonrpc": "2.0", "id": 3, "error": { "code": -32603, "message": "refused" } }))).unwrap();
+        let exit = mixdog_core_api::domain::process::ProcessExit { status: ExitStatus::Code(0), killed: None };
+        event_tx.send(ProcessEvent::Exited { seq: 0, exit }).unwrap();
+        connection.exited().cancelled().await;
+        notice.await.expect("ready acknowledgement");
+        assert_eq!(answered.await.unwrap()["sessionId"], "last");
+        assert!(matches!(lost.await, Err(Fault::Closed(_))));
+        assert!(matches!(refused.await, Err(Fault::Rpc(error)) if error.code == -32603));
+        drop(delayed);
+        assert_eq!(connection.waiting_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_delivered_reply_wins_over_stdin_closed_before_process_exit() {
+        let _ = mixdog_rt::testing::tokens();
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let processes = Arc::new(ScriptedProcesses { events: Mutex::new(Some(event_rx)), killed: Arc::default() });
+        let cwd = AbsPath::new(std::env::temp_dir()).expect("an absolute folder");
+        let launch = Launch { program: "agent".into(), args: Vec::new(), env: Vec::new(), env_remove: Vec::new(), cwd, no_child_processes: false };
+        let (connection, _incoming) = Connection::start(processes, launch).await.expect("starts");
+        let (out, _rx) = mpsc::unbounded_channel();
+        lock(&connection.outbox).writing = true;
+        for reply in [Some(json!({"result":"last"})), Some(json!({"error":{"code":-32603,"message":"refused"}})), None] {
+            let id = connection.reserve();
+            let mut request = Box::pin(connection.request_as(id, "session/new", json!({})));
+            std::future::poll_fn(|cx| {
+                assert!(request.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            let waiter = lock(&connection.outbox).behind.pop_front().unwrap().waiter.unwrap();
+            if let Some(mut message) = reply.clone() {
+                message["id"] = json!(id);
+                connection.dispatch(message, &out);
+            }
+            waiter.send(Err(ProcessError::StdinClosed)).unwrap();
+            let result = request.await;
+            match reply {
+                Some(message) if message.get("result").is_some() => assert_eq!(result.unwrap(), "last"),
+                Some(_) => assert!(matches!(result, Err(Fault::Rpc(error)) if error.code == -32603)),
+                None => assert!(matches!(result, Err(Fault::Input(_)))),
+            }
+            assert_eq!(connection.waiting_len(), 0);
+        }
+        drop(event_tx);
+        connection.exited().cancelled().await;
     }
 
     #[tokio::test]

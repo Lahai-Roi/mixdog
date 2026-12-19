@@ -7,7 +7,7 @@
  * filled still holds a value or a password field has focus), so what is
  * refused today is refused here. A picture whose encoded bytes are over
  * 128 KiB is not sent inline: it goes to the core's blob store and the result
- * carries `blob`.
+ * carries `blob`, except for ephemeral captures, which get a smaller preview or no bytes.
  */
 import type { Rectangle, WebContents } from 'electron';
 
@@ -15,6 +15,7 @@ import type { HostBrowserScreenshotResult } from '../../../../../../packages/pro
 import type { createBrowserScreenshotService } from '../../browser/screenshot';
 import { type EncodedBrowserScreenshot, screenshotWireImage } from '../../browser/screenshot-image';
 import { normalizeScreenshotOptions } from '../../browser/screenshot-policy';
+import { encodeBufferOffThread } from '../../capture-image-worker';
 import type { HostConnection } from '../connection';
 import { uploadBlob } from './blob-upload';
 import type { EngineContext } from './context';
@@ -25,8 +26,6 @@ const HOST_BROWSER_SCREENSHOT = 'host/browser/screenshot';
 
 /** The largest encoded picture sent inline (128 KiB). */
 export const MAX_INLINE_SCREENSHOT_BYTES = 128 * 1024;
-/** Upper bound for ephemeral `inlineOnly` captures that must never touch the blob store. */
-export const MAX_INLINE_ONLY_SCREENSHOT_BYTES = 4 * 1024 * 1024;
 
 type Screenshots = ReturnType<typeof createBrowserScreenshotService>;
 
@@ -104,14 +103,40 @@ export function registerScreenshot(connection: HostConnection, ctx: EngineContex
       shot = cropped;
     }
 
+    if (inlineOnly === true && shot.bytes.byteLength > MAX_INLINE_SCREENSHOT_BYTES) {
+      const scale = 0.85 * Math.sqrt(MAX_INLINE_SCREENSHOT_BYTES / shot.bytes.byteLength);
+      const preview = await encodeBufferOffThread({
+        bytes: shot.bytes,
+        resize: {
+          width: Math.max(1, Math.floor(shot.width * scale)),
+          height: Math.max(1, Math.floor(shot.height * scale)),
+        },
+        format,
+        ...(format === 'jpeg' ? { quality: Math.min(quality ?? 75, 65) } : {}),
+        maxBytes: MAX_INLINE_SCREENSHOT_BYTES,
+        signal,
+      }).catch(() => {
+        signal.throwIfAborted();
+        return null;
+      });
+      if (preview) {
+        const { width, height } = shot.scaledFrom ?? shot;
+        shot = {
+          ...preview,
+          mimeType: shot.mimeType,
+          fullPage: shot.fullPage,
+          ...(shot.fullPage
+            ? { scaledFrom: { width, height, scale: Math.max(preview.width, preview.height) / Math.max(width, height) } }
+            : {}),
+        };
+      }
+    }
     const { bytes, mimeType, width, height } = shot;
     const picture: Omit<HostBrowserScreenshotResult, 'facts'> =
-      inlineOnly === true
-        ? bytes.byteLength <= MAX_INLINE_ONLY_SCREENSHOT_BYTES
-          ? { ...screenshotWireImage(shot), width, height }
-          : { mimeType, width, height }
-        : bytes.byteLength <= MAX_INLINE_SCREENSHOT_BYTES
-          ? { ...screenshotWireImage(shot), width, height }
+      bytes.byteLength <= MAX_INLINE_SCREENSHOT_BYTES
+        ? { ...screenshotWireImage(shot), width, height }
+        : inlineOnly === true
+          ? { mimeType, width, height }
           : { mimeType, width, height, blob: await uploadBlob(connection, bytes, mimeType) };
     // A full page past the image limits arrives scaled down; the core's reply says so.
     const scaled = shot.scaledFrom ? { ...picture, scaledFrom: shot.scaledFrom } : picture;

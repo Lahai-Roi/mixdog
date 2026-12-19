@@ -16,6 +16,7 @@ use std::sync::atomic::Ordering;
 
 use sha2::Digest;
 use sha2::Sha256;
+use tokio_util::sync::CancellationToken;
 
 use crate::engine::COMMIT_SCRATCH_PREFIX;
 use crate::engine::Repo;
@@ -234,6 +235,40 @@ impl Drop for Scratch {
     }
 }
 
+struct IndexLock {
+    path: PathBuf,
+    file: Option<std::fs::File>,
+    published: bool,
+}
+
+impl IndexLock {
+    fn create(path: PathBuf) -> std::io::Result<Self> {
+        let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+        Ok(Self { path, file: Some(file), published: false })
+    }
+
+    fn publish(mut self, target: &Path, updated: &[u8]) -> std::io::Result<()> {
+        use std::io::Write;
+        let mut file = self.file.take().expect("the lock is held");
+        file.write_all(updated)?;
+        file.set_len(updated.len() as u64)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&self.path, target)?;
+        self.published = true;
+        Ok(())
+    }
+}
+
+impl Drop for IndexLock {
+    fn drop(&mut self) {
+        if !self.published {
+            drop(self.file.take());
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 fn not_in_repository(paths: &[String]) -> ScmFailure {
     ScmFailure::refused("PATH_UNKNOWN", format!("Not in this repository: {}. Refresh Source Control and try again.", listed(paths)))
 }
@@ -261,6 +296,45 @@ fn executable_hook(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::Scm;
+    use crate::golden_tests::{fixture_repo, git};
+    use crate::testing::TestProcesses;
+
+    #[tokio::test]
+    async fn commit_from_subdirectory_includes_staged_and_untracked_new_files() {
+        let (dir, root, _) = fixture_repo();
+        let scm = Scm::new(TestProcesses::shared(), mixdog_rt::testing::tokens().maintenance_io, dir.path().join("scratch"));
+        let src = root.join("src");
+        std::fs::write(src.join("staged.txt"), "staged\n").unwrap();
+        git(&root, &["add", "src/staged.txt"]);
+        std::fs::write(src.join("new.txt"), "untracked\n").unwrap();
+        let repo = scm.open(&src, &CancellationToken::new()).await.unwrap();
+        repo.commit_paths("subdirectory", &["src/b.mjs".into(), "src/staged.txt".into(), "src/new.txt".into()]).await.unwrap();
+        assert_eq!(git(&root, &["show", "--name-only", "--format=", "HEAD"]).replace('\r', ""), "src/b.mjs\nsrc/new.txt\nsrc/staged.txt");
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_published_commit_refresh_leaves_the_index_ready_for_writes() {
+        let (dir, root, _) = fixture_repo();
+        let scm = Scm::new(TestProcesses::shared(), mixdog_rt::testing::tokens().maintenance_io, dir.path().join("scratch"));
+        let cancel = CancellationToken::new();
+        let repo = scm.open(&root, &cancel).await.unwrap();
+        let git_dir = &repo.identity.git_dir;
+        let (reached, release) = commit_gate::arm(git_dir);
+        let interrupt = async {
+            mixdog_rt::time::timeout(std::time::Duration::from_secs(60), reached.notified()).await.expect("index refresh not reached");
+            assert!(git_dir.join("index.lock").is_file());
+            cancel.cancel();
+            release.notify_one();
+        };
+        let paths = ["a.txt".into()];
+        let (committed, ()) = tokio::join!(repo.commit_paths("publish a", &paths), interrupt);
+        committed.unwrap();
+        assert!(!git_dir.join("index.lock").exists());
+        assert_eq!(git(&root, &["diff", "--cached", "--name-only"]), "src/b.mjs");
+        let next = scm.open(&root, &CancellationToken::new()).await.unwrap();
+        next.commit_paths("publish b", &["src/b.mjs".into()]).await.unwrap();
+    }
 
     #[test]
     fn selection_is_a_prefix_match_on_path_components() {
@@ -420,7 +494,7 @@ impl Repo {
         if root.is_empty() {
             return Ok(false);
         }
-        let absolute: std::path::PathBuf = self.cwd.join(path).components().collect();
+        let absolute: PathBuf = Path::new(&root).join(path).components().collect();
         let comparable_text = |text: &str| {
             let normalized = text.replace('\\', "/");
             if cfg!(windows) { normalized.to_lowercase() } else { normalized }
@@ -783,11 +857,12 @@ impl Repo {
             }
             return Err(failure);
         }
-        self.hook(&index_file, hooks, "post-commit", &[], true).await?;
+        let published = Repo { cancel: CancellationToken::new(), ..self.clone() };
+        published.hook(&index_file, hooks, "post-commit", &[], true).await?;
         if !changed.is_empty() {
-            self.refresh_committed_paths(&commit, &changed, &index_before, &scratch.0).await?;
+            published.refresh_committed_paths(&commit, &changed, &index_before, &scratch.0).await?;
         }
-        let branch = git.outcome(&self.cancel, &root, &["symbolic-ref", "--short", "HEAD"], &RunOptions::default()).await?;
+        let branch = git.outcome(&published.cancel, &root, &["symbolic-ref", "--short", "HEAD"], &RunOptions::default()).await?;
         let branch = branch.stdout_text().trim().to_owned();
         Ok(format!(
             "[{}{} {}] {subject}\n",
@@ -862,9 +937,9 @@ impl Repo {
         let committed = PathSet::from_paths(changed);
         let changed_norm: Vec<Cow<'_, str>> = changed.iter().map(|path| comparable(path)).collect();
         let taking = lock_path.clone();
-        let created = on_lane(self.scm.lane, &self.cancel, move || std::fs::OpenOptions::new().write(true).create_new(true).open(&taking)).await?;
-        let mut lock = match created {
-            Ok(file) => Some(file),
+        let created = on_lane(self.scm.lane, &self.cancel, move || IndexLock::create(taking)).await?;
+        let lock = match created {
+            Ok(lock) => lock,
             Err(error) => {
                 return Err(refresh_failure(
                     &everything,
@@ -880,39 +955,14 @@ impl Repo {
                 ));
             }
         };
-        let mut published = false;
-        let outcome: Result<Vec<&String>, ScmFailure> = async {
-            // The lock is held from here on: nothing can reach the index between this read and the replace below.
-            let current = self.index_snapshot().await?;
-            let (moved, refreshable) = partition_refreshable_paths(changed, &changed_norm, &committed, built_from, &current);
-            if refreshable.is_empty() {
-                return Ok(moved);
-            }
+        let current = self.index_snapshot().await?;
+        let (moved, refreshable) = partition_refreshable_paths(changed, &changed_norm, &committed, built_from, &current);
+        if !refreshable.is_empty() {
             let refreshed = self.reset_copy_of_index(commit, &refreshable, &index_path, &scratch.join("refresh.index")).await;
             let updated = refreshed.map_err(|detail| refresh_failure(&refreshable, detail))?;
-            // Every byte on disk and verified before anything is published.
-            let (mut file, target) = (lock.take().expect("the lock is held"), index_path.clone());
-            let source = lock_path.clone();
-            let wrote = on_lane(self.scm.lane, &self.cancel, move || -> std::io::Result<()> {
-                use std::io::Write;
-                file.write_all(&updated)?;
-                file.set_len(updated.len() as u64)?;
-                file.sync_all()?;
-                drop(file);
-                std::fs::rename(&source, &target)
-            })
-            .await?;
+            let wrote = on_lane(self.scm.lane, &self.cancel, move || lock.publish(&index_path, &updated)).await?;
             wrote.map_err(|error| refresh_failure(&refreshable, error.to_string()))?;
-            published = true;
-            Ok(moved)
         }
-        .await;
-        // Only ever the lock this call created: after the rename there is nothing of ours left.
-        if !published {
-            let gone = lock_path.clone();
-            let _ = on_lane(self.scm.lane, &self.cancel, move || std::fs::remove_file(gone)).await;
-        }
-        let moved = outcome?;
         if !moved.is_empty() {
             return Err(ScmFailure::refused(
                 "STAGED_UNDERNEATH",

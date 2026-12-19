@@ -109,6 +109,25 @@ impl Parked {
     }
 }
 
+pub(super) struct TakenStandby {
+    processes: Arc<dyn ProcessManager>,
+    handle: Option<ProcessHandle>,
+}
+
+impl TakenStandby {
+    pub(super) fn disarm(mut self) -> ProcessHandle {
+        self.handle.take().expect("standby handed off once")
+    }
+}
+
+impl Drop for TakenStandby {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let _ = self.processes.kill(&handle);
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
     parked: Vec<Parked>,
@@ -143,7 +162,7 @@ impl Standby {
     /// `takeWarmShellStandby`: a parked standby's handle when it can run a command of `shell` with
     /// `env`, `None` on any miss. Dead or idle-expired standbys are ended; either way the pool
     /// refills up to [`POOL_CAPACITY`].
-    pub fn take(self: &Arc<Self>, processes: &Arc<dyn ProcessManager>, shell: &str, env: &EnvSpec) -> Option<ProcessHandle> {
+    pub(super) fn take(self: &Arc<Self>, processes: &Arc<dyn ProcessManager>, shell: &str, env: &EnvSpec) -> Option<TakenStandby> {
         if disabled() {
             return None;
         }
@@ -164,7 +183,7 @@ impl Standby {
                 Some(pos) => {
                     let parked = state.parked.remove(pos);
                     parked.idle.abort();
-                    Some(parked.handle)
+                    Some(TakenStandby { processes: parked.processes, handle: Some(parked.handle) })
                 }
                 None => {
                     if !state.parked.is_empty() && state.parked.len() + state.warming >= POOL_CAPACITY {
@@ -324,6 +343,10 @@ mod tests {
             Err(ProcessError::UnknownHandle)
         }
 
+        fn claim(&self, _: &ProcessHandle, _: ProcessOwner, _: Option<Duration>) -> Result<(), ProcessError> {
+            Ok(())
+        }
+
         async fn write_stdin(&self, _handle: &ProcessHandle, _bytes: Vec<u8>) -> Result<(), ProcessError> {
             Ok(())
         }
@@ -385,7 +408,7 @@ mod tests {
         // Sequential callers across different MIXDOG_SESSION_CWD values each get a warm hit once
         // the single slot refills, without evicting any parked shell.
         let mut handles = HashSet::new();
-        let hit_alpha = standby.take(&processes, "pwsh.exe", &env_alpha).expect("warm hit for alpha");
+        let hit_alpha = standby.take(&processes, "pwsh.exe", &env_alpha).expect("warm hit for alpha").disarm();
         assert_eq!(hit_alpha, first_parked);
         assert!(handles.insert(hit_alpha));
         // A second immediate take while the refill has not landed yet cold-misses rather than
@@ -394,7 +417,7 @@ mod tests {
 
         for env in [&env_beta, &env_quote] {
             let _ = mixdog_rt::time::timeout(Duration::from_secs(5), standby.wait_parked()).await.expect("standby refilled");
-            let hit = standby.take(&processes, "pwsh.exe", env).expect("warm hit after refill");
+            let hit = standby.take(&processes, "pwsh.exe", env).expect("warm hit after refill").disarm();
             assert!(handles.insert(hit), "each pooled standby handle is distinct");
         }
         assert!(mock.killed.lock().unwrap().is_empty(), "warm hits across cwds must not evict parked shells");
@@ -410,6 +433,42 @@ mod tests {
         standby.end();
         assert!(standby.parked().is_none());
         assert!(!mock.killed.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn abandoned_take_and_failed_subscription_each_end_the_standby() {
+        let rig = crate::exec::tests::rig();
+        let ctx = crate::exec::tests::ctx(&rig, "subscribe");
+        let mock = Arc::new(MockStandbyProcesses::default());
+        let processes: Arc<dyn ProcessManager> = mock.clone();
+        let pool = &rig.runtime.standby;
+        let env = env_with_cwd(None);
+        assert!(pool.take(&processes, "pwsh.exe", &env).is_none());
+        let first = mixdog_rt::time::timeout(Duration::from_secs(5), pool.wait_parked()).await.unwrap();
+        drop(pool.take(&processes, "pwsh.exe", &env).unwrap());
+        assert_eq!(mock.killed.lock().unwrap().as_slice(), std::slice::from_ref(&first));
+
+        let second = mixdog_rt::time::timeout(Duration::from_secs(5), pool.wait_parked()).await.unwrap();
+        let taken = pool.take(&processes, "pwsh.exe", &env).unwrap();
+        let request = SpawnRequest {
+            handle: ProcessHandle("task-subscribe".into()),
+            command: CommandSpec::Shell { script: "echo hi".into(), shell: Some("pwsh.exe".into()) },
+            cwd: ctx.cwd,
+            env,
+            pty: None,
+            stdin_piped: true,
+            output: OutputMode::Separate,
+            owner: ProcessOwner::Tool { thread_id: ctx.thread_id.clone(), tool_call_id: ctx.call_id },
+            time_limit: None,
+            no_child_processes: false,
+        };
+        let result = rig
+            .runtime
+            .start(&processes, request, Some(taken.disarm()), "task-subscribe".into(), "echo hi".into(), ctx.thread_id, 0, None, None, None, &ctx.cancel, None)
+            .await;
+        assert!(matches!(result, Err(crate::exec::jobs::StartError::Spawn { error: ProcessError::UnknownHandle, .. })));
+        assert_eq!(mock.killed.lock().unwrap().as_slice(), &[first, second]);
+        pool.end();
     }
 
     #[tokio::test(start_paused = true)]

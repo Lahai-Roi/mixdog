@@ -113,6 +113,8 @@ impl SessionActor {
             if !committed {
                 self.start_next_queued();
             }
+        }
+        if !self.deleting {
             self.try_unload();
         }
     }

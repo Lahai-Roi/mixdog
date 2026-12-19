@@ -150,6 +150,18 @@ impl ScreenService {
     pub(super) async fn stop_for_quit(&self) {
         self.sources.stop_for_quit().await;
     }
+
+    fn authorized_grants(&self, connection: ConnectionId) -> Result<(MutexGuard<'_, HashSet<u64>>, String), String> {
+        let granted = lock(&self.granted);
+        let ended = match self.registry.describe(connection.0).filter(|peer| !peer.credential.is_empty()) {
+            None => ScreenEnd::ViewerLeft,
+            Some(_) if self.registry.screen_revoked(connection.0) => ScreenEnd::Revoked,
+            Some(device) => return Ok((granted, device.device)),
+        };
+        drop(granted);
+        self.withdraw(connection, ended);
+        Err("remote screen access denied".to_owned())
+    }
 }
 
 #[async_trait]
@@ -160,11 +172,10 @@ impl PhoneScreens for ScreenService {
 
     async fn grant(&self, connection: ConnectionId) -> Result<(), String> {
         {
-            let mut granted = lock(&self.granted);
+            let (mut granted, label) = self.authorized_grants(connection)?;
             if granted.contains(&connection.0) {
                 return Ok(());
             }
-            let label = self.registry.describe(connection.0).map(|described| described.device).unwrap_or_default();
             let id = connection.0.to_string();
             self.sources.grant(&id, &id, &label)?;
             granted.insert(connection.0);
@@ -172,6 +183,10 @@ impl PhoneScreens for ScreenService {
         // The monitors are listed before the phone's `ready` is forwarded: the sources take them from the desktop (a list is not
         // read by the grant), and a session needs its display listed to start.
         self.sources.displays().await;
+        let (granted, _) = self.authorized_grants(connection)?;
+        if !granted.contains(&connection.0) {
+            return Err("remote screen access denied".to_owned());
+        }
         Ok(())
     }
 

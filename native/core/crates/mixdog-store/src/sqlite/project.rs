@@ -519,7 +519,12 @@ pub(super) fn repair_session(
     let meta_held = |key: String| pool.with(|c| Ok(c.prepare_cached("SELECT 1 FROM meta WHERE key = ?1")?.exists([key])?)).map_err(|e| e.to_string());
     let holed = meta_held(hole_key(session))?;
     let owed_rebuild = !holed && meta_held(rebuild_key(session))?;
-    if !holed && !owed_rebuild && !dir.is_dir() {
+    let present = match session_metadata(&dir)? {
+        Some(meta) if !meta.is_dir() => return Err(format!("{}: not a session directory", dir.display())),
+        Some(_) => true,
+        None => false,
+    };
+    if !holed && !owed_rebuild && !present {
         return Ok(Some(gate::Repaired::Done));
     }
     #[cfg(test)]
@@ -527,7 +532,7 @@ pub(super) fn repair_session(
         return Err("the test seam failed the index write".to_owned());
     }
     let to = ToWriter { sender, session };
-    if !dir.is_dir() {
+    if !present {
         // A session owed its rows whose folder went meanwhile: nothing is left to rebuild them from.
         to.send(RepairWork::Forget { session: session.to_owned() })?;
         return Ok(Some(gate::Repaired::Done));

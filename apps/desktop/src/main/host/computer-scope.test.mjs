@@ -93,15 +93,68 @@ test('a capture whose scope is revoked while it is taken returns no pixels', asy
   assert.deepEqual(await wire.serve('host/computer/revokeScopes', { scopes: [7] }), {
     revoked: 1,
     reports: [
-      { scope: 7, revision: 1, admission: 'closed', unfinished_at_closure: 0, unfinished: 0, cleanup: 'complete' },
+      { scope: 7, revision: 1, admission: 'closed', unfinished_at_closure: 1, unfinished: 1, cleanup: 'pending' },
     ],
   });
   release.open();
   await assert.rejects(capture, refused);
+  assert.deepEqual(wire.pushed.at(-1), [
+    'host/computer/scopeReport',
+    { scope: 7, revision: 2, admission: 'closed', unfinished_at_closure: 1, unfinished: 0, cleanup: 'complete' },
+  ]);
   assert.equal(uploads.length, 0, 'nothing was uploaded');
   await assert.rejects(wire.serve('host/computer/pixels', ask), refused);
   assert.equal(sources.captures, 1, 'no capture after the revocation');
 });
+
+test('Computer Use turned off during encoding prevents even the first pixel upload', async () => {
+  const wire = connection();
+  const computerSwitch = createComputerSwitch(true);
+  const scopes = registerComputerScopes(wire, computerSwitch);
+  const { sources } = heldPixels();
+  sources.displayPixels = async () => ({
+    ...image,
+    toJPEG() {
+      computerSwitch.set(false);
+      return image.toJPEG();
+    },
+  });
+  let uploads = 0;
+  registerComputerPixels(wire, { sources, scopes, callCore: async () => uploads++ });
+  await assert.rejects(wire.serve('host/computer/pixels', ask), refused);
+  assert.equal(uploads, 0);
+});
+
+for (const chunkBytes of [3, 6]) {
+  test(`revoking during the ${chunkBytes === 3 ? 'first' : 'last'} pixel chunk stops delivery and tracks the upload`, async () => {
+    const wire = connection();
+    const scopes = registerComputerScopes(wire, createComputerSwitch(true));
+    const { sources, release } = heldPixels();
+    release.open();
+    const uploading = barrier();
+    const finish = barrier();
+    const offsets = [];
+    registerComputerPixels(wire, {
+      sources,
+      scopes,
+      blobChunkBytes: () => chunkBytes,
+      callCore: async (_method, params) => {
+        offsets.push(params.offset);
+        uploading.open();
+        await finish.opened;
+      },
+    });
+    const capture = wire.serve('host/computer/pixels', ask);
+    await uploading.opened;
+    const { reports } = await wire.serve('host/computer/revokeScopes', { scopes: [7] });
+    finish.open();
+    await assert.rejects(capture, refused);
+    assert.deepEqual(offsets, [0]);
+    assert.deepEqual([reports[0].unfinished, reports[0].cleanup], [1, 'pending']);
+    const [, settled] = wire.pushed.at(-1);
+    assert.deepEqual([settled.unfinished, settled.cleanup], [0, 'complete']);
+  });
+}
 
 test('Computer Use switched off refuses every scope, and an old scope stays revoked when it is switched on again', async () => {
   const wire = connection();

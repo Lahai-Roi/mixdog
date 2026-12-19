@@ -170,7 +170,7 @@ struct State {
     initialized: bool,
     /// True once the host was asked to close (session ended, open cancelled/failed, or account left).
     close_requested: bool,
-    /// True once graceful stop has been spawned and tracked in `AgentsState::stops`.
+    /// A closer has claimed the stop; it may still be registering it in `AgentsState::stops`.
     stopping: bool,
     /// Standby delivery payload while unclaimed or still initializing.
     standby: StandbyState,
@@ -659,27 +659,33 @@ impl Agents {
     /// Awaits every previous server and tracked stop currently in flight for `thread` so replacements never overlap
     /// or accumulate stopping trees, and an abandoned prompt is never reattached while its old host can run it.
     pub(crate) async fn await_thread_stops(&self, thread: &ThreadId) {
+        self.wait_for_thread_stops(thread, false).await;
+    }
+
+    async fn wait_for_thread_stops(&self, thread: &ThreadId, released: bool) {
         loop {
-            let starting_done = self.close_matching_own_servers(false, |slot| slot.is_thread(thread));
-            let pending = self.pending_stops(|stop| stop.owner.as_ref().and_then(OwnHostOwner::thread) == Some(thread));
-            let held_closing: Vec<CancellationToken> = lock(&self.own_servers)
-                .values()
-                .filter_map(|slot| match slot {
-                    OwnHostSlot::Running(host) if host.is_thread(thread) => Some(host.connection.exited().clone()),
-                    _ => None,
-                })
-                .collect();
-            if starting_done.is_empty() && pending.is_empty() && held_closing.is_empty() {
+            // close_inner registers the stop before removing the host. Snapshot hosts first so a transfer cannot escape both reads.
+            let (mut waiting, running) = {
+                let shared = lock(&self.shared);
+                self.collect_matching_own_servers(&shared, |slot| slot.is_thread(thread) || (released && slot.is_reserved_for(thread)))
+            };
+            for host in running {
+                waiting.push(host.connection.exited().clone());
+                host.close();
+            }
+            let matches =
+                |stop: &TrackedStop| stop.owner.as_ref().is_some_and(|owner| owner.thread() == Some(thread) || (released && owner.is_reserved_for(thread)));
+            let (pending, finishing) = if released { self.take_stops(matches) } else { (self.pending_stops(matches), Vec::new()) };
+            #[cfg(test)]
+            drop(tests::RELEASE_AFTER_STOP_SNAPSHOT.take());
+            if waiting.is_empty() && pending.is_empty() && finishing.is_empty() {
                 return;
             }
-            for done in starting_done {
+            for done in waiting.into_iter().chain(pending) {
                 done.cancelled().await;
             }
-            for done in pending {
-                done.cancelled().await;
-            }
-            for exited in held_closing {
-                exited.cancelled().await;
+            for handle in finishing {
+                let _ = handle.await;
             }
         }
     }
@@ -784,32 +790,7 @@ impl Agents {
     /// Awaits every start cancellation and tracked stop of `thread`'s dedicated server(s), including `JoinHandle`
     /// completion, so the process tree has exited before its session files are removed.
     pub(crate) async fn await_released_thread_stops(&self, thread: &ThreadId) {
-        loop {
-            let starting_done = self.close_matching_own_servers(false, |slot| slot.is_thread(thread) || slot.is_reserved_for(thread));
-            let (pending, finishing) = self.take_stops(|stop| stop.owner.as_ref().and_then(OwnHostOwner::thread) == Some(thread));
-            let held_closing: Vec<CancellationToken> = lock(&self.own_servers)
-                .values()
-                .filter_map(|slot| match slot {
-                    OwnHostSlot::Running(host) if host.is_thread(thread) => Some(host.connection.exited().clone()),
-                    _ => None,
-                })
-                .collect();
-            if starting_done.is_empty() && pending.is_empty() && finishing.is_empty() && held_closing.is_empty() {
-                return;
-            }
-            for done in starting_done {
-                done.cancelled().await;
-            }
-            for done in pending {
-                done.cancelled().await;
-            }
-            for handle in finishing {
-                let _ = handle.await;
-            }
-            for exited in held_closing {
-                exited.cancelled().await;
-            }
-        }
+        self.wait_for_thread_stops(thread, true).await;
     }
 
     /// Closes every active dedicated server of `thread` superseded by a newer opening, leaving any fresh
@@ -836,7 +817,6 @@ impl Agents {
     pub(crate) async fn await_standby_stops(&self, preset_id: &str) {
         loop {
             let starting_done = self.close_standby_own_servers(preset_id);
-            let (pending, finishing) = self.take_stops(|stop| is_standby_stop_of(stop, preset_id));
             let held_closing: Vec<CancellationToken> = lock(&self.own_servers)
                 .values()
                 .filter_map(|slot| match slot {
@@ -844,6 +824,7 @@ impl Agents {
                     _ => None,
                 })
                 .collect();
+            let (pending, finishing) = self.take_stops(|stop| is_standby_stop_of(stop, preset_id));
             if starting_done.is_empty() && pending.is_empty() && finishing.is_empty() && held_closing.is_empty() {
                 return;
             }
@@ -1816,6 +1797,51 @@ mod tests {
         drop(claimed);
         drop(opening);
         agents.shutdown().await;
+    }
+
+    thread_local! {
+        pub(super) static RELEASE_AFTER_STOP_SNAPSHOT: std::cell::Cell<Option<HostHold>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[tokio::test]
+    async fn thread_waiters_cannot_miss_a_host_transferred_to_stops_after_the_stop_snapshot() {
+        let _ = mixdog_rt::testing::tokens();
+        for released in [false, true] {
+            let processes = MockStandbyProcesses::new();
+            processes.hold_exit.store(true, Ordering::SeqCst);
+            let (agents, preset, _) = test_agents(Arc::new(MemFiles::default()), processes.clone());
+            agents.warm_standby(&preset);
+            wait_standby_ready(&agents).await;
+            let thread = ThreadId::from("sess_stop_handoff");
+            let opening = agents.begin_opening(thread.clone());
+            let claimed = agents.claim_standby(&preset, &thread, opening.token(), agents.account_epoch(&preset.id)).unwrap();
+            let hold = agents.hold_running_own_server(&preset.id).expect("hold the claimed host");
+            let exited = hold.connection().exited().clone();
+            RELEASE_AFTER_STOP_SNAPSHOT.set(Some(hold));
+            let mut wait = Box::pin(async {
+                if released {
+                    agents.await_released_thread_stops(&thread).await;
+                } else {
+                    agents.await_thread_stops(&thread).await;
+                }
+            });
+            let closing = processes.exit_entered.notified();
+            std::future::poll_fn(|cx| {
+                assert!(wait.as_mut().poll(cx).is_pending(), "missed the closing host (released={released})");
+                std::task::Poll::Ready(())
+            })
+            .await;
+            mixdog_rt::time::timeout(Duration::from_secs(5), closing).await.expect("stdin closed");
+            assert!(!agents.has_own_server_of(&preset.id));
+            assert!(!exited.is_cancelled());
+            let handle = lock(&processes.events).keys().next().unwrap().clone();
+            processes.finish_exit(&handle);
+            mixdog_rt::time::timeout(Duration::from_secs(5), wait).await.expect("stop completed");
+            assert!(exited.is_cancelled());
+            drop(claimed);
+            drop(opening);
+            agents.shutdown().await;
+        }
     }
 
     /// Defect 4: `await_standby_stops` awaits actual `TrackedStop::handle` completion so `prepare_update` succeeds

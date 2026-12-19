@@ -834,6 +834,9 @@ pub(crate) fn read_forward_unlaned(dir: &Path, from: FramePos, max_bytes: u64) -
         } else {
             match scan.end {
                 ScanEnd::Corrupt { offset, ordinal, .. } => ForwardEnd::Damaged(Damage { file_no: from.file_no, offset, ordinal }),
+                ScanEnd::Torn { offset } if final_window && from.file_no < newest => {
+                    ForwardEnd::Damaged(Damage { file_no: from.file_no, offset, ordinal: after.ordinal })
+                }
                 ScanEnd::Clean if final_window && from.file_no < newest => {
                     let next_no = files.iter().copied().find(|&n| n > from.file_no).expect("newer file");
                     ForwardEnd::More(FramePos { ordinal: after.ordinal, file_no: next_no, offset: 0 })
@@ -1088,6 +1091,8 @@ impl AppendError {
 
 #[derive(Debug, thiserror::Error)]
 pub enum OpenAppendError {
+    #[error("fenced: {0:?}")]
+    Fenced(FenceReason),
     #[error("session damaged at {0:?}")]
     StoreDamaged(Damage),
     /// The open salvaged a fold that lost state ([`OpenedLog::lost`]): read-only until the blobs are restored.
@@ -1181,14 +1186,27 @@ impl LogWriter {
             return Err(OpenAppendError::BodiesLost(lost));
         }
         let _writing = crate::log_epoch::writing_dir(&opened.dir);
-        fsio::sweep_tmp_unlaned(&opened.dir)?;
+        deps.ownership.revalidate().map_err(OpenAppendError::Fenced)?;
         let path = opened.dir.join(log_name(opened.newest_file_no));
         let mut file = deps.io.open_append(&path).map_err(err(IoOp::Open, &path))?;
+        let mut check_file = || -> Result<(), OpenAppendError> {
+            let size = file.size().map_err(err(IoOp::Read, &path))?;
+            if size != opened.file_len {
+                let changed = io::Error::other(format!("log length changed from {} to {size} before append", opened.file_len));
+                return Err(err(IoOp::Open, &path)(changed).into());
+            }
+            deps.ownership.revalidate().map_err(OpenAppendError::Fenced)
+        };
+        check_file()?;
+        fsio::sweep_tmp_unlaned(&opened.dir)?;
         let state = match opened.status {
-            LogStatus::Torn { offset } => match file.truncate(offset).and_then(|()| file.sync()) {
-                Ok(()) => WriterState::Clean { end: offset },
-                Err(e) => WriterState::PendingRollback { target: offset, cause: e.to_string(), second: false },
-            },
+            LogStatus::Torn { offset } => {
+                check_file()?;
+                match file.truncate(offset).and_then(|()| file.sync()) {
+                    Ok(()) => WriterState::Clean { end: offset },
+                    Err(e) => WriterState::PendingRollback { target: offset, cause: e.to_string(), second: false },
+                }
+            }
             _ => WriterState::Clean { end: opened.file_len },
         };
         Ok(LogWriter {
@@ -1651,7 +1669,10 @@ pub fn repair_damage(_lane: &InLane<DurabilityIo>, data_dir: &Path, session: &st
         other => IoError { op: IoOp::List, path: dir.clone(), source: io::Error::other(other.to_string()) },
     })?;
     let path = dir.join(log_name(damage.file_no));
-    let whole = is_group_file(&files, damage.file_no);
+    if damage.file_no == 0 && damage.offset == 0 {
+        return Err(err(IoOp::Truncate, &path)(io::Error::new(io::ErrorKind::InvalidInput, "cannot repair a damaged session frame by truncation")));
+    }
+    let whole = damage.offset == 0 || is_group_file(&files, damage.file_no);
     let mut sources = Vec::new();
     let source = |file_no: u32, bytes: &[u8]| QuarantinedSource {
         root: Root::Data,
@@ -1667,7 +1688,7 @@ pub fn repair_damage(_lane: &InLane<DurabilityIo>, data_dir: &Path, session: &st
         fsio::publish_file_unlaned(&qdir.join(log_name(damage.file_no)), &cut)?;
         cut_file = Some(file);
     }
-    for &n in files.iter().filter(|&&n| n > damage.file_no || (whole && n == damage.file_no)) {
+    for &n in files.iter().rev().filter(|&&n| n > damage.file_no || (whole && n == damage.file_no)) {
         let from = dir.join(log_name(n));
         let bytes = std::fs::read(&from).map_err(err(IoOp::Read, &from))?;
         sources.push(source(n, &bytes));

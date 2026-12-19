@@ -4508,6 +4508,7 @@ impl ThreadStore for StoreThreads {
         let writer = LogWriter::open(lane, opened, self.writer.clone()).map_err(|e| match e {
             // A fold that lost state with its blobs (mixdog-store FORMAT.md §4.5): read-only as a damaged log is.
             OpenAppendError::StoreDamaged(_) | OpenAppendError::BodiesLost(_) => BarrierError::failed("storeDamaged"),
+            OpenAppendError::Fenced(reason) => barrier(AppendError::Fenced { reason, outcome: Outcome::NotApplied }),
             OpenAppendError::Io(e) => BarrierError::Failed { io_kind: e.op.to_string().into(), cause: e.source.to_string().into() },
         })?;
         Ok(self.store_log(id, writer, activation))

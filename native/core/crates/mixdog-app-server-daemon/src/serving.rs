@@ -9,7 +9,11 @@ use std::net::Ipv4Addr;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Condvar;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
 use std::sync::OnceLock;
+use std::sync::PoisonError;
 
 use mixdog_app_server_transport::websocket::BearerAuth;
 use mixdog_app_server_transport::websocket::ListenError;
@@ -63,6 +67,8 @@ pub enum ServingError {
     Bound(&'static str),
     #[error("{0}")]
     Unbound(crate::compose::ComposeError),
+    #[error("the core stopped before composition")]
+    Stopping,
 }
 
 /// The user's `release{pid}` decision on an undecidable prior owner. Only the startup exclusion
@@ -183,19 +189,74 @@ pub struct StartIn {
     pub owner: bool,
 }
 
-/// The lifecycle's `CorePort` while the core is not yet composed (LR §3 steps 2 to 5 run before composition: the control listener must answer a blocked verdict
-/// while nothing else exists). Nothing is running, open or queued yet, so every step has nothing to do until `attach` binds the core's port; the user's
-/// `release{pid}` decision goes to the verdict gate, which is bound from the start.
+#[derive(Default)]
+struct LateState {
+    core: Option<Arc<dyn crate::lifecycle::CorePort>>,
+    release_started: Option<String>,
+    composing: Option<CancellationToken>,
+}
+
+/// The control listener serves even a blocked verdict. Migration through attach holds up normal release.
 struct LateCorePort {
     release: Arc<ReleaseSlot>,
-    core: OnceLock<RuntimeCore>,
+    state: Mutex<LateState>,
+    settled: Condvar,
+    exiter: Arc<dyn Exiter>,
+    exited: CancellationToken,
 }
 
 impl LateCorePort {
-    fn bound(&self, step: impl FnOnce(&RuntimeCore)) {
-        if let Some(core) = self.core.get() {
-            step(core);
+    fn state(&self) -> MutexGuard<'_, LateState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn bind(&self, core: Arc<dyn crate::lifecycle::CorePort>) -> Result<(), ServingError> {
+        let mut state = self.state();
+        if state.composing.is_none() || state.core.is_some() {
+            return Err(ServingError::Bound("runtime core"));
         }
+        state.core = Some(core);
+        Ok(())
+    }
+
+    fn bound(&self, step: impl FnOnce(&dyn crate::lifecycle::CorePort)) {
+        let core = self.state().core.clone();
+        if let Some(core) = core {
+            step(core.as_ref());
+        }
+    }
+
+    fn wait_for_boot(&self) {
+        drop(self.settled.wait_while(self.state(), |state| state.composing.is_some()).unwrap_or_else(PoisonError::into_inner));
+    }
+}
+
+impl Exiter for LateCorePort {
+    fn exit(&self, code: i32) {
+        self.exiter.exit(code);
+        self.exited.cancel();
+    }
+}
+
+pub(crate) struct BootFlight {
+    port: Arc<LateCorePort>,
+    pub(crate) interrupt: CancellationToken,
+}
+
+pub(crate) fn releasing(lifecycle: &Lifecycle) -> bool {
+    matches!(*lifecycle.state().borrow(), mixdog_core_api::CoreState::Stopped) || lifecycle.status().drain.as_ref().is_some_and(|drain| drain.releasing)
+}
+
+impl BootFlight {
+    pub(crate) fn release_reason(&self) -> Option<String> {
+        self.port.state().release_started.clone()
+    }
+}
+
+impl Drop for BootFlight {
+    fn drop(&mut self) {
+        self.port.state().composing = None;
+        self.port.settled.notify_all();
     }
 }
 
@@ -233,6 +294,15 @@ impl crate::lifecycle::CorePort for LateCorePort {
     }
 
     fn release_started(&self, reason: &str) {
+        let interrupt = {
+            let mut state = self.state();
+            state.release_started = Some(reason.to_owned());
+            state.composing.clone()
+        };
+        if let Some(interrupt) = interrupt {
+            interrupt.cancel();
+            self.wait_for_boot();
+        }
         self.bound(|core| core.release_started(reason));
     }
 
@@ -266,6 +336,28 @@ pub struct Booting {
     runtime_root: PathBuf,
     token: String,
     control: ControlServer,
+    flight: Option<Arc<BootFlight>>,
+}
+
+impl Booting {
+    pub(crate) fn composition(&mut self) -> Result<Arc<BootFlight>, ServingError> {
+        if let Some(flight) = &self.flight {
+            return Ok(flight.clone());
+        }
+        let mut state = self.core_port.state();
+        if state.release_started.is_some() {
+            return Err(ServingError::Stopping);
+        }
+        let interrupt = CancellationToken::new();
+        state.composing = Some(interrupt.clone());
+        let flight = Arc::new(BootFlight { port: self.core_port.clone(), interrupt });
+        self.flight = Some(flight.clone());
+        Ok(flight)
+    }
+
+    pub(crate) fn exited(&self) -> CancellationToken {
+        self.core_port.exited.clone()
+    }
 }
 
 /// LR §3 step 2: binds the control listener, builds the one `Lifecycle` and starts serving the control socket. The lifecycle is `booting`; the verdict, the barrier and the
@@ -324,10 +416,16 @@ pub async fn begin(tokens: &LaneTokens, given: StartIn) -> Result<Booting, Servi
     };
     let publication = Arc::new(DiscoveryPublication::new(root.clone(), base, on_fatal));
     let discovery = publication.clone();
-    let core_port = Arc::new(LateCorePort { release: release.clone(), core: OnceLock::new() });
+    let core_port = Arc::new(LateCorePort {
+        release: release.clone(),
+        state: Mutex::default(),
+        settled: Condvar::new(),
+        exiter,
+        exited: CancellationToken::new(),
+    });
     let lifecycle = Lifecycle::new(
         LifecycleConfig { instance_id: instance_id.clone(), version: version.to_owned(), runtime_root: root.clone() },
-        Ports { core: core_port.clone(), discovery: publication, exiter },
+        Ports { core: core_port.clone(), discovery: publication, exiter: core_port.clone() },
     );
     leave.set(Arc::downgrade(&lifecycle)).unwrap_or_else(|_| unreachable!("the cell is set once, here"));
     let control = ControlServer::serve(
@@ -339,13 +437,14 @@ pub async fn begin(tokens: &LaneTokens, given: StartIn) -> Result<Booting, Servi
     if owner {
         lifecycle.watch_launcher(blocking(tokens, crate::lifecycle::launcher).await.and_then(|launcher| launcher));
     }
-    Ok(Booting { lifecycle, release, discovery, core_port, runtime_root: root, token, control })
+    Ok(Booting { lifecycle, release, discovery, core_port, runtime_root: root, token, control, flight: None })
 }
 
 /// LR §3 step 6: the core is composed, so its lifecycle port is bound, the cells only the server can bind are bound and verified, and the RPC listener opens. The
 /// discovery document names the RPC port from here on; the caller sets the lifecycle `serving`.
-pub async fn attach(booting: Booting, core: Arc<ComposedCore>, outgoing: Arc<mixdog_app_server::Outgoing>) -> Result<Serving, ServingError> {
-    let Booting { lifecycle, release, discovery, core_port, runtime_root, token, control } = booting;
+pub async fn attach(mut booting: Booting, core: Arc<ComposedCore>, outgoing: Arc<mixdog_app_server::Outgoing>) -> Result<Serving, ServingError> {
+    let flight = booting.composition()?;
+    let Booting { lifecycle, release, discovery, core_port, runtime_root, token, control, .. } = booting;
     let running = Running::build(core.clone(), outgoing).map_err(ServingError::Limits)?;
     // The local dialer of a phone served by this core: the connection hub and the hand-off to the server's drive loop exist only now.
     {
@@ -365,12 +464,15 @@ pub async fn attach(booting: Booting, core: Arc<ComposedCore>, outgoing: Arc<mix
     discovery.set_rpc_port(rpc.local_addr().port());
     discovery.set_ssh_rpc_port(ssh_rpc.local_addr().port());
     discovery.set_model_proxy(mixdog_ai::service::admin_models::model_proxy_client_mode(&|name| std::env::var(name).ok()));
-    core_port.core.set(RuntimeCore::new(core_wiring(&core, &running, &sections, &release))).map_err(|_| ServingError::Bound("runtime core"))?;
     // Bound before the listener accepts (the spawn of `server.rpc` below): a request admitted earlier would not be counted.
     core.late_lifecycle().bind(lifecycle.clone()).expect("serving::attach binds the lifecycle once");
     // Before the listener accepts: the cells only `serve` can bind are bound (`compose` verified every other one).
     let cells: [&dyn mixdog_core::run_host::late::Bound; 3] = [&**core.local_dialer(), core.connection_owners(), &**core.late_lifecycle()];
     crate::compose::verify_bound(&cells).map_err(ServingError::Unbound)?;
+    core_port.bind(Arc::new(RuntimeCore::new(core_wiring(&core, &running, &sections, &release))))?;
+    if flight.release_reason().is_some() {
+        return Ok(Serving { lifecycle, sections, release, discovery, core_port, runtime_root, _control: control });
+    }
     mixdog_rt::spawn("server.rpc", TaskClass::Control, async move { running.serve_transports(rpc, ssh_rpc).await });
     // The composed core answers admission from its own state, and the sessions wait out the lifecycle's hold on turn starts (LR §5.1),
     // from the hold it has now (a `ctl hold` while booting) on: one follower keeps both at the lifecycle's.
@@ -412,6 +514,110 @@ mod tests {
         fn exit(&self, _: i32) {
             if let Some(done) = self.0.lock().unwrap().take() {
                 let _ = done.send(());
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct ReleaseTrace(Mutex<Vec<&'static str>>);
+
+    impl crate::lifecycle::CorePort for ReleaseTrace {
+        fn drain_notice(&self, _: &crate::lifecycle::DrainNotice) {}
+        fn health(&self, _: u64) {}
+        fn cancel_running(&self, _: &[crate::lifecycle::Running]) {}
+        fn cut_new_tasks(&self) {}
+        fn release_decision(&self, _: u32) {}
+        fn release_started(&self, reason: &str) {
+            assert!(!reason.is_empty());
+            self.0.lock().unwrap().push("reason");
+        }
+        fn final_barriers(&self) {
+            self.0.lock().unwrap().push("barriers");
+        }
+        fn close_data_handles(&self, _: &crate::lifecycle::ManagedDrain) {
+            self.0.lock().unwrap().push("handles");
+        }
+        fn close_connections(&self) {}
+        fn close_ext_host(&self) {}
+        fn flush_log(&self) {}
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn terminate_does_not_wait_for_a_stalled_boot_during_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = mixdog_rt::testing::tokens();
+        let (exited, exit) = oneshot::channel();
+        let mut booting = begin(
+            &tokens,
+            StartIn {
+                runtime_root: dir.path().join("runtime"),
+                exiter: Arc::new(RecordedExit(Mutex::new(Some(exited)))),
+                update_text: "Update.".into(),
+                owner: false,
+            },
+        )
+        .await
+        .unwrap();
+        let flight = booting.composition().unwrap();
+        let lifecycle = booting.lifecycle.clone();
+        lifecycle.stop(StopMode::Force, StopReason::Quit, None).unwrap();
+        let limit = std::time::Duration::from_secs(5);
+        mixdog_rt::time::timeout(limit, flight.interrupt.cancelled()).await.expect("release waiting for boot");
+        let terminate = {
+            let lifecycle = lifecycle.clone();
+            tokio::task::spawn_blocking(move || lifecycle.terminate(&lifecycle.status().terminate_token, || {}))
+        };
+        let forced = mixdog_rt::time::timeout(limit, exit).await;
+        drop(booting);
+        drop(flight);
+        terminate.await.unwrap().unwrap();
+        let mut state = lifecycle.state();
+        mixdog_rt::time::timeout(limit, state.wait_for(|state| matches!(state, CoreState::Stopped))).await.unwrap().unwrap();
+        forced.expect("termination must reach the exiter before boot settles").unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn boot_stop_waits_for_cleanup_or_a_complete_binding_before_release() {
+        let tokens = mixdog_rt::testing::tokens();
+        for launcher_gone in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (exited, mut exit) = oneshot::channel();
+            let mut booting = begin(
+                &tokens,
+                StartIn {
+                    runtime_root: dir.path().join("runtime"),
+                    exiter: Arc::new(RecordedExit(Mutex::new(Some(exited)))),
+                    update_text: "Update.".into(),
+                    owner: false,
+                },
+            )
+            .await
+            .unwrap();
+            // Migration reserves the flight before it can hand a pending conversion to serve.
+            let interrupt = booting.composition().unwrap().interrupt.clone();
+            let lifecycle = booting.lifecycle.clone();
+            if launcher_gone {
+                lifecycle.watch_launcher(Ok(None));
+            } else {
+                lifecycle.stop(StopMode::WhenIdle, StopReason::Quit, None).unwrap();
+            }
+            let limit = std::time::Duration::from_secs(5);
+            mixdog_rt::time::timeout(limit, interrupt.cancelled()).await.expect("composition cancelled");
+            let flight = booting.composition().unwrap();
+            assert!(matches!(exit.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+            let trace = Arc::new(ReleaseTrace::default());
+            if !launcher_gone {
+                booting.core_port.bind(trace.clone()).unwrap();
+            }
+            assert!(lifecycle.set_serving().is_err());
+            drop(booting);
+            assert!(matches!(exit.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+            drop(flight);
+            mixdog_rt::time::timeout(limit, exit).await.expect("release finished").unwrap();
+            if launcher_gone {
+                assert!(trace.0.lock().unwrap().is_empty());
+            } else {
+                assert_eq!(*trace.0.lock().unwrap(), ["reason", "barriers", "handles"]);
             }
         }
     }

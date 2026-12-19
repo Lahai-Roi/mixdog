@@ -118,6 +118,37 @@ async fn a_session_is_busy_from_its_first_turn_until_the_last_queued_one_settled
     assert!(counted.runs.load(SeqCst) >= 1, "each run is registered");
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_released_clear_plan_keeps_the_core_busy_and_restarts_the_idle_delay_when_dropped() {
+    use super::actor::IDLE_EVICT;
+    use super::tests::caught_up;
+
+    let rig = Rig::new();
+    let counted = Arc::new(Counted::default());
+    let (_hold, directory) = held_counting(&rig, counted.clone());
+    let (handle, finish, _) = super::turn_ops_tests::compacting_after_work(&rig, &directory).await;
+    let (tx, plan) = tokio::sync::oneshot::channel();
+    handle.inbox.send(super::actor::Inbox::ForkPlan { idle: true, tx }).await.expect("send clear plan");
+    caught_up(&handle).await;
+    finish.notify_one();
+    let plan = plan.await.expect("clear released").expect("idle plan");
+    caught_up(&handle).await;
+    assert!(!handle.cell.gated.load(SeqCst));
+    assert_eq!(counted.held.load(SeqCst), 1, "the clear alone holds the core");
+    directory.release(&handle.id).await;
+    assert!(directory.handle(&handle.id).is_some());
+
+    tokio::time::advance(IDLE_EVICT / 2).await;
+    drop(plan);
+    caught_up(&handle).await;
+    assert_eq!(counted.held.load(SeqCst), 0);
+    tokio::time::advance(IDLE_EVICT - Duration::from_secs(1)).await;
+    caught_up(&handle).await;
+    assert!(directory.handle(&handle.id).is_some(), "the idle delay starts at clear settlement");
+    tokio::time::advance(Duration::from_secs(2)).await;
+    eventually_on!(&[&handle.cell.stepped, directory.left()], || directory.handle(&handle.id).is_none().then_some(())).await;
+}
+
 /// A client's `turn/start` of `prompt`, naming `submission` when it is not empty.
 fn submit(handle: &SessionHandle, op: &str, prompt: &str, submission: &str) -> CoreRequest {
     let options = if submission.is_empty() { json!({}) } else { json!({ "clientSubmissionId": submission }) };

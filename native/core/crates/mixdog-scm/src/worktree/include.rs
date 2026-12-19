@@ -267,7 +267,7 @@ fn plan_entry(root: &Path, rel: &str, link: bool, line: usize, items: &mut Vec<P
 }
 
 fn digest_type(meta: &std::fs::Metadata) -> char {
-    if meta.file_type().is_symlink() {
+    if meta.file_type().is_symlink() || is_junction(meta) {
         'l'
     } else if meta.is_dir() {
         'd'
@@ -309,12 +309,73 @@ fn make_link(kind: &str, source: &Path, dest: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(windows)]
+fn mount_point_buffer(source: &Path) -> std::io::Result<Vec<u8>> {
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+    const MAXIMUM_REPARSE_DATA_BUFFER_SIZE: usize = 16 * 1024;
+    let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid junction target");
+    let source = source.to_str().ok_or_else(invalid)?;
+    let target = source.strip_prefix(r"\\?\").unwrap_or(source).replace('/', "\\");
+    if !Path::new(&target).is_absolute() || target.starts_with('\\') || target.contains('\0') {
+        return Err(invalid());
+    }
+    let substitute = format!(r"\??\{target}");
+    let sub_len = substitute.encode_utf16().count() * 2;
+    let print_len = target.encode_utf16().count() * 2;
+    // MountPointReparseBuffer has four WORDs, then two NUL-terminated strings; lengths exclude terminators.
+    let data_len = 8 + sub_len + 2 + print_len + 2;
+    if 8 + data_len > MAXIMUM_REPARSE_DATA_BUFFER_SIZE {
+        return Err(invalid());
+    }
+    let mut data = Vec::with_capacity(8 + data_len);
+    data.extend(IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
+    for field in [data_len, 0, 0, sub_len, sub_len + 2, print_len] {
+        data.extend((field as u16).to_le_bytes());
+    }
+    for name in [substitute, target] {
+        data.extend(name.encode_utf16().chain(Some(0)).flat_map(u16::to_le_bytes));
+    }
+    Ok(data)
+}
+
+#[cfg(windows)]
 fn junction(source: &Path, dest: &Path) -> std::io::Result<()> {
-    let mut command = std::process::Command::new("cmd");
-    command.args(["/c", "mklink", "/J"]).arg(dest).arg(source);
-    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
-    let out = command.output()?;
-    if out.status.success() { Ok(()) } else { Err(std::io::Error::other(String::from_utf8_lossy(&out.stdout).into_owned())) }
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateDirectoryW, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, OPEN_EXISTING, RemoveDirectoryW,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
+
+    let data = mount_point_buffer(source)?;
+    let mut path: Vec<u16> = dest.as_os_str().encode_wide().collect();
+    if path.contains(&0) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    path.push(0);
+    // SAFETY: path stays NUL-terminated and data lives through synchronous IO; only a successfully opened handle is closed.
+    unsafe {
+        if CreateDirectoryW(path.as_ptr(), null()) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let flags = FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS;
+        let handle = CreateFileW(path.as_ptr(), GENERIC_WRITE, 0, null(), OPEN_EXISTING, flags, null_mut());
+        let error = if handle == INVALID_HANDLE_VALUE {
+            std::io::Error::last_os_error()
+        } else {
+            let mut returned = 0;
+            let ok = DeviceIoControl(handle, FSCTL_SET_REPARSE_POINT, data.as_ptr().cast(), data.len() as u32, null_mut(), 0, &mut returned, null_mut());
+            let error = std::io::Error::last_os_error();
+            CloseHandle(handle);
+            if ok != 0 {
+                return Ok(());
+            }
+            error
+        };
+        RemoveDirectoryW(path.as_ptr());
+        Err(error)
+    }
 }
 
 /// Makes one link of the item's kind; the kind made is returned. A link that cannot be made
@@ -581,6 +642,56 @@ mod tests {
         assert!(!covered_by_includes(&["cache".into()], "cache2"));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn directory_includes_treat_shell_metacharacters_as_literal_names() {
+        let source = tempfile::tempdir().unwrap();
+        let tree = tempfile::tempdir().unwrap();
+        let rel = "R&D,tools;데이터%TEMP%";
+        let target = source.path().join(rel);
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("marker"), "linked").unwrap();
+        let plan = IncludePlan {
+            items: vec![PlannedItem { link: true, rel: rel.into(), source: target.clone(), directory: true, bytes: 0 }],
+            ..IncludePlan::default()
+        };
+        let mut ledger = Vec::new();
+        apply_includes(&plan, tree.path(), &mut |item| {
+            if item.status == "created" {
+                ledger.push(item.clone());
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(is_original_include_link(&ledger[0]));
+        assert_eq!(std::fs::read_to_string(tree.path().join(rel).join("marker")).unwrap(), "linked");
+        assert!(remove_include_links(&ledger).is_empty());
+        assert!(target.join("marker").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copied_symlink_target_is_hashed_without_following_it() {
+        let tree = tempfile::tempdir().unwrap();
+        let link = tree.path().join("link");
+        std::os::unix::fs::symlink("one", &link).unwrap();
+        let before = tree_digest(tree.path()).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("two", &link).unwrap();
+        assert_ne!(tree_digest(tree.path()).unwrap(), before);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unreadable_copied_file_makes_the_whole_tree_unknown() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tree = tempfile::tempdir().unwrap();
+        let file = tree.path().join("locked");
+        std::fs::write(&file, "data").unwrap();
+        let _held = std::fs::OpenOptions::new().read(true).share_mode(0).open(file).unwrap();
+        assert_eq!(tree_digest(tree.path()), None);
+    }
+
     #[test]
     fn copies_are_digested_and_a_changed_copy_is_reported() {
         let source = tempfile::tempdir().unwrap();
@@ -600,7 +711,10 @@ mod tests {
         let made: Vec<IncludeItem> = vec![ledger.last().unwrap().clone()];
         assert_eq!(made[0].status, "created");
         assert!(modified_include_copies(&made).is_empty());
-        std::fs::write(tree.path().join("f.txt"), "changed!").unwrap();
+        let copied = tree.path().join("f.txt");
+        let original_time = std::fs::metadata(&copied).unwrap().modified().unwrap();
+        std::fs::write(&copied, "two").unwrap();
+        std::fs::OpenOptions::new().write(true).open(&copied).unwrap().set_modified(original_time).unwrap();
         assert_eq!(modified_include_copies(&made), ["f.txt"]);
         // An existing path is never overwritten.
         let mut again = Vec::new();
@@ -636,9 +750,8 @@ fn sort_js(names: &mut [String]) {
     names.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
 }
 
-/// Digest of a copied tree (relative path, type, size, mtime). `None` when the tree is gone or
-/// too large to fingerprint.
-fn tree_digest(path: &Path) -> Option<String> {
+/// Digest of a copied tree, including file bytes and link targets. `None` unless the entire tree was read.
+pub(super) fn tree_digest(path: &Path) -> Option<String> {
     let mut hash = Sha256::new();
     let mut count = 0usize;
     fn walk(current: &Path, rel: &str, hash: &mut Sha256, count: &mut usize) -> Option<()> {
@@ -648,17 +761,26 @@ fn tree_digest(path: &Path) -> Option<String> {
             return None;
         }
         let kind = digest_type(&meta);
-        let (size, mtime) = if kind == 'f' {
-            let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis());
-            (meta.len(), mtime)
-        } else {
-            (0, 0)
-        };
-        hash.update(format!("{rel}\0{kind}\0{size}\0{mtime}\n").as_bytes());
-        if kind != 'd' {
+        hash.update(format!("{rel}\0{kind}\0").as_bytes());
+        if kind == 'l' {
+            let target = std::fs::read_link(current).ok()?;
+            hash.update(target.as_os_str().as_encoded_bytes());
+            hash.update([0]);
             return Some(());
         }
-        let mut names: Vec<String> = std::fs::read_dir(current).ok()?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        if kind == 'f' {
+            if !meta.is_file() {
+                return None;
+            }
+            let mtime = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+            hash.update(format!("{}\0{mtime}\n", meta.len()).as_bytes());
+            let mut file = std::fs::File::open(current).ok()?;
+            return (std::io::copy(&mut file, hash).ok()? == meta.len()).then_some(());
+        }
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(current).ok()? {
+            names.push(entry.ok()?.file_name().into_string().ok()?);
+        }
         sort_js(&mut names);
         for name in names {
             let child = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
@@ -714,7 +836,7 @@ pub fn apply_includes(plan: &IncludePlan, worktree: &Path, record: &mut dyn FnMu
 pub fn modified_include_copies(items: &[IncludeItem]) -> Vec<String> {
     items
         .iter()
-        .filter(|item| item.mode == "copy" && std::fs::symlink_metadata(&item.path).is_ok())
+        .filter(|item| item.mode == "copy" && !std::fs::symlink_metadata(&item.path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound))
         .filter(|item| item.status != "created" || item.digest.is_none() || tree_digest(Path::new(&item.path)) != item.digest)
         .map(|item| item.rel.clone())
         .collect()

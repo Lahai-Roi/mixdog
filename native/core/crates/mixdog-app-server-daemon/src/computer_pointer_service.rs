@@ -15,6 +15,8 @@ use mixdog_tools::desktop::computer_pointer::PointerHold;
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::browser_engine_service::ClaimantProbe;
+
 /// `{sessionThreadId}`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -25,11 +27,12 @@ struct Params {
 /// Serves the notification over the pool's pointer hold; `None` where no computer helper is installed, which leaves no hold to end.
 pub struct ComputerPointerService {
     hold: Option<Arc<PointerHold>>,
+    claimants: Arc<dyn ClaimantProbe>,
 }
 
 impl ComputerPointerService {
-    pub fn new(hold: Option<Arc<PointerHold>>) -> Self {
-        Self { hold }
+    pub fn new(hold: Option<Arc<PointerHold>>, claimants: Arc<dyn ClaimantProbe>) -> Self {
+        Self { hold, claimants }
     }
 }
 
@@ -45,7 +48,10 @@ impl DomainService for ComputerPointerService {
     }
 
     /// A line that is not `{sessionThreadId}` is dropped: a notification has no one to answer.
-    fn notify(&self, _method: Method, params: Value, _from: ConnectionId) -> Admit {
+    fn notify(&self, _method: Method, params: Value, from: ConnectionId) -> Admit {
+        if !self.claimants.is_claimant(from) {
+            return Admit::Accepted;
+        }
         if let (Some(hold), Ok(params)) = (&self.hold, serde_json::from_value::<Params>(params)) {
             hold.released_by_user(&params.session_thread_id);
         }
@@ -82,7 +88,7 @@ mod tests {
     fn service() -> (ComputerPointerService, Arc<PointerHold>, mpsc::UnboundedReceiver<String>) {
         let (released, receive) = mpsc::unbounded_channel();
         let hold = Arc::new(PointerHold::new(Arc::new(Host { released })));
-        (ComputerPointerService::new(Some(hold.clone())), hold, receive)
+        (ComputerPointerService::new(Some(hold.clone()), Arc::new(ConnectionId(1))), hold, receive)
     }
 
     fn notify(service: &ComputerPointerService, params: Value) {
@@ -105,6 +111,8 @@ mod tests {
         let (service, hold, mut released) = service();
         hold.command_ended("t1");
         hold.command_ended("t2");
+        let _ = service.notify(Method("computer/pointerReleased"), json!({"sessionThreadId": "t1"}), ConnectionId(2));
+        assert!(quiet(&mut released).await, "a non-claimant cannot release t1");
         notify(&service, json!({"sessionThreadId": "t1"}));
         let ended = mixdog_rt::time::timeout(Duration::from_secs(5), released.recv()).await.expect("in time");
         assert_eq!(ended.as_deref(), Some("t1"));
@@ -120,6 +128,6 @@ mod tests {
             notify(&service, params);
         }
         assert!(quiet(&mut released).await);
-        notify(&ComputerPointerService::new(None), json!({"sessionThreadId": "t1"}));
+        notify(&ComputerPointerService::new(None, Arc::new(ConnectionId(1))), json!({"sessionThreadId": "t1"}));
     }
 }

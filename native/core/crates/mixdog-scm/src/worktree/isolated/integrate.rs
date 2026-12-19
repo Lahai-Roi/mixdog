@@ -21,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::git::RunOptions;
 use crate::locks::path_key;
+use crate::worktree::carry::Snap;
 use crate::worktree::carry::SnapshotStatus;
 use crate::worktree::include;
 
@@ -28,6 +29,7 @@ use super::IntegrateResult;
 use super::IntegrateWorkerRequest;
 use super::IntegratedContent;
 use super::IntegratedFileChange;
+use super::IsolatedWorkerRecord;
 use super::IsolatedWorkers;
 use super::IsolationError;
 use super::IsolationReason;
@@ -35,6 +37,35 @@ use super::map_scm_error;
 use super::snapshot::DiffOp;
 use super::snapshot::join_repo_rel;
 use super::store::run_lane;
+
+#[derive(PartialEq, Eq)]
+struct IncludeState {
+    copies: Vec<String>,
+    links_present: Vec<bool>,
+}
+
+#[derive(PartialEq, Eq)]
+struct IntegrationSnapshot {
+    checkout: Snap,
+    includes: Option<IncludeState>,
+}
+
+fn include_state(worker: &IsolatedWorkerRecord) -> Option<IncludeState> {
+    let root = Path::new(&worker.worktree_root);
+    let mut copies = Vec::new();
+    for rel in &worker.include_copy_roots {
+        copies.push(include::tree_digest(&join_repo_rel(root, rel))?);
+    }
+    let mut links_present = Vec::new();
+    for link in &worker.include_links {
+        match std::fs::symlink_metadata(&link.path) {
+            Ok(_) if include::is_original_include_link(link) => links_present.push(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => links_present.push(false),
+            _ => return None,
+        }
+    }
+    Some(IncludeState { copies, links_present })
+}
 
 fn same_fs_path(a: &str, b: &str) -> bool {
     if cfg!(any(windows, target_os = "macos")) { a.eq_ignore_ascii_case(b) } else { a == b }
@@ -159,25 +190,13 @@ impl IsolatedWorkers {
             guard = gate.lock.acquire() => guard.expect("destination gate semaphore is never closed"),
         };
 
-        let status = self.inspect_worker_status(&worktree_root, cancel).await?;
-        if status.dirty_submodules_or_unmerged {
-            return Err(IsolationError::new(
-                IsolationReason::DirtySubmodules,
-                format!("isolated worker copy at {} has dirty submodules or unmerged paths; resolve them before integrating", worker.worktree_root),
-            ));
-        }
-
-        let links: Vec<&str> = worker.include_links.iter().map(|link| link.rel.as_str()).collect();
-        let any_link_tracked = self.check_copy_hidden_index_flags(&worktree_root, &links, cancel).await?;
-
-        let snap_status = SnapshotStatus { index_changed: status.index_changed, worktree_changed: status.worktree_changed || any_link_tracked };
-        let current =
-            self.worktrees.checkout_snapshot_with_hints(&worktree_root, None, &links, None, Some(snap_status), cancel).await.map_err(map_scm_error)?;
+        let snapshot = self.integration_snapshot(&worker, cancel).await?;
+        let current = &snapshot.checkout;
         let summary = self.diff_tree_summary(&worktree_root, &worker.baseline_tree, &current.tree, cancel).await?;
         let unrepresented = self.unrepresented_work(&worker, &current.index, &current.tree, cancel).await?;
 
         if summary.touched_paths.is_empty() {
-            return self.finalize_integrate(&worker, Vec::new(), Vec::new(), Vec::new(), &unrepresented).await;
+            return self.finalize_integrate(&worker, &snapshot, Vec::new(), Vec::new(), Vec::new(), &unrepresented).await;
         }
 
         if !summary.submodule_changes.is_empty() {
@@ -192,6 +211,12 @@ impl IsolatedWorkers {
             ));
         }
 
+        let patch_bytes = self.diff_tree_patch(&worktree_root, &worker.baseline_tree, &current.tree, cancel).await?;
+        if patch_bytes.is_empty() {
+            return self.finalize_integrate(&worker, &snapshot, Vec::new(), Vec::new(), Vec::new(), &unrepresented).await;
+        }
+        let repo = self.worktrees.scm().open(&facts.top_level, cancel).await.map_err(map_scm_error)?;
+        let wt_lock = repo.lock_work_tree().await.map_err(map_scm_error)?;
         let needs_file_mode = !summary.exec_mode_changes.is_empty();
         let needs_symlinks = summary.ops.iter().any(|op| op.status == 'T' || op.old_mode == "120000" || op.new_mode == "120000");
         let (file_mode_supported, symlinks_enabled) =
@@ -206,11 +231,6 @@ impl IsolatedWorkers {
                 ),
                 summary.exec_mode_changes,
             ));
-        }
-
-        let patch_bytes = self.diff_tree_patch(&worktree_root, &worker.baseline_tree, &current.tree, cancel).await?;
-        if patch_bytes.is_empty() {
-            return self.finalize_integrate(&worker, Vec::new(), Vec::new(), Vec::new(), &unrepresented).await;
         }
 
         // Collect both knowable destination filesystem collisions (e.g. non-empty directory where
@@ -260,8 +280,9 @@ impl IsolatedWorkers {
         // aborting mid-write or attempting rollback.
         let uncancelled = CancellationToken::new();
         let apply_opts = RunOptions { input: Some(patch_bytes), ..RunOptions::default() };
-        let apply_out =
-            self.worktrees.scm().git.outcome(&uncancelled, &facts.top_level, &["apply", "--whitespace=nowarn"], &apply_opts).await.map_err(map_scm_error)?;
+        let apply_out = self.worktrees.scm().git.outcome(&uncancelled, &facts.top_level, &["apply", "--whitespace=nowarn"], &apply_opts).await;
+        repo.touched();
+        let apply_out = apply_out.map_err(map_scm_error)?;
         if !apply_out.success() {
             let stderr = apply_out.stderr_text().trim().to_owned();
             let affected = extract_apply_error_paths(&stderr, &summary.touched_paths);
@@ -305,12 +326,32 @@ impl IsolatedWorkers {
         };
         let applied_abs_paths: Vec<PathBuf> = summary.touched_paths.iter().map(|rel| join_repo_rel(&facts.top_level, rel)).collect();
 
-        self.finalize_integrate(&worker, summary.touched_paths, applied_changes, applied_abs_paths, &unrepresented).await
+        drop(wt_lock);
+        self.finalize_integrate(&worker, &snapshot, summary.touched_paths, applied_changes, applied_abs_paths, &unrepresented).await
+    }
+
+    async fn integration_snapshot(&self, worker: &IsolatedWorkerRecord, cancel: &CancellationToken) -> Result<IntegrationSnapshot, IsolationError> {
+        let root = Path::new(&worker.worktree_root);
+        let status = self.inspect_worker_status(root, cancel).await?;
+        if status.dirty_submodules_or_unmerged {
+            return Err(IsolationError::new(
+                IsolationReason::DirtySubmodules,
+                format!("isolated worker copy at {} has dirty submodules or unmerged paths; resolve them before integrating", worker.worktree_root),
+            ));
+        }
+        let links: Vec<&str> = worker.include_links.iter().map(|link| link.rel.as_str()).collect();
+        let any_link_tracked = self.check_copy_hidden_index_flags(root, &links, cancel).await?;
+        let hints = SnapshotStatus { index_changed: status.index_changed, worktree_changed: status.worktree_changed || any_link_tracked };
+        let checkout = self.worktrees.checkout_snapshot_with_hints(root, None, &links, None, Some(hints), cancel).await.map_err(map_scm_error)?;
+        let worker = worker.clone();
+        let includes = run_lane(self.store.lane(), cancel, move || Ok(include_state(&worker))).await?;
+        Ok(IntegrationSnapshot { checkout, includes })
     }
 
     async fn finalize_integrate(
         &self,
-        worker: &super::IsolatedWorkerRecord,
+        worker: &IsolatedWorkerRecord,
+        snapshot: &IntegrationSnapshot,
         touched_paths: Vec<String>,
         applied_changes: Vec<IntegratedFileChange>,
         applied_abs_paths: Vec<PathBuf>,
@@ -319,7 +360,11 @@ impl IsolatedWorkers {
         let (copy_removed, note) = if !unrepresented.is_empty() {
             (false, Some(format!("kept copy at {}: unrepresented work remains ({})", worker.worktree_root, unrepresented.join("; "))))
         } else {
-            self.finish_remove_worker(&worker.id, &worker.worktree_root).await
+            match self.remove_integrated_copy(worker, snapshot, &CancellationToken::new()).await {
+                Ok(true) => (true, None),
+                Ok(false) => (false, Some(format!("kept copy at {}: worker changed or could not be verified during integration", worker.worktree_root))),
+                Err(err) => (false, Some(format!("patch applied cleanly, but removing copy {} failed: {}", worker.worktree_root, err.message))),
+            }
         };
         Ok(IntegrateResult {
             worker_id: worker.id.clone(),
@@ -333,11 +378,41 @@ impl IsolatedWorkers {
         })
     }
 
-    async fn finish_remove_worker(&self, worker_id: &str, worktree_root: &str) -> (bool, Option<String>) {
-        match self.remove_worker(worker_id, &CancellationToken::new()).await {
-            Ok(()) => (true, None),
-            Err(err) => (false, Some(format!("patch applied cleanly, but removing copy {worktree_root} failed: {}", err.message))),
+    async fn remove_integrated_copy(
+        &self,
+        worker: &IsolatedWorkerRecord,
+        snapshot: &IntegrationSnapshot,
+        cancel: &CancellationToken,
+    ) -> Result<bool, IsolationError> {
+        let lead = Path::new(&worker.lead_top_level);
+        let common = Path::new(&worker.repo_common_dir);
+        let root = Path::new(&worker.worktree_root);
+        let repo = self.worktrees.scm().open(lead, cancel).await.map_err(map_scm_error)?;
+        // Recheck after waiting for other writers, without releasing the lock or reacquiring it in remove_worker.
+        let _lock = repo.lock_repository().await.map_err(map_scm_error)?;
+        if snapshot.includes.is_none()
+            || self.store.read_worker(&worker.id, cancel).await?.as_ref() != Some(worker)
+            || self.integration_snapshot(worker, cancel).await? != *snapshot
+        {
+            return Ok(false);
         }
+        if !worker.include_links.is_empty() {
+            let links = worker.include_links.clone();
+            let remaining = run_lane(self.store.lane(), cancel, move || Ok(include::remove_include_links(&links))).await?;
+            if !remaining.is_empty() {
+                return Err(IsolationError::new(IsolationReason::Internal, format!("could not unlink {}", remaining.join(", "))));
+            }
+        }
+        self.cleanup_detached_checkout_locked(lead, common, root, cancel).await?;
+        let _ = self.delete_ref_in_git_dir(common, &worker.base_ref, cancel).await;
+        let build_dir = PathBuf::from(&worker.build_dir);
+        let _ = run_lane(self.store.lane(), cancel, move || {
+            let _ = std::fs::remove_dir_all(build_dir);
+            Ok(())
+        })
+        .await;
+        self.store.delete_worker(&worker.id, cancel).await?;
+        Ok(true)
     }
 }
 

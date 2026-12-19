@@ -852,7 +852,10 @@ impl ExecRuntime {
         let (program, is_shell) = request_target(&request.command);
         match claimed {
             Some(parked) => {
-                let source = processes.subscribe_holding(&parked, Some(0)).map_err(|error| StartError::Spawn { error, program, is_shell })?;
+                let source = processes.subscribe_holding(&parked, Some(0)).map_err(|error| {
+                    let _ = processes.kill(&parked);
+                    StartError::Spawn { error, program, is_shell }
+                })?;
                 let pid = processes.list().into_iter().find(|info| info.handle == parked).map_or(0, |info| info.pid);
                 Ok((parked, source, pid))
             }

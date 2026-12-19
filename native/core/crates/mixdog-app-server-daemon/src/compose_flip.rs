@@ -107,6 +107,14 @@ impl mixdog_core_session::session::BuiltinSkills for CatalogBuiltinSkills {
     }
 }
 
+struct CapabilityClaimants(Arc<mixdog_app_server::Outgoing>, mixdog_core_api::HostCapability);
+
+impl crate::browser_engine_service::ClaimantProbe for CapabilityClaimants {
+    fn is_claimant(&self, connection: mixdog_core_api::ids::ConnectionId) -> bool {
+        self.0.serves_capability(connection, self.1)
+    }
+}
+
 /// The connection table as the terminal run notice's audience on the app feed.
 struct OutgoingAudience(Arc<mixdog_app_server::Outgoing>);
 
@@ -1332,6 +1340,13 @@ async fn clear_watchdog_exit(tokens: mixdog_rt::LaneTokens, root: std::path::Pat
     }
 }
 
+fn shutdown_reason(reason: &crate::compose::StopReasonCell) -> &str {
+    reason.get().unwrap_or_else(|| {
+        tracing::error!("shutdown began before the release supplied a stop reason");
+        "fatal boot error"
+    })
+}
+
 impl Real {
     /// The first stop step: closing is requested (the warm-up timers and the other `isCloseRequested` readers stop at once), then every
     /// loaded thread stops (`SessionDirectory::shutdown`, Node `teardown.mjs:192`).
@@ -1357,7 +1372,7 @@ impl Real {
             // Node aborts each run with the daemon's stop reason: `agent-dispatch.mjs:60` `abortAll(reason)` is `controller.abort(new Error(reason))`, and `reason` is
             // `daemon.mjs:272` `shutdown(reason)` (via `:316` `sessionRuntimeHost.close(reason)`). The release states it before its first step (run-host-42:
             // `CorePort::release_started` -> `ComposedCore::set_stop_reason`): a signal's name, or `ReleaseCause::node_text()`.
-            let reason = reason.get().expect("the release states the stop reason before its first step (ComposedCore::set_stop_reason)");
+            let reason = shutdown_reason(&reason);
             dispatch.abort_all(reason);
             host.close();
             // `shutdown_for(reason)` (flip-agent-worlds-11): only a process-exit reason closes every session's agents first (`teardown.mjs:226-237`).
@@ -1631,7 +1646,7 @@ impl Real {
         let channel_step: StopStep = (
             "channels",
             Box::pin(async move {
-                let reason = reason.get().expect("the release states the stop reason before its first step (ComposedCore::set_stop_reason)");
+                let reason = shutdown_reason(&reason);
                 // A deferred automation start (save or boot) ends and is joined first, so it cannot start services after the teardown.
                 channels.shutdown_scheduled_start().await;
                 if let Err(error) = mixdog_services::channels::tools::ChannelLifecycle::stop_owned_runtime(&*channels, reason).await {
@@ -5533,7 +5548,7 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
     // computer/userControl (the Computer Use pill), computer/pointerReleased and dev/computer/run (s3-13, g25-fu-cu-b: a `test-hooks`
     // build started with MIXDOGD_TEST_HOOKS=1 serves the harness over the pool; the name stays in SERVICE_PENDING: an ordinary start
     // registers nothing for it).
-    computer.register(&mut builder)?;
+    computer.register(&mut builder, Arc::new(CapabilityClaimants(b.outgoing.clone(), mixdog_core_api::HostCapability::Computer)))?;
     // s3-bridge-core: `computer/bridge/run|abort`, only where a computer pool exists (the names stay in SERVICE_PENDING for a start without one).
     if let Some(pool) = &computer_pool {
         builder.register(Arc::new(mixdog_tools::desktop::computer_bridge_run::ComputerBridgeRun::new(
@@ -6584,6 +6599,7 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
             crate::domain_seams::remote::screen_revoked(built_remote.registry.clone()),
             crate::domain_seams::remote::peer_attached(built_remote.registry.clone()),
         )),
+        Arc::new(crate::live_view::ViewFrameClaimants(b.outgoing.clone())),
     ));
     let _ = live_view_slot.set(Arc::downgrade(&live_view));
     browser_input.bind(Arc::new(crate::live_view::LiveInputGate(Arc::downgrade(&live_view))));

@@ -147,6 +147,29 @@ pub struct Worktrees {
     sizes: Arc<crate::worktree::disk::SizeCache>,
 }
 
+#[cfg(test)]
+pub(super) fn lifecycle_fixture() -> (tempfile::TempDir, PathBuf, Worktrees, CreateRequest) {
+    use crate::golden_tests::git;
+
+    let (dir, repo, _) = crate::golden_tests::fixture_repo();
+    std::fs::create_dir_all(repo.join(".git/info")).unwrap();
+    git(&repo, &["config", "user.name", "Mixdog Test"]);
+    git(&repo, &["config", "user.email", "test@mixdog.local"]);
+    git(&repo, &["config", "commit.gpgsign", "false"]);
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-qm", "clean"]);
+    let data = dir.path().join("data");
+    let scm = Scm::new(crate::testing::TestProcesses::shared(), mixdog_rt::testing::tokens().maintenance_io, data.clone());
+    let request = CreateRequest {
+        project_path: repo.clone(),
+        session_id: "session".into(),
+        tx_id: "transaction".into(),
+        name_hint: "topic".into(),
+        ..Default::default()
+    };
+    (dir, repo, Worktrees::new(scm, data), request)
+}
+
 /// The public shape of a record.
 pub fn entry_json(record: &WorktreeRecord) -> Value {
     let mut entry = json!({
@@ -564,7 +587,7 @@ impl Worktrees {
             // The ledger is persisted `pending` before git makes the checkout, so a crash leaves a record
             // whose rollback knows to look for it.
             if let Err(failure) = self.set_resource(&mut record, "worktree", "pending", cancel).await {
-                self.undo_failed_creation(&mut record, &failure, cancel).await;
+                self.undo_failed_creation(&mut record, &failure).await;
                 return Err(failure);
             }
             let args: Vec<&str> =
@@ -577,14 +600,14 @@ impl Worktrees {
                         branches.insert(branch.to_lowercase());
                         let id = record.id.clone();
                         if let Err(error) = self.with_registry(cancel, move |r| r.delete(&id)).await {
-                            self.undo_failed_creation(&mut record, &error, cancel).await;
+                            self.undo_failed_creation(&mut record, &error).await;
                             return Err(error);
                         }
                         continue;
                     }
                     // `failCreation`: the same rollback as any later failure (the checkout may be half
                     // made, and `-b` may have made the branch); the git failure is the one surfaced.
-                    self.undo_failed_creation(&mut record, &failure, cancel).await;
+                    self.undo_failed_creation(&mut record, &failure).await;
                     return Err(failure);
                 }
             }
@@ -595,19 +618,33 @@ impl Worktrees {
                 repo.touched();
                 Ok(Created { record, prepared, changes })
             }
-            Err((failure, carried)) => {
-                // Carried already: the changes go back to the project folder before the
-                // worktree that holds them is rolled back (the recovery ref keeps them either way).
-                if let Some(reference) = carried
-                    && let Err(error) = self.restore_from_recovery_ref(&facts.top_level, &subdir, &reference, cancel).await
-                {
-                    // Node keeps this as `carryRestore` on the failure, which nothing reads.
-                    tracing::warn!(id = %record.id, reference = %reference, "the carried changes were not put back: {error}");
-                }
-                self.undo_failed_creation(&mut record, &failure, cancel).await;
-                Err(failure)
-            }
+            Err((failure, carried)) => Err(self.undo_population(&mut record, &facts.top_level, &subdir, failure, carried).await),
         }
+    }
+
+    async fn undo_population(
+        &self,
+        record: &mut WorktreeRecord,
+        top: &Path,
+        subdir: &str,
+        mut failure: ScmFailure,
+        carried: Option<String>,
+    ) -> ScmFailure {
+        if let Some(reference) = carried
+            && let Err(error) = self.restore_from_recovery_ref(top, subdir, &reference, &CancellationToken::new()).await
+        {
+            failure = errors::DirtyDetail {
+                reason: Some("carry-restore-failed".into()),
+                recovery_ref: Some(reference),
+                restored: Some(false),
+                cause: Some(failure.to_string()),
+                restore_error: Some(error.to_string()),
+                ..errors::DirtyDetail::default()
+            }
+            .failure();
+        }
+        self.undo_failed_creation(record, &failure).await;
+        failure
     }
 
     pub(crate) async fn read_include_entries(&self, top_level: &Path, cancel: &CancellationToken) -> Result<Vec<include::IncludeEntry>, ScmFailure> {
@@ -697,7 +734,13 @@ impl Worktrees {
             // An earlier attempt of this session never finished (or its removal was interrupted): complete that first.
             let (removed, remaining) = if record.state == "deleting" {
                 let deletion = self.finish_deletion(&mut record, cancel).await?;
-                (deletion.removed, deletion.remaining)
+                if deletion.removed {
+                    continue;
+                }
+                if deletion.incomplete && deletion.remaining.is_empty() && record.state == "ready" && Path::new(&record.path).join(".git").is_file() {
+                    return self.settled(record, request, cancel).await.map(Some);
+                }
+                (false, deletion.remaining)
             } else {
                 self.rollback_record(&mut record, None, cancel).await?
             };
@@ -720,8 +763,8 @@ impl Worktrees {
         self.put(cancel, record.clone()).await
     }
 
-    async fn undo_failed_creation(&self, record: &mut WorktreeRecord, failure: &ScmFailure, cancel: &CancellationToken) {
-        match self.rollback_record(record, Some(&failure.to_string()), cancel).await {
+    async fn undo_failed_creation(&self, record: &mut WorktreeRecord, failure: &ScmFailure) {
+        match self.rollback_record(record, Some(&failure.to_string()), &CancellationToken::new()).await {
             Ok((true, _)) => {}
             Ok((false, remaining)) => tracing::warn!(id = %record.id, remaining = %json!(remaining), "a failed creation was not fully rolled back"),
             Err(error) => tracing::warn!(id = %record.id, "a failed creation was not rolled back: {error}"),
@@ -856,7 +899,7 @@ impl Worktrees {
         on_lane(self.scm.lane, cancel, move || std::fs::create_dir_all(parent)).await??;
         if let Err(failure) = self.add_snapshot_checkout(&mut record, &facts, holder, commit, &path, cancel).await {
             // `rollbackCreation` over the ledger as far as it got; the creation's failure is the one surfaced.
-            self.undo_failed_creation(&mut record, &failure, cancel).await;
+            self.undo_failed_creation(&mut record, &failure).await;
             return Err(failure);
         }
         self.ledger.register(&record.id, &path);
@@ -1087,7 +1130,7 @@ impl Worktrees {
         if operation.is_some() || !dirty.is_empty() {
             return Err(errors::dirty(Some(record.id.clone()), operation.map(|o| operation_verb(o).to_owned()), Some(dirty.len() as u64), None));
         }
-        let merged = self.scm.merge_branch_into_checkout(cancel, &project, &branch, target, confirmed, None).await?;
+        let merged = self.scm.merge_local_branch(cancel, &project, (&branch, Some(&source)), target, confirmed, None).await?;
         if merged.merged {
             let mut current = self.record(cancel, entry_id).await?.unwrap_or(record);
             if current.merge_target.as_deref() != Some(merged.target.as_str()) {
@@ -1097,5 +1140,38 @@ impl Worktrees {
         }
         repo.touched();
         Ok(merged)
+    }
+}
+
+#[cfg(test)]
+mod creation_tests {
+    use super::*;
+    use crate::golden_tests::git;
+
+    #[tokio::test]
+    async fn cancelled_creation_puts_carried_files_back_or_reports_the_retained_ref() {
+        for conflict in [false, true] {
+            let (_dir, repo, wt, mut request) = lifecycle_fixture();
+            request.carry = Some("carry".into());
+            std::fs::write(repo.join("a.txt"), "edited").unwrap();
+            std::fs::write(repo.join("draft"), "untracked").unwrap();
+            let mut created = wt.create_full(request, &CancellationToken::new()).await.unwrap();
+            let reference = created.changes.unwrap()["recoveryRef"].as_str().unwrap().to_owned();
+            if conflict {
+                std::fs::write(repo.join("a.txt"), "newer edit").unwrap();
+            }
+            let failure = wt.undo_population(&mut created.record, &repo, "", ScmFailure::Cancelled, Some(reference.clone())).await;
+            assert!(!Path::new(&created.record.path).exists());
+            if conflict {
+                let Some(mixdog_protocol::DomainErrorDetail::WorktreeDirty { recovery_ref, .. }) = failure.detail() else { panic!("{failure}") };
+                assert_eq!(recovery_ref.as_ref(), Some(&reference));
+                assert_eq!(git(&repo, &["show", &format!("{reference}:draft")]), "untracked");
+                assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "newer edit");
+            } else {
+                assert!(matches!(failure, ScmFailure::Cancelled));
+                assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "edited");
+                assert_eq!(std::fs::read_to_string(repo.join("draft")).unwrap(), "untracked");
+            }
+        }
     }
 }

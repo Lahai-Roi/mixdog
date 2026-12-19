@@ -11,6 +11,65 @@ use mixdog_core_domains::domains::pc_access::KeyOutcome;
 use super::*;
 use crate::compose_screen::ScreenEventsCell;
 
+#[tokio::test]
+async fn a_grant_cannot_outlive_revocation_or_disconnect_during_display_lookup() {
+    use mixdog_tools::desktop::screen_source::DisplayLister;
+    use mixdog_tools::desktop::screen_source::Monitor;
+    use tokio_util::sync::CancellationToken;
+
+    #[derive(Default)]
+    struct Displays {
+        resume: CancellationToken,
+        reads: AtomicU32,
+    }
+    impl DisplayLister for Displays {
+        fn read(&self) -> BoxFuture<'static, Result<Vec<Monitor>, ComputerError>> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            let resume = self.resume.clone();
+            Box::pin(async move {
+                resume.cancelled().await;
+                Ok(Vec::new())
+            })
+        }
+    }
+
+    mixdog_rt::testing::tokens();
+    for revoke in [true, false] {
+        let registry = Arc::new(DeviceRegistry::default());
+        registry.attach_peer_in(1, "peer", "cred", "Phone", "Safari");
+        registry.connect_relay_in(7, "peer", 1);
+        let displays = Arc::new(Displays::default());
+        let sink = Arc::new(SinkCell::default());
+        let sources = ScreenSources::new(ScreenSourcesDeps {
+            backend: Arc::new(mixdog_core_api::domain::mock::MockComputerBackend::default()),
+            displays: Some(displays.clone()),
+            installer: Arc::new(mixdog_tools::desktop::pc_access_helper::PcAccessHelper::new(std::env::temp_dir().join("screen-test-no-helper.exe"))),
+            input_host: Arc::new(|| panic!("no input host may start")),
+            indicator: Arc::new(|| panic!("no indicator may start")),
+            pc_access: None,
+            pixels: None,
+            sink: sink.clone(),
+            log: Arc::new(|_| {}),
+        });
+        let service = ScreenService { sources: Arc::new(sources), registry, granted: Mutex::default(), stops: Arc::default(), sink };
+        let connection = ConnectionId(7);
+        let mut grant = service.grant(connection);
+        assert!(futures::poll!(&mut grant).is_pending());
+        assert!(lock(&service.granted).contains(&7));
+        if revoke {
+            service.registry.revoke_screen("peer");
+        } else {
+            service.registry.disconnect(7);
+        }
+        displays.resume.cancel();
+        assert!(grant.await.is_err());
+        assert!(lock(&service.granted).is_empty());
+        assert!(service.grant(connection).await.is_err(), "a late grant must not recreate access");
+        assert_eq!(displays.reads.load(Ordering::SeqCst), 1, "late grants fail before display lookup");
+        assert!(service.resolve("0", connection, true).is_none());
+    }
+}
+
 /// A desktop that keeps every request it is sent and answers each with `reply`.
 struct Desktop {
     seen: Mutex<Vec<(String, Value)>>,

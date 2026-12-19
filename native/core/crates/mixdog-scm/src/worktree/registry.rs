@@ -12,6 +12,8 @@
 use indexmap::IndexMap;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -56,6 +58,7 @@ struct Document {
 
 pub struct Registry {
     path: PathBuf,
+    io_lock: &'static Mutex<()>,
 }
 
 #[cfg(test)]
@@ -77,6 +80,50 @@ mod tests {
             shared_session_ids: Vec::new(),
             extra: Map::new(),
         }
+    }
+
+    #[test]
+    fn concurrent_repository_updates_preserve_every_surviving_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(dir.path());
+        let start = std::sync::Barrier::new(16);
+        std::thread::scope(|scope| {
+            for i in 0..16 {
+                let start = &start;
+                let registry = &registry;
+                scope.spawn(move || {
+                    let id = format!("repo-{i}");
+                    let mut item = record(&id);
+                    item.repo_common_dir = format!("/{id}/.git");
+                    start.wait();
+                    assert!(registry.insert(item.clone()).unwrap());
+                    item.created_at = 2;
+                    registry.put(item.clone()).unwrap();
+                    assert_eq!(registry.get(&id).unwrap(), Some(item));
+                    if i % 2 == 0 {
+                        registry.delete(&id).unwrap();
+                    }
+                });
+            }
+        });
+        let entries = registry.read().unwrap();
+        assert_eq!(entries.len(), 8);
+        for i in (1..16).step_by(2) {
+            assert_eq!(entries[&format!("repo-{i}")].created_at, 2);
+        }
+        for entry in std::fs::read_dir(dir.path().join(STORE_DIR)).unwrap() {
+            let name = entry.unwrap().file_name();
+            assert!(name == "registry.json" || name == "registry.json.bak", "{name:?}");
+        }
+    }
+
+    #[test]
+    fn rename_failure_leaves_no_registry_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(dir.path());
+        std::fs::create_dir_all(&registry.path).unwrap();
+        assert!(registry.write(&IndexMap::new()).is_err());
+        assert_eq!(std::fs::read_dir(dir.path().join(STORE_DIR)).unwrap().count(), 1);
     }
 
     #[test]
@@ -119,7 +166,9 @@ mod tests {
 
 impl Registry {
     pub fn new(data_dir: &Path) -> Self {
-        Self { path: data_dir.join(STORE_DIR).join("registry.json") }
+        // Activity probes open another Registry on the same file, and even a read can restore its backup.
+        static IO_LOCK: Mutex<()> = Mutex::new(());
+        Self { path: data_dir.join(STORE_DIR).join("registry.json"), io_lock: &IO_LOCK }
     }
 
     fn parse(bytes: &[u8]) -> Option<Document> {
@@ -134,6 +183,11 @@ impl Registry {
     /// Every record in the order they were added, as Node's object keeps them (the lists show
     /// that order); a damaged registry is set aside and the last good copy restored.
     pub fn read(&self) -> Result<IndexMap<String, WorktreeRecord>, ScmFailure> {
+        let _guard = self.io_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.read_locked()
+    }
+
+    fn read_locked(&self) -> Result<IndexMap<String, WorktreeRecord>, ScmFailure> {
         let bytes = match std::fs::read(&self.path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(IndexMap::new()),
@@ -155,21 +209,27 @@ impl Registry {
     }
 
     fn write(&self, entries: &IndexMap<String, WorktreeRecord>) -> Result<(), ScmFailure> {
+        use std::io::Write;
+        static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
         let dir = self.path.parent().ok_or_else(|| ScmFailure::invalid("dataDir", "a directory"))?;
         std::fs::create_dir_all(dir)?;
         let doc = Document { version: VERSION, entries: entries.clone() };
         let bytes = serde_json::to_vec_pretty(&doc).map_err(|error| ScmFailure::git(error.to_string()))?;
-        let temp = self.path.with_extension(format!("json.tmp-{}", std::process::id()));
-        {
-            use std::io::Write;
-            let mut file = std::fs::File::create(&temp)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let temp = self.path.with_extension(format!("json.tmp-{}-{seq}", std::process::id()));
+        let mut file = std::fs::File::create_new(&temp)?;
+        let written = file.write_all(&bytes).and_then(|()| file.sync_all());
+        drop(file);
+        let result = written.and_then(|()| {
+            if self.path.exists() {
+                let _ = std::fs::copy(&self.path, self.backup());
+            }
+            std::fs::rename(&temp, &self.path)
+        });
+        if let Err(error) = result {
+            let _ = std::fs::remove_file(&temp);
+            return Err(error.into());
         }
-        if self.path.exists() {
-            let _ = std::fs::copy(&self.path, self.backup());
-        }
-        std::fs::rename(&temp, &self.path)?;
         Ok(())
     }
 
@@ -178,14 +238,16 @@ impl Registry {
     }
 
     pub fn put(&self, record: WorktreeRecord) -> Result<(), ScmFailure> {
-        let mut entries = self.read()?;
+        let _guard = self.io_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut entries = self.read_locked()?;
         entries.insert(record.id.clone(), record);
         self.write(&entries)
     }
 
     /// Inserts a new record; `false` when the id is already taken.
     pub fn insert(&self, record: WorktreeRecord) -> Result<bool, ScmFailure> {
-        let mut entries = self.read()?;
+        let _guard = self.io_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut entries = self.read_locked()?;
         if entries.contains_key(&record.id) {
             return Ok(false);
         }
@@ -195,7 +257,8 @@ impl Registry {
     }
 
     pub fn delete(&self, id: &str) -> Result<(), ScmFailure> {
-        let mut entries = self.read()?;
+        let _guard = self.io_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut entries = self.read_locked()?;
         if entries.shift_remove(id).is_some() {
             self.write(&entries)?;
         }

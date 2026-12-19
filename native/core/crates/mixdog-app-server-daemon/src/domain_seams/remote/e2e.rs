@@ -653,6 +653,7 @@ impl Harness {
                 super::screen_revoked(remote.registry.clone()),
                 super::peer_attached(remote.registry.clone()),
             )),
+            Arc::new(mixdog_core_api::ids::ConnectionId(0)),
         ));
         let _ = live_view_slot.set(Arc::downgrade(&live));
         assert!(live.bind_screens(Arc::new(DesktopScreens(desktop.clone()))).is_ok(), "the screens are bound once");

@@ -24,10 +24,9 @@ impl HostChannel for Desktop {
     }
 }
 
-struct Phones;
-
-impl ConnectionNotifier for Phones {
-    fn notify(&self, _to: ConnectionId, _method: Method, _params: Value) -> Result<(), CoreError> {
+impl ConnectionNotifier for Desktop {
+    fn notify(&self, _to: ConnectionId, method: Method, params: Value) -> Result<(), CoreError> {
+        lock(&self.0).push((method.as_str().to_owned(), params));
         Ok(())
     }
 }
@@ -36,11 +35,12 @@ fn service(desktop: &Arc<Desktop>, dir: &std::path::Path) -> LiveViewService {
     mixdog_rt::testing::tokens();
     LiveViewService::with_peers(
         desktop.clone(),
-        Arc::new(Phones),
+        desktop.clone(),
         HostMedia::new(1 << 20),
         runtime(dir),
         Arc::new(Scripted::default()),
         Arc::new(PairedScreenAccess::new(Arc::new(|_| None), Arc::new(|_| false), Arc::new(|_| true))),
+        Arc::new(ConnectionId(0)),
     )
 }
 
@@ -85,6 +85,62 @@ async fn a_session_keeps_one_stream_number_from_its_first_viewer_to_its_last_and
 }
 
 #[tokio::test]
+async fn the_last_unsubscribe_releases_the_hosts_cached_picture_without_a_desktop_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let desktop = Arc::new(Desktop(Mutex::default()));
+    let service = service(&desktop, dir.path());
+    service.call(stream_call(1, true)).await.unwrap();
+    service.call(stream_call(2, true)).await.unwrap();
+    let geometry = json!({ "generation": 1, "cssWidth": 1920, "cssHeight": 1080, "deviceScaleFactor": 1, "pixelWidth": 1920, "pixelHeight": 1080 });
+    let page = json!({ "tabId": "sess_1", "documentId": "doc", "geometry": geometry });
+    let _ = service.notify(Method("host/browser/page"), page.clone(), ConnectionId(0));
+    assert!(lock(&service.inner.state).pages["sess_1"].1.is_some());
+    let ready = json!({ "v": 1, "source": { "kind": "browser", "sessionId": "sess_1" }, "type": "ready", "receiveCodecs": ["video/VP8"] });
+    service.call(signal_call(1, ready)).await.unwrap();
+    service.call(stream_call(1, false)).await.unwrap();
+
+    // With one JPEG-only subscriber left the host caches the newest picture without pumping it to a peer.
+    let data: Arc<[u8]> = Arc::from(&b"picture"[..]);
+    let retained = Arc::downgrade(&data);
+    service.inner.picture("sess_1", 1920, 1080, Bytes::from_owner(data));
+    assert!(retained.upgrade().is_some());
+    service.call(stream_call(2, false)).await.unwrap();
+    assert!(retained.upgrade().is_none(), "the browser feed must not retain its last picture");
+    let _ = service.notify(Method("host/browser/page"), page, ConnectionId(0));
+    assert!(lock(&service.inner.state).pages.is_empty());
+}
+
+#[tokio::test]
+async fn only_the_browser_host_sets_stream_facts_but_the_viewer_acknowledges() {
+    let dir = tempfile::tempdir().unwrap();
+    let desktop = Arc::new(Desktop(Mutex::default()));
+    let service = service(&desktop, dir.path());
+    let (host, viewer) = (ConnectionId(0), ConnectionId(1));
+    service.call(stream_call(1, true)).await.unwrap();
+    let page = |tab: &str| json!({ "tabId": tab, "documentId": "doc", "geometry": null });
+    let frame = |seq: u64, image: Value| json!({ "tabId": "sess_1", "frame": { "sessionId": "sess_1", "seq": seq, "image": image } });
+    let sent = || lock(&desktop.0).iter().filter(|(method, _)| method == "browser/frame").map(|(_, frame)| frame["seq"].clone()).collect::<Vec<_>>();
+    let _ = service.notify(Method("host/browser/page"), page("sess_1"), viewer);
+    let _ = service.notify(Method("host/browser/page"), page("unused"), host);
+    let _ = service.notify(Method("host/browser/frame"), frame(8, json!({})), viewer);
+    let _ = service.notify(Method("host/browser/frame"), frame(9, Value::Null), viewer);
+    assert!(lock(&service.inner.state).pages.is_empty());
+    assert!(lock(&service.inner.state).awaiting_picture.is_empty());
+    assert!(sent().is_empty());
+
+    let _ = service.notify(Method("host/browser/page"), page("sess_1"), host);
+    assert_eq!(lock(&service.inner.state).pages["sess_1"].0.as_deref(), Some("doc"));
+    let _ = service.notify(Method("host/browser/frame"), frame(1, Value::Null), host);
+    let _ = service.notify(Method("host/browser/frame"), frame(2, Value::Null), host);
+    assert_eq!(sent(), [json!(1)]);
+    let _ = service.notify(Method("browser/streamAck"), json!({ "sessionId": "sess_1", "seq": 1 }), viewer);
+    assert_eq!(sent(), [json!(1), json!(2)]);
+    service.call(stream_call(1, false)).await.unwrap();
+    let _ = service.notify(Method("host/browser/page"), page("sess_1"), host);
+    assert!(lock(&service.inner.state).pages.is_empty());
+}
+
+#[tokio::test]
 async fn an_unpaired_viewer_stops_the_pictures_at_once() {
     let dir = tempfile::tempdir().unwrap();
     let desktop = Arc::new(Desktop(Mutex::default()));
@@ -101,6 +157,31 @@ fn signal_call(connection: u64, signal: Value) -> CoreRequest {
         op: None,
         ctx: CallContext::connection(ConnectionId(connection), Origin::Relay, tokio_util::sync::CancellationToken::new()),
     }
+}
+
+#[tokio::test]
+async fn unpair_cancels_a_screen_ready_still_checking_access_without_a_browser_subscription() {
+    let dir = tempfile::tempdir().unwrap();
+    let desktop = Arc::new(Desktop(Mutex::default()));
+    let service = Arc::new_cyclic(|weak: &Weak<LiveViewService>| {
+        let weak = weak.clone();
+        let revoked = move |connection| {
+            weak.upgrade().unwrap().unpaired(connection);
+            true
+        };
+        LiveViewService::with_peers(
+            desktop.clone(),
+            desktop.clone(),
+            HostMedia::new(1 << 20),
+            runtime(dir.path()),
+            Arc::new(Scripted::default()),
+            Arc::new(PairedScreenAccess::new(Arc::new(|_| Some("peer".into())), Arc::new(revoked), Arc::new(|_| true))),
+            Arc::new(ConnectionId(0)),
+        )
+    });
+    let ready = json!({ "v": 1, "source": { "kind": "screen", "screenId": "0" }, "type": "ready", "receiveCodecs": ["video/VP8"] });
+    service.call(signal_call(1, ready)).await.expect("a cancelled ready is discarded, not refused as a current attempt");
+    assert!(lock(&desktop.0).is_empty());
 }
 
 /// A view that fails leaves the phone's close reason, this PC's own close and every refused phone signal in `daemon.log`.

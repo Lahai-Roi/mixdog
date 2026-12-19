@@ -119,10 +119,15 @@ export function registerComputerPixels(connection: HostConnection, deps: Compute
     const wire = objectParams<HostComputerPixelsParams>(params, HOST_COMPUTER_PIXELS);
     const { request, format, quality } = checked(wire);
     const scope = deps.scopes.admit(params, signal);
-    try {
+    const commit = () => {
+      scope.commit();
+      scope.signal.throwIfAborted();
+    };
+    const work = (async () => {
       const pixels = await acquirePixels(await sourcesOf(), request, scope.signal, scope.commit);
       const encoded = await encodeImageAsync(pixels.image, format, quality, scope.signal);
-      const { digest, byteLength } = await uploadBlob(deps.callCore, encoded.bytes, deps.blobChunkBytes?.());
+      commit();
+      const { digest, byteLength } = await uploadBlob(deps.callCore, encoded.bytes, deps.blobChunkBytes?.(), commit);
       const size = pixels.image.getSize();
       return {
         blob: { digest, byteLength, mimeType: encoded.mimeType },
@@ -133,7 +138,14 @@ export function registerComputerPixels(connection: HostConnection, deps: Compute
         capturedAt: Date.now(),
         attempts: pixels.attempts,
       };
+    })();
+    scope.track(work);
+    try {
+      const result = await work;
+      commit();
+      return result;
     } catch (error) {
+      scope.commit();
       if (error instanceof HostRpcError) throw error;
       if (error instanceof PixelsError) {
         if (error.code === 'invalid_params') throw invalid(error.message);

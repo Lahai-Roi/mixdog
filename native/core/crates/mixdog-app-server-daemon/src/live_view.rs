@@ -89,6 +89,7 @@ use mixdog_tools::desktop::screen_source::ScreenViewer;
 use serde_json::Value;
 use serde_json::json;
 
+use crate::browser_engine_service::ClaimantProbe;
 #[cfg(windows)]
 use crate::compose_screen::live::ScreenLive;
 use crate::connection_close::ConnectionOwner;
@@ -100,6 +101,15 @@ use crate::live_view_streams::normalize_stream_options;
 use crate::live_view_streams::required_session_id;
 
 const SESSION_PREFIX: &str = "browser:";
+const VIEW_FRAMES: Method = Method("host/browser/viewFrames");
+
+pub(crate) struct ViewFrameClaimants(pub Arc<mixdog_app_server::Outgoing>);
+
+impl ClaimantProbe for ViewFrameClaimants {
+    fn is_claimant(&self, connection: ConnectionId) -> bool {
+        self.0.serves_method_of(connection, HostCapability::Browser, VIEW_FRAMES)
+    }
+}
 
 /// Whether a connection may see this PC's screens.
 pub trait ScreenAccess: Send + Sync {
@@ -338,6 +348,8 @@ impl Inner {
             if let Some(stream) = ended {
                 self.media.unbind(stream.stream_id);
                 stream.shared.stop();
+                // Serialize feed removal with a ready that already passed its subscription check.
+                self.host().screen_event(|| self.host().geometry_changed(&source_key(session), None));
                 self.view_frames(session, stream.stream_id, false, Value::Null);
             }
             return;
@@ -378,7 +390,7 @@ impl Inner {
     fn view_frames(&self, session: &str, stream_id: u32, on: bool, request: Value) {
         let params = HostBrowserViewFramesParams { tab_id: session.to_owned(), stream_id, on, request };
         let Ok(params) = serde_json::to_value(params) else { return };
-        if let Err(error) = self.host_channel.notify(HostCapability::Browser, Method("host/browser/viewFrames"), params) {
+        if let Err(error) = self.host_channel.notify(HostCapability::Browser, VIEW_FRAMES, params) {
             tracing::warn!(?error, session, on, "host/browser/viewFrames was not delivered");
         }
     }
@@ -411,7 +423,13 @@ impl Inner {
             Some(Ok(geometry)) => Some(geometry),
         };
         let session = params.tab_id;
-        let previous = lock(&self.state).pages.insert(session.clone(), (params.document_id, geometry.clone()));
+        let previous = {
+            let mut state = lock(&self.state);
+            if !state.streams.contains_key(&session) {
+                return;
+            }
+            state.pages.insert(session.clone(), (params.document_id, geometry.clone()))
+        };
         let previous_generation = previous.and_then(|(_, geometry)| geometry).map(|g| g.generation);
         match geometry {
             None => self.host().geometry_changed(&source_key(&session), None),
@@ -864,6 +882,7 @@ impl HostEnv for LiveEnv {
 
 pub struct LiveViewService {
     inner: Arc<Inner>,
+    claimants: Arc<dyn ClaimantProbe>,
 }
 
 impl LiveViewService {
@@ -874,8 +893,9 @@ impl LiveViewService {
         runtime: Arc<RemoteRuntime>,
         media_thread: MediaThread,
         access: Arc<dyn ScreenAccess>,
+        claimants: Arc<dyn ClaimantProbe>,
     ) -> Self {
-        Self::with_peers(host_channel, notifier, media, runtime, Arc::new(RtcPeers::new(media_thread)), access)
+        Self::with_peers(host_channel, notifier, media, runtime, Arc::new(RtcPeers::new(media_thread)), access, claimants)
     }
 
     pub fn with_peers(
@@ -885,11 +905,13 @@ impl LiveViewService {
         runtime: Arc<RemoteRuntime>,
         peers: Arc<dyn Peers>,
         access: Arc<dyn ScreenAccess>,
+        claimants: Arc<dyn ClaimantProbe>,
     ) -> Self {
-        Self::with_clock(host_channel, notifier, media, runtime, peers, access, SystemClock::new())
+        Self::with_clock(host_channel, notifier, media, runtime, peers, access, claimants, SystemClock::new())
     }
 
     /// With the clock the phones' subscriptions lapse and their frames are resent by.
+    #[allow(clippy::too_many_arguments, reason = "the live view's ports and the subscription clock")]
     pub fn with_clock(
         host_channel: Arc<dyn HostChannel>,
         notifier: Arc<dyn mixdog_core_api::ConnectionNotifier>,
@@ -897,6 +919,7 @@ impl LiveViewService {
         runtime: Arc<RemoteRuntime>,
         peers: Arc<dyn Peers>,
         access: Arc<dyn ScreenAccess>,
+        claimants: Arc<dyn ClaimantProbe>,
         clock: Arc<dyn Clock>,
     ) -> Self {
         let inner = Arc::new(Inner {
@@ -922,7 +945,7 @@ impl LiveViewService {
         let _ = inner.streams.set(BrowserStreams::new(Arc::new(StreamsAdapter(weak.clone())), clock));
         let _ = inner.relay.set(Arc::new(Relay::new(RelayAdapter(weak.clone()))));
         let _ = inner.host.set(LiveHost::new(Arc::new(LiveEnv(weak))));
-        Self { inner }
+        Self { inner, claimants }
     }
 }
 
@@ -975,12 +998,12 @@ impl DomainService for LiveViewService {
 
     fn notify(&self, method: Method, params: Value, from: ConnectionId) -> Admit {
         match method.as_str() {
-            "host/browser/page" => {
+            "host/browser/page" if self.claimants.is_claimant(from) => {
                 if let Ok(page) = serde_json::from_value::<HostBrowserPageParams>(params) {
                     self.inner.page_changed(page);
                 }
             }
-            "host/browser/frame" => {
+            "host/browser/frame" if self.claimants.is_claimant(from) => {
                 if let Ok(frame) = serde_json::from_value::<HostBrowserFrameParams>(params) {
                     self.inner.frame_facts(frame);
                 }
@@ -1014,10 +1037,12 @@ impl LiveViewService {
     /// passes the view gate, so a push that passed its check before the revocation is enqueued before this returns and every later
     /// one is refused. (Where the bytes enter the phone's stream they are asked again, `DeviceRegistry::write_view`.)
     pub fn unpaired(&self, connection: ConnectionId) {
+        let client = connection.0.to_string();
+        self.inner.relay().connection_removed(&client);
         if let Some(screens) = self.inner.screens.get() {
             screens.withdraw(connection, ScreenEnd::Revoked);
         }
-        self.inner.streams().drop_client(&connection.0.to_string());
+        self.inner.streams().drop_client(&client);
         self.inner.pass_view_gate();
     }
 
@@ -1213,6 +1238,7 @@ mod tests {
             runtime(dir.path()),
             Arc::new(Scripted::default()),
             Arc::new(PairedScreenAccess::new(Arc::new(|_| None), Arc::new(|_| false), Arc::new(|_| true))),
+            Arc::new(ConnectionId(0)),
         );
         let env = LiveEnv(Arc::downgrade(&svc.inner));
         let fired = Arc::new(tokio::sync::Notify::new());

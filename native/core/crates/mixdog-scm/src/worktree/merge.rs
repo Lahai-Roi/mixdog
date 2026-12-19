@@ -106,6 +106,72 @@ mod tests {
 
     #[tokio::test]
     #[allow(clippy::disallowed_methods, reason = "temp dir test fixture")]
+    async fn managed_source_must_match_its_branch_even_when_a_tag_shadows_it() {
+        let (_dir, repo, wt, request) = crate::worktree::manager::lifecycle_fixture();
+        let cancel = CancellationToken::new();
+        let record = wt.create(request, &cancel).await.unwrap();
+        let work = Path::new(&record.path);
+        let branch = record.branch.as_deref().unwrap();
+        git(&repo, &["tag", branch]);
+        std::fs::write(work.join("incoming"), "branch").unwrap();
+        git(work, &["add", "incoming"]);
+        git(work, &["commit", "-qm", "incoming"]);
+        let tip = git(work, &["rev-parse", "HEAD"]);
+        let merged = wt.merge(&record.id, Some("main"), true, &cancel).await.unwrap();
+        assert!(!merged.up_to_date);
+        assert_eq!(git(&repo, &["rev-parse", "HEAD^2"]), tip);
+        git(work, &["switch", "-c", "another"]);
+        assert!(wt.merge(&record.id, Some("main"), true, &cancel).await.is_err());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods, reason = "temp dir test fixture")]
+    async fn ignored_files_block_incoming_files_and_both_directory_conflicts() {
+        let (_dir, repo, wt, request) = crate::worktree::manager::lifecycle_fixture();
+        let cancel = CancellationToken::new();
+        let record = wt.create(request, &cancel).await.unwrap();
+        let work = Path::new(&record.path);
+        std::fs::create_dir(work.join("nested")).unwrap();
+        for file in ["config", "nested/file", "folder"] {
+            std::fs::write(work.join(file), "incoming").unwrap();
+        }
+        git(work, &["add", "-f", "config", "nested/file", "folder"]);
+        git(work, &["commit", "-qm", "incoming"]);
+        std::fs::write(repo.join(".git/info/exclude"), "config\nnested\nfolder/\n").unwrap();
+        std::fs::create_dir(repo.join("folder")).unwrap();
+        let sentinels = ["config", "nested", "folder/local"];
+        for file in sentinels {
+            std::fs::write(repo.join(file), "local").unwrap();
+        }
+        let head = git(&repo, &["rev-parse", "HEAD"]);
+        let index = git(&repo, &["write-tree"]);
+        let error = wt.merge(&record.id, Some("main"), true, &cancel).await.unwrap_err();
+        let Some(mixdog_protocol::DomainErrorDetail::MergeTargetDirty { files, .. }) = error.detail() else { panic!("{error}") };
+        for file in sentinels {
+            assert!(files.iter().any(|p| p == file), "{files:?}");
+            assert_eq!(std::fs::read_to_string(repo.join(file)).unwrap(), "local");
+        }
+        assert_eq!(git(&repo, &["rev-parse", "HEAD"]), head);
+        assert_eq!(git(&repo, &["write-tree"]), index);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods, reason = "temp dir test fixture")]
+    async fn cancellation_after_merge_head_aborts_with_an_independent_token() {
+        let (_dir, repo, wt, _) = crate::worktree::manager::lifecycle_fixture();
+        git(&repo, &["switch", "-c", "incoming"]);
+        git(&repo, &["commit", "--allow-empty", "-qm", "tip"]);
+        git(&repo, &["switch", "main"]);
+        git(&repo, &["merge", "--no-commit", "--no-ff", "incoming"]);
+        let git_dir = repo.join(".git");
+        assert!(git_dir.join("MERGE_HEAD").exists());
+        let result = wt.scm().finish_merge(&repo, &git_dir, Err(ScmFailure::Cancelled)).await;
+        assert!(matches!(result, Err(ScmFailure::Cancelled)));
+        assert!(!git_dir.join("MERGE_HEAD").exists());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods, reason = "temp dir test fixture")]
     async fn tag_collision_branch_name_matches_symbolic_ref_and_merges_cleanly() {
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
@@ -226,7 +292,7 @@ impl Scm {
 
     /// Changed and untracked paths of the folder, for the clean-target checks.
     pub(crate) async fn uncommitted_paths(&self, cancel: &CancellationToken, cwd: &Path) -> Result<Vec<String>, ScmFailure> {
-        let args = ["status", "--porcelain=v1", "-z", "--untracked-files=normal"];
+        let args = ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=normal"];
         let output = self.outcome(cancel, cwd, &args).await?;
         if !output.success() {
             return Err(ScmFailure::git(format!("git status failed: {}", output.stderr_text().trim())));
@@ -239,7 +305,7 @@ impl Scm {
     async fn project_changes(&self, cancel: &CancellationToken, cwd: &Path) -> Result<Vec<String>, ScmFailure> {
         let prefix = self.outcome(cancel, cwd, &["rev-parse", "--show-prefix"]).await?;
         let identity = crate::worktree::carry::identity_path(prefix.stdout_text().trim().trim_end_matches('/'));
-        let args = ["status", "--porcelain=v1", "-z", "--untracked-files=all"];
+        let args = ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all"];
         let output = self.outcome(cancel, cwd, &args).await?;
         if !output.success() {
             return Err(ScmFailure::git(format!("git status failed: {}", output.stderr_text().trim())));
@@ -261,6 +327,18 @@ impl Scm {
         confirmed: bool,
         message: Option<&str>,
     ) -> Result<MergeResult, ScmFailure> {
+        self.merge_local_branch(cancel, cwd, (source, None), target, confirmed, message).await
+    }
+
+    pub(super) async fn merge_local_branch(
+        &self,
+        cancel: &CancellationToken,
+        cwd: &Path,
+        (source, checkout): (&str, Option<&Path>),
+        target: Option<&str>,
+        confirmed: bool,
+        message: Option<&str>,
+    ) -> Result<MergeResult, ScmFailure> {
         if !confirmed {
             return Err(errors::confirm_required());
         }
@@ -268,18 +346,29 @@ impl Scm {
         if source_name.is_empty() || source_name.starts_with('-') {
             return Err(errors::merge_failed("source-invalid", None, None));
         }
-        let (current, git_dir) = self.clean_merge_target(cancel, cwd, target).await?;
+        let (current, identity) = self.clean_merge_target(cancel, cwd, target).await?;
         let Some(head) = self.rev_parse(cancel, cwd, "HEAD^{commit}").await? else {
             return Err(errors::merge_failed("target-empty", None, None));
         };
-        let peeled = format!("{source_name}^{{commit}}");
+        let branch = format!("refs/heads/{source_name}");
+        let peeled = format!("{branch}^{{commit}}");
         let Some(source_commit) = self.rev_parse(cancel, cwd, &peeled).await? else {
             return Err(errors::merge_failed("source-missing", Some(source_name.to_owned()), None));
         };
+        if let Some(path) = checkout {
+            let symbolic = self.outcome(cancel, path, &["symbolic-ref", "--quiet", "HEAD"]).await?;
+            if !symbolic.success()
+                || symbolic.stdout_text().trim() != branch
+                || self.rev_parse(cancel, path, "HEAD^{commit}").await?.as_deref() != Some(source_commit.as_str())
+            {
+                return Err(errors::merge_failed("source-mismatch", Some(source_name.to_owned()), None));
+            }
+        }
         if self.outcome(cancel, cwd, &["merge-base", "--is-ancestor", &source_commit, &head]).await?.success() {
             return Ok(MergeResult { merged: true, commit: Some(head), target: current, conflicts: None, up_to_date: true });
         }
-        if let Some(conflicts) = self.preview_conflicts(cancel, cwd, &head, &source_commit).await? {
+        let top = identity.work_tree.as_deref().ok_or(ScmFailure::NotARepository)?;
+        if let Some(conflicts) = self.preview_conflicts(cancel, top, &head, &source_commit).await? {
             return Ok(MergeResult { merged: false, commit: None, target: current, conflicts: Some(conflicts), up_to_date: false });
         }
         // Nothing Mixdog runs can move the folder while the caller holds the repository lock;
@@ -291,7 +380,7 @@ impl Scm {
             return Err(errors::target_mismatch_text(message, None, None, Some(current), None));
         }
         let default_message = format!("Merge branch '{source_name}' into {current}");
-        self.run_merge(cancel, cwd, &git_dir, &source_commit, message.unwrap_or(&default_message)).await?;
+        self.run_merge(cancel, cwd, &identity.git_dir, &source_commit, message.unwrap_or(&default_message)).await?;
         let commit = self.rev_parse(cancel, cwd, "HEAD^{commit}").await?;
         let second_parent = self.rev_parse(cancel, cwd, "HEAD^2").await?;
         if commit.is_none() || commit.as_deref() == Some(head.as_str()) || second_parent.as_deref() != Some(source_commit.as_str()) {
@@ -300,9 +389,14 @@ impl Scm {
         Ok(MergeResult { merged: true, commit, target: current, conflicts: None, up_to_date: false })
     }
 
-    /// The checked-out branch and git dir of a folder that may take a merge: on `target` when
+    /// The checked-out branch and identity of a folder that may take a merge: on `target` when
     /// given, on a branch, with no operation in progress and no uncommitted change.
-    async fn clean_merge_target(&self, cancel: &CancellationToken, cwd: &Path, target: Option<&str>) -> Result<(String, std::path::PathBuf), ScmFailure> {
+    async fn clean_merge_target(
+        &self,
+        cancel: &CancellationToken,
+        cwd: &Path,
+        target: Option<&str>,
+    ) -> Result<(String, crate::repo::RepoIdentity), ScmFailure> {
         let current = self.checked_out_branch(cancel, cwd).await?;
         if let Some(target) = target
             && Some(target) != current.as_deref()
@@ -313,15 +407,15 @@ impl Scm {
         let Some(current) = current else {
             return Err(errors::merge_failed("detached-head", None, None));
         };
-        let git_dir = crate::repo::discover(cwd)?.git_dir;
-        if let Some(operation) = operation_in_progress(&git_dir) {
+        let identity = crate::repo::discover(cwd)?;
+        if let Some(operation) = operation_in_progress(&identity.git_dir) {
             return Err(errors::merge_target_dirty(operation_verb(operation), Vec::new(), None));
         }
         let dirty = self.project_changes(cancel, cwd).await?;
         if !dirty.is_empty() {
             return Err(errors::merge_target_dirty("", dirty.iter().take(50).cloned().collect(), Some(dirty.len() as u64)));
         }
-        Ok((current, git_dir))
+        Ok((current, identity))
     }
 
     /// The files a merge of `source_commit` into `head` would conflict in; `None` for a clean merge.
@@ -339,19 +433,36 @@ impl Scm {
         if !preview.success() {
             return Err(ScmFailure::git(format!("git merge-tree failed (exit {}): {}", preview.code.unwrap_or(-1), preview.stderr_text().trim())));
         }
+        let tree = preview.stdout_text();
+        let tree = nul_records(&tree).next().unwrap_or("").trim();
+        if tree.is_empty() {
+            return Err(ScmFailure::git("git merge-tree did not return a tree"));
+        }
+        let ignored = self.ignored_obstructions(cwd, tree, cancel).await?;
+        if !ignored.is_empty() {
+            return Err(errors::merge_target_dirty("", ignored.iter().take(50).cloned().collect(), Some(ignored.len() as u64)));
+        }
         Ok(None)
     }
 
     /// `git merge --no-ff`; a failure aborts the merge this call started and is raised.
     async fn run_merge(&self, cancel: &CancellationToken, cwd: &Path, git_dir: &Path, source_commit: &str, message: &str) -> Result<(), ScmFailure> {
-        let merged = self.outcome(cancel, cwd, &["merge", "--no-ff", "--no-edit", "-m", message, source_commit]).await?;
-        if merged.success() {
+        if let Some(operation) = operation_in_progress(git_dir) {
+            return Err(errors::merge_target_dirty(operation_verb(operation), Vec::new(), None));
+        }
+        let merged = self.outcome(cancel, cwd, &["merge", "--no-ff", "--no-edit", "--no-overwrite-ignore", "-m", message, source_commit]).await;
+        self.finish_merge(cwd, git_dir, merged).await
+    }
+
+    async fn finish_merge(&self, cwd: &Path, git_dir: &Path, merged: Result<crate::exec::ExecOutput, ScmFailure>) -> Result<(), ScmFailure> {
+        if merged.as_ref().is_ok_and(|result| result.success()) {
             return Ok(());
         }
         // No operation was in progress before this call, so a MERGE_HEAD now is the merge
         // this call started.
         let started = operation_in_progress(git_dir) == Some(RepoOperation::Merge);
-        let aborted = started && self.outcome(cancel, cwd, &["merge", "--abort"]).await?.success();
+        let aborted = started && self.outcome(&CancellationToken::new(), cwd, &["merge", "--abort"]).await?.success();
+        let merged = merged?;
         let diagnostic = [merged.stderr_text(), merged.stdout_text()]
             .iter()
             .map(|text| text.trim().to_owned())

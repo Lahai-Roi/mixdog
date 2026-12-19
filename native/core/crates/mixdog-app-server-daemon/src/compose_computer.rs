@@ -132,9 +132,9 @@ impl Composed {
     /// Registers `computer/userControl` (the pill's Resume, Stop, Pause, takeover and idle-resume), `computer/pointerReleased`, and
     /// `dev/computer/run` where the test hooks are on. `dev/computer/run` stays in `SERVICE_PENDING`: an ordinary start registers
     /// nothing for it.
-    pub fn register(&self, builder: &mut DomainsBuilder) -> Result<(), DomainsError> {
+    pub fn register(&self, builder: &mut DomainsBuilder, pointer_claimants: Arc<dyn crate::browser_engine_service::ClaimantProbe>) -> Result<(), DomainsError> {
         builder.register(Arc::new(ComputerUserControlService::new(self.pool.as_ref().map(|pool| pool.user_control()))))?;
-        builder.register(Arc::new(ComputerPointerService::new(self.pool.as_ref().map(|pool| pool.pointer_hold()))))?;
+        builder.register(Arc::new(ComputerPointerService::new(self.pool.as_ref().map(|pool| pool.pointer_hold()), pointer_claimants)))?;
         builder.register(self.scope_reports.clone())?;
         #[cfg(feature = "test-hooks")]
         if let Some(dev) = &self.dev {

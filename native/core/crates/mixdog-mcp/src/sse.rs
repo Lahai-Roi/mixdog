@@ -117,25 +117,30 @@ impl EventParser {
     pub(crate) fn push(&mut self, chunk: &[u8]) -> Vec<Event> {
         let prev_len = self.text.len();
         self.pending.extend_from_slice(chunk);
-        match std::str::from_utf8(&self.pending) {
-            Ok(text) => {
-                append_normalized(&mut self.text, &mut self.pending_cr, text);
-                self.pending.clear();
-                if self.pending.capacity() > BUFFER_RETAIN_BYTES {
-                    self.pending = Vec::new();
-                }
-            }
-            Err(error) => {
-                let valid = error.valid_up_to();
-                if valid > 0 {
-                    let text = std::str::from_utf8(&self.pending[..valid]).unwrap_or_default();
+        let mut decoded = 0;
+        while decoded < self.pending.len() {
+            let rest = &self.pending[decoded..];
+            match std::str::from_utf8(rest) {
+                Ok(text) => {
                     append_normalized(&mut self.text, &mut self.pending_cr, text);
-                    self.pending.drain(..valid);
+                    decoded = self.pending.len();
                 }
-                if self.pending.capacity() > BUFFER_RETAIN_BYTES && self.pending.len() <= BUFFER_RETAIN_BYTES {
-                    self.pending.shrink_to(BUFFER_RETAIN_BYTES);
+                Err(error) => {
+                    let valid = error.valid_up_to();
+                    if valid > 0 {
+                        let text = std::str::from_utf8(&rest[..valid]).unwrap_or_default();
+                        append_normalized(&mut self.text, &mut self.pending_cr, text);
+                        decoded += valid;
+                    }
+                    let Some(bad) = error.error_len() else { break };
+                    append_normalized(&mut self.text, &mut self.pending_cr, "\u{fffd}");
+                    decoded += bad;
                 }
             }
+        }
+        self.pending.drain(..decoded);
+        if self.pending.capacity() > BUFFER_RETAIN_BYTES {
+            self.pending.shrink_to_fit();
         }
         let mut consumed = 0;
         let mut search = if prev_len > 0 && self.text.as_bytes()[prev_len - 1] == b'\n' { prev_len - 1 } else { prev_len };
@@ -412,6 +417,18 @@ mod tests {
         let first = parser.push(b"\r\n\r\ndata: {\"a\":1}\ndata: 2\n\n");
         assert_eq!(first[0], Event { name: "endpoint".into(), data: "/messages?s=1".into() });
         assert_eq!(first[1], Event { name: "message".into(), data: "{\"a\":1}\n2".into() });
+    }
+
+    #[test]
+    fn invalid_utf8_is_replaced_without_losing_later_events_or_split_characters() {
+        let mut parser = EventParser::default();
+        let first = parser.push(b": \xff\n\ndata: a\xe2\x82!\xff\n\ndata: caf\xc3");
+        assert_eq!(first[0].data, "a\u{fffd}!\u{fffd}");
+        assert_eq!(parser.pending, [0xc3]);
+        let next = parser.push(b"\xa9\n\ndata: next\n\n");
+        assert_eq!(next[0].data, "café");
+        assert_eq!(next[1].data, "next");
+        assert!(parser.pending.is_empty());
     }
 
     #[test]

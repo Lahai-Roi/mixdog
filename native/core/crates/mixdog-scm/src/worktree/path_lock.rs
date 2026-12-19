@@ -1,11 +1,14 @@
 //! Node's cross-process advisory lock (`builtin/advisory-lock.mjs`, `withAdvisoryLocks`) for one path: a lock file
 //! created exclusively in the user's local mixdog directory, named by the hash of the target's real location (the
 //! name and the holder's token are the ones the Node and tool locks use, so every process of the user agrees on it),
-//! whose holder is probed for liveness so a crashed process never wedges its path.
+//! whose holder is probed for liveness so a crashed process never wedges its path. A stable OS-locked
+//! sidecar serializes publication, ownership and stale-token reclamation without changing that protocol.
 
 #![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "every std::fs call is the body of a lane job, bar the one unlink in Drop")]
 
 use std::ffi::OsString;
+use std::fs::File;
+use std::io;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -98,11 +101,55 @@ fn read_token(file: &Path) -> String {
     std::fs::read(file).map(|bytes| String::from_utf8_lossy(&bytes).trim().to_owned()).unwrap_or_default()
 }
 
+fn try_gate(marker: &Path) -> io::Result<Option<File>> {
+    let mut options = File::options();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE;
+        options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+    }
+    let file = options.open(marker.with_extension("mixdog-lock.guard"))?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::Storage::FileSystem::LOCKFILE_EXCLUSIVE_LOCK;
+        use windows_sys::Win32::Storage::FileSystem::LOCKFILE_FAIL_IMMEDIATELY;
+        use windows_sys::Win32::Storage::FileSystem::LockFileEx;
+        use windows_sys::Win32::System::IO::OVERLAPPED;
+
+        // SAFETY: zero is a valid OVERLAPPED for a synchronous lock starting at offset zero.
+        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+        // SAFETY: the file handle and descriptor remain valid for the nonblocking call.
+        let ok = unsafe { LockFileEx(file.as_raw_handle() as HANDLE, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &mut overlapped) };
+        if ok == 0 {
+            let error = io::Error::last_os_error();
+            return if error.raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32) { Ok(None) } else { Err(error) };
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+
+        // SAFETY: the file owns the descriptor until this lock is released by close.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let error = io::Error::last_os_error();
+            return if error.kind() == io::ErrorKind::WouldBlock { Ok(None) } else { Err(error) };
+        }
+    }
+    Ok(Some(file))
+}
+
 /// A held lock file, released on drop while it still carries this holder's token.
 #[must_use = "the path stays locked while the guard lives"]
 pub(crate) struct PathLock {
     file: PathBuf,
     token: String,
+    _gate: File,
 }
 
 impl Drop for PathLock {
@@ -114,8 +161,8 @@ impl Drop for PathLock {
 }
 
 enum Attempt {
-    Taken(PathBuf),
-    Held(PathBuf, String),
+    Taken(PathLock),
+    Held(PathBuf, String, Option<File>),
 }
 
 /// `${pid}.${randomBytes(8).toString('hex')}`: sixteen hex digits after the pid.
@@ -131,6 +178,10 @@ async fn try_create(lane: MaintenanceIo, dir: &Path, target: &Path, token: &str,
     on_lane(lane, cancel, move || -> std::io::Result<Attempt> {
         ensure_private_dir(&root)?;
         let file = lock_file_for(&root, &owned);
+        let Some(gate) = try_gate(&file)? else {
+            let held = read_token(&file);
+            return Ok(Attempt::Held(file, held, None));
+        };
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&file) {
             Ok(mut created) => {
                 use std::io::Write;
@@ -139,11 +190,11 @@ async fn try_create(lane: MaintenanceIo, dir: &Path, target: &Path, token: &str,
                     let _ = std::fs::remove_file(&file);
                     return Err(error);
                 }
-                Ok(Attempt::Taken(file))
+                Ok(Attempt::Taken(PathLock { file, token: mine, _gate: gate }))
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 let held = read_token(&file);
-                Ok(Attempt::Held(file, held))
+                Ok(Attempt::Held(file, held, Some(gate)))
             }
             Err(error) => Err(error),
         }
@@ -207,7 +258,6 @@ impl PathLock {
         Self::acquire_in(lane, &lock_directory(), target, TIMEOUT, cancel).await
     }
 
-    /// `acquireAdvisoryLock`, step for step (`advisory-lock.mjs:124-199`).
     async fn acquire_in(lane: MaintenanceIo, dir: &Path, target: &Path, timeout: Duration, cancel: &CancellationToken) -> Result<Self, ScmFailure> {
         let token = new_token();
         let deadline = std::time::Instant::now() + timeout;
@@ -216,16 +266,16 @@ impl PathLock {
             |file: &Path, pid: i64| ScmFailure::git(format!("Error: advisory lock timeout: {} ({}) held by pid {pid}", target.display(), file.display()));
         loop {
             let attempt = try_create(lane, dir, target, &token, cancel).await?;
-            let (file, held) = match attempt {
-                Attempt::Taken(file) => return Ok(Self { file, token }),
-                Attempt::Held(file, held) => {
+            let (file, held, gate) = match attempt {
+                Attempt::Taken(guard) => return Ok(guard),
+                Attempt::Held(file, held, gate) => {
                     #[cfg(test)]
                     test_signal::note_held(&file);
-                    (file, held)
+                    (file, held, gate)
                 }
             };
             let pid = holder_pid(&held);
-            if holder_dead(pid) {
+            if let Some(gate) = gate && holder_dead(pid) {
                 // Under load a live holder can probe dead once: pause, read again, and reclaim only when the
                 // holder is unchanged and dead on a second probe.
                 mixdog_rt::time::sleep(Duration::from_millis(50)).await;
@@ -241,6 +291,7 @@ impl PathLock {
                 if holder_dead(pid) {
                     let (stale, expected) = (file.clone(), held.clone());
                     on_lane(lane, cancel, move || {
+                        let _gate = gate;
                         if read_token(&stale) == expected {
                             let _ = std::fs::remove_file(&stale);
                         }
@@ -272,6 +323,24 @@ mod tests {
 
     fn lane() -> MaintenanceIo {
         mixdog_rt::testing::tokens().maintenance_io
+    }
+
+    #[tokio::test]
+    async fn stale_marker_cannot_be_reclaimed_while_another_handle_owns_the_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("folder");
+        let marker = lock_file_for(dir.path(), &target);
+        let cancel = CancellationToken::new();
+        std::fs::write(&marker, "0.stale").unwrap();
+        let reclaimer = try_gate(&marker).unwrap().unwrap();
+        let attempt = PathLock::acquire_in(lane(), dir.path(), &target, Duration::ZERO, &cancel).await;
+        assert!(attempt.is_err());
+        assert_eq!(read_token(&marker), "0.stale");
+        drop(reclaimer);
+        let owner = PathLock::acquire_in(lane(), dir.path(), &target, TIMEOUT, &cancel).await.unwrap();
+        assert!(try_gate(&marker).unwrap().is_none());
+        drop(owner);
+        assert!(try_gate(&marker).unwrap().is_some());
     }
 
     #[tokio::test]

@@ -770,7 +770,7 @@ pub async fn boot(tokens: &LaneTokens, data_dir: &Path, host: ExtHostConfig, giv
     let discovery_path = crate::discovery::path(&given.runtime_root);
     let record = BarrierRecord { version: mixdog_rt::app_version().to_owned(), update_text: given.update_text.clone() };
     let lifecycle: Arc<OnceLock<Arc<Lifecycle>>> = Arc::default();
-    let booted: Mutex<Option<Booting>> = Mutex::new(None);
+    let booted: Arc<Mutex<Option<Booting>>> = Arc::default();
     let init = {
         let (lifecycle, interrupt, booted) = (&lifecycle, &interrupt, &booted);
         async move {
@@ -788,8 +788,17 @@ pub async fn boot(tokens: &LaneTokens, data_dir: &Path, host: ExtHostConfig, giv
     let behind: Arc<Mutex<Option<Behind>>> = Arc::default();
     let migrate = {
         let (data_dir, runtime, behind) = (data_dir.to_path_buf(), tokio::runtime::Handle::current(), behind.clone());
+        let booted = booted.clone();
         let tokens = *tokens;
         move |on_migrating| {
+            // Reserve the handoff after the verdict wait, before migration can acquire a host that needs closing.
+            let _flight = booted
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_mut()
+                .ok_or("migration began before the control listener")?
+                .composition()
+                .map_err(|error| error.to_string())?;
             let left = migrate_data(&data_dir, host, tokens, &runtime, on_migrating)?;
             *behind.lock().unwrap_or_else(PoisonError::into_inner) = left;
             Ok(())
@@ -823,7 +832,16 @@ pub async fn boot(tokens: &LaneTokens, data_dir: &Path, host: ExtHostConfig, giv
     let started = match outcome {
         Ok(started) => started,
         Err(error) => {
-            abandon(tokens, booting.map(|booting| booting.discovery), behind).await;
+            let discovery = booting.as_ref().filter(|booting| !crate::serving::releasing(&booting.lifecycle)).map(|booting| booting.discovery.clone());
+            abandon(tokens, discovery, behind).await;
+            if let Some(booting) = booting
+                && crate::serving::releasing(&booting.lifecycle)
+            {
+                let exited = booting.exited();
+                drop(booting);
+                exited.cancelled().await;
+                return Err(ServeError::StoppedDuringStartup("lifecycle stop"));
+            }
             return Err(error);
         }
     };

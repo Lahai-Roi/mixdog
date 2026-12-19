@@ -2998,6 +2998,7 @@ struct ReclaimGate {
 
 struct DelegatingTurnReview {
     inner: Arc<dyn mixdog_core_api::turn_review::TurnReviewApi>,
+    classify_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     before_prepare: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     before_reclaim: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     reclaim_gate: Mutex<Option<ReclaimGate>>,
@@ -3009,6 +3010,7 @@ impl DelegatingTurnReview {
     fn new(inner: Arc<dyn mixdog_core_api::turn_review::TurnReviewApi>) -> Self {
         Self {
             inner,
+            classify_gate: Mutex::new(None),
             before_prepare: Mutex::new(None),
             before_reclaim: Mutex::new(None),
             reclaim_gate: Mutex::new(None),
@@ -3175,6 +3177,11 @@ impl mixdog_core_api::turn_review::TurnReviewApi for DelegatingTurnReview {
         session_id: &str,
         operation_id: &str,
     ) -> Result<mixdog_core_api::turn_review::UndoClassification, mixdog_core_api::turn_review::UndoToPointError> {
+        let gate = self.classify_gate.lock().unwrap().take();
+        if let Some((entered, release)) = gate {
+            let _ = entered.send(());
+            let _ = release.await;
+        }
         self.inner.classify_undo_to_point(session_id, operation_id).await
     }
     async fn resume_undo_to_point(
@@ -3204,6 +3211,70 @@ impl mixdog_core_api::turn_review::TurnReviewApi for DelegatingTurnReview {
         }
         self.inner.reclaim_undo_to_point(session_id, operation_id, target).await
     }
+}
+
+async fn cold_recovery_at_classification(op: &str) -> (UndoTestEnv, Arc<SessionHandle>, oneshot::Sender<()>) {
+    let mut env = UndoTestEnv::new();
+    let handle = env.start_thread().await;
+    env.plan_edits("t1", vec![("a.txt", Some("v1\n"))]);
+    env.run_turn(&handle, "t1", "sub-1").await;
+    env.plan_edits("t2", vec![("a.txt", Some("v2\n"))]);
+    let sub2 = env.run_turn(&handle, "t2", "sub-2").await;
+    let preview = env.preview(&handle, &sub2).await;
+    let id = handle.id.clone();
+    arm_undo_crash(id.as_str(), op, UndoCrashPoint::AfterInstallingPersistedBeforeFiles);
+    let result = env.execute(&handle, &preview.position, &preview.preview_token, UndoMode::ConversationAndFiles, op).await;
+    clear_undo_crash(id.as_str(), op);
+    assert!(result.is_err());
+    drop(handle);
+    env.directory.shutdown().await;
+
+    let (entered, classifying) = oneshot::channel();
+    let (resume, release) = oneshot::channel();
+    let wrapper = Arc::new(DelegatingTurnReview::new(Arc::new(test_review(&env.review_dir))));
+    *wrapper.classify_gate.lock().unwrap() = Some((entered, release));
+    let mut parts = env.rig.deps_parts(env.rig.store.clone());
+    parts.turn_review = wrapper;
+    env.directory = Arc::new(SessionDirectory::new(Arc::new(parts)));
+    let (cold, opened) = env.directory.retain(&id).await.unwrap().unwrap();
+    assert!(opened);
+    mixdog_rt::time::timeout(Duration::from_secs(10), classifying).await.expect("recovery started").unwrap();
+    (env, cold, resume)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn close_waits_for_undo_recovery_but_not_for_the_user_to_resolve_needs_attention() {
+    let (env, cold, resume) = cold_recovery_at_classification("op-cold-attention").await;
+    env.write_ws("a.txt", "third version\n");
+    let (ack, mut closed) = oneshot::channel();
+    cold.cell.deliver(super::control::Ctl::Closed(ack));
+    caught_up(&cold).await;
+    assert!(matches!(closed.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+    resume.send(()).unwrap();
+    mixdog_rt::time::timeout(Duration::from_secs(10), closed).await.expect("close answered").unwrap();
+    assert!(env.directory.handle(&cold.id).is_none());
+    let pending = cold.cell.view.load_full().state.pending_undo.clone().unwrap();
+    assert_eq!(pending.phase, PendingUndoPhase::NeedsAttention);
+    assert_eq!(env.read_ws("a.txt").as_deref(), Some("third version\n"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cold_and_idle_releases_wait_for_undo_recovery_to_settle_before_eviction() {
+    let (env, cold, resume) = cold_recovery_at_classification("op-cold").await;
+    let id = cold.id.clone();
+    let (ack, decided) = oneshot::channel();
+    cold.inbox.send(super::actor::Inbox::ColdRelease(ack)).await.expect("cold release");
+    decided.await.unwrap();
+    assert!(env.directory.handle(&id).is_some());
+    env.directory.release(&id).await;
+    assert!(Arc::ptr_eq(&cold.cell, &env.directory.handle(&id).unwrap().cell));
+    resume.send(()).unwrap();
+    wait_for_undo_unlock(&cold).await;
+    assert_eq!(env.read_ws("a.txt").as_deref(), Some("v1\n"));
+    let pending = cold.cell.view.load_full().state.pending_undo.clone().unwrap();
+    assert_eq!(pending.receipt.as_ref().map(|r| &r.outcome), Some(&UndoOutcome::Committed));
+    env.directory.release(&id).await;
+    assert!(env.directory.handle(&id).is_none());
 }
 
 /// Round-3 item 4 regression: when reclaim declines to delete because the workspace is not verified
