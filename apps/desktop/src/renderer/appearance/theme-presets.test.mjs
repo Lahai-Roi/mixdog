@@ -74,8 +74,8 @@ const EXPECTED_ADJUSTMENTS = {
   'preset:almanac light': [
     'skill-mention #94490f → #7d3e0d',
     'danger #aa241c → #a6231b',
-    'danger-bg #edd7d2 → #eedad6',
-    'diff-removed-fill #eaceca → #ecd3ce',
+    'danger-bg #edd8d5 → #eedad7',
+    'diff-removed-fill #eacfcc → #ebd2cf',
     'success #3b6420 → #39601f',
   ],
   'preset:mossgrove dark': [

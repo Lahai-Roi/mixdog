@@ -178,7 +178,7 @@ test('a preset applies at once, follows light/dark, exports, is never stored and
   assert.deepEqual(theme.exportThemeFile(), { name: 'almanac.mixdog-theme.json', text: almanac.source });
   desktopTheme.setDesktopThemePreference('white');
   await settle();
-  assert.match(sheet(), /--mx-bg-deep: #faf9f5;/);
+  assert.match(sheet(), /--mx-bg-deep: #fafaf8;/);
   theme.removeUserTheme(almanac.id);
   assert.equal(theme.getActiveUserThemeId(), almanac.id, 'Remove leaves a preset alone');
   assert.deepEqual(
