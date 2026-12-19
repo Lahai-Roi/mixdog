@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import React, { act } from 'react';
 import { installTestDom } from '../test-support/test-dom.mjs';
@@ -688,23 +689,8 @@ const withAgyBinary = (t, binary) => {
   return { ...SETUP, oauth: [...SETUP.oauth, { id: 'acp-antigravity', name: 'Antigravity ACP', binary }] };
 };
 
-test('the Antigravity ACP build shows what is installed, pending and kept, and its controls refresh the setup', async (t) => {
-  const setup = withAgyBinary(t, {
-    external: false,
-    installedVersion: '1.6.0',
-    checkedAt: 1_700_000_000_000,
-    latestCheckedAt: 1_700_000_600_000,
-    policy: 'manual',
-    latestVersion: '1.7.0',
-    updateAvailable: '1.7.0',
-    pendingVersion: '1.7.0',
-    pendingRollback: false,
-    rollbackVersion: '1.5.9',
-    runningVersions: ['1.6.0', '1.5.9'],
-    hostsIdle: false,
-  });
-  const { mount, unmount } = await mountPanel(t, setup);
-  const calls = [];
+const mountAgyBinary = async (t, binary, calls = []) => {
+  const { mount, unmount } = await mountPanel(t, withAgyBinary(t, binary));
   window.mixdogDesktop.sections = {
     core: async () => false,
     snapshot: async () => ({ status: 'open', entries: [], epoch: 0 }),
@@ -713,50 +699,134 @@ test('the Antigravity ACP build shows what is installed, pending and kept, and i
   };
   await unmount();
   await mount();
-  const group = document.querySelector('.settings-agy-binary');
+  return document.querySelector('.settings-agy-binary');
+};
+
+const agyActionLabels = (group) =>
+  [...group.querySelectorAll('.settings-resource-actions button')].map((button) => button.textContent.trim());
+
+test('the Antigravity ACP build shows what is installed, running, pending and kept, and its controls refresh the setup', async (t) => {
+  const calls = [];
+  const group = await mountAgyBinary(
+    t,
+    {
+      external: false,
+      installedVersion: '1.6.0',
+      checkedAt: 1_700_000_000_000,
+      latestCheckedAt: 1_700_000_600_000,
+      policy: 'manual',
+      latestVersion: '1.7.0',
+      updateAvailable: '1.7.0',
+      pendingVersion: '1.7.0',
+      pendingRollback: false,
+      rollbackVersion: '1.5.9',
+      runningVersions: ['1.6.0', '1.5.9'],
+      hostsIdle: false,
+    },
+    calls
+  );
   assert.equal(group.querySelector('h3').textContent, 'Antigravity CLI build');
-  assert.ok(group.textContent.includes('Version 1.6.0'));
-  assert.ok(group.textContent.includes('Version 1.7.0 switches in once Antigravity is idle'));
+  assert.equal(group.querySelector('.settings-resource-title b').textContent, 'Installed version: 1.6.0');
+  const lines = [...group.querySelectorAll('.settings-agy-binary-status li')].map((li) => li.textContent);
+  assert.deepEqual(lines, [
+    'Running version: 1.6.0, 1.5.9',
+    'Version 1.6.0 applies after Antigravity restarts',
+    'Version 1.7.0 switches in once Antigravity is idle',
+    `Last checked ${new Date(1_700_000_600_000).toLocaleString()}`,
+  ]);
   assert.ok(!group.textContent.includes('Version 1.7.0 is available'), 'a pending build is not offered again');
-  assert.ok(group.textContent.includes('Running build 1.6.0, 1.5.9'), 'every running build is named, the installed one too');
-  assert.ok(group.textContent.includes(`Last checked ${new Date(1_700_000_600_000).toLocaleString()}`), 'the latest check is shown');
   assert.ok(!group.textContent.includes(new Date(1_700_000_000_000).toLocaleString()));
+  assert.ok(group.querySelector('li.is-notice')?.textContent.includes('applies after Antigravity restarts'));
+  assert.deepEqual(
+    agyActionLabels(group),
+    ['Install update', 'Roll back to 1.5.9', 'Check now'],
+    'Roll back sits just left of Check now'
+  );
+  assert.equal(buttonIn(group, 'Install update').disabled, true, 'the queued build leaves nothing to install');
   const policy = group.querySelector('select[aria-label="Update policy"]');
   assert.equal(policy.value, 'manual');
-  await click(buttonIn(group, 'Install update'));
   await click(buttonIn(group, 'Roll back to 1.5.9'));
+  await click(buttonIn(group, 'Check now'));
   await act(async () => {
     policy.value = 'hold';
     policy.dispatchEvent(new window.Event('change', { bubbles: true }));
   });
   assert.deepEqual(calls, [
-    ['account/refreshProviderSetup', { antigravityBinaryAction: 'update' }],
     ['account/refreshProviderSetup', { antigravityBinaryAction: 'rollback' }],
+    ['account/refreshProviderSetup', { antigravityBinaryAction: 'check' }],
     ['account/refreshProviderSetup', { antigravityBinaryAction: 'setPolicy', antigravityBinaryPolicy: 'hold' }],
   ]);
 });
 
+test('Install update is offered only for an available build not yet queued', async (t) => {
+  const calls = [];
+  const group = await mountAgyBinary(
+    t,
+    {
+      installedVersion: '1.6.0',
+      policy: 'auto',
+      latestVersion: '1.7.0',
+      updateAvailable: '1.7.0',
+      runningVersions: ['1.6.0'],
+      hostsIdle: true,
+    },
+    calls
+  );
+  assert.ok(group.textContent.includes('Version 1.7.0 is available'));
+  assert.ok(
+    group.textContent.includes('Running version: same as installed'),
+    'a matching running build is not named twice'
+  );
+  assert.ok(!group.textContent.includes('applies after Antigravity restarts'));
+  assert.equal(group.querySelector('li.is-notice'), null);
+  assert.deepEqual(agyActionLabels(group), ['Install update', 'Check now']);
+  const install = buttonIn(group, 'Install update');
+  assert.equal(install.disabled, false);
+  await click(install);
+  assert.deepEqual(calls, [['account/refreshProviderSetup', { antigravityBinaryAction: 'update' }]]);
+});
+
+test('an up-to-date Antigravity ACP build keeps Install update off and says so', async (t) => {
+  const group = await mountAgyBinary(t, {
+    installedVersion: '1.7.0',
+    policy: 'auto',
+    latestVersion: '1.7.0',
+    runningVersions: [],
+    hostsIdle: true,
+  });
+  assert.ok(group.textContent.includes('Up to date'));
+  assert.ok(!group.textContent.includes('Running version'), 'no running line while nothing runs');
+  assert.equal(buttonIn(group, 'Install update').disabled, true);
+  assert.equal(buttonIn(group, 'Check now').disabled, false);
+});
+
 test('a held Antigravity ACP build refuses Install update until the hold is released', async (t) => {
-  const setup = withAgyBinary(t, {
+  const group = await mountAgyBinary(t, {
     installedVersion: '1.5.9',
     policy: 'hold',
+    latestVersion: '1.6.0',
+    updateAvailable: '1.6.0',
     rollbackVersion: '1.6.0',
     runningVersions: [],
     hostsIdle: true,
   });
-  const { mount, unmount } = await mountPanel(t, setup);
-  window.mixdogDesktop.sections = {
-    core: async () => false,
-    snapshot: async () => ({ status: 'open', entries: [], epoch: 0 }),
-    subscribe: () => () => {},
-    call: async () => undefined,
-  };
-  await unmount();
-  await mount();
-  const group = document.querySelector('.settings-agy-binary');
   assert.ok(group.textContent.includes('Held: updates stay off until you release the hold.'));
   assert.equal(buttonIn(group, 'Install update').disabled, true);
   assert.equal(group.querySelector('select[aria-label="Update policy"]').value, 'hold');
+});
+
+test('the Antigravity CLI build row stacks its controls under the version lines and wraps them', () => {
+  const css = readFileSync(new URL('../desktop/17-settings.css', import.meta.url), 'utf8');
+  const rule = (selector) => {
+    const start = css.indexOf(`${selector} {`);
+    assert.notEqual(start, -1, `${selector} is styled`);
+    return css.slice(start, css.indexOf('}', start));
+  };
+  assert.match(rule('.settings-resource.settings-agy-binary-row'), /grid-template-columns: minmax\(0, 1fr\);/);
+  const actions = rule('.settings-agy-binary-row .settings-resource-actions');
+  assert.match(actions, /flex-wrap: wrap;/);
+  assert.match(actions, /min-width: 0;/);
+  assert.match(rule('.settings-agy-binary-status li'), /overflow-wrap: anywhere;/);
 });
 
 test('an external Antigravity CLI binary is named as such, with no version and no controls', async (t) => {

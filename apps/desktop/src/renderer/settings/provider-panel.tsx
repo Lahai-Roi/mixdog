@@ -496,31 +496,49 @@ function AntigravityBinaryGroup({ binary }: { binary: RecordValue }) {
   }
   const checkTimes = [binary.latestCheckedAt, binary.checkedAt].filter((time): time is number => typeof time === 'number');
   const checkedAt = checkTimes.length > 0 ? new Date(Math.max(...checkTimes)).toLocaleString() : '';
-  const meta = [
-    checkedAt && t('Last checked {{time}}', { time: checkedAt }),
+  // `updateAvailable` is only ever newer than the installed build; one already queued as pending needs no install.
+  const installable = Boolean(available) && available !== pendingVersion && policy !== 'hold';
+  const outdated = Boolean(installed) && running.some((version) => version !== installed);
+  const restartNote = outdated
+    ? t('Version {{version}} applies after Antigravity restarts', { version: installed })
+    : '';
+  const status = [
+    running.length > 0 &&
+      (outdated
+        ? t('Running version: {{version}}', { version: running.join(', ') })
+        : t('Running version: same as installed')),
+    restartNote,
     available && !pendingVersion && t('Version {{version}} is available', { version: available }),
     pendingVersion && t('Version {{version}} switches in once Antigravity is idle', { version: pendingVersion }),
-    running.length > 0 && t('Running build {{version}}', { version: running.join(', ') }),
+    installed && !available && !pendingVersion && text(binary.latestVersion) && t('Up to date'),
     policy === 'hold' && t('Held: updates stay off until you release the hold.'),
-  ]
-    .filter(Boolean)
-    .join(' · ');
+    checkedAt && t('Last checked {{time}}', { time: checkedAt }),
+  ].filter((line): line is string => Boolean(line));
   const policyLabels = { auto: t('Auto'), manual: t('Manual'), hold: t('Hold') };
   const error = failure || text(binary.lastError);
   return (
     <Group className="settings-agy-binary" title={t('Antigravity CLI build')}>
-      <ResourceRow
-        title={installed ? t('Version {{version}}', { version: installed }) : t('Not installed')}
-        meta={meta}
-        actions={
-          controls && (
-            <>
-              <ActionButton disabled={working} onClick={() => void send({ antigravityBinaryAction: 'check' })}>
-                {t('Check now')}
-              </ActionButton>
+      <div className="settings-resource settings-agy-binary-row">
+        <div>
+          <div className="settings-resource-title">
+            <b>{installed ? t('Installed version: {{version}}', { version: installed }) : t('Not installed')}</b>
+          </div>
+          {status.length > 0 && (
+            <ul className="settings-agy-binary-status">
+              {status.map((line) => (
+                <li key={line} className={line === restartNote ? 'is-notice' : undefined}>
+                  {line}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+        {controls && (
+          <div className="settings-resource-control">
+            <div className="settings-resource-actions">
               <ActionButton
                 primary
-                disabled={working || policy === 'hold'}
+                disabled={working || !installable}
                 onClick={() => void send({ antigravityBinaryAction: 'update' })}
               >
                 {t('Install update')}
@@ -530,6 +548,9 @@ function AntigravityBinaryGroup({ binary }: { binary: RecordValue }) {
                   {t('Roll back to {{version}}', { version: rollback })}
                 </ActionButton>
               )}
+              <ActionButton disabled={working} onClick={() => void send({ antigravityBinaryAction: 'check' })}>
+                {t('Check now')}
+              </ActionButton>
               <select
                 aria-label={t('Update policy')}
                 value={policy}
@@ -547,10 +568,10 @@ function AntigravityBinaryGroup({ binary }: { binary: RecordValue }) {
                   </option>
                 ))}
               </select>
-            </>
-          )
-        }
-      />
+            </div>
+          </div>
+        )}
+      </div>
       {error && (
         <p className="settings-error" role="alert">
           {error}

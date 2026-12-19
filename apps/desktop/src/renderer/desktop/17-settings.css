@@ -423,6 +423,7 @@
 .settings-provider-secret input,
 .settings-custom-provider-form input:not([type="checkbox"]),
 .settings-custom-provider-form select,
+.settings-agy-binary-row select,
 .settings-oauth-code input,
 .settings-oauth-url textarea {
   box-sizing: border-box;
@@ -739,6 +740,56 @@
 .settings-resource-actions .settings-action {
   min-height: 28px;
   padding-inline: 11px;
+}
+/* Antigravity CLI build: the version lines read whole and the buttons and
+   policy take the full line under them, wrapping between controls, so none
+   of them is squeezed into the narrow value column beside the text. */
+.settings-resource.settings-agy-binary-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  row-gap: 10px;
+}
+.settings-agy-binary-row > div:first-child,
+.settings-agy-binary-row > .settings-resource-control {
+  width: 100%;
+  min-width: 0;
+}
+.settings-agy-binary-row > .settings-resource-control {
+  justify-content: flex-start;
+}
+.settings-agy-binary-row .settings-resource-actions {
+  width: 100%;
+  min-width: 0;
+  flex-wrap: wrap;
+  justify-content: flex-start;
+  gap: 8px;
+}
+/* A label wider than the line wraps in its button; no overflow clip, which would cut the mobile ::after hit frame. */
+.settings-agy-binary-row .settings-resource-actions > :is(.settings-action, select) {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.settings-agy-binary-status {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-meta);
+}
+.settings-agy-binary-status li {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.settings-agy-binary-status li.is-notice {
+  color: var(--mx-text);
 }
 /* Scheduled-tasks page (sidebar → Schedules): full main-pane list. */
 .schedules-pane {
