@@ -172,10 +172,10 @@ async fn display_rows(
     on_lane_wait(deps.lanes.cpu, &token, move |lane| {
         let mut shown = Vec::new();
         let mut stored_ids = Vec::new();
-        for (at, record) in records.iter().enumerate() {
+        for (at, record) in records.into_iter().enumerate() {
             let end = end_of(&decor, at);
-            let own = transcript.rows_as(lane, record, end);
-            stored_ids.extend(canonical_ids_for(record, end, &own));
+            let own = transcript.rows_as(lane, &record, end);
+            stored_ids.extend(canonical_ids_for(&record, end, &own));
             decorate(&mut shown, own, decor.get(at));
         }
         (shown, stored_ids)
@@ -1005,11 +1005,24 @@ fn items_read(
     Ok(Reply::Value(serde_json::to_value(ThreadItemsReadResponse { items: found }).expect("protocol types serialize")))
 }
 
-fn turns_list(items: &[ThreadItem], p: ThreadTurnsListParams, active: Option<String>) -> Result<Reply, CoreError> {
-    turns_page(turns_of(items, active.as_deref()), p)
+fn turns_list(items: Vec<ThreadItem>, p: ThreadTurnsListParams, active: Option<String>) -> Result<Reply, CoreError> {
+    turns_page(turn_summaries(&items, active.as_deref()), p, items)
 }
 
-fn turns_page(mut turns: Vec<Turn>, p: ThreadTurnsListParams) -> Result<Reply, CoreError> {
+fn attach_turn_items(turns: &mut [Turn], items: Vec<ThreadItem>) {
+    let slots: std::collections::HashMap<&str, usize> = turns.iter().enumerate().map(|(at, turn)| (turn.id.as_str(), at)).collect();
+    let mut grouped = vec![Vec::new(); turns.len()];
+    for item in items {
+        if let Some(&at) = meta(&item).turn_id.as_ref().and_then(|id| slots.get(id.as_str())) {
+            grouped[at].push(item);
+        }
+    }
+    for (turn, rows) in turns.iter_mut().zip(grouped) {
+        turn.items = Some(rows);
+    }
+}
+
+fn turns_page(mut turns: Vec<Turn>, p: ThreadTurnsListParams, items: Vec<ThreadItem>) -> Result<Reply, CoreError> {
     let limit = match p.limit {
         None => TURNS_PAGE,
         Some(n) if n >= 1 => n as usize,
@@ -1026,10 +1039,8 @@ fn turns_page(mut turns: Vec<Turn>, p: ThreadTurnsListParams) -> Result<Reply, C
     let more = data.len() > limit;
     data.truncate(limit);
     let next_cursor = data.last().filter(|_| more).map(|t| t.id.as_str().to_owned());
-    if p.items_view != Some(true) {
-        for turn in &mut data {
-            turn.items = None;
-        }
+    if p.items_view == Some(true) {
+        attach_turn_items(&mut data, items);
     }
     Ok(Reply::Value(serde_json::to_value(ThreadTurnsListResponse { data, next_cursor }).expect("protocol types serialize")))
 }
@@ -1338,23 +1349,20 @@ pub(super) fn final_answer(rows: &[Value], busy: bool, started_at: i64, result: 
 /// The turns of a history, oldest first, as its items group them: a turn is the items that
 /// name it, its status the end it carries (D-reads-2: a turn with none is in progress while it
 /// is the thread's active run, else it was cut short: interrupted).
-pub(super) fn turns_of(items: &[ThreadItem], active: Option<&str>) -> Vec<Turn> {
+fn turn_summaries(items: &[ThreadItem], active: Option<&str>) -> Vec<Turn> {
     let mut turns: Vec<Turn> = Vec::new();
+    let mut by_id = std::collections::HashMap::new();
     for item in items {
         let Some(id) = meta(item).turn_id.as_ref() else { continue };
-        let at = match turns.iter().position(|t| t.id.as_str() == id.as_str()) {
-            Some(at) => at,
-            None => {
-                turns.push(turn_shell(id, meta(item).at, active));
-                turns.len() - 1
-            }
-        };
+        let at = *by_id.entry(id.as_str()).or_insert_with(|| {
+            turns.push(turn_shell(id, meta(item).at, active));
+            turns.len() - 1
+        });
         let turn = &mut turns[at];
         if let Some(position) = history_position(item) {
             turn.start_position.get_or_insert_with(|| position.to_owned());
             turn.end_position = Some(position.to_owned());
         }
-        turn.items.get_or_insert_with(Vec::new).push(item.clone());
         fold_turn_end(turn, item, false, false);
     }
     turns
@@ -1549,7 +1557,8 @@ mod tests {
             { "type": "userMessage", "id": "u4", "displayText": "d", "content": [], "countsForPromptHistory": true, "meta": { "turnId": "t4", "at": 60 } },
             { "type": "turnEnd", "id": "e5", "status": "cancelled", "elapsedMs": 1, "meta": { "turnId": "t5", "at": 70 } },
         ]));
-        let turns = turns_of(&history, Some("t4"));
+        let mut turns = turn_summaries(&history, Some("t4"));
+        attach_turn_items(&mut turns, history.clone());
         let seen: Vec<(String, TurnStatus, Option<i64>, Option<i64>, usize)> =
             turns.iter().map(|t| (t.id.as_str().to_owned(), t.status.clone(), t.started_at, t.completed_at, t.items.as_ref().map_or(0, Vec::len))).collect();
         assert_eq!(
@@ -1588,7 +1597,7 @@ mod tests {
         for (item, (iid, row)) in history.iter_mut().zip([("r1", 0), ("r1", 1), ("r2", 0), ("r3", 0)]) {
             mark_history_position(item, iid, row);
         }
-        let turns = turns_of(&history, None);
+        let turns = turn_summaries(&history, None);
         let positions: Vec<(Option<&str>, Option<&str>)> = turns.iter().map(|turn| (turn.start_position.as_deref(), turn.end_position.as_deref())).collect();
         assert_eq!(positions, [(Some("h1:0:r1"), Some("h1:0:r2")), (Some("h1:0:r3"), Some("h1:0:r3"))]);
         let mut scan = TurnMetadata::default();
@@ -1607,7 +1616,7 @@ mod tests {
             { "type": "turnEnd", "id": "e2", "status": "done", "elapsedMs": 1, "meta": { "turnId": "t2" } },
             { "type": "turnEnd", "id": "e3", "status": "done", "elapsedMs": 1, "meta": { "turnId": "t3" } },
         ]));
-        let page = |params: Value| match turns_list(&history, serde_json::from_value(params).expect("params"), None).expect("page") {
+        let page = |params: Value| match turns_list(history.clone(), serde_json::from_value(params).expect("params"), None).expect("page") {
             Reply::Value(v) => v,
             _ => panic!("a value"),
         };
@@ -1620,7 +1629,23 @@ mod tests {
         assert_eq!(ids(&second), ["t1"]);
         assert!(second.get("nextCursor").is_none());
         assert_eq!(second["data"][0]["items"].as_array().map(Vec::len), Some(1));
-        assert!(turns_list(&history, serde_json::from_value(json!({ "threadId": "x", "cursor": "nope" })).unwrap(), None).is_err());
+        assert!(turns_list(history, serde_json::from_value(json!({ "threadId": "x", "cursor": "nope" })).unwrap(), None).is_err());
+    }
+
+    #[test]
+    fn a_selected_turn_collects_interleaved_items_in_original_order() {
+        let history = items(json!([
+            { "type": "agentMessage", "id": "a", "text": "first", "meta": { "turnId": "left" } },
+            { "type": "agentMessage", "id": "b", "text": "other", "meta": { "turnId": "right" } },
+            { "type": "agentMessage", "id": "z", "text": "outside" },
+            { "type": "turnEnd", "id": "c", "status": "done", "elapsedMs": 1, "meta": { "turnId": "left" } }
+        ]));
+        let params = serde_json::from_value(json!({ "threadId": "x", "limit": 1, "cursor": "right", "itemsView": true })).unwrap();
+        let Reply::Value(page) = turns_list(history, params, None).unwrap() else { panic!("a value") };
+        assert_eq!(page["data"][0]["id"], "left");
+        let rows = page["data"][0]["items"].as_array().unwrap();
+        assert_eq!(rows.iter().map(|row| row["id"].as_str().unwrap()).collect::<Vec<_>>(), ["a", "c"]);
+        assert!(page.get("nextCursor").is_none());
     }
 
     fn history_of(sizes: &[usize]) -> Vec<(ThreadItem, usize)> {
@@ -1773,7 +1798,11 @@ impl DirInner {
             return self.read_turns(id, params(req, "ThreadTurnsListParams")?, &req.ctx.cancel).await;
         }
         let History { rows, stored_ids } = history(&self.deps, id).await?;
-        let mut items: Vec<ThreadItem> = rows.iter().map(|(item, _)| item.clone()).collect();
+        if req.method.as_str() == "thread/modelMessages/list" {
+            drop((rows, stored_ids));
+            return self.model_messages_list(id, params(req, "ThreadModelMessagesListParams")?).await;
+        }
+        let mut items: Vec<ThreadItem> = rows.into_iter().map(|(item, _)| item).collect();
         self.open_running(id, items.iter_mut());
         match req.method.as_str() {
             "thread/items/read" => {
@@ -1782,7 +1811,6 @@ impl DirInner {
                 items_read(id, &items, &stored_ids, live_shown, params(req, "ThreadItemsReadParams")?)
             }
             "thread/attachment/list" => attachment_list(&items, params(req, "ThreadPageParams")?),
-            "thread/modelMessages/list" => self.model_messages_list(id, params(req, "ThreadModelMessagesListParams")?).await,
             _ => unreachable!("`serves` admits only these methods"),
         }
     }
@@ -1819,7 +1847,7 @@ impl DirInner {
             && let Some(scan) = read_turn_metadata(&self.deps, id, cancel).await?
         {
             check_turn_read_cancel(cancel)?;
-            return turns_page(scan.finish(self.active_turn(id).as_deref()), p);
+            return turns_page(scan.finish(self.active_turn(id).as_deref()), p, Vec::new());
         }
         check_turn_read_cancel(cancel)?;
         let (store, thread, io_cancel) = (self.deps.store.clone(), id.clone(), cancel.clone());
@@ -1836,7 +1864,7 @@ impl DirInner {
         .await??;
         check_turn_read_cancel(cancel)?;
         self.open_running(id, items.iter_mut());
-        turns_list(&items, p, self.active_turn(id))
+        turns_list(items, p, self.active_turn(id))
     }
 
     /// Projects loaded provisional tool-call identities (`call:*` ids and timestamps) onto stored rows so read RPCs
@@ -1895,19 +1923,20 @@ impl DirInner {
             thread: id.clone(),
             input: ItemId::from(String::new()),
         };
-        let messages: Vec<Value> = context
-            .read()
-            .await?
+        let rows = context.read().await?;
+        let start = usize::try_from(p.start).unwrap_or(usize::MAX);
+        let mut reply = json!({ "messageCount": rows.len() });
+        let messages = rows
             .into_iter()
+            .skip(start)
+            .take(p.limit.map_or(usize::MAX, |n| n as usize))
             .map(|(_, mut message)| {
                 mixdog_agent::interrupt::without_recovery_mark(&mut message);
                 message
             })
             .collect();
-        let start = usize::try_from(p.start).unwrap_or(usize::MAX);
-        let rest = messages.get(start..).unwrap_or_default();
-        let take = p.limit.map_or(rest.len(), |n| (n as usize).min(rest.len()));
-        Ok(Reply::Value(json!({ "messageCount": messages.len(), "messages": rest[..take] })))
+        reply["messages"] = Value::Array(messages);
+        Ok(Reply::Value(reply))
     }
 }
 

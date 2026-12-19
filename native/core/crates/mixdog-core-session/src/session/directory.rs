@@ -335,12 +335,14 @@ fn fold_opened(lane: &InLane<CpuInteractive>, deps: &SessionDeps, log: OpenedLog
             }
         }
     };
+    let mut archived = log.archived;
+    archived.sort_unstable();
     for (index, (ordinal, item)) in log.window.into_iter().enumerate() {
         show_dividers(&mut state, &mut tail_units, index);
         let started = || item.turn.as_ref().and_then(|turn| state.turn_ends.get(turn.as_str())).copied();
         let end = ends.get(item.iid.as_str()).copied().or_else(started);
         let shown = deps.transcript.items_as(lane, &item, end);
-        let is_archived = log.archived.contains(&ordinal);
+        let is_archived = archived.binary_search(&ordinal).is_ok();
         let mut shared = Vec::with_capacity(shown.len());
         let mut unit_items = Vec::new();
         let mut updates: Vec<Arc<mixdog_protocol::ThreadItem>> = Vec::new();

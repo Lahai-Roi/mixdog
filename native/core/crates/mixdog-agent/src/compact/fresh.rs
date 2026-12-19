@@ -15,6 +15,7 @@ use serde_json::Value as JsonValue;
 use sha2::Digest;
 use sha2::Sha256;
 
+use super::estimate::MeasuredHistory;
 use super::execution_tail::MessageRows;
 use super::execution_tail::TailContext;
 use super::execution_tail::TailOptions;
@@ -454,9 +455,10 @@ pub(super) struct Source_ {
 
 pub(super) async fn split_fresh_source(ctx: &FreshContext<'_>, messages: &[AgentMessage]) -> Source_ {
     let preserves_indices = !messages.iter().any(|m| m.role() == Role::Tool || !m.tool_calls().is_empty());
-    let redacted = super::redact::redact_tool_call_secrets(&sanitized(messages));
+    let mut redacted = sanitized(messages);
+    super::redact::redact_tool_call_secrets_in_place(&mut redacted);
     let preserves_indices = preserves_indices && redacted.len() == messages.len();
-    let split = split_protected_context_indexed(&redacted);
+    let split = split_protected_context_indexed(redacted);
     // A recovery or file-restore reminder right after the system prompt reads as protected
     // prefix and would outlive every pass; it belongs to the conversation.
     let is_recovery = |m: &AgentMessage| matches!(m.source, Some(Source::CompactExecutionRecovery | Source::CompactFileRestore));
@@ -509,26 +511,28 @@ pub(super) async fn split_fresh_source(ctx: &FreshContext<'_>, messages: &[Agent
     Source_ { protected_prefix, previous_summary, previous_ack, previous_file_restore, live, live_input_indices, skill_window_start }
 }
 
-fn sha16(text: &str) -> String {
-    let digest = Sha256::digest(text.as_bytes());
-    digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
-}
-
 /// `messages=N sha256=… roles=…`: the header names the history the summary
 /// replaced.
 pub(super) fn compact_header(rows: &dyn MessageRows, old_history: &[AgentMessage]) -> String {
-    let rows: Vec<JsonValue> = old_history.iter().map(|m| rows.row(m)).collect();
+    let mut digest = Sha256::new();
+    digest.update(b"[");
     let mut counts: Vec<(&str, usize)> = Vec::new();
-    for m in old_history {
+    for (index, m) in old_history.iter().enumerate() {
+        if index > 0 {
+            digest.update(b",");
+        }
+        digest.update(mixdog_js::json_stringify(&rows.row(m)).as_bytes());
         let role = role_name(m.role());
         match counts.iter_mut().find(|(r, _)| *r == role) {
             Some((_, n)) => *n += 1,
             None => counts.push((role, 1)),
         }
     }
+    digest.update(b"]");
+    let hash = format!("{:x}", digest.finalize());
     let roles = counts.iter().map(|(r, n)| format!("{r}:{n}")).collect::<Vec<_>>().join(", ");
     let roles = if roles.is_empty() { "none".to_owned() } else { roles };
-    format!("{SUMMARY_PREFIX}\nmessages={} sha256={} roles={roles}", old_history.len(), sha16(&mixdog_js::json_stringify(&JsonValue::Array(rows))))
+    format!("{SUMMARY_PREFIX}\nmessages={} sha256={} roles={roles}", old_history.len(), &hash[..16])
 }
 
 pub fn make_summary_message(content: String) -> AgentMessage {
@@ -676,7 +680,7 @@ fn make_stable_head(
 fn build_layout(
     ctx: &FreshContext<'_>,
     messages: &[AgentMessage],
-    base: &[AgentMessage],
+    history: &MeasuredHistory<'_>,
     source: &Source_,
     summary: Option<AgentMessage>,
     summary_body_bytes: usize,
@@ -687,9 +691,9 @@ fn build_layout(
     let stable_head = make_stable_head(&source.protected_prefix, &summary, tail.turn_input, &source.previous_ack, &tail.volatile);
     let mut assembled = stable_head.clone();
     assembled.extend(tail.volatile.iter().cloned());
-    let finalized = finalize_assembled(messages, base, &assembled);
+    let finalized = finalize_assembled(messages, history.messages, &assembled);
     let summary_cost = summary.as_ref().map_or(0, |s| ctx.tail.meter.compact_message(s));
-    let mandatory_cost = ctx.tail.meter.compact_messages(&finalized).saturating_sub(summary_cost);
+    let mandatory_cost = history.cost(&finalized).saturating_sub(summary_cost);
     Layout { summary, summary_cost, summary_body_bytes, summary_body_tokens, extra_room_bytes, tail, stable_head, finalized, mandatory_cost }
 }
 
@@ -825,7 +829,7 @@ fn finalize_assembled(messages: &[AgentMessage], base: &[AgentMessage], assemble
 async fn fresh_layout(
     ctx: &FreshContext<'_>,
     messages: &[AgentMessage],
-    base: &[AgentMessage],
+    history: &MeasuredHistory<'_>,
     source: &Source_,
     skills: &SkillState<'_>,
     budget_tokens: u64,
@@ -852,19 +856,19 @@ async fn fresh_layout(
         let summary = &summary;
         let latest_user = &latest_user;
         let continuation = &continuation;
-        move |execution_messages: &[AgentMessage]| -> usize {
-            let volatile = post_process_tail(execution_messages.to_vec(), skills, latest_user, continuation, opts);
+        move |execution_messages: Vec<AgentMessage>| -> usize {
+            let volatile = post_process_tail(execution_messages, skills, latest_user, continuation, opts);
             let mut assembled = make_stable_head(&source.protected_prefix, summary, turn_input, &source.previous_ack, &volatile);
             assembled.extend(volatile);
-            let finalized = finalize_assembled(messages, base, &assembled);
+            let finalized = finalize_assembled(messages, history.messages, &assembled);
             projected_fresh_replay_bytes(&finalized, tail_reminder).saturating_add(extra_room_bytes)
         }
     });
-    let replay_fit = max_replay_bytes.zip(measure_closure.as_ref()).map(|(limit, f)| (f as &(dyn Fn(&[AgentMessage]) -> usize + Sync), limit));
+    let replay_fit = max_replay_bytes.zip(measure_closure.as_ref()).map(|(limit, f)| (f as &(dyn Fn(Vec<AgentMessage>) -> usize + Sync), limit));
     let execution = build_execution_tail_fitting(&ctx.tail, &source.live, &tail_options, replay_fit).await?;
     let volatile = post_process_tail(execution.messages, skills, &latest_user, &continuation, opts);
     let tail = Tail { latest_user, turn_input, volatile, omitted_groups: execution.omitted_groups };
-    Ok(build_layout(ctx, messages, base, source, summary, summary_body_bytes, summary_body_tokens, extra_room_bytes, tail))
+    Ok(build_layout(ctx, messages, history, source, summary, summary_body_bytes, summary_body_tokens, extra_room_bytes, tail))
 }
 
 /// The preview carries the real summary envelope but no invented AI text.
@@ -984,18 +988,23 @@ pub(super) async fn fresh_context_compact_messages_with_skills_and_room(
     let max_replay_bytes = antigravity_fresh_replay_limit(ctx.tail.meter.replay_owner.as_str());
     let tail_reminder = opts.tail_reminder.as_deref();
     let base = sanitized(messages);
-    let before_tokens = ctx.tail.meter.compact_messages(&base);
-    let before_bytes_exceed = max_replay_bytes.is_some_and(|limit| projected_fresh_replay_bytes(&base, tail_reminder) > limit);
-    if !opts.force && before_tokens <= target && !before_bytes_exceed {
+    let history = MeasuredHistory::new(ctx.tail.meter, &base);
+    let before_tokens = history.tokens;
+    if !opts.force && before_tokens <= target && max_replay_bytes.is_none_or(|limit| projected_fresh_replay_bytes(&base, tail_reminder) <= limit) {
         return Ok(PlannedFresh { result: FreshResult { messages: base, fresh_context: false }, summary_body_tokens: 0 });
     }
     let mut source = split_fresh_source(ctx, &base).await;
     let mut skills = SkillState::read(&source.live, resolver, source.skill_window_start, opts.preview).await.map_err(FreshError::Failed)?;
-    let mut layout = fresh_layout(ctx, messages, &base, &source, &skills, budget_tokens, opts, max_replay_bytes, min_handoff_room_bytes).await?;
+    let mut layout = fresh_layout(ctx, messages, &history, &source, &skills, budget_tokens, opts, max_replay_bytes, min_handoff_room_bytes).await?;
     let mut budget = fresh_budget(target, budget_tokens, &layout, opts)?;
     let replay_overflows = |finalized: &[AgentMessage]| max_replay_bytes.is_some_and(|limit| projected_fresh_replay_bytes(finalized, tail_reminder) > limit);
-    let replay_needs_room = |layout: &Layout| {
-        max_replay_bytes.is_some_and(|limit| projected_fresh_replay_bytes(&layout.finalized, tail_reminder).saturating_add(layout.extra_room_bytes) > limit)
+    let mut replay_bytes = None;
+    let mut replay_needs_room = |layout: &Layout| {
+        max_replay_bytes.is_some_and(|limit| {
+            let bytes = projected_fresh_replay_bytes(&layout.finalized, tail_reminder);
+            replay_bytes = Some(bytes);
+            bytes.saturating_add(layout.extra_room_bytes) > limit
+        })
     };
     // The latest request is kept verbatim — except its attachments: when they
     // are what does not fit (or the provider already refused the request as
@@ -1007,12 +1016,13 @@ pub(super) async fn fresh_context_compact_messages_with_skills_and_room(
         drop(skills);
         source.live[latest] = ctx.attachments.reference_media(&source.live[latest]).await;
         skills = SkillState::read(&source.live, resolver, source.skill_window_start, opts.preview).await.map_err(FreshError::Failed)?;
-        layout = fresh_layout(ctx, messages, &base, &source, &skills, budget_tokens, opts, max_replay_bytes, min_handoff_room_bytes).await?;
+        layout = fresh_layout(ctx, messages, &history, &source, &skills, budget_tokens, opts, max_replay_bytes, min_handoff_room_bytes).await?;
+        replay_bytes = None;
         budget = fresh_budget(target, budget_tokens, &layout, opts)?;
     }
     assert_mandatory_fits(ctx, budget, layout.mandatory_cost, &layout.summary, opts.context_window, &layout.tail.latest_user)?;
     if let Some(limit) = max_replay_bytes {
-        let bytes = projected_fresh_replay_bytes(&layout.finalized, tail_reminder);
+        let bytes = replay_bytes.unwrap_or_else(|| projected_fresh_replay_bytes(&layout.finalized, tail_reminder));
         let required = bytes.saturating_add(layout.extra_room_bytes);
         if required > limit {
             if opts.preview || mixdog_js::js_trim(&opts.handoff_text).is_empty() {
@@ -1051,16 +1061,16 @@ pub(super) async fn fresh_context_compact_messages_with_skills_and_room(
     let marker_cost = meter.compact_message(&marker);
     let committed = layout.mandatory_cost + layout.summary_cost;
     let skill_budget = (target / 5).min(25_000).min(budget.saturating_sub(committed));
-    let (skill_available, mut restored) = if skill_budget > marker_cost {
+    let (skill_available, mut restored) = if skill_budget > marker_cost && skills.can_restore() {
         let split = layout.stable_head.len();
         let mut with_marker = layout.stable_head.clone();
         with_marker.push(marker.clone());
         with_marker.extend(layout.tail.volatile.iter().cloned());
-        let with_marker_cost = meter.compact_messages(&finalize_assembled(messages, &base, &with_marker));
+        let with_marker_cost = history.cost(&finalize_assembled(messages, &base, &with_marker));
         // An existing skill window at `split` can let restored skills match `messages` verbatim,
         // keeping signed thinking that `with_marker` stripped.
         let base_with_window = if messages.get(split).is_some_and(|m| m.source == Some(Source::CompactSkillWindow) || m.text() == marker.text()) {
-            with_marker_cost.max(meter.compact_messages(&sanitized(&with_marker)))
+            with_marker_cost.max(history.cost(&sanitized(&with_marker)))
         } else {
             with_marker_cost
         };
@@ -1104,7 +1114,7 @@ pub(super) async fn fresh_context_compact_messages_with_skills_and_room(
     let disk_restorer = file_restorer.filter(|r| r.reads_disk());
     let file_state = FileRestoreState::extract(&source.live, source.previous_file_restore.as_ref(), &layout.tail.volatile, cwd, disk_restorer).await;
     let result = if file_state.should_emit(replace_conversation, layout.tail.omitted_groups) {
-        let after_skills_tokens = meter.compact_messages(&after_skills);
+        let after_skills_tokens = history.cost(&after_skills);
         let available_budget = budget.saturating_sub(after_skills_tokens);
         // Cap disk excerpts to half the tokens reclaimed by compaction (including forced ACP
         // rollovers where `require_reduction: false`) so short traces never inflate with excerpts,
@@ -1120,7 +1130,7 @@ pub(super) async fn fresh_context_compact_messages_with_skills_and_room(
             stable.push(file_msg);
             stable.extend(layout.tail.volatile.iter().cloned());
             let candidate = finalize_assembled(messages, &base, &stable);
-            let candidate_tokens = meter.compact_messages(&candidate);
+            let candidate_tokens = history.cost(&candidate);
             let within_reduction = !opts.require_reduction || candidate_tokens < before_tokens;
             (candidate_tokens <= budget && within_reduction && !replay_overflows(&candidate)).then_some(candidate)
         };
@@ -1142,7 +1152,7 @@ pub(super) async fn fresh_context_compact_messages_with_skills_and_room(
     } else {
         after_skills
     };
-    let final_tokens = meter.compact_messages(&result);
+    let final_tokens = history.cost(&result);
     if final_tokens > budget {
         return Err(FreshError::Failed(format!("freshContextCompactMessages: compacted result exceeds budget={budget} (result={final_tokens})")));
     }
@@ -1155,4 +1165,26 @@ pub(super) async fn fresh_context_compact_messages_with_skills_and_room(
         }
     }
     Ok(PlannedFresh { result: FreshResult { messages: result, fresh_context: true }, summary_body_tokens: layout.summary_body_tokens })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_header_hashes_the_exact_js_array_with_first_seen_role_order() {
+        struct Rows;
+        impl MessageRows for Rows {
+            fn row(&self, message: &AgentMessage) -> JsonValue {
+                serde_json::json!({"z": message.text(), "1": [true, null]})
+            }
+        }
+        let history = [AgentMessage::assistant("한글\n\"a\"", Vec::new()), AgentMessage::user("😀"), AgentMessage::assistant("x", Vec::new())];
+        for (messages, roles) in [(&history[..], "assistant:2, user:1"), (&history[..0], "none")] {
+            let array = JsonValue::Array(messages.iter().map(|m| Rows.row(m)).collect());
+            let hash = format!("{:x}", Sha256::digest(mixdog_js::json_stringify(&array).as_bytes()));
+            let expected = format!("{SUMMARY_PREFIX}\nmessages={} sha256={} roles={roles}", messages.len(), &hash[..16]);
+            assert_eq!(compact_header(&Rows, messages), expected);
+        }
+    }
 }

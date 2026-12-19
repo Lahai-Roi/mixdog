@@ -43,8 +43,8 @@ pub(crate) const AUTH_REQUIRED: i64 = -32000;
 /// The model id of the agent's own default model, which a route or a call that names no model runs on.
 pub const DEFAULT_MODEL: &str = "default";
 
-/// How long a new turn waits for an agent to close a previously cancelled prompt before dropping the stuck session.
-const CANCEL_CLOSE_GRACE: Duration = Duration::from_secs(2);
+/// How long a turn waits for an agent to close a cancelled prompt before dropping the stuck session.
+pub(crate) const CANCEL_CLOSE_GRACE: Duration = Duration::from_secs(2);
 
 /// What happened to the account an agent's CLI is signed in with, as the core is told of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1003,7 +1003,7 @@ impl Agents {
         self.provider_effort.get().and_then(|reader| reader(provider))
     }
 
-    fn cancel_close_grace(&self) -> Duration {
+    pub(crate) fn cancel_close_grace(&self) -> Duration {
         Duration::from_millis(self.cancel_close_grace_ms.load(std::sync::atomic::Ordering::Relaxed))
     }
 

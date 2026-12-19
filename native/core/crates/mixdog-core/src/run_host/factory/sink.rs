@@ -276,6 +276,17 @@ impl Jobs {
     }
 }
 
+async fn queue_checkpoint(worker: &RunPort, unheld: &RunPort, body: Value) -> Result<Queued, RunError> {
+    let target = if body.get("sealed").is_some() { unheld } else { worker };
+    target.queue_draft(body).await
+}
+
+async fn hand_over_item(worker: &RunPort, unheld: &RunPort, item: ItemCommit, turn_final: bool, handover: Handover) -> Result<Queued, RunError> {
+    let queued = if turn_final { unheld.queue_final_item(item).await } else { handover.port(worker, unheld).queue_item(item).await };
+    handover.handed();
+    queued
+}
+
 impl PortSink {
     pub(super) fn spawn(
         port: RunPort,
@@ -308,9 +319,7 @@ impl PortSink {
                     let (n, queued, failed) = match job {
                         Job::Commit(n, item, turn_final, place) => {
                             let handover = row_handover(place).await;
-                            let target = handover.port(&worker, &unheld);
-                            let queued = if turn_final { target.queue_final_item(item).await } else { target.queue_item(item).await };
-                            handover.handed();
+                            let queued = hand_over_item(&worker, &unheld, item, turn_final, handover).await;
                             (n, queued, "[session] message save failed")
                         }
                         // Its write is the draft's: told once the draft no longer holds the attempt.
@@ -325,7 +334,7 @@ impl PortSink {
                         Job::Compact(n, compaction) => (n, worker.queue_compacted(compaction).await, "[session] compaction save failed"),
                         Job::Rewound(n, replacement) => (n, worker.queue_context_rewound(replacement).await, "[session] context save failed"),
                         // Node reports a failed checkpoint write and goes on (`[turn-checkpoint] write failed`).
-                        Job::Draft(n, body) => (n, worker.queue_draft(body).await, "[turn-checkpoint] write failed"),
+                        Job::Draft(n, body) => (n, queue_checkpoint(&worker, &unheld, body).await, "[turn-checkpoint] write failed"),
                     };
                     accepted_tx.send_replace(n);
                     let _ = saves.send((n, queued, failed));
@@ -674,6 +683,77 @@ impl TranscriptSink for PortSink {
         }
         let mut accepted = self.accepted.clone();
         accepted.wait_for(|a| *a >= job).await.is_ok() && self.port.writes_landed().await.is_ok()
+    }
+}
+
+#[cfg(test)]
+mod terminal_tests {
+    use mixdog_core_api::call::CallContext;
+    use mixdog_core_api::ids::{ConnectionId, Method, OpId};
+    use mixdog_core_api::{CoreRequest, Reply, ThreadDirectory, ThreadHandle};
+    use mixdog_core_session::session::SessionDirectory;
+    use mixdog_core_session::session::testing::{Rig, eventually_on_awaiting};
+
+    use super::*;
+
+    fn request(method: &'static str, params: Value, op: &str) -> CoreRequest {
+        CoreRequest {
+            method: Method(method),
+            params,
+            op: Some(OpId::from(op)),
+            ctx: CallContext::connection(ConnectionId(1), mixdog_protocol::Origin::Local, mixdog_rt::CancellationToken::new()),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn interrupt_after_the_forwarder_grants_the_row_keeps_the_seal_and_final_answer() {
+        let rig = Rig::new();
+        let (ports, mut rx) = mpsc::unbounded_channel();
+        let (finish, done) = tokio::sync::oneshot::channel::<()>();
+        let done = Arc::new(Mutex::new(Some(done)));
+        rig.set_script(Arc::new(move |run| {
+            let (ports, done) = (ports.clone(), lock(&done).take());
+            Box::pin(async move {
+                let _ = ports.send((run.port.clone(), run.cancel.clone()));
+                if let Some(done) = done {
+                    let _ = done.await;
+                }
+                RunOutcome::Completed(Default::default())
+            })
+        }));
+        let directory = SessionDirectory::new(rig.deps());
+        let start = request("thread/start", json!({ "opId": "start", "kind": "task", "projectPath": "/ws" }), "start");
+        let Reply::Subscribe(subscribe) = directory.request(start).await.unwrap() else { panic!("subscription") };
+        let id = ThreadId::from(subscribe.result["thread"]["id"].as_str().unwrap());
+        let handle = directory.handle(&id).unwrap();
+        handle.request(request("turn/start", json!({ "threadId": id, "opId": "ask", "input": { "prompt": "go" } }), "ask")).await.unwrap();
+        let (worker, cancel) = rx.recv().await.unwrap();
+        let unheld = worker.closing();
+        let (reached, place) = tokio::sync::oneshot::channel();
+        let (handed, wait) = tokio::sync::oneshot::channel();
+        reached.send(handed).unwrap();
+        let handover = row_handover(Some(place)).await;
+        assert!(matches!(handover, Handover::Reached(_)));
+        assert!(directory.interrupt_running_turn(&id).unwrap());
+        assert!(cancel.is_cancelled());
+
+        let body = json!({ "role": "assistant", "content": "answer-42" });
+        assert!(queue_checkpoint(&worker, &unheld, json!({ "text": "unfinished" })).await.is_err());
+        let seal = queue_checkpoint(&worker, &unheld, json!({ "sealed": body })).await.unwrap();
+        worker.saved(seal).await.unwrap();
+        assert!(rig.store.draft_files(&id).iter().any(|(_, parts)| parts.iter().any(|part| part["sealed"] == body)));
+        let item = ItemCommit { iid: new_item_id(), role: Some("assistant".into()), model: true, visible: true, body, prompt: None };
+        let queued = hand_over_item(&worker, &unheld, item, true, handover).await.unwrap();
+        wait.await.unwrap();
+        worker.saved(queued).await.unwrap();
+        finish.send(()).unwrap();
+        eventually_on_awaiting(|| "the completed turn".to_owned(), &[handle.stepped()], || (!handle.turn_busy()).then_some(())).await;
+        let history = rig.store.model_context(&id);
+        let replies: Vec<_> = history.iter().filter(|(_, row)| row["role"] == "assistant").collect();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].1["content"], "answer-42");
+        assert_eq!(replies[0].1["meta"]["transcript"]["completion"]["status"], "done");
+        directory.shutdown().await;
     }
 }
 

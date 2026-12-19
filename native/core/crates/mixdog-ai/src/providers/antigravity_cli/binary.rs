@@ -1440,6 +1440,10 @@ pub fn cleanup_old_versions(bin_dir: &Path) -> Result<usize, String> {
 }
 
 fn cleanup_old_versions_with_proof<P: WriteProof>(proof: &P, bin_dir: &Path, previous_active: Option<&str>) -> Result<usize, String> {
+    cleanup_except_running(proof, bin_dir, previous_active, &running_binaries())
+}
+
+fn cleanup_except_running<P: WriteProof>(proof: &P, bin_dir: &Path, previous_active: Option<&str>, running: &[PathBuf]) -> Result<usize, String> {
     let entries = match mixdog_fsio::read_dir(proof, bin_dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
@@ -1485,6 +1489,9 @@ fn cleanup_old_versions_with_proof<P: WriteProof>(proof: &P, bin_dir: &Path, pre
 
     managed_dirs.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.0.cmp(&a.0)));
     for (index, (name, path, _)) in managed_dirs.into_iter().enumerate() {
+        if running.iter().any(|binary| binary.parent() == Some(path.as_path())) {
+            continue;
+        }
         if index >= 2
             && let Some(active) = active_version.as_deref()
             && name != active
@@ -1706,6 +1713,8 @@ mod tests {
         assert_eq!(ver, "1.5.10");
         assert_eq!(path, cur_bin);
 
+        assert_eq!(cleanup_except_running(&Unlaned, &bin_dir, None, std::slice::from_ref(&oldest_bin)).unwrap(), 0);
+        assert!(mixdog_fsio::is_file(&Unlaned, &oldest_bin), "an idle session may still be running an older build");
         let removed_valid = cleanup_old_versions(&bin_dir).expect("cleanup with valid install.json");
         assert_eq!(removed_valid, 1);
         assert!(!mixdog_fsio::exists(&Unlaned, &oldest_dir).unwrap());

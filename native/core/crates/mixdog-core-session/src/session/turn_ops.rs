@@ -432,9 +432,37 @@ fn side_question_prompt(question: &str) -> String {
 
 /// `askSideQuestion`: the answer text. Rejects with Node's messages.
 pub async fn ask_side_question(side: &dyn SideQuestions, thread: &ThreadId, question: &str, idle: bool) -> Result<String, CoreError> {
+    ask_with_intent(side, thread, question, idle, &SideIntent::new()).await
+}
+
+pub(super) struct SideIntent(std::sync::Mutex<Option<CancellationToken>>);
+
+impl SideIntent {
+    pub(super) fn new() -> Self {
+        Self(std::sync::Mutex::new(Some(CancellationToken::new())))
+    }
+
+    pub(super) fn cancel(&self) {
+        if let Some(token) = self.0.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            token.cancel();
+        }
+    }
+
+    fn promote(&self, side: &dyn SideQuestions, thread: &ThreadId, validation: Result<(), CoreError>) -> Result<SideRun, CoreError> {
+        // Cancellation and registration must be ordered even when validation finishes on another executor thread.
+        let mut token = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let active = token.as_mut().ok_or_else(|| failure(SIDE_QUESTION_CANCELED))?;
+        validation?;
+        let run = side.begin(thread);
+        *active = run.cancel.clone();
+        Ok(run)
+    }
+}
+
+pub(super) async fn ask_with_intent(side: &dyn SideQuestions, thread: &ThreadId, question: &str, idle: bool, intent: &SideIntent) -> Result<String, CoreError> {
     let text = mixdog_js::js_trim(question);
-    validate_side_question(side, thread, text).await?;
-    let run = side.begin(thread);
+    let validation = validate_side_question(side, thread, text).await;
+    let run = intent.promote(side, thread, validation)?;
     let reply = send_side_question(side, thread, &side_question_prompt(text), idle, false, run).await?;
     if reply.tool_call {
         return Ok(SIDE_QUESTION_TOOL_ATTEMPT.to_owned());
@@ -495,6 +523,9 @@ async fn send_side_question(
     background: bool,
     run: SideRun,
 ) -> Result<SideReply, CoreError> {
+    if run.cancel.is_cancelled() {
+        return Err(failure(SIDE_QUESTION_CANCELED));
+    }
     let sent = if background {
         side.send_background(thread, prompt, SIDE_QUESTION_TOOL_STUB, &run.cancel).await
     } else {

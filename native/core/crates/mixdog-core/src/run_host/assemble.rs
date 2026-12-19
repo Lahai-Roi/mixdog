@@ -675,10 +675,11 @@ struct RequestSource<'a> {
 /// The messages of the next main request: the system prompt and the stored rows, with the pre-send
 /// transcript repair of the loop's request boundary (a tool call the interrupted turn never answered
 /// gets its stub, a stray result is dropped) applied to this local copy only; nothing is persisted.
-fn rebuilt_messages(header: &Header, rows: &[Value]) -> Option<Vec<mixdog_agent::message::AgentMessage>> {
+fn rebuilt_messages(header: &Header, rows: Vec<Value>) -> Option<Vec<mixdog_agent::message::AgentMessage>> {
     let mut messages = super::factory::system_messages(header);
+    messages.reserve(rows.len());
     for body in rows {
-        messages.push(super::message_row::message_of(body).ok()?);
+        messages.push(super::message_row::message_of_owned(body).ok()?);
     }
     mixdog_agent::repair::repair_before_send(&mut messages);
     Some(messages)
@@ -697,14 +698,28 @@ mod rebuilt_tests {
             json!({ "role": "user", "content": "go" }),
             json!({ "role": "assistant", "content": "", "toolCalls": [{ "id": "c1", "name": "list", "arguments": {} }] }),
         ];
-        let messages = rebuilt_messages(&header, &rows).unwrap();
+        let messages = rebuilt_messages(&header, rows.clone()).unwrap();
         let tail = &messages[messages.len() - 1];
         assert_eq!(tail.tool_call_id(), Some("c1"));
         assert_eq!(tail.text(), mixdog_core_api::domain::provider::MISSING_TOOL_RESULT);
         assert_eq!(messages.len() - mixdog_core_prompt::prompt::blocks::request_system_messages(&header).len(), 3, "user, assistant, stub; no tail reminder");
         // A complete transcript is untouched.
-        let whole = vec![rows[0].clone(), rows[1].clone(), json!({ "role": "tool", "toolCallId": "c1", "content": { "content": "ok" } })];
-        assert_eq!(rebuilt_messages(&header, &whole).unwrap().last().unwrap().text(), "ok");
+        let mut whole = rows;
+        whole.push(json!({ "role": "tool", "toolCallId": "c1", "content": { "content": "ok" } }));
+        assert_eq!(rebuilt_messages(&header, whole).unwrap().last().unwrap().text(), "ok");
+    }
+
+    #[test]
+    fn rebuild_moves_the_stored_text_and_still_rejects_invalid_rows() {
+        let header = Header::default();
+        let row = json!({ "role": "user", "content": "retained text" });
+        let original = row["content"].as_str().unwrap().as_ptr();
+        let messages = rebuilt_messages(&header, vec![row]).unwrap();
+        let last = messages.last().unwrap();
+        let mixdog_core_api::domain::provider::Content::Text(text) = &last.message.content else { panic!("expected text") };
+        assert_eq!(text.as_str(), "retained text");
+        assert_eq!(text.as_str().as_ptr(), original);
+        assert!(rebuilt_messages(&header, vec![json!({ "content": "no role" })]).is_none());
     }
 }
 
@@ -1501,7 +1516,7 @@ impl HostRunParts {
         if !Self::rebuildable_header(header, owners) {
             return None;
         }
-        let rows: Vec<Value> = prior.iter().map(|(_, body)| body.clone()).collect();
+        let rows: Vec<Value> = prior.into_iter().map(|(_, body)| body).collect();
         if !mixdog_core_session::session::route_session::has_user_conversation(&rows) {
             return None;
         }
@@ -1510,7 +1525,7 @@ impl HostRunParts {
             RequestSource { thread, header, surface, prior: &rows, request: "", injected: false, first_send: None, provider_state, turn: None, generation };
         let provider = self.ready_provider(thread, header).await.ok().flatten()?;
         let parts = self.request_parts(source, provider).await.ok()?;
-        let mut messages = rebuilt_messages(header, &rows)?;
+        let mut messages = rebuilt_messages(header, rows)?;
         messages.extend(user_message.map(mixdog_agent::message::AgentMessage::user));
         let mut options = parts.options;
         options.iteration = 1;

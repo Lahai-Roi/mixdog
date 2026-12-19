@@ -173,6 +173,23 @@ async fn a_continued_hop_that_showed_text_is_not_resent() {
     assert_eq!(http.sent.lock().unwrap().len(), 2);
 }
 
+/// A tool call cut on a continued hop is the hop's own replay veto: it is neither streamed again with the token nor re-issued as
+/// `generateContent`, and the failure keeps the usage the hops reported.
+#[tokio::test(start_paused = true)]
+async fn a_continued_hop_that_cut_a_tool_call_is_neither_resent_nor_recovered_without_streaming() {
+    let http = Arc::new(Script::default());
+    http.answer(200, [sse(&hop("one ", Some("tok-1"), 10, 2))]);
+    http.answer(200, [sse(&json!({"candidates": [{"content": {"parts": [{"functionCall": {"name": "lookup", "willContinue": true}}]}}]}))]);
+    let adapter = adapter(http.clone());
+    let mut stream = adapter.attempt(Arc::new(request())).await.expect("the first hop answers");
+    let err = failure(stream.as_mut()).await;
+    assert!(err.exposure.tool_input_cut, "{err:?}");
+    let usage = err.partial_usage.clone().expect("the first hop's usage");
+    assert_eq!((usage.input_tokens, usage.output_tokens), (10, 2));
+    assert_eq!(http.tokens(), [None, Some("tok-1".into())]);
+    assert_eq!(urls(&http), ["streamGenerateContent?alt=sse", "streamGenerateContent?alt=sse"]);
+}
+
 fn busy() -> Result<Bytes, TransportFault> {
     Ok(Bytes::from_static(br#"{"error":{"code":503,"status":"UNAVAILABLE","message":"busy"}}"#))
 }

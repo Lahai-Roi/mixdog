@@ -885,8 +885,16 @@ fn reset_rule(
             Err(_) if expected.is_none() => {}
             Err(_) => return Err(coded(DOMAIN, CONFLICT, format!("{CONFLICT}: \"{rule_id}\" changed since it was loaded"))),
         }
+        let target = own_rules.join(&name);
+        // A preset that loads clean must still load once the copy is gone (a user-only block may be listed in rules.disabled);
+        // an invalid one is the recovery case and is not refused.
+        if harness::load(files, &layout(paths), preset).is_ok_and(|loaded| loaded.fallback.is_none()) {
+            let mut staged = Staged::over(files);
+            staged.hidden.insert(target.clone());
+            harness::load_user(&staged, &layout(paths), preset, &dir, None).map_err(|failure| invariant(&failure))?;
+        }
         let mut archive = Archive::new(lane, &paths.data_dir, op, "reset-rule");
-        archive.take(&own_rules.join(name))?;
+        archive.take(&target)?;
         sync_lkg(lane, files, paths, preset, &mut archive)?;
         archive.finish()
     })

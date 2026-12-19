@@ -77,11 +77,14 @@ impl NextRequestSource {
     /// it, see `with_tail_reminder`) cut back to the last request that was sent, with its send time, and the header it was
     /// read from.
     pub async fn last_sent(&self, thread: &ThreadId) -> Option<(LastSent, Arc<Header>)> {
-        let (header, material) = self.rebuilt_stored(thread).await?;
+        let (header, SideMaterial { request, provider }) = self.rebuilt_stored(thread).await?;
         // The kept request is the sent one without its tail reminder.
-        let (request, sent_at) = last_sent_of(mixdog_agent::without_tail_reminder(&material.request), &header)?;
+        let mut request = Arc::unwrap_or_clone(request);
+        let kept = mixdog_agent::kept_messages(&request).len();
+        request.messages.truncate(kept);
+        let (request, sent_at) = last_sent_of(request, &header)?;
         let sent = LastSent {
-            material: SideMaterial { request: Arc::new(request), ..material },
+            material: SideMaterial { request: Arc::new(request), provider },
             sent_at,
             provider_name: header.get("provider").and_then(Value::as_str).unwrap_or_default().to_owned(),
             owner_session_id: ledger_owner(&header),

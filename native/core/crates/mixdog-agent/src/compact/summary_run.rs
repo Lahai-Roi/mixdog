@@ -7,6 +7,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::num::NonZeroU128;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -14,6 +15,7 @@ use mixdog_core_api::domain::provider::Content;
 use mixdog_core_api::domain::provider::Usage;
 
 use super::conversation::SummaryTrimPlan;
+use super::conversation::measure_compaction_prompt;
 use super::conversation::trim_summary_history_to_target;
 use super::estimate::MessageMeter;
 use super::execution_tail::MessageRows;
@@ -25,11 +27,12 @@ use super::summary::EnforcedSummary;
 use super::summary::HandoffMeta;
 use super::summary::bound_summary_tokens;
 use super::summary::build_compaction_prompt_with_budget;
+use super::summary::compaction_prompt_tokens;
 use super::summary::enforce_compact_summary_schema;
 use super::summary::enforce_compact_summary_update;
 use super::summary::extract_response_text;
-use super::summary::fit_compaction_prompt_with_budget;
 use super::summary::fit_generated_handoff_message;
+use super::text_utils::projected_text;
 use crate::env::CompactError;
 use crate::env::CompactRoute;
 use crate::env::SummaryRouteUsed;
@@ -39,7 +42,6 @@ use crate::message::AgentMessage;
 use crate::one_shot::CallShape;
 use crate::response::is_output_limit;
 use crate::response::stop_text;
-use mixdog_core_api::domain::provider::Role;
 use mixdog_core_api::domain::provider::StopReason;
 
 /// Minimum output room a warm fork or reduction check reserves for a summary.
@@ -153,6 +155,11 @@ fn log_spend(
 /// standard provider recovery. Cancel-safe.
 #[async_trait]
 pub trait SummarySender: Send + Sync {
+    /// The account this sender is configured to use; unpinned senders use the provider's selection.
+    fn account_pin(&self) -> Option<&str> {
+        None
+    }
+
     async fn send(&self, system: &str, prompt: &str, call: &SummaryCall) -> Result<SummaryResponse, SummaryFailure>;
 }
 
@@ -189,6 +196,16 @@ pub struct SummaryRoute {
     /// The route's own effort (the room Maintainer's); `None` where the step names none.
     pub effort: Option<String>,
     pub sender: Arc<dyn SummarySender>,
+}
+
+impl SummaryRoute {
+    pub fn account_pin(&self) -> Option<&str> {
+        self.sender.account_pin()
+    }
+
+    fn identity(&self) -> (String, String, Option<String>) {
+        (self.provider_name.clone(), self.model.clone(), self.account_pin().map(str::to_owned))
+    }
 }
 
 #[async_trait]
@@ -546,29 +563,44 @@ pub struct HandoffInput<'a> {
     pub call_timeout: Option<std::time::Duration>,
 }
 
-type Fit<'a> = dyn Fn(&[AgentMessage], Option<&str>, Option<&str>) -> Option<String> + 'a;
-
-/// The one prompt a summary is written from, and how many of the oldest records it leaves out: the whole history
+/// The prompt, its measured tokens, and how many of the oldest records it leaves out: the whole history
 /// when it fits beside the previous summary, else, only when `trim_oldest`, its longest run of newest records that
 /// does. `None`: it does not fit.
-fn fit_history(fit: &Fit<'_>, head: &[AgentMessage], previous: Option<&str>, orientation: Option<&str>, trim_oldest: bool) -> Option<(String, usize)> {
-    if let Some(prompt) = fit(head, previous, orientation) {
-        return Some((prompt, 0));
+fn fit_history(
+    head: &[AgentMessage],
+    trim_oldest: bool,
+    target: u64,
+    measured: Option<(String, u64)>,
+    measure: impl Fn(&[AgentMessage]) -> (String, u64),
+) -> Option<(String, u64, usize)> {
+    let possible = if measured.as_ref().is_some_and(|(_, tokens)| *tokens <= target || !trim_oldest) {
+        head.len()
+    } else {
+        possible_suffix_len(head, target)
+    };
+    if let Some((prompt, tokens)) = measured.or_else(|| (possible == head.len()).then(|| measure(head)))
+        && tokens <= target
+    {
+        return Some((prompt, tokens, 0));
     }
-    if !trim_oldest || head.is_empty() {
+    if !trim_oldest || possible == 0 {
         return None;
     }
-    // Fewer records fit wherever more do: the earliest start that fits is found by halving.
+    // Preserve the exact probe order: the meter prices the whole string, not additive per-row costs.
     let (mut low, mut high) = (1, head.len() - 1);
     let mut best = None;
     while low <= high {
         let mid = low + (high - low) / 2;
-        match fit(&head[mid..], previous, orientation) {
-            Some(prompt) => {
-                best = Some((prompt, mid));
-                high = mid - 1;
-            }
-            None => low = mid + 1,
+        if head.len() - mid > possible {
+            low = mid + 1;
+            continue;
+        }
+        let (prompt, tokens) = measure(&head[mid..]);
+        if tokens <= target {
+            best = Some((prompt, tokens, mid));
+            high = mid - 1;
+        } else {
+            low = mid + 1;
         }
     }
     best
@@ -657,12 +689,6 @@ fn floor_char_boundary(text: &str, max_bytes: usize) -> usize {
     idx
 }
 
-fn compaction_prompt_tokens(meter: &MessageMeter<'_>, prompt: &str) -> u64 {
-    let mut sys = AgentMessage::user(COMPACTION_SYSTEM_PROMPT);
-    sys.message.role = Role::System;
-    meter.messages(&[sys, AgentMessage::user(prompt)])
-}
-
 fn scaffold_metrics(meter: &MessageMeter<'_>, carried: Option<&str>, active_request: Option<&str>, output_budget: u64) -> (usize, u64) {
     let empty = build_compaction_prompt_with_budget(&[], carried, active_request, Some(output_budget));
     let scaffold = match empty.strip_suffix(EMPTY_HISTORY_PLACEHOLDER) {
@@ -673,18 +699,24 @@ fn scaffold_metrics(meter: &MessageMeter<'_>, carried: Option<&str>, active_requ
     (scaffold.len(), tokens)
 }
 
-fn message_min_line_bytes(msg: &AgentMessage) -> usize {
-    // Shortest rendered line is `"1. user"` (7 bytes) plus its `\n` separator.
-    const MIN_HEADER_AND_SEP: usize = 8;
-    let trimmed_len = |s: &str| {
-        let trimmed = mixdog_js::js_trim(s);
-        trimmed.len() - trimmed.as_bytes().windows(2).filter(|w| *w == b"\r\n").count()
-    };
-    let text_bytes = match &msg.message.content {
-        Content::Text(text) => trimmed_len(text),
-        Content::Parts(_) => trimmed_len(&super::text_utils::extract_text(msg)),
-    };
-    if text_bytes == 0 { MIN_HEADER_AND_SEP } else { MIN_HEADER_AND_SEP + 2 + text_bytes }
+fn message_min_line_len(msg: &AgentMessage, length: fn(&str) -> usize) -> usize {
+    const MIN_HEADER_AND_SEP: usize = "\n1. user".len();
+    let raw = projected_text(msg);
+    let text = mixdog_js::js_trim(&raw);
+    let units = length(text) - text.matches("\r\n").count();
+    if units == 0 { MIN_HEADER_AND_SEP } else { MIN_HEADER_AND_SEP + 2 + units }
+}
+
+/// Both densities charge at least the UTF-16 length / 4 floor. Never use this bound to accept a fit.
+fn possible_suffix_len(head: &[AgentMessage], budget: u64) -> usize {
+    let mut units = 0u128;
+    for (kept, message) in head.iter().rev().enumerate() {
+        units += message_min_line_len(message, mixdog_js::utf16_len) as u128;
+        if (units as f64 / 4.0).ceil() as u64 > budget {
+            return kept;
+        }
+    }
+    head.len()
 }
 
 fn isolated_output_cap(prompt_tokens: u64, window_bound: Option<WindowBound>, unsent: bool) -> Result<Option<u64>, IsolatedError> {
@@ -836,7 +868,10 @@ struct OversizedMessage {
 struct FoldPlanner<'a> {
     meter: &'a MessageMeter<'a>,
     active_head: &'a [AgentMessage],
-    msg_min_bytes: Vec<Option<usize>>,
+    msg_min_bytes: Vec<Option<NonZeroU128>>,
+    measured: usize,
+    #[cfg(test)]
+    probes: usize,
     oversized: Option<OversizedMessage>,
 }
 
@@ -866,11 +901,40 @@ fn sliced_message(base: &AgentMessage, text: &str, continuation: bool) -> AgentM
 
 impl<'a> FoldPlanner<'a> {
     fn new(meter: &'a MessageMeter<'a>, active_head: &'a [AgentMessage]) -> Self {
-        Self { meter, active_head, msg_min_bytes: vec![None; active_head.len()], oversized: None }
+        Self {
+            meter,
+            active_head,
+            msg_min_bytes: vec![None; active_head.len()],
+            measured: 0,
+            #[cfg(test)]
+            probes: 0,
+            oversized: None,
+        }
     }
 
-    fn min_bytes(&mut self, idx: usize) -> usize {
-        *self.msg_min_bytes[idx].get_or_insert_with(|| message_min_line_bytes(&self.active_head[idx]))
+    fn prefix(&self, end: usize) -> u128 {
+        if end == 0 { 0 } else { self.msg_min_bytes[end - 1].expect("measured prefix").get() }
+    }
+
+    fn byte_end(&mut self, start: usize, available: usize) -> usize {
+        while self.measured < self.active_head.len() {
+            let end = self.prefix(self.measured);
+            if self.measured > start && end - self.prefix(start) > available as u128 {
+                break;
+            }
+            let cost = message_min_line_len(&self.active_head[self.measured], str::len);
+            self.msg_min_bytes[self.measured] = NonZeroU128::new(end + cost as u128);
+            self.measured += 1;
+        }
+        let limit = self.prefix(start) + available as u128;
+        let count = self.msg_min_bytes[start..self.measured].partition_point(|sum| {
+            #[cfg(test)]
+            {
+                self.probes += 1;
+            }
+            sum.is_some_and(|bytes| bytes.get() <= limit)
+        });
+        start + count
     }
 
     fn release_oversized_before(&mut self, msg_idx: usize) {
@@ -991,17 +1055,8 @@ impl<'a> FoldPlanner<'a> {
             return self.slice_oversized(cursor, carried, active_request, scaffold, limits);
         }
         let avail_bytes = limits.byte_limit - scaffold.0;
-        let mut sum_bytes = 0usize;
-        let mut max_end = cursor.msg_idx;
-        while max_end < self.active_head.len() {
-            let msg_bytes = self.min_bytes(max_end);
-            if max_end > cursor.msg_idx && sum_bytes.saturating_add(msg_bytes) > avail_bytes {
-                break;
-            }
-            sum_bytes = sum_bytes.saturating_add(msg_bytes);
-            max_end += 1;
-        }
-        if max_end == cursor.msg_idx + 1 && sum_bytes > avail_bytes {
+        let max_end = self.byte_end(cursor.msg_idx, avail_bytes);
+        if max_end == cursor.msg_idx {
             return self.slice_oversized(cursor, carried, active_request, scaffold, limits);
         }
         let fit_window = |end: usize| {
@@ -1043,7 +1098,7 @@ struct AntigravityFoldRun<'a> {
     budget: u64,
     base: u64,
     window_bound: Option<WindowBound>,
-    trim_oldest: bool,
+    whole: Option<(String, u64)>,
     prompt_byte_limit: usize,
     started: tokio::time::Instant,
 }
@@ -1062,20 +1117,7 @@ async fn generate_antigravity_folded_summary(
     spent: &mut Vec<ForkSpend>,
     log: IsolatedLog<'_>,
 ) -> Result<Generated, IsolatedError> {
-    let mut fast_whole = if !run.trim_oldest {
-        let whole =
-            build_compaction_prompt_with_budget(run.active_head, previous.as_deref(), run.input.active_request, Some(run.initial_budgets.output_budget));
-        let whole_tokens = compaction_prompt_tokens(run.meter, &whole);
-        if whole_tokens > run.initial_budgets.call_budget {
-            return Err(IsolatedError::overflow(format!(
-                "generateFreshHandoffSummary: complete source cannot fit call budget={}",
-                run.initial_budgets.call_budget
-            )));
-        }
-        (whole.len() <= run.prompt_byte_limit).then_some((whole, whole_tokens))
-    } else {
-        None
-    };
+    let mut fast_whole = run.whole.filter(|(prompt, _)| prompt.len() <= run.prompt_byte_limit);
 
     let mut planner = FoldPlanner::new(run.meter, run.active_head);
     let mut retry_ceilings: Option<RetryCeilings> = None;
@@ -1279,7 +1321,15 @@ async fn generate_fresh_handoff_summary_inner(
             trim_target,
         );
     }
+    let measured = trimmed.measured_prompt.map(|prompt| (prompt, trimmed.after_tokens));
+    let fit = || {
+        fit_history(active_head, trim_oldest, b.call_budget, measured, |items| {
+            measure_compaction_prompt(meter, items, previous.as_deref(), input.active_request, Some(b.output_budget))
+        })
+        .ok_or_else(|| IsolatedError::overflow(format!("generateFreshHandoffSummary: complete source cannot fit call budget={}", b.call_budget)))
+    };
     if let Some(prompt_byte_limit) = antigravity_prompt_byte_limit(input.provider_name) {
+        let whole = (!trim_oldest).then(fit).transpose()?.map(|(prompt, tokens, _)| (prompt, tokens));
         return generate_antigravity_folded_summary(
             AntigravityFoldRun {
                 meter,
@@ -1291,7 +1341,7 @@ async fn generate_fresh_handoff_summary_inner(
                 budget,
                 base,
                 window_bound,
-                trim_oldest,
+                whole,
                 prompt_byte_limit,
                 started,
             },
@@ -1301,13 +1351,7 @@ async fn generate_fresh_handoff_summary_inner(
         )
         .await;
     }
-    let fit = |items: &[AgentMessage], prev: Option<&str>, active: Option<&str>| {
-        fit_compaction_prompt_with_budget(meter, items, prev, active, b.call_budget, Some(b.output_budget))
-    };
-    let Some((prompt, omitted)) = fit_history(&fit, active_head, previous.as_deref(), input.active_request, trim_oldest) else {
-        return Err(IsolatedError::overflow(format!("generateFreshHandoffSummary: complete source cannot fit call budget={}", b.call_budget)));
-    };
-    let prompt_tokens = compaction_prompt_tokens(meter, &prompt);
+    let (prompt, prompt_tokens, omitted) = fit()?;
     let max_output_tokens_at_most = isolated_output_cap(prompt_tokens, window_bound, true)?;
     let send = IsolatedSend {
         prompt: &prompt,
@@ -1349,6 +1393,11 @@ pub struct ForkRequest {
 
 #[async_trait]
 pub trait ForkSource: Send + Sync {
+    /// The pin on the saved request, not the current session settings.
+    fn account_pin(&self) -> Option<&str> {
+        None
+    }
+
     /// Whether the session's last settled request is still inside the cache
     /// lifetime it used (with a safety margin); no forkable request = cold.
     fn warm(&self) -> bool;
@@ -1417,7 +1466,7 @@ async fn summarize_on_shared_prefix_inner(
     let Some(request) = fork.request() else {
         return Ok(Forked::Fallback { reason: "no_settled_request", spent: None, sent: false, message: None });
     };
-    if request.provider_name != route.provider_name || request.model != route.model {
+    if request.provider_name != route.provider_name || request.model != route.model || fork.account_pin() != route.account_pin() {
         return Ok(Forked::Fallback { reason: "different_route", spent: None, sent: false, message: None });
     }
     let started = tokio::time::Instant::now();
@@ -1666,7 +1715,7 @@ pub(crate) async fn summarize_on_plan_with_trim_plan(
 ) -> Result<(RouteStep, Generated), CompactError> {
     let warm = cx.fork.warm();
     let session = cx.resolver.session_id();
-    let mut tried: HashSet<(String, String)> = HashSet::new();
+    let mut tried = HashSet::new();
     let mut failures = RouteFailures::default();
     let mut prior_spend: Vec<ForkSpend> = Vec::new();
     // The routes the whole history did not fit, so were sent nothing, in the order tried.
@@ -1694,14 +1743,14 @@ pub(crate) async fn summarize_on_plan_with_trim_plan(
                         prior_spend.push(spent);
                     }
                     if not_forked.sent {
-                        tried.insert((route.provider_name.clone(), route.model.clone()));
+                        tried.insert(route.identity());
                         failures.push_sent(unanswered(&not_forked, &route), false);
                     }
                     unforked_reason = Some(not_forked.reason);
                 }
                 Err((reason, error)) if matches!(error, SummaryFailure::NextRoute(_) | SummaryFailure::Overflow(_)) => {
                     log_route_fallback(session, route.step.name(), Some(&route.provider_name), &route.model, RequestKind::Fork, reason.as_str());
-                    tried.insert((route.provider_name.clone(), route.model.clone()));
+                    tried.insert(route.identity());
                     failures.push_sent(on_route(error, &route), reason == FailureReason::Timeout);
                     unforked_reason = Some("timeout");
                 }
@@ -1727,7 +1776,7 @@ pub(crate) async fn summarize_on_plan_with_trim_plan(
             Err(error) => return Err(error.into()),
         };
         let Some(route) = route else { continue };
-        if !tried.insert((route.provider_name.clone(), route.model.clone())) {
+        if !tried.insert(route.identity()) {
             continue;
         }
         let mut route_spend: Vec<ForkSpend> = Vec::new();
@@ -1824,6 +1873,55 @@ mod tests {
         }
     }
 
+    #[test]
+    fn exact_fit_reuses_the_full_prompt_and_a_smaller_budget_keeps_the_newest_suffix() {
+        let head = [AgentMessage::user("old"), AgentMessage::user("new")];
+        let exact = fit_history(&head, true, 9, Some(("both".into(), 9)), |_| panic!("the whole prompt was already metered"));
+        assert_eq!(exact, Some(("both".into(), 9, 0)));
+        let shorter = fit_history(&head, true, 8, Some(("both".into(), 9)), |suffix| {
+            assert_eq!(suffix, &head[1..]);
+            ("new".into(), 8)
+        });
+        assert_eq!(shorter, Some(("new".into(), 8, 1)));
+        assert!(fit_history(&head, false, 8, Some(("both".into(), 9)), |_| panic!("must not drop history")).is_none());
+    }
+
+    #[test]
+    fn suffix_floor_only_skips_impossible_exact_probes() {
+        let head = [AgentMessage::assistant("data ".repeat(20_000), Vec::new()), AgentMessage::user("a\r\nb\rc\r\n😀")];
+        assert_eq!(possible_suffix_len(&head, 0), 0);
+        assert_eq!(possible_suffix_len(&head, u64::MAX), head.len());
+        for provider in ["openai", "acp-antigravity"] {
+            let owner = ProviderId::from(provider);
+            let meter = MessageMeter { media: &NoMedia, replay_owner: &owner };
+            let (prompt, exact) = measure_compaction_prompt(&meter, &head[1..], Some("carry"), Some("ask"), Some(42));
+            assert!(prompt.ends_with("\n<conversation-history>\n1. user:\na\nb\rc\n😀\n</conversation-history>"));
+            assert_eq!(possible_suffix_len(&head, exact), 1);
+            let measure = |suffix: &[AgentMessage]| {
+                assert_eq!(suffix, &head[1..]);
+                measure_compaction_prompt(&meter, suffix, Some("carry"), Some("ask"), Some(42))
+            };
+            assert_eq!(fit_history(&head, true, exact, None, measure), Some((prompt, exact, 1)));
+            assert!(fit_history(&head, true, exact - 1, None, measure).is_none());
+            assert!(fit_history(&head, false, exact, None, |_| panic!("impossible whole")).is_none());
+        }
+    }
+
+    #[test]
+    fn summary_text_and_meter_match_the_two_wire_messages() {
+        let head = [AgentMessage::user("  첫째\r\n둘째  "), AgentMessage::assistant("😀", Vec::new())];
+        for provider in ["openai", "acp-antigravity"] {
+            let owner = ProviderId::from(provider);
+            let meter = MessageMeter { media: &NoMedia, replay_owner: &owner };
+            let (prompt, cost) = measure_compaction_prompt(&meter, &head, Some("earlier"), Some("now"), Some(1024));
+            assert!(prompt.contains("\n\n<previous-summary>\nearlier\n</previous-summary>\n\n<active-request>\n"));
+            assert!(prompt.ends_with("\nnow\n</active-request>\n\n<conversation-history>\n1. user:\n첫째\n둘째\n2. assistant:\n😀\n</conversation-history>"));
+            let mut sys = AgentMessage::user(COMPACTION_SYSTEM_PROMPT);
+            sys.message.role = mixdog_core_api::domain::provider::Role::System;
+            assert_eq!(cost, meter.messages(&[sys, AgentMessage::user(prompt)]));
+        }
+    }
+
     struct RawRows;
     impl MessageRows for RawRows {
         fn row(&self, message: &AgentMessage) -> Value {
@@ -1883,13 +1981,14 @@ mod tests {
     }
 
     struct QueueSender {
+        pin: Option<&'static str>,
         replies: Mutex<VecDeque<StepReply>>,
         prompts: Mutex<Vec<String>>,
     }
 
     impl QueueSender {
         fn new(replies: Vec<StepReply>) -> Self {
-            Self { replies: Mutex::new(replies.into()), prompts: Mutex::new(Vec::new()) }
+            Self { pin: None, replies: Mutex::new(replies.into()), prompts: Mutex::new(Vec::new()) }
         }
 
         fn prompts(&self) -> Vec<String> {
@@ -1899,6 +1998,10 @@ mod tests {
 
     #[async_trait]
     impl SummarySender for QueueSender {
+        fn account_pin(&self) -> Option<&str> {
+            self.pin
+        }
+
         async fn send(&self, _: &str, prompt: &str, _: &SummaryCall) -> Result<SummaryResponse, SummaryFailure> {
             self.prompts.lock().unwrap().push(prompt.to_owned());
             match self.replies.lock().unwrap().pop_front().expect("queued reply") {
@@ -2815,6 +2918,25 @@ mod tests {
     }
 
     #[test]
+    fn repeated_byte_caps_search_only_the_lazy_measured_prefix() {
+        let owner = ProviderId::from("acp-antigravity");
+        let meter = MessageMeter { media: &NoMedia, replay_owner: &owner };
+        let head = vec![AgentMessage::user("x"); 5_000];
+        let mut planner = FoldPlanner::new(&meter, &head);
+        let row = "\n1. user:\nx".len();
+        assert_eq!(planner.byte_end(0, row - 1), 0);
+        assert_eq!(planner.measured, 1);
+        assert_eq!(planner.byte_end(0, row * 2_000), 2_000);
+        assert_eq!(planner.measured, 2_001);
+        planner.probes = 0;
+        for start in 0..1_000 {
+            assert_eq!(planner.byte_end(start, row * 1_000 - 1), start + 999);
+        }
+        assert_eq!(planner.measured, 2_001);
+        assert!(planner.probes <= 1_000 * (planner.measured.ilog2() as usize + 2));
+    }
+
+    #[test]
     fn standalone_antigravity_fold_planner_bounds_work_linearly_for_large_tail_and_oversized_text() {
         let owner = ProviderId::from("acp-antigravity");
         let meter = MessageMeter { media: &NoMedia, replay_owner: &owner };
@@ -2993,13 +3115,14 @@ mod tests {
 
     /// A warm fork of the session's `p-main`/`main-m` request whose send fails with `failure`.
     struct FailingFork {
+        pin: Option<&'static str>,
         failure: fn() -> SummaryFailure,
         sends: Mutex<usize>,
     }
 
     impl FailingFork {
         fn new(failure: fn() -> SummaryFailure) -> Self {
-            Self { failure, sends: Mutex::new(0) }
+            Self { pin: None, failure, sends: Mutex::new(0) }
         }
 
         fn sends(&self) -> usize {
@@ -3009,6 +3132,10 @@ mod tests {
 
     #[async_trait]
     impl ForkSource for FailingFork {
+        fn account_pin(&self) -> Option<&str> {
+            self.pin
+        }
+
         fn warm(&self) -> bool {
             true
         }
@@ -3034,6 +3161,51 @@ mod tests {
 
     fn main_route(sender: Arc<dyn SummarySender>) -> RouteEntry {
         RouteEntry { step: RouteStep::Session, provider: "p-main", model: "main-m", context_window: 20_000, sender }
+    }
+
+    #[tokio::test]
+    async fn quota_exhausts_only_the_tried_pin_of_the_model() {
+        let owner = ProviderId::from("test");
+        let meter = MessageMeter { media: &NoMedia, replay_owner: &owner };
+        let fresh = FreshContext {
+            tail: TailContext { meter: &meter, rows: &RawRows, archive: &NoArchive, redactor: &NoRedaction, preview: true },
+            attachments: &NoAttachments,
+        };
+        let messages = six_records();
+        let quota = StepReply::Err(SummaryFailure::NextRoute("quota exhausted".into()));
+        let maint = Arc::new(QueueSender { pin: Some("B"), ..QueueSender::new(vec![quota]) });
+        let same = Arc::new(QueueSender { pin: Some("B"), ..QueueSender::new(vec![]) });
+        let session = Arc::new(QueueSender { pin: Some("A"), ..QueueSender::new(vec![ok_response(valid_summary("SESSION"), 400, 50)]) });
+        let resolver = StaticResolver {
+            session: None,
+            routes: vec![
+                RouteEntry { step: RouteStep::Maintainer, ..main_route(maint.clone()) },
+                RouteEntry { step: RouteStep::Maintainer, ..main_route(same.clone()) },
+                main_route(session.clone()),
+            ],
+        };
+        let cx = plan_context(&fresh, &resolver, &messages);
+        let (step, got) = summarize_on_plan(&cx, &plan(SummaryMode::Maintainer, false)).await.unwrap();
+        assert_eq!((step, got.summary), (RouteStep::Session, valid_summary("SESSION")));
+        assert_eq!((maint.prompts().len(), same.prompts().len(), session.prompts().len()), (1, 0, 1));
+    }
+
+    #[tokio::test]
+    async fn a_warm_request_cannot_answer_for_a_different_pin() {
+        let owner = ProviderId::from("test");
+        let meter = MessageMeter { media: &NoMedia, replay_owner: &owner };
+        let fresh = FreshContext {
+            tail: TailContext { meter: &meter, rows: &RawRows, archive: &NoArchive, redactor: &NoRedaction, preview: true },
+            attachments: &NoAttachments,
+        };
+        let messages = six_records();
+        let maint = Arc::new(QueueSender { pin: Some("B"), ..QueueSender::new(vec![ok_response(valid_summary("MAINTAINER"), 400, 50)]) });
+        let resolver = StaticResolver { session: None, routes: vec![RouteEntry { step: RouteStep::Maintainer, ..main_route(maint.clone()) }] };
+        let fork = FailingFork { pin: Some("A"), ..FailingFork::new(provider_denied) };
+        let cx = SummarizeContext { fork: &fork, ..plan_context(&fresh, &resolver, &messages) };
+        let (step, got) = summarize_on_plan(&cx, &plan(SummaryMode::Maintainer, true)).await.unwrap();
+        assert_eq!((step, got.mode, got.shared_prefix_fallback), (RouteStep::Maintainer, "isolated", Some("different_route")));
+        assert_eq!((fork.sends(), maint.prompts().len()), (0, 1));
     }
 
     #[tokio::test]

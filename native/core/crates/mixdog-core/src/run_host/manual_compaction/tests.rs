@@ -65,17 +65,38 @@ fn compact_request_trigger_distinguishes_automatic_passes_from_explicit_manual_c
 
 #[tokio::test]
 async fn scheduled_pre_switch_pass_respects_acp_failed_room_guard_unlike_manual_compact() {
+    run_passes(Passes::PreSwitch).await;
+}
+
+#[tokio::test]
+async fn a_moved_idle_clear_and_a_failed_manual_write_keep_the_live_fork_until_a_commit() {
+    run_passes(Passes::Retirement).await;
+}
+
+enum Passes {
+    PreSwitch,
+    Retirement,
+}
+
+async fn run_passes(passes: Passes) {
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use crate::run_host::compaction_world::{ProcessCompactionWorld, tests::services};
+    use crate::run_host::retiring_compactor::RetiringCompactor;
+    use crate::run_host::side_question_store::{SendWarmth, SideMaterial};
+    use crate::run_host::side_requests::{RunSide, SideRequests};
     use mixdog_agent::boundary::CompactSettings;
     use mixdog_agent::compact::compactor::{CompactorConfig, FreshCompactor, FreshParts, Handoff, HandoffSource};
     use mixdog_agent::compact::summary_schema::minimum_valid_schema_summary;
     use mixdog_agent::env::{Compactor, SummarySpendLog};
     use mixdog_agent::message::Source;
     use mixdog_agent::project::project_for_wire;
+    use mixdog_agent::response::ModelResponse;
     use mixdog_ai::providers::antigravity_cli::PROVIDER_ID as ACP_ANTIGRAVITY;
     use mixdog_ai::providers::antigravity_cli::host::{PROMPT_TEXT_LIMIT, fresh_prompt_text_bytes};
+    use mixdog_core_api::domain::mock::MockProvider;
+    use mixdog_core_api::domain::provider::ModelRequest;
     use mixdog_protocol::ProviderId;
 
     const CONCISE_SUMMARY: &str = "## Goal\n- OK599\n## Constraints\n- b\n## User Messages\n- c\n## Progress\n- d\n## Key Decisions\n- e\n## Next Steps\n- f\n## Critical Context\n- g\n## Relevant Files\n- h";
@@ -245,17 +266,18 @@ async fn scheduled_pre_switch_pass_respects_acp_failed_room_guard_unlike_manual_
     }
 
     struct Compactors {
+        world: Option<Arc<ProcessCompactionWorld>>,
         replies: Arc<Mutex<VecDeque<String>>>,
         calls: Arc<AtomicUsize>,
         failed_room: Arc<Mutex<Option<usize>>>,
     }
     #[async_trait]
     impl CompactorSource for Compactors {
-        async fn compactor(&self, _: &ThreadId, header: &Header, _: &[Value], input: CompactorInput) -> Option<Arc<dyn Compactor>> {
+        async fn compactor(&self, thread: &ThreadId, header: &Header, _: &[Value], input: CompactorInput) -> Option<Arc<dyn Compactor>> {
             let provider = header.get("provider").and_then(Value::as_str).unwrap_or_default();
             let triggered = header.get("compaction").and_then(|c| c.get("conversationThresholdTokens")).and_then(Value::as_u64) == Some(1);
             let window = input.settings.context_window.unwrap_or(1_048_576);
-            Some(Arc::new(FreshCompactor {
+            let fresh = Arc::new(FreshCompactor {
                 parts: Arc::new(FreshParts {
                     media: Arc::new(NoMedia),
                     replay_owner: ProviderId::from(provider),
@@ -275,7 +297,11 @@ async fn scheduled_pre_switch_pass_respects_acp_failed_room_guard_unlike_manual_
                     failed_room: self.failed_room.clone(),
                 })),
                 config: CompactorConfig { context_window: window, max_budget_tokens: window, ..CompactorConfig::default() },
-            }))
+            });
+            match &self.world {
+                Some(world) => Some(Arc::new(RetiringCompactor::new(fresh, world.clone(), thread.clone()))),
+                None => Some(fresh),
+            }
         }
     }
 
@@ -286,11 +312,11 @@ async fn scheduled_pre_switch_pass_respects_acp_failed_room_guard_unlike_manual_
     let failed_room = Arc::new(Mutex::new(None));
     let hook_triggers = Arc::new(Mutex::new(Vec::new()));
     let late = Arc::new(super::super::compose_parts::LateDirectory::default());
-    let host = HostManualCompaction::new(ManualParts {
+    let mut host = HostManualCompaction::new(ManualParts {
         world: Arc::new(NoMedia),
         threads: Arc::new(super::super::compose_parts::LateThreads(late.clone())),
         config: Arc::new(NoMedia),
-        compactors: Arc::new(Compactors { replies: replies.clone(), calls: calls.clone(), failed_room: failed_room.clone() }),
+        compactors: Arc::new(Compactors { world: None, replies: replies.clone(), calls: calls.clone(), failed_room: failed_room.clone() }),
         directory: late,
         hooks: Arc::new(Hooks(hook_triggers.clone())),
         gauge: Arc::new(NoMedia),
@@ -345,6 +371,69 @@ async fn scheduled_pre_switch_pass_respects_acp_failed_room_guard_unlike_manual_
             rows: Arc::new(super::super::context_world::StoredBodies),
         }
     };
+
+    if let Passes::Retirement = passes {
+        #[derive(Default)]
+        struct Warm(AtomicUsize);
+        impl SendWarmth for Warm {
+            fn sending(&self, _: &ThreadId, _: &str, _: &SideMaterial, _: u64) {}
+            fn settled(&self, _: &ThreadId, _: &str, _: &SideMaterial, _: u64, _: &ModelResponse) {}
+            fn forget(&self, _: &ThreadId) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            fn cancel(&self, _: &ThreadId) {
+                panic!("a compaction does not detach the thread")
+            }
+        }
+        struct Refused<'a>(&'a Transcript, bool);
+        #[async_trait]
+        impl PassTranscript for Refused<'_> {
+            async fn context(&self, thread: &ThreadId) -> Result<Vec<(ItemId, Value)>, CoreError> {
+                self.0.context(thread).await
+            }
+            async fn commit(&self, _: &ThreadId, _: Vec<ItemId>, _: Compaction, header: CompactionHeader) -> Result<CompactionCommit, CoreError> {
+                self.0.commits.fetch_add(1, Ordering::SeqCst);
+                if self.1 {
+                    return Ok(CompactionCommit::Moved);
+                }
+                let _ = header(&self.0.header, &[]);
+                Err(CoreError::Internal { incident_id: "compaction-commit".into() })
+            }
+        }
+        let services = services(data.path(), json!({}), Arc::default()).await;
+        let store = services.requests.saved.clone();
+        let warm = Arc::new(Warm::default());
+        store.bind_warm(warm.clone());
+        let side = SideRequests {
+            store: store.clone(),
+            caching: Arc::new(|_, _| true),
+            docs: services.docs.clone(),
+            reader: services.reader.clone(),
+            facts: services.attachment_facts.clone(),
+            clock: Arc::new(NoMedia),
+        };
+        let run = RunSide { thread: thread.clone(), provider_name: "anthropic".into(), provider: Arc::new(MockProvider::new([])), agent_owner: false };
+        let request = ModelRequest { model: "m".into(), messages: vec![AgentMessage::user("live").wire()], tools: vec![], options: Default::default() };
+        side.tap(run).begin(&request).settle(&ModelResponse::default());
+        let world = Some(Arc::new(ProcessCompactionWorld::new(services)));
+        host.parts.compactors = Arc::new(Compactors { world, replies: replies.clone(), calls, failed_room });
+        let header = make_header("anthropic", true);
+        let mut rows = make_rows(&base_latest);
+        rows[0].1["content"] = json!("older message ".repeat(mixdog_agent::compact::summary_run::SUMMARY_OUTPUT_TOKENS as usize));
+        let tx = Transcript { header: header.clone(), rows: Mutex::new(rows.clone()), commits: AtomicUsize::new(0) };
+        for (i, trigger) in ["auto_clear", "manual", "manual"].into_iter().enumerate() {
+            let idle = trigger == "auto_clear";
+            let refused = Refused(&tx, idle);
+            let transcript: &dyn PassTranscript = if i == 2 { &tx } else { &refused };
+            replies.lock().unwrap().push_back(CONCISE_SUMMARY.to_owned());
+            let result = host.pass(&thread, trigger, idle, !idle, make_snapshot(header.clone(), &rows), transcript, &cancel).await;
+            assert_eq!(tx.commits.load(Ordering::SeqCst), i + 1);
+            assert_eq!(result.is_err(), i == 1, "{result:?}");
+            assert_eq!(store.compaction_fork(&thread).is_some(), i != 2);
+            assert_eq!(warm.0.load(Ordering::SeqCst), usize::from(i == 2));
+        }
+        return;
+    }
 
     let probe_header = make_header(ACP_ANTIGRAVITY, false);
     let probe_rows = make_rows(&base_latest);

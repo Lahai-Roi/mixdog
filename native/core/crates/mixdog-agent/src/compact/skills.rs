@@ -153,8 +153,14 @@ impl<'a> SkillState<'a> {
                 }
             }
         }
-        state.last_use = state.usage(live, window);
+        if state.can_restore() {
+            state.last_use = state.usage(live, window);
+        }
         Ok(state)
+    }
+
+    pub(super) fn can_restore(&self) -> bool {
+        !self.bodies.is_empty() || !self.previous.is_empty()
     }
 
     fn available(&self, name: &str) -> bool {
@@ -186,8 +192,13 @@ impl<'a> SkillState<'a> {
                     use_at.insert(skill_name(call), at);
                     continue;
                 }
-                let arguments = call_arguments(&call.arguments);
-                let name = if call.name == "call_tool" { arguments.get("name").and_then(Value::as_str).unwrap_or_default() } else { call.name.as_str() };
+                let arguments;
+                let name = if call.name == "call_tool" {
+                    arguments = call_arguments(&call.arguments);
+                    arguments.get("name").and_then(Value::as_str).unwrap_or_default()
+                } else {
+                    call.name.as_str()
+                };
                 let mcp = name
                     .strip_prefix("functions.")
                     .unwrap_or(name)

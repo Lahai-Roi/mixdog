@@ -8,6 +8,7 @@ use mixdog_agent::env::Clock;
 use mixdog_agent::fork::{forked_request_stubbed, send_forked};
 use mixdog_agent::response::ModelResponse;
 use mixdog_ai::service::routes::{CacheLifetime, compaction_cache_warm, request_cache_lifetime};
+use mixdog_core_api::domain::cache_tail::TailGateHandle;
 use mixdog_core_api::domain::provider::{ModelRequest, ProviderAdapter};
 use mixdog_core_api::ids::ThreadId;
 use mixdog_core_session::session::SystemClock;
@@ -16,7 +17,7 @@ use mixdog_rt::CancellationToken;
 
 use super::side_requests::RequestFork;
 use super::summary_routes::{ForkSender, SavedRequest};
-use super::warm_ports::{StoredIdentity, StoredSend, WarmStore};
+use super::warm_ports::{CheckedSend, StoredIdentity, StoredSend, WarmStore};
 
 /// A request a side question forks (`sideQuestionRequestSnapshot`): the request as the loop sent it
 /// and the provider that sent it.
@@ -31,6 +32,8 @@ pub struct SideMaterial {
 
 struct Entry {
     request: SavedRequest,
+    account_pin: Option<String>,
+    history: Option<(TailGateHandle, u64)>,
     held: Held,
     /// The reply the request produced; `None` until its send settles with an answer.
     reply: Option<ModelResponse>,
@@ -41,7 +44,7 @@ enum Held {
     /// As the loop sent it, with the sender captured beside it.
     Sent { sender: Arc<dyn ForkSender>, side: SideMaterial },
     /// Its run's rows are saved and the store gives it again: read back from the store at each fork, byte for byte.
-    Stored { provider: Arc<dyn ProviderAdapter>, identity: Box<StoredIdentity>, store: Arc<dyn WarmStore> },
+    Stored { provider: Arc<dyn ProviderAdapter>, identity: Arc<StoredIdentity>, store: Arc<dyn WarmStore> },
 }
 
 impl Entry {
@@ -52,7 +55,7 @@ impl Entry {
                 thread: thread.clone(),
                 provider_name: self.request.provider_name.clone(),
                 provider: provider.clone(),
-                identity: identity.as_ref().clone(),
+                identity: identity.clone(),
                 store: store.clone(),
                 reply: self.reply.clone(),
             }),
@@ -65,7 +68,7 @@ struct StoredFork {
     thread: ThreadId,
     provider_name: String,
     provider: Arc<dyn ProviderAdapter>,
-    identity: StoredIdentity,
+    identity: Arc<StoredIdentity>,
     store: Arc<dyn WarmStore>,
     reply: Option<ModelResponse>,
 }
@@ -141,6 +144,9 @@ pub trait SendWarmth: Send + Sync {
     }
     /// The session rested: the chain lets go of a sent request `stored` gives again, its schedule undisturbed.
     fn rested(&self, _thread: &ThreadId, _stored: &StoredSend) {}
+    fn rested_checked(&self, thread: &ThreadId, checked: &CheckedSend<'_>) {
+        self.rested(thread, checked.stored);
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -175,16 +181,25 @@ struct CompactionFork {
     store: Arc<SideQuestionStore>,
     thread: ThreadId,
     slot: Slot,
+    account_pin: Option<String>,
 }
 
 #[async_trait]
 impl ForkSender for CompactionFork {
+    fn account_pin(&self) -> Option<&str> {
+        self.account_pin.as_deref()
+    }
+
     async fn send(&self, route: &SummaryRoute) -> Result<SummaryResponse, SummaryFailure> {
+        let pin = route.account_pin();
         let sender = {
             let requests = self.store.requests();
             let entry = lock(&self.slot);
             if requests.get(self.thread.as_str()).is_none_or(|current| !Arc::ptr_eq(current, &self.slot)) || !entry.request.settled || entry.request.compacted {
                 return Err(SummaryFailure::ForkUnavailable("saved compaction request is no longer current".to_owned()));
+            }
+            if entry.account_pin.as_deref() != pin {
+                return Err(SummaryFailure::ForkUnavailable("saved compaction request is on a different route".to_owned()));
             }
             entry.sender(&self.thread)
         };
@@ -246,7 +261,9 @@ impl SideQuestionStore {
         if let Some(warm) = self.warm.get() {
             warm.sending(thread, &request.provider_name, &side, request.sent_at);
         }
-        let slot: Slot = Arc::new(Mutex::new(Entry { request, held: Held::Sent { sender, side }, reply: None }));
+        let account_pin = side.request.options.account_pin.clone();
+        let history = side.request.options.tail_gate.clone().zip(side.request.options.tail_generation);
+        let slot: Slot = Arc::new(Mutex::new(Entry { request, account_pin, history, held: Held::Sent { sender, side }, reply: None }));
         let previous = if kept { self.requests().insert(thread.as_str().to_owned(), slot.clone()) } else { None };
         Capture { thread: thread.as_str().to_owned(), slot, kept, previous }
     }
@@ -322,7 +339,7 @@ impl SideQuestionStore {
             let entry = lock(slot);
             match &entry.held {
                 Held::Sent { side, .. } => return Some((side.clone(), entry.reply.clone())),
-                Held::Stored { provider, identity, store } => (provider.clone(), identity.as_ref().clone(), store.clone(), entry.reply.clone()),
+                Held::Stored { provider, identity, store } => (provider.clone(), identity.clone(), store.clone(), entry.reply.clone()),
             }
         };
         let request = stored_request(thread, &identity, &store).await?;
@@ -353,17 +370,21 @@ impl SideQuestionStore {
             }
             _ => None,
         };
-        if let (Some(slot), Some((request, provider_name))) = (&slot, &sent) {
-            let identity = stored.as_ref().and_then(|stored| StoredIdentity::of(provider_name, request, stored));
+        let checked = sent.as_ref().zip(stored.as_ref()).map(|((request, provider), stored)| CheckedSend::new(provider, request, stored));
+        if let (Some(slot), Some((request, _))) = (&slot, &sent) {
+            let identity = checked.as_ref().and_then(|check| check.identity.clone());
             self.let_go(thread, slot, request, identity, store);
         }
         if let (Some(warm), Some(stored)) = (&warm, &stored) {
-            warm.rested(thread, stored);
+            match &checked {
+                Some(checked) => warm.rested_checked(thread, checked),
+                None => warm.rested(thread, stored),
+            }
         }
     }
 
     /// `slot`'s request, still `sent` and still the session's, becomes the stored form `identity` names; with none it goes.
-    fn let_go(&self, thread: &ThreadId, slot: &Slot, sent: &Arc<ModelRequest>, identity: Option<StoredIdentity>, store: Option<Arc<dyn WarmStore>>) {
+    fn let_go(&self, thread: &ThreadId, slot: &Slot, sent: &Arc<ModelRequest>, identity: Option<Arc<StoredIdentity>>, store: Option<Arc<dyn WarmStore>>) {
         let mut requests = self.requests();
         if requests.get(thread.as_str()).is_none_or(|current| !Arc::ptr_eq(current, slot)) {
             return;
@@ -374,7 +395,7 @@ impl SideQuestionStore {
             _ => return,
         };
         let released = match (identity, store) {
-            (Some(identity), Some(store)) => Some(std::mem::replace(&mut entry.held, Held::Stored { provider, identity: Box::new(identity), store })),
+            (Some(identity), Some(store)) => Some(std::mem::replace(&mut entry.held, Held::Stored { provider, identity, store })),
             _ => None,
         };
         drop(entry);
@@ -422,18 +443,25 @@ impl SideQuestionStore {
         if !entry.request.settled || entry.request.compacted {
             return None;
         }
-        let sender = CompactionFork { store: self.clone(), thread: thread.clone(), slot: slot.clone() };
+        let sender = CompactionFork { store: self.clone(), thread: thread.clone(), slot: slot.clone(), account_pin: entry.account_pin.clone() };
         Some((entry.request.clone(), Arc::new(sender)))
     }
 
     /// `retireCompactionFork`: a compaction rewrote the transcript, so the saved request no longer
     /// holds the history a later compaction must summarize.
     pub fn retire_compaction_fork(&self, thread: &ThreadId) {
-        if let Some(slot) = self.current(thread) {
-            lock(&slot).request.compacted = true;
+        let requests = self.requests();
+        if let Some(slot) = requests.get(thread.as_str()) {
+            let mut entry = lock(slot);
+            // Both adoption paths advance the book first. A new turn can already have sent on that history before the commit ack.
+            if entry.history.as_ref().is_some_and(|(gate, sent)| gate.0.generation() == *sent) {
+                return;
+            }
+            entry.request.compacted = true;
         }
         self.clear_acp_handoff_overflow(thread);
         self.warm_end(thread, SideEnd::Transcript);
+        drop(requests);
     }
 
     /// `forgetSideQuestion(id, { cancel })` for `end`: the saved request goes, and the session's cache warm as [`SideEnd`] says.
@@ -586,9 +614,11 @@ impl SideQuestions for SideQuestionService {
     }
 
     fn begin(&self, thread: &ThreadId) -> SideRun {
-        self.cancel(thread);
         let (id, cancel) = (self.seq.fetch_add(1, Ordering::Relaxed), CancellationToken::new());
-        self.runs().insert(thread.as_str().to_owned(), (id, cancel.clone()));
+        let previous = self.runs().insert(thread.as_str().to_owned(), (id, cancel.clone()));
+        if let Some((_, previous)) = previous {
+            previous.cancel();
+        }
         SideRun { cancel, end: Box::new(RunEnd { runs: self.runs.clone(), thread: thread.as_str().to_owned(), id }) }
     }
 
@@ -1200,6 +1230,38 @@ mod tests {
         let sent = side.send(&thread(), "q", "stub", true, &run.cancel).await;
         assert!(matches!(sent, Err(SideFailure::Aborted)));
     }
+
+    #[test]
+    fn overlapping_begins_leave_one_cancellable_run() {
+        use std::task::{Context, Wake, Waker};
+
+        struct OnCancel {
+            side: Arc<SideQuestionService>,
+            started: Mutex<Option<SideRun>>,
+        }
+        impl Wake for OnCancel {
+            fn wake(self: Arc<Self>) {
+                let other = std::thread::scope(|scope| scope.spawn(|| self.side.begin(&thread())).join().unwrap());
+                *self.started.lock().unwrap() = Some(other);
+            }
+        }
+
+        let side = Arc::new(service(&Arc::new(SideQuestionStore::new()), Arc::new(NoNext)));
+        let initial = side.begin_free(&thread()).unwrap();
+        // Start another run while the first begin is still waking its displaced token.
+        let overlap = Arc::new(OnCancel { side: side.clone(), started: Mutex::default() });
+        let waker = Waker::from(overlap.clone());
+        let mut cancelled = std::pin::pin!(initial.cancel.cancelled());
+        assert!(cancelled.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
+        let first = side.begin(&thread());
+        let second = overlap.started.lock().unwrap().take().unwrap();
+        assert!(initial.cancel.is_cancelled() && first.cancel.is_cancelled() && !second.cancel.is_cancelled());
+        drop(first);
+        assert!(side.begin_free(&thread()).is_none());
+        assert!(side.cancel(&thread()) && second.cancel.is_cancelled());
+        assert!(!side.cancel(&thread()));
+    }
+
     struct Tagged(&'static str);
     #[async_trait]
     impl ForkSender for Tagged {
@@ -1253,6 +1315,19 @@ mod tests {
             Err(SummaryFailure::ForkUnavailable(text)) => format!("unavailable: {text}"),
             _ => unreachable!(),
         }
+    }
+
+    #[tokio::test]
+    async fn a_saved_pin_is_part_of_the_fork_even_when_the_session_changes_account() {
+        let store = Arc::new(SideQuestionStore::new());
+        let mut side = idle_material();
+        Arc::make_mut(&mut side.request).options.account_pin = Some("A".into());
+        let lead = store.capture(&thread(), request(1), Arc::new(Tagged("sent")), side, false);
+        store.settle(&lead, Some(ModelResponse::default()));
+        let (_, fork) = store.compaction_fork(&thread()).unwrap();
+        assert_eq!(fork.account_pin(), Some("A"));
+        let unpinned = SummaryRoute { provider_name: "anthropic".into(), model: "m".into(), ..route() };
+        assert!(matches!(fork.send(&unpinned).await, Err(SummaryFailure::ForkUnavailable(_))));
     }
 
     /// A compaction fork of a request a compaction retired since reaches no provider: the route is still unasked.
@@ -1328,6 +1403,36 @@ mod tests {
         let restored = store.saved_request(&thread()).unwrap();
         assert_eq!((restored.sent_at, restored.settled), (1, true), "A comes back forkable");
         assert_eq!(tag(&store).await, "a");
+    }
+
+    #[test]
+    fn a_commit_ack_retires_the_previous_history_but_not_a_send_on_the_rebuilt_one() {
+        use mixdog_ai::cache_tail::{Books, GateSettings};
+
+        let store = Arc::new(SideQuestionStore::new());
+        let book = Books::default();
+        let gate = book.gate(
+            thread().as_str(),
+            None,
+            GateSettings { clock: Arc::new(|| 0), auto_clear: Arc::new(|| false), sizing: 0, fresh: true, last_send_at: None },
+        );
+        let send = |at| {
+            let mut side = idle_material();
+            let options = &mut Arc::make_mut(&mut side.request).options;
+            options.tail_gate = Some(gate.clone());
+            options.tail_generation = Some(gate.0.generation());
+            let capture = store.capture(&thread(), request(at), Arc::new(Tagged("sent")), side, false);
+            store.settle(&capture, Some(ModelResponse::default()));
+        };
+        send(1);
+        gate.0.rebuilt();
+        store.retire_compaction_fork(&thread());
+        assert!(store.compaction_fork(&thread()).is_none());
+        send(2);
+        let _ = book.rebuilt(thread().as_str(), None, 2);
+        send(3);
+        store.retire_compaction_fork(&thread());
+        assert_eq!(store.compaction_fork(&thread()).map(|(saved, _)| saved.sent_at), Some(3));
     }
 
     #[test]

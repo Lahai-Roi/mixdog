@@ -239,6 +239,25 @@ async fn compaction_recovers_an_unexplained_oauth_upgrade_refusal_without_resend
 }
 
 #[tokio::test]
+async fn compaction_overflow_after_an_unsent_upgrade_refusal_is_not_masked_by_it() {
+    const OVERFLOW: &str = r#"{"type":"response.failed","response":{"error":{"code":"context_length_exceeded","status":400}}}"#;
+    let mut compact = request();
+    compact.options.request_kind = Some("compaction".into());
+    compact.options.transport_scope = Some("scope#compact:overflow".into());
+    let pace = Arc::new(crate::oauth::pace::FakePace::default());
+    let ctx = Arc::new(SessionContext::with_sources(|| 0, || "request-id".into()).with_var(|_| None).with_retry_pace(pace));
+    let http = Arc::new(Http::default());
+    let dial = ScriptedDial::with(vec![Dialed::Rejected { status: 403, body: String::new() }, socket(&[OVERFLOW])]);
+    let adapter = codex_adapter(TransportMode::Auto, ctx, Arc::new(Keys::default()), dial.clone(), http.clone());
+    let (_, error) = result(&adapter, compact).await;
+    let error = error.expect("the overflow must end the send");
+    assert_eq!((error.kind, error.delivery), (ErrorKind::ContextOverflow, DeliveryState::Accepted));
+    assert_eq!(dial.wire().iter().filter(|w| matches!(w, SocketWire::Upgrade { .. })).count(), 2);
+    assert_eq!(dial.wire().iter().filter(|w| matches!(w, SocketWire::Frame(_))).count(), 1);
+    assert!(http.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn compaction_honors_denials_even_when_the_upgrade_body_is_empty() {
     use base64::Engine;
 

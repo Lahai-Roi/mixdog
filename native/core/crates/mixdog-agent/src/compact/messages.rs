@@ -57,9 +57,10 @@ pub fn pending_task_notification_indexes(messages: &[AgentMessage]) -> Vec<usize
             break;
         }
         if m.role() == Role::User && m.source == Some(Source::TaskNotification) {
-            pending.insert(0, index);
+            pending.push(index);
         }
     }
+    pending.reverse();
     pending
 }
 
@@ -131,43 +132,61 @@ pub(super) struct IndexedProtectedSplit {
     pub(super) conversation: Vec<(usize, AgentMessage)>,
 }
 
-pub(super) fn split_protected_context_indexed(messages: &[AgentMessage]) -> IndexedProtectedSplit {
+pub(super) fn split_protected_context_indexed(messages: impl IntoIterator<Item = AgentMessage>) -> IndexedProtectedSplit {
     let mut protected_prefix = Vec::new();
     let mut conversation = Vec::new();
     let mut prefix_mode = true;
     let mut previous_was_protected = false;
-    for (idx, m) in messages.iter().enumerate() {
+    for (idx, m) in messages.into_iter().enumerate() {
         if m.role() == Role::System {
-            protected_prefix.push((idx, m.clone()));
+            protected_prefix.push((idx, m));
             previous_was_protected = false;
             continue;
         }
-        if prefix_mode && is_protected_context_user(m) {
-            protected_prefix.push((idx, m.clone()));
+        if prefix_mode && is_protected_context_user(&m) {
+            protected_prefix.push((idx, m));
             previous_was_protected = true;
             continue;
         }
-        if prefix_mode && let Some(manifest) = reference_files_manifest(m) {
+        if prefix_mode && let Some(manifest) = reference_files_manifest(&m) {
             protected_prefix.push((idx, manifest));
             previous_was_protected = true;
             continue;
         }
-        if prefix_mode && previous_was_protected && is_protected_context_ack(m) {
-            protected_prefix.push((idx, m.clone()));
+        if prefix_mode && previous_was_protected && is_protected_context_ack(&m) {
+            protected_prefix.push((idx, m));
             previous_was_protected = false;
             continue;
         }
         prefix_mode = false;
         previous_was_protected = false;
-        conversation.push((idx, m.clone()));
+        conversation.push((idx, m));
     }
     IndexedProtectedSplit { protected_prefix, conversation }
 }
 
 pub fn split_protected_context(messages: &[AgentMessage]) -> ProtectedSplit {
-    let split = split_protected_context_indexed(messages);
+    let split = split_protected_context_indexed(messages.iter().cloned());
     ProtectedSplit {
         protected_prefix: split.protected_prefix.into_iter().map(|(_, m)| m).collect(),
         conversation: split.conversation.into_iter().map(|(_, m)| m).collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_notifications_keep_delivery_order_across_context_acks() {
+        let messages = [
+            AgentMessage::sourced(Source::TaskNotification, "answered"),
+            AgentMessage::assistant("done", Vec::new()),
+            AgentMessage::sourced(Source::TaskNotification, "pending one"),
+            context_ack_message(),
+            AgentMessage::user("request"),
+            AgentMessage::sourced(Source::TaskNotification, "pending two"),
+        ];
+        assert_eq!(pending_task_notification_indexes(&messages), [2, 5]);
     }
 }

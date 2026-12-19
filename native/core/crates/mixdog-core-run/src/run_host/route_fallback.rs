@@ -2044,13 +2044,20 @@ impl RouteHop {
         // itself, so it leaves the list unless it is the primary, whose entry is what marks the diversion.
         let mut failures = failures;
         if diverted_on {
+            let Ok(info) = self.run_cancellable(self.host.route_quota_exhaustion_info(&session)).await else {
+                return Ok(ReconsiderOutcome::Cancelled);
+            };
             failures.retain(|f| !same_route_model(Some(f), Some(&session)));
-            failures.push(json!({
+            let mut failure_entry = json!({
                 "provider": session.get("provider"),
                 "model": session.get("model"),
                 "kind": "quota_exhausted",
                 "error": "No applicable account has quota for this model.",
-            }));
+            });
+            if let (Some(at), Some(obj)) = (info.and_then(|info| info.reset_at), failure_entry.as_object_mut()) {
+                obj.insert("resetAt".into(), json!(at));
+            }
+            failures.push(failure_entry);
         }
         let session_primary = session_route_primary(&session);
         if !same_route_model(Some(next), Some(&session_primary)) {
@@ -2778,6 +2785,34 @@ mod reconsider_tests {
         assert_eq!(writes.len(), 1);
         let (route, write) = &writes[0];
         assert_eq!((route["model"].as_str(), write.index, write.primary.is_none(), write.failures.len()), (Some("fable"), 0, true, 1));
+    }
+
+    /// A quota diversion made between two model calls records when the stop ends: after a restart the session goes back to
+    /// the primary at that reset, not before it, and not while the live reading still says exhausted.
+    #[tokio::test]
+    async fn a_mid_turn_quota_diversion_records_its_reset_for_the_return_after_a_restart() {
+        const RESET: u64 = 2_000_000;
+        let mut host = stub(fresh(), &[], &[]);
+        host.evidence = HashMap::from([("fable", Exhausted), ("astra", Eligible)]);
+        let info = mixdog_core_api::domain::provider::QuotaExhaustionInfo { reset_at: Some(RESET), limit_scope: None, hold: None };
+        host.exhaustion_info = HashMap::from([("fable", info)]);
+        host.mutate_session_on_hop = true;
+        let (route, host) = hop_over(host);
+        let switch = route.reconsider(None).await.unwrap().expect("diverted to the eligible fallback");
+        assert_eq!(switch.model, "astra");
+        assert_eq!(host.writes.lock().unwrap()[0].1.failures[0]["resetAt"], json!(RESET));
+        let written = host.session.lock().unwrap().clone();
+
+        let restarted = |now: u64, primary: RouteEligibility| {
+            let mut host = stub(written.clone(), &[], &[]);
+            host.evidence = HashMap::from([("fable", primary), ("astra", Eligible)]);
+            host.clock_ms = std::sync::atomic::AtomicU64::new(now);
+            hop_over(host).0
+        };
+        assert!(restarted(RESET - 1, Unknown).reconsider(None).await.unwrap().is_none(), "before the reset it stays");
+        assert!(restarted(RESET, Exhausted).reconsider(None).await.unwrap().is_none(), "a live exhausted reading still holds");
+        let back = restarted(RESET, Unknown).reconsider(None).await.unwrap().expect("back at the recorded reset");
+        assert_eq!(back.model, "fable");
     }
 
     /// While the primary is proven exhausted the healthy fallback stays; no evidence (`Unknown`) moves nothing either way.

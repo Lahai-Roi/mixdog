@@ -245,20 +245,18 @@ impl AgentSessions {
     /// written, as Node throws `agent session <id> could not be durably closed`.
     async fn close_stamped(&self, session_id: &str, reason: &str, options: CloseOptions) -> Result<bool, String> {
         let thread = ThreadId::from(session_id);
-        let was_running = self.turn_in_flight(session_id);
         // `Ok(false)`: the record is already gone (deleted), which Node's close counts as closed
         // (`finishClose`, `outcome.absent`), so releasing the tag of a deleted session goes on to
         // forget the row and the tag can start a fresh session.
         if crate::session::close::write_detach(&*self.threads, &thread, reason, options.owner_close, self.clock.now_ms(), None).await.is_err() {
             return Err(format!("agent session {session_id} could not be durably closed"));
         }
-        crate::session::close::stop_session_work(&self.directory, &*self.shells, &self.read_state, &thread, reason, "agent-close").await;
+        crate::session::close::stop_session_work(&self.directory, &*self.shells, &self.read_state, &thread, reason, "agent-close", |_| {
+            self.registry.set_cancelled(session_id, true);
+        })
+        .await;
         self.directory.deps().side.forget(&thread, crate::session::turn_ops::SideEnd::Detach);
         self.directory.deps().deletion.release_agent_process(session_id);
-        // Only a close that stopped a running turn is a cancellation; closing a finished agent keeps its status.
-        if was_running {
-            self.registry.set_cancelled(session_id, true);
-        }
         Ok(true)
     }
 
@@ -275,7 +273,7 @@ impl AgentSessions {
         let Some(queued) = queued else { return false };
         // Before the abort: an aborted turn that settled first would start the next queued entry.
         crate::session::close::drop_queued(&handle, thread, queued, "agent-cancel", "a job's cancel").await;
-        handle.cell.abort(turn, &mixdog_agent::cancel::Abort::close_session(thread.as_str(), reason)).is_ok()
+        crate::session::close::abort_running(&handle, Some(turn), reason, |_| self.registry.set_cancelled(thread.as_str(), true))
     }
 }
 
@@ -375,10 +373,7 @@ impl Sessions for AgentSessions {
             tracing::warn!(session = session_id, %error, "a cancelled job's turn was not stopped: its agent tree could not be read");
             return false;
         }
-        // Only a close that stopped the running turn is a cancellation.
-        if self.stop_turn_work(&thread, &turn, reason).await {
-            self.registry.set_cancelled(session_id, true);
-        }
+        self.stop_turn_work(&thread, &turn, reason).await;
         self.directory.deps().side.forget(&thread, crate::session::turn_ops::SideEnd::Detach);
         true
     }

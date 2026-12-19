@@ -13,7 +13,7 @@ use sha2::Digest;
 use sha2::Sha256;
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+    format!("{:x}", Sha256::digest(bytes))
 }
 
 /// The tools a request carries.
@@ -28,10 +28,6 @@ impl RequestTools<'_> {
     fn is_empty(&self) -> bool {
         self.native.is_empty() && self.defined.is_empty()
     }
-
-    fn any_deferred(&self) -> bool {
-        self.native.iter().any(native_deferred) || self.defined.iter().any(|t| t.defer_loading)
-    }
 }
 
 /// `isDeferredToolSchema` of a native object.
@@ -41,19 +37,33 @@ pub(crate) fn native_deferred(tool: &Value) -> bool {
 
 /// `serializeToolSchemas`: the wire list, deferred schemas flagged (or left out).
 fn serialize(tools: &RequestTools<'_>, exclude_deferred: bool) -> String {
-    let native = tools.native.iter().filter(|tool| !(exclude_deferred && native_deferred(tool))).cloned();
-    let defined = tools.defined.iter().filter(|tool| !(exclude_deferred && tool.defer_loading)).map(|tool| {
-        let mut wire = json!({ "name": tool.name, "description": tool.description });
+    let mut out = String::from("[");
+    for tool in tools.native.iter().filter(|tool| !(exclude_deferred && native_deferred(tool))) {
+        if out.len() > 1 {
+            out.push(',');
+        }
+        out.push_str(&mixdog_js::json_stringify(tool));
+    }
+    for tool in tools.defined.iter().filter(|tool| !(exclude_deferred && tool.defer_loading)) {
+        if out.len() > 1 {
+            out.push(',');
+        }
+        out.push_str("{\"name\":");
+        mixdog_js::json_quote(&tool.name, &mut out);
+        out.push_str(",\"description\":");
+        mixdog_js::json_quote(&tool.description, &mut out);
         // `JSON.stringify` leaves out a schema the tool does not have (`undefined`).
         if !tool.input_schema.is_null() {
-            wire["input_schema"] = tool.input_schema.clone();
+            out.push_str(",\"input_schema\":");
+            out.push_str(&mixdog_js::json_stringify(&tool.input_schema));
         }
         if tool.defer_loading {
-            wire["defer_loading"] = Value::Bool(true);
+            out.push_str(",\"defer_loading\":true");
         }
-        wire
-    });
-    mixdog_js::json_stringify(&Value::Array(native.chain(defined).collect()))
+        out.push('}');
+    }
+    out.push(']');
+    out
 }
 
 /// `toolSchemaSignature`: sha256 of the full serialization, deferred tools included, so a
@@ -68,7 +78,7 @@ pub fn estimate_request_reserve_tokens(tools: &RequestTools<'_>) -> u64 {
     if tools.is_empty() {
         return 0;
     }
-    estimate_tokens(&serialize(tools, tools.any_deferred()))
+    estimate_tokens(&serialize(tools, true))
 }
 
 /// A tool's `annotations` as far as the breakdown reads them (`toolKind`). Native wire objects
@@ -156,4 +166,29 @@ pub fn tool_schema_breakdown(tools: &RequestTools<'_>, annotations_of: &dyn Fn(&
         add(tool_schema_bucket(tool.name.trim(), &annotations_of(&tool.name)), estimate_request_reserve_tokens(&alone));
     }
     Value::Object(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schema_bytes_preserve_js_order_escapes_and_deferred_policy() {
+        let native = [json!({"deferLoading":true}), json!({"tool":"x"})];
+        let defined = [
+            ToolDefinition {
+                name: "a\"b".into(),
+                description: "한글\n".into(),
+                input_schema: json!({"z":0,"2":1}),
+                defer_loading: false,
+                freeform: None,
+            },
+            ToolDefinition { name: "later".into(), description: "".into(), input_schema: Value::Null, defer_loading: true, freeform: None },
+        ];
+        let tools = RequestTools { native: &native, defined: &defined };
+        let visible = r#"{"tool":"x"},{"name":"a\"b","description":"한글\n","input_schema":{"2":1,"z":0}}"#;
+        assert_eq!(serialize(&tools, true), format!("[{visible}]"));
+        assert_eq!(serialize(&tools, false), format!(r#"[{{"deferLoading":true}},{visible},{{"name":"later","description":"","defer_loading":true}}]"#));
+        assert_eq!(serialize(&RequestTools { native: &native[..1], defined: &defined[1..] }, true), "[]");
+    }
 }

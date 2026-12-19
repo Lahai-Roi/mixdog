@@ -6,6 +6,8 @@
 //! ([`MediaMeter`]): a document's text form and page count come from bytes
 //! this crate never reads.
 
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use async_trait::async_trait;
@@ -203,7 +205,9 @@ static OPAQUE_VALUE: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static("^
 fn opaque_projection(length: usize) -> String {
     let tokens = (length as f64 / OPAQUE_BYTES_PER_TOKEN).ceil() as usize;
     let chars = tokens * 4;
-    OPAQUE_WORD.repeat(chars.div_ceil(OPAQUE_WORD.len()))[..chars].to_owned()
+    let mut text = OPAQUE_WORD.repeat(chars.div_ceil(OPAQUE_WORD.len()));
+    text.truncate(chars);
+    text
 }
 
 fn strip_opaque_payloads(value: &JsonValue, depth: usize, key_hint: &str) -> JsonValue {
@@ -232,15 +236,19 @@ fn image_stub_text(images: &[JsonImage]) -> String {
 /// Provider-native blocks as estimate text: an image as its size stub, any
 /// other block as JSON with opaque payloads projected at their measured cost.
 pub(crate) fn native_blocks_text(value: &JsonValue) -> String {
-    let single = [value.clone()];
-    let list: &[JsonValue] = value.as_array().map_or(&single, Vec::as_slice);
-    list.iter()
-        .map(|block| {
-            let images = block_images(block);
-            if images.is_empty() { mixdog_js::json_stringify(&strip_opaque_payloads(block, 0, "")) } else { image_stub_text(&images) }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    let list = value.as_array().map_or(std::slice::from_ref(value), Vec::as_slice);
+    let mut out = String::new();
+    for (i, block) in list.iter().enumerate() {
+        let images = block_images(block);
+        let piece = if images.is_empty() { mixdog_js::json_stringify(&strip_opaque_payloads(block, 0, "")) } else { image_stub_text(&images) };
+        if i == 0 {
+            out = piece;
+        } else {
+            out.push('\n');
+            out.push_str(&piece);
+        }
+    }
+    out
 }
 
 /// isReasoningBlock.
@@ -260,22 +268,60 @@ pub struct MessageMeter<'a> {
     pub replay_owner: &'a ProviderId,
 }
 
-struct Projection {
-    text: String,
-    /// The provider-replay piece at the end of `text`, when the message has one.
+/// Only self-contained wire text is reusable across a rebuild. Changes to a tool id change the projection too.
+fn text_key(message: &AgentMessage) -> Option<(&str, Option<&str>)> {
+    let m = &message.message;
+    let Content::Text(text) = &m.content else { return None };
+    if m.native_tool_search.is_some()
+        || (m.role == Role::Assistant
+            && (!m.tool_calls.is_empty() || m.thinking_blocks.is_some() || m.assistant_blocks.is_some() || !m.provider_replay().is_empty()))
+    {
+        return None;
+    }
+    let id = if m.role == Role::Tool { m.tool_call_id.as_deref() } else { None };
+    Some((text.as_str(), id))
+}
+
+pub(super) struct MeasuredHistory<'a> {
+    pub messages: &'a [AgentMessage],
+    pub tokens: u64,
+    meter: &'a MessageMeter<'a>,
+    costs: HashMap<(&'a str, Option<&'a str>), u64>,
+}
+
+impl<'a> MeasuredHistory<'a> {
+    pub fn new(meter: &'a MessageMeter<'a>, messages: &'a [AgentMessage]) -> Self {
+        let mut costs = HashMap::new();
+        let tokens = messages
+            .iter()
+            .map(|m| match text_key(m) {
+                Some(key) => *costs.entry(key).or_insert_with(|| meter.compact_message(m)),
+                None => meter.compact_message(m),
+            })
+            .sum();
+        Self { messages, tokens, meter, costs }
+    }
+
+    pub fn cost(&self, messages: &[AgentMessage]) -> u64 {
+        messages.iter().map(|m| text_key(m).and_then(|key| self.costs.get(&key)).copied().unwrap_or_else(|| self.meter.compact_message(m))).sum()
+    }
+}
+
+struct Projection<'a> {
+    text: Cow<'a, str>,
     replay: Option<String>,
     media_tokens: u64,
 }
 
 impl MessageMeter<'_> {
-    fn replay_items(&self, m: &mixdog_core_api::domain::provider::Message) -> Option<JsonValue> {
+    fn replay_items<'a>(&'a self, m: &'a mixdog_core_api::domain::provider::Message) -> Option<&'a JsonValue> {
         if m.role != Role::Assistant {
             return None;
         }
-        m.replay_for(self.replay_owner).map(|r| &r.items).find(|items| non_empty_array(items).is_some()).cloned()
+        m.replay_for(self.replay_owner).map(|r| &r.items).find(|items| non_empty_array(items).is_some())
     }
 
-    fn projection(&self, m: &mixdog_core_api::domain::provider::Message) -> Projection {
+    fn projection<'a>(&self, m: &'a mixdog_core_api::domain::provider::Message) -> Projection<'a> {
         let assistant = m.role == Role::Assistant;
         let assistant_blocks = m.assistant_blocks.as_ref().filter(|_| assistant);
         self.projection_with(m, self.replay_items(m), m.thinking_blocks.as_ref(), assistant_blocks)
@@ -283,53 +329,66 @@ impl MessageMeter<'_> {
 
     /// The projection with the replay items and native block lists given instead of the
     /// message's own (the reasoning split prices the message without its reasoning blocks).
-    fn projection_with(
+    fn projection_with<'a>(
         &self,
-        m: &mixdog_core_api::domain::provider::Message,
-        replay_items: Option<JsonValue>,
+        m: &'a mixdog_core_api::domain::provider::Message,
+        replay_items: Option<&JsonValue>,
         thinking_blocks: Option<&JsonValue>,
         assistant_blocks: Option<&JsonValue>,
-    ) -> Projection {
+    ) -> Projection<'a> {
         let mut media_tokens = 0;
-        let mut text = match &m.content {
-            Content::Text(text) => text.to_string(),
-            Content::Parts(parts) => parts
-                .iter()
-                .map(|part| match part {
-                    // A text part without text has nothing to read and is
-                    // priced as the part itself.
-                    ContentPart::Text(text, _) if text.is_empty() => r#"{"type":"text","text":""}"#.to_owned(),
-                    ContentPart::Text(text, _) => text.clone(),
-                    other => {
-                        let meter = self.media.part(other);
-                        media_tokens += meter.tokens;
-                        meter.text
+        let mut text: Cow<'a, str> = match &m.content {
+            Content::Text(text) => Cow::Borrowed(text.as_str()),
+            Content::Parts(parts) => {
+                let mut joined: Cow<'a, str> = Cow::Borrowed("");
+                for part in parts {
+                    let piece = match part {
+                        ContentPart::Text(text, _) if text.is_empty() => Cow::Borrowed(r#"{"type":"text","text":""}"#),
+                        ContentPart::Text(text, _) => Cow::Borrowed(text.as_str()),
+                        other => {
+                            let meter = self.media.part(other);
+                            media_tokens += meter.tokens;
+                            Cow::Owned(meter.text)
+                        }
+                    };
+                    if joined.is_empty() {
+                        joined = piece;
+                    } else if !piece.is_empty() {
+                        joined.to_mut().push('\n');
+                        joined.to_mut().push_str(&piece);
                     }
-                })
-                .filter(|t| !t.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n"),
+                }
+                joined
+            }
         };
         let assistant = m.role == Role::Assistant;
         if assistant && !m.tool_calls.is_empty() {
-            let calls: Vec<JsonValue> = m.tool_calls.iter().map(|c| json!({"id": c.id, "name": c.name, "arguments": c.arguments})).collect();
-            text.push('\n');
-            text.push_str(&mixdog_js::json_stringify(&JsonValue::Array(calls)));
+            let text = text.to_mut();
+            text.push_str("\n[");
+            for (i, call) in m.tool_calls.iter().enumerate() {
+                if i > 0 {
+                    text.push(',');
+                }
+                text.push_str("{\"id\":");
+                mixdog_js::json_quote(&call.id, text);
+                text.push_str(",\"name\":");
+                mixdog_js::json_quote(&call.name, text);
+                text.push_str(",\"arguments\":");
+                text.push_str(&mixdog_js::json_stringify(&call.arguments));
+                text.push('}');
+            }
+            text.push(']');
         }
         // Images in the native block lists bill as media whichever form
         // supplies the text.
-        for blocks in [assistant_blocks, replay_items.as_ref()].into_iter().flatten() {
+        for blocks in [assistant_blocks, replay_items].into_iter().flatten() {
             media_tokens += block_images(blocks).iter().map(JsonImage::allowance).sum::<u64>();
         }
-        let mut replay = None;
-        if let Some(items) = &replay_items {
-            let piece = native_blocks_text(items);
-            text.push('\n');
-            text.push_str(&piece);
-            replay = Some(piece);
-        } else if assistant {
+        let replay = replay_items.map(native_blocks_text);
+        if replay.is_none() && assistant {
             for blocks in [thinking_blocks, assistant_blocks].into_iter().flatten() {
                 if non_empty_array(blocks).is_some() {
+                    let text = text.to_mut();
                     text.push('\n');
                     text.push_str(&native_blocks_text(blocks));
                 }
@@ -338,6 +397,7 @@ impl MessageMeter<'_> {
         if m.role == Role::Tool
             && let Some(id) = m.tool_call_id.as_deref().filter(|id| !id.is_empty())
         {
+            let text = text.to_mut();
             text.push('\n');
             text.push_str(id);
         }
@@ -351,22 +411,20 @@ impl MessageMeter<'_> {
         }
     }
 
-    fn text_tokens(&self, projection: &Projection) -> u64 {
-        match &projection.replay {
-            None => self.text_tokens_of(&projection.text),
-            Some(replay) => {
-                // The estimator's minimum-cost floors apply to the joined
-                // string, so each half is metered on its own and the larger
-                // wire projection wins.
-                let base_end = projection.text.len() - replay.len() - 1;
-                self.text_tokens_of(&projection.text[..base_end]).max(self.text_tokens_of(replay))
-            }
-        }
+    fn text_tokens(&self, projection: &Projection<'_>) -> u64 {
+        let base = self.text_tokens_of(&projection.text);
+        projection.replay.as_deref().map_or(base, |replay| base.max(self.text_tokens_of(replay)))
     }
 
     /// `messageEstimateText`: the text projection the meter prices (and transcript signatures hash).
     pub fn estimate_text(&self, m: &AgentMessage) -> String {
-        self.projection(&m.message).text
+        let projection = self.projection(&m.message);
+        let mut text = projection.text.into_owned();
+        if let Some(replay) = projection.replay {
+            text.push('\n');
+            text.push_str(&replay);
+        }
+        text
     }
 
     /// messageReasoningBreakdown(m).tokens: what the message's reasoning blocks cost inside its
@@ -375,48 +433,33 @@ impl MessageMeter<'_> {
         if m.role() != Role::Assistant {
             return 0;
         }
-        let split = |items: &JsonValue| -> (Vec<JsonValue>, JsonValue) {
+        fn visible(items: &JsonValue) -> Cow<'_, JsonValue> {
             match items.as_array() {
-                Some(list) => {
-                    let (reasoning, visible): (Vec<_>, Vec<_>) = list.iter().cloned().partition(is_reasoning_block);
-                    (reasoning, JsonValue::Array(visible))
+                Some(list) if list.iter().any(is_reasoning_block) => {
+                    Cow::Owned(JsonValue::Array(list.iter().filter(|b| !is_reasoning_block(b)).cloned().collect()))
                 }
-                None => (Vec::new(), items.clone()),
-            }
-        };
-        let replay = self.replay_items(&m.message);
-        let array_replay = m.message.replay_for(self.replay_owner).any(|r| r.items.is_array());
-        let assistant_blocks = m.message.assistant_blocks.as_ref();
-        let (mut blocks, mut sent) = (Vec::new(), Vec::new());
-        let (mut visible_replay, mut visible_thinking, mut visible_assistant) = (replay.clone(), m.message.thinking_blocks.clone(), assistant_blocks.cloned());
-        if array_replay {
-            if let Some(items) = &replay {
-                let (reasoning, visible) = split(items);
-                blocks.extend(reasoning.iter().cloned());
-                sent = reasoning;
-                visible_replay = Some(visible).filter(|v| non_empty_array(v).is_some());
-            } else {
-                visible_replay = None;
-            }
-        } else {
-            for slot in [&mut visible_thinking, &mut visible_assistant] {
-                if let Some(items) = slot.as_ref() {
-                    let (reasoning, visible) = split(items);
-                    blocks.extend(reasoning);
-                    *slot = Some(visible);
-                }
+                _ => Cow::Borrowed(items),
             }
         }
-        if blocks.is_empty() {
+        let message = &m.message;
+        let replay = self.replay_items(message);
+        let thinking = message.thinking_blocks.as_ref();
+        let assistant = message.assistant_blocks.as_ref();
+        let lists = if replay.is_some() || message.replay_for(self.replay_owner).any(|r| r.items.is_array()) { [replay, None] } else { [thinking, assistant] };
+        let mut sent = lists.into_iter().flatten().filter_map(JsonValue::as_array).flatten().filter(|b| is_reasoning_block(b)).peekable();
+        if sent.peek().is_none() {
             return 0;
         }
-        if replay.is_none() {
-            sent = blocks;
-        }
-        let priced: u64 = sent.iter().map(|b| self.text_tokens_of(&native_blocks_text(b))).sum();
-        let whole = self.text_tokens(&self.projection(&m.message)) as i64;
-        let visible = self.text_tokens(&self.projection_with(&m.message, visible_replay, visible_thinking.as_ref(), visible_assistant.as_ref())) as i64;
-        priced.min((whole - visible).max(0) as u64)
+        let priced: u64 = sent.map(|b| self.text_tokens_of(&native_blocks_text(b))).sum();
+        let whole = self.text_tokens(&self.projection(message)) as i64;
+        let without = if let Some(items) = replay {
+            let remaining = visible(items);
+            let replay = Some(remaining.as_ref()).filter(|items| non_empty_array(items).is_some());
+            self.projection_with(message, replay, thinking, assistant)
+        } else {
+            self.projection_with(message, None, thinking.map(visible).as_deref(), assistant.map(visible).as_deref())
+        };
+        priced.min((whole - self.text_tokens(&without) as i64).max(0) as u64)
     }
 
     /// Prices one wire message without wrapping it in an [`AgentMessage`].
@@ -460,5 +503,70 @@ impl MessageMeter<'_> {
                 Content::Text(_) => None,
             })
             .sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mixdog_core_api::domain::provider::ProviderReplay;
+
+    struct TextOnly;
+    impl MediaMeter for TextOnly {
+        fn part(&self, _: &ContentPart) -> PartMeter {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn replay_keeps_the_shared_base_borrowed_and_prices_the_larger_half() {
+        let owner = ProviderId::from("acp-antigravity");
+        let meter = MessageMeter { media: &TextOnly, replay_owner: &owner };
+        let mut message = AgentMessage::assistant("one two three", Vec::new());
+        message.message.thinking_blocks = Some(json!([{"type": "thinking"}]));
+        message.message.push_replay(ProviderReplay { owner: owner.clone(), items: json!([]) });
+        assert_eq!(meter.reasoning_tokens(&message), 0);
+        message.message.push_replay(ProviderReplay { owner: owner.clone(), items: json!([1, 2]) });
+        assert!(matches!(meter.projection(&message.message).text, Cow::Borrowed("one two three")));
+        assert_eq!(meter.estimate_text(&message), "one two three\n1\n2");
+        assert_eq!(meter.message(&message), 9);
+        let mut parts = AgentMessage::user("");
+        parts.message.content = Content::Parts(vec![ContentPart::Text(String::new(), None), ContentPart::Text("끝".into(), None)]);
+        assert_eq!(meter.estimate_text(&parts), "{\"type\":\"text\",\"text\":\"\"}\n끝");
+    }
+
+    #[test]
+    fn assistant_projection_keeps_js_call_order_and_quotes() {
+        use mixdog_core_api::domain::provider::ToolCall;
+
+        let owner = ProviderId::from("openai");
+        let meter = MessageMeter { media: &TextOnly, replay_owner: &owner };
+        let calls = vec![
+            ToolCall { id: "a\"".into(), name: "r\n".into(), arguments: json!({"z":true, "1":2}), native_type: Some("custom".into()) },
+            ToolCall { id: "b".into(), name: "w".into(), arguments: json!(null), native_type: None },
+        ];
+        let expected = r#"[{"id":"a\"","name":"r\n","arguments":{"1":2,"z":true}},{"id":"b","name":"w","arguments":null}]"#;
+        assert_eq!(meter.estimate_text(&AgentMessage::assistant("", calls)), format!("\n{expected}"));
+    }
+
+    #[test]
+    fn history_costs_do_not_alias_an_edit_a_tool_id_or_new_native_payload() {
+        use crate::message::ToolKind;
+
+        let owner = ProviderId::from("acp-antigravity");
+        let meter = MessageMeter { media: &TextOnly, replay_owner: &owner };
+        let mut rows = vec![AgentMessage::user("abc"); 500];
+        rows.push(AgentMessage::tool_text("a", "abc", ToolKind::Normal));
+        let history = MeasuredHistory::new(&meter, &rows);
+        assert_eq!(history.tokens, meter.compact_messages(&rows));
+        assert_eq!(history.costs.len(), 2);
+        let mut next = rows.clone();
+        next[0].message.content = Content::Text("now different".into());
+        next[1].message.native_tool_search = Some(json!({"openaiTools":[{"name":"new"}]}));
+        next[2] = AgentMessage::assistant("abc", Vec::new());
+        next[2].message.push_replay(ProviderReplay { owner: owner.clone(), items: json!(["long replay body"]) });
+        next[500].message.tool_call_id = Some("changed_identifier".into());
+        assert_eq!(history.cost(&next), meter.compact_messages(&next));
+        assert!(history.cost(&next) > history.tokens);
     }
 }

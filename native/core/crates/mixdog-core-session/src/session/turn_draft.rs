@@ -43,14 +43,22 @@ impl RunDraft {
     /// marked sensitive) and replaces what the records before it held.
     pub fn apply(&mut self, body: &Value) {
         if body.get("reset") == Some(&Value::Bool(true)) {
-            *self = RunDraft {
-                input: self.input.take(),
-                started: self.started,
-                context_tokens: self.context_tokens,
-                loop_started_at: self.loop_started_at,
-                ..RunDraft::default()
-            };
+            self.reset_message_state();
         }
+        self.apply_delta(body);
+    }
+
+    fn reset_message_state(&mut self) {
+        *self = RunDraft {
+            input: self.input.take(),
+            started: self.started,
+            context_tokens: self.context_tokens,
+            loop_started_at: self.loop_started_at,
+            ..RunDraft::default()
+        };
+    }
+
+    fn apply_delta(&mut self, body: &Value) {
         if let Some(at) = body.get("loopStartedAt").and_then(Value::as_i64) {
             self.loop_started_at = Some(at);
         }
@@ -108,6 +116,20 @@ impl RunDraft {
     /// log or in the draft.
     pub fn apply_file(&mut self, bodies: &[Value], landed: impl Fn(&str) -> bool, answered: impl Fn(&str) -> bool) {
         for body in bodies {
+            if body.get("reset") == Some(&Value::Bool(true))
+                && let Some(pending) = body.get("pendingMessages").and_then(Value::as_array)
+            {
+                self.reset_message_state();
+                for message in pending {
+                    if let Some(iid) = message.get("committed").and_then(Value::as_str)
+                        && !landed(iid)
+                    {
+                        self.apply_delta(message);
+                    }
+                }
+                self.apply_delta(body);
+                continue;
+            }
             match body.get("committed").and_then(Value::as_str) {
                 Some(iid) if landed(iid) => self.message_committed(),
                 Some(_) => {}
@@ -150,6 +172,9 @@ pub struct DraftJournal {
     text: String,
     reasoning: String,
     calls: Vec<Value>,
+    sealed: Option<Value>,
+    finishing: Option<RunDraft>,
+    pending: Vec<(String, RunDraft)>,
     results: Vec<Value>,
     tools: Option<bool>,
     written_text: String,
@@ -200,13 +225,27 @@ impl DraftJournal {
         }
     }
 
-    /// The run's assistant message is a row now: the draft's message is done.
+    /// A display-only settle discards this message; a commit immediately attaches its conditional marker.
     pub fn message_committed(&mut self) {
-        self.text.clear();
-        self.reasoning.clear();
-        self.calls.clear();
+        self.finishing = Some(RunDraft {
+            text: std::mem::take(&mut self.text),
+            reasoning: std::mem::take(&mut self.reasoning),
+            calls: std::mem::take(&mut self.calls),
+            sealed: self.sealed.take(),
+            ..Default::default()
+        });
         self.written_text.clear();
         self.written_reasoning.clear();
+    }
+
+    pub(super) fn committing(&mut self, iid: &str) {
+        if let Some(message) = self.finishing.take() {
+            self.pending.push((iid.to_owned(), message));
+        }
+    }
+
+    pub(super) fn message_landed(&mut self, iid: &str) {
+        self.pending.retain(|(id, _)| id != iid);
     }
 
     /// Whether the draft holds a result of the call `call`.
@@ -228,6 +267,9 @@ impl DraftJournal {
         let part = |key: &str| body.get(key).and_then(Value::as_str).unwrap_or_default();
         self.text.push_str(part("text"));
         self.reasoning.push_str(part("reasoning"));
+        if let Some(row) = body.get("sealed").filter(|row| row.is_object()) {
+            self.sealed = Some(row.clone());
+        }
         let calls = body.get("calls").and_then(Value::as_array).cloned().unwrap_or_default();
         let results = body.get("results").and_then(Value::as_array).cloned().unwrap_or_default();
         self.calls.extend(calls.iter().cloned());
@@ -243,11 +285,7 @@ impl DraftJournal {
         if self.lost || !text.starts_with(self.written_text.as_str()) || !reasoning.starts_with(self.written_reasoning.as_str()) {
             // What the file holds is no longer a prefix of the text as it is redacted now, or the file is gone: the whole
             // draft again, with the chunk's seal.
-            let mut whole = self.reset(marks, thread);
-            if let Some(row) = body.get("sealed") {
-                whole["sealed"] = redact_row(marks, thread, row);
-            }
-            return Some((whole, true));
+            return Some((self.reset(marks, thread), true));
         }
         let mut out = serde_json::Map::new();
         for (key, settled, written) in [("text", text, &mut self.written_text), ("reasoning", reasoning, &mut self.written_reasoning)] {
@@ -279,14 +317,34 @@ impl DraftJournal {
         Some((Value::Object(out), false))
     }
 
-    /// The whole draft, redacted with the thread's values as they are now; `None` for an empty draft.
+    /// The whole draft, redacted with the thread's values as they are now.
     pub fn reset(&mut self, marks: &dyn super::seams::SensitiveMarks, thread: &ThreadId) -> Value {
+        self.finishing = None;
         self.lost = false;
         self.written = true;
         self.written_text = marks.redact_settled(thread, &self.text);
         self.written_reasoning = marks.redact_settled(thread, &self.reasoning);
         let mut out = serde_json::Map::new();
         out.insert("reset".into(), Value::Bool(true));
+        if !self.pending.is_empty() {
+            let mut messages = Vec::with_capacity(self.pending.len());
+            for (iid, message) in &self.pending {
+                let mut body = serde_json::json!({
+                    "committed": iid,
+                    "text": marks.redact_settled(thread, &message.text),
+                    "reasoning": marks.redact_settled(thread, &message.reasoning),
+                    "calls": redact_calls(marks, thread, &message.calls),
+                });
+                if let Some(row) = &message.sealed {
+                    body["sealed"] = redact_row(marks, thread, row);
+                }
+                messages.push(body);
+            }
+            out.insert("pendingMessages".into(), Value::Array(messages));
+        }
+        if let Some(row) = &self.sealed {
+            out.insert("sealed".into(), redact_row(marks, thread, row));
+        }
         out.insert("text".into(), Value::String(self.written_text.clone()));
         out.insert("reasoning".into(), Value::String(self.written_reasoning.clone()));
         out.insert("calls".into(), redact_calls(marks, thread, &self.calls));
@@ -303,7 +361,13 @@ impl DraftJournal {
 
     /// Nothing drafted yet.
     pub fn is_empty(&self) -> bool {
-        self.text.is_empty() && self.reasoning.is_empty() && self.calls.is_empty() && self.results.is_empty() && self.tools.is_none()
+        self.text.is_empty()
+            && self.reasoning.is_empty()
+            && self.calls.is_empty()
+            && self.results.is_empty()
+            && self.tools.is_none()
+            && self.sealed.is_none()
+            && self.pending.is_empty()
     }
 }
 
@@ -339,6 +403,31 @@ mod tests {
         let mut recovered = RunDraft::default();
         recovered.apply_file(&[journal.reset(&marks, &thread)], |_| false, |_| false);
         assert_eq!(recovered.context_tokens, Some(None));
+    }
+
+    #[test]
+    fn a_rewrite_keeps_a_seal_until_its_row_lands_without_consuming_the_next_message() {
+        let marks = super::super::store::SensitiveMarksOf::new(std::sync::Arc::new(mixdog_services::memory::sensitive::SensitiveStore::default()));
+        let thread = ThreadId::from("draft-seal-test");
+        let mut journal = DraftJournal::default();
+        let seal = json!({ "role": "assistant", "content": "first" });
+        let _ = journal.chunk(&json!({ "text": "first", "sealed": seal }), &marks, &thread);
+        assert_eq!(journal.reset(&marks, &thread)["sealed"], seal);
+        journal.message_committed();
+        journal.committing("answer");
+        let _ = journal.chunk(&json!({ "text": "second" }), &marks, &thread);
+        let rewrite = journal.reset(&marks, &thread);
+        let read = |body: &Value, durable: bool| {
+            let mut draft = RunDraft::default();
+            draft.apply_file(std::slice::from_ref(body), |iid| durable && iid == "answer", |_| false);
+            draft
+        };
+        assert_eq!(read(&rewrite, false).sealed, Some(seal));
+        let landed = read(&rewrite, true);
+        assert_eq!(landed.text, "second");
+        assert!(landed.sealed.is_none());
+        journal.message_landed("answer");
+        assert_eq!(read(&journal.reset(&marks, &thread), false), landed);
     }
 
     #[test]

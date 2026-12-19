@@ -27,6 +27,9 @@ fn from_units(units: &[u16]) -> String {
 /// Middle-elided text of at most `max_chars` UTF-16 units (CRLF normalized).
 pub fn truncate_middle(text: &str, max_chars: usize) -> String {
     let value = text.replace("\r\n", "\n");
+    if value.len() <= max_chars {
+        return value;
+    }
     let units: Vec<u16> = value.encode_utf16().collect();
     if max_chars == 0 || units.is_empty() {
         return String::new();
@@ -117,6 +120,13 @@ pub fn content_text(content: &Content) -> String {
 
 pub fn extract_text(message: &AgentMessage) -> String {
     content_text(&message.message.content)
+}
+
+pub(super) fn projected_text(message: &AgentMessage) -> std::borrow::Cow<'_, str> {
+    match &message.message.content {
+        Content::Text(text) => std::borrow::Cow::Borrowed(text.as_str()),
+        Content::Parts(_) => std::borrow::Cow::Owned(extract_text(message)),
+    }
 }
 
 fn js_sorted_keys(map: &serde_json::Map<String, JsonValue>) -> Vec<&String> {

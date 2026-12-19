@@ -178,6 +178,27 @@ fn a_bundle_carrying_what_is_denied_is_invalid_in_that_section() {
 }
 
 #[test]
+fn the_compaction_bounds_hold_on_import() {
+    let local = Doc::new();
+    let status = |compaction: Value| plan_section("general", &local, Some(&json!({ "agent": { "compaction": compaction } })), false, None);
+    for refused in [json!({ "timeoutMs": 0 }), json!({ "timeoutMs": 3_600_001 }), json!({ "summaryMode": "fast" }), json!({ "summaryMode": 1 })] {
+        let plan = status(refused.clone());
+        assert_eq!(plan.status, Status::Invalid, "{refused}");
+        assert!(plan.writes.is_empty() && plan.changes.is_empty());
+    }
+    for accepted in [
+        json!({ "timeoutMs": 1 }),
+        json!({ "timeoutMs": 3_600_000 }),
+        json!({ "summaryMode": "smart" }),
+        json!({ "summaryMode": "maintainer" }),
+        json!({ "summaryMode": "self" }),
+    ] {
+        let plan = status(accepted.clone());
+        assert_ne!(plan.status, Status::Invalid, "{accepted}: {:?}", plan.reason);
+    }
+}
+
+#[test]
 fn an_import_makes_the_allowed_settings_equal_and_touches_nothing_else() {
     let from = tempfile::tempdir().unwrap();
     let source = open(&from, stuffed());

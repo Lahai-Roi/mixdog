@@ -137,10 +137,15 @@ mod windows {
         }
 
         pub(crate) fn resize(&self, size: PtySize) -> io::Result<()> {
-            let Some(console) = *self.console() else {
+            self.resize_with(|console| unsafe { ResizePseudoConsole(console, coord(size)) })
+        }
+
+        fn resize_with(&self, resize: impl FnOnce(HPCON) -> i32) -> io::Result<()> {
+            let guard = self.console();
+            let Some(console) = *guard else {
                 return Ok(());
             };
-            let hr = unsafe { ResizePseudoConsole(console, coord(size)) };
+            let hr = resize(console);
             if hr < 0 {
                 return Err(io::Error::from_raw_os_error(hr & 0xffff));
             }
@@ -162,6 +167,21 @@ mod windows {
         fn drop(&mut self) {
             self.close();
         }
+    }
+
+    #[test]
+    fn winspawn_conpty_close_cannot_take_the_handle_during_resize() {
+        let pty = std::mem::ManuallyDrop::new(Pty { console: Mutex::new(Some(1 as HPCON)) });
+        let mut called = false;
+        pty.resize_with(|_| {
+            called = true;
+            assert!(matches!(pty.console.try_lock(), Err(std::sync::TryLockError::WouldBlock)));
+            0
+        })
+        .unwrap();
+        assert!(called);
+        assert!(pty.console.try_lock().unwrap().take().is_some());
+        pty.resize_with(|_| panic!("resize used a closed console")).unwrap();
     }
 
     fn coord(size: PtySize) -> COORD {

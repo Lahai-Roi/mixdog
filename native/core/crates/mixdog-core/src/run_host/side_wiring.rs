@@ -158,7 +158,9 @@ mod tests {
 
         retiring.compact(ask(0)).await.unwrap();
         assert_eq!(saved(false), Some(true), "a skipped pass adopts nothing");
-        retiring.compact(ask(1)).await.unwrap();
-        assert_eq!(saved(true), Some(true), "the saved request is marked as rewritten");
+        let output = retiring.compact(ask(1)).await.unwrap();
+        assert_eq!(saved(false), Some(true), "an unadopted pass does not retire the live request yet");
+        retiring.adopted(&output.messages).await;
+        assert_eq!(saved(true), Some(true), "the saved request is marked as rewritten once adopted");
     }
 }

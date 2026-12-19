@@ -390,6 +390,23 @@ async fn a_cloned_preset_is_edited_with_conflicts_invariants_and_archives() {
     assert_eq!(same["userOverride"], false, "a text equal to the default writes no copy");
 }
 
+/// A user-only rule listed in `rules.disabled` cannot be reset: its removal would leave the preset naming a block it lacks.
+#[tokio::test]
+async fn resetting_a_disabled_user_only_rule_is_refused_and_leaves_the_preset_valid() {
+    let mut rig = rig().await;
+    rig.save(json!({ "group": "harness", "id": "lite", "cloneFrom": "freedog", "label": "Lite" })).await.unwrap();
+    let rule = rig.data.path().join("harness/presets/lite/rules/shared/90-custom.md");
+    std::fs::create_dir_all(rule.parent().unwrap()).unwrap();
+    std::fs::write(&rule, "Custom rule.\n").unwrap();
+    rig.save(json!({ "group": "harness", "id": "lite", "preset": { "rules": { "disabled": ["shared/90-custom"] } } })).await.unwrap();
+
+    let refused = rig.reset("rule", "lite/shared/90-custom", None).await.unwrap_err();
+    assert_eq!(code_of(refused), "HARNESS_INVARIANT");
+    assert!(rule.exists(), "a refused reset leaves the copy in place");
+    assert!(rig.archived().iter().all(|path| !path.ends_with("shared/90-custom.md")), "{:?}", rig.archived());
+    assert!(rig.save(json!({ "group": "rule", "id": "lite/shared/00-core", "body": "Lite core." })).await.is_ok(), "the preset still takes edits");
+}
+
 /// `preset` changes the label, `appliesTo` and `rules` and keeps every other key; a protected block cannot be disabled.
 #[tokio::test]
 async fn a_preset_patch_keeps_the_other_keys_and_validates_the_result() {

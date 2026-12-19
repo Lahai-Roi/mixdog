@@ -1,11 +1,14 @@
 //! Handoff summarization: the prompts, the bounded prompt a request is fitted
 //! to, schema enforcement of the model's answer, and the summary message.
 
+use std::fmt::Write as _;
+
 use mixdog_core_api::domain::provider::Role;
 use mixdog_js::js_trim;
 use mixdog_js::utf16_len;
 
 use super::estimate::MessageMeter;
+use super::estimate::PER_MESSAGE_TOKENS;
 use super::execution_tail::MessageRows;
 use super::fresh::compact_header;
 use super::fresh::make_summary_message;
@@ -14,11 +17,10 @@ use super::summary_schema::minimal_schema_summary;
 use super::summary_schema::repair_compact_summary;
 use super::summary_schema::summary_is_schema_valid;
 use super::summary_schema::truncate_summary_by_sections;
-use super::text_utils::extract_text;
+use super::text_utils::projected_text;
 use super::text_utils::tool_call_arg_budget;
 use super::text_utils::tool_call_summary;
 use super::text_utils::tool_result_id;
-use super::text_utils::truncate_middle;
 use crate::message::AgentMessage;
 use crate::message_row::role_name;
 use crate::project::is_actual_user_instruction;
@@ -101,23 +103,33 @@ pub fn forked_compaction_prompt() -> String {
     .join("\n")
 }
 
-fn system_message(text: &str) -> AgentMessage {
-    let mut m = AgentMessage::user(text);
-    m.message.role = Role::System;
-    m
+pub(super) fn compaction_prompt_tokens(meter: &MessageMeter<'_>, prompt: &str) -> u64 {
+    meter.text_tokens_of(COMPACTION_SYSTEM_PROMPT) + PER_MESSAGE_TOKENS + meter.text_tokens_of(prompt) + PER_MESSAGE_TOKENS
 }
 
-fn transcript_role_label(m: &AgentMessage) -> &'static str {
-    if m.role() == Role::User && (is_compact_conversation_row(m) || (!js_trim(&extract_text(m)).is_empty() && !is_actual_user_instruction(m))) {
+fn transcript_role_label(m: &AgentMessage, trimmed: &str) -> &'static str {
+    if m.role() == Role::User && (is_compact_conversation_row(m) || (!trimmed.is_empty() && !is_actual_user_instruction(m))) {
         return "runtime";
     }
     role_name(m.role())
 }
 
-fn transcript_line(m: &AgentMessage, index: usize, per_message_chars: usize) -> String {
-    let label = format!("{}{}{}", transcript_role_label(m), tool_call_summary(m, tool_call_arg_budget(per_message_chars)), tool_result_id(m));
-    let text = truncate_middle(js_trim(&extract_text(m)), per_message_chars);
-    if text.is_empty() { format!("{}. {label}", index + 1) } else { format!("{}. {label}:\n{text}", index + 1) }
+fn push_transcript_line(out: &mut String, m: &AgentMessage, index: usize) {
+    let raw = projected_text(m);
+    let text = js_trim(&raw);
+    write!(out, "\n{}. {}", index + 1, transcript_role_label(m, text)).expect("writing to String");
+    out.push_str(&tool_call_summary(m, tool_call_arg_budget(usize::MAX)));
+    out.push_str(&tool_result_id(m));
+    if !text.is_empty() {
+        out.push_str(":\n");
+        let mut rest = text;
+        while let Some((line, next)) = rest.split_once("\r\n") {
+            out.push_str(line);
+            out.push('\n');
+            rest = next;
+        }
+        out.push_str(rest);
+    }
 }
 
 /// The user prompt of one summary call over `head`, with an optional earlier
@@ -129,35 +141,36 @@ pub fn build_compaction_prompt_with_budget(
     active_request: Option<&str>,
     output_budget_tokens: Option<u64>,
 ) -> String {
-    let mut lines: Vec<String> = vec![
-        if previous_summary.is_some() {
-            "Update the anchored summary below using the conversation history that follows."
-        } else {
-            "Create a new anchored summary from the conversation history below."
-        }
-        .to_owned(),
-        summary_template(output_budget_tokens),
-    ];
+    let mut out = String::from(if previous_summary.is_some() {
+        "Update the anchored summary below using the conversation history that follows.\n"
+    } else {
+        "Create a new anchored summary from the conversation history below.\n"
+    });
+    out.push_str(&summary_template(output_budget_tokens));
     if let Some(previous) = previous_summary {
-        lines.extend(["".to_owned(), "<previous-summary>".to_owned(), previous.to_owned(), "</previous-summary>".to_owned()]);
+        out.push_str("\n\n<previous-summary>\n");
+        out.push_str(previous);
+        out.push_str("\n</previous-summary>");
     }
     if let Some(active) = active_request.filter(|s| !js_trim(s).is_empty()) {
-        lines.extend([
-            "".to_owned(),
-            "<active-request>".to_owned(),
-            "Orientation only: the active user request below is kept verbatim after your summary. Do not answer it or repeat it verbatim; use it to judge which facts in the conversation history matter.".to_owned(),
-            active.to_owned(),
-            "</active-request>".to_owned(),
-        ]);
+        out.push_str(concat!(
+            "\n\n<active-request>\n",
+            "Orientation only: the active user request below is kept verbatim after your summary. ",
+            "Do not answer it or repeat it verbatim; use it to judge which facts in the conversation history matter.\n",
+        ));
+        out.push_str(active);
+        out.push_str("\n</active-request>");
     }
-    lines.extend(["".to_owned(), "<conversation-history>".to_owned()]);
+    out.push_str("\n\n<conversation-history>");
     if head.is_empty() {
-        lines.push("[No additional older messages before the preserved recent tail.]".to_owned());
+        out.push_str("\n[No additional older messages before the preserved recent tail.]");
     } else {
-        lines.extend(head.iter().enumerate().map(|(i, m)| transcript_line(m, i, usize::MAX)));
+        for (i, m) in head.iter().enumerate() {
+            push_transcript_line(&mut out, m, i);
+        }
     }
-    lines.push("</conversation-history>".to_owned());
-    lines.join("\n")
+    out.push_str("\n</conversation-history>");
+    out
 }
 
 /// The user prompt of one summary call over `head`, with an optional earlier
@@ -177,8 +190,7 @@ pub fn fit_compaction_prompt_with_budget(
     output_budget_tokens: Option<u64>,
 ) -> Option<String> {
     let prompt = build_compaction_prompt_with_budget(head, previous_summary, active_request, output_budget_tokens);
-    let messages = [system_message(COMPACTION_SYSTEM_PROMPT), AgentMessage::user(prompt.clone())];
-    (meter.messages(&messages) <= target_tokens).then_some(prompt)
+    (compaction_prompt_tokens(meter, &prompt) <= target_tokens).then_some(prompt)
 }
 
 /// The complete prompt when it (with the system prompt) fits `target_tokens`.

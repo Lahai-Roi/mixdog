@@ -1904,6 +1904,152 @@ async fn an_amend_reaches_a_compaction_replacement_entry() {
     assert_eq!(row_counts(&env, "s1").await, (3, "edited summary".into()));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reused_frame_reader_does_not_supply_a_missing_suffix_from_the_previous_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let mut frame = Vec::new();
+    crate::framing::encode_into(&mut frame, 7, br#"{"k":"draft","rid":"r","body":{"inline":{"text":"buffer"}}}"#);
+    let len = frame.len() as u64;
+    std::fs::write(dir.join(log_name(0)), &frame).unwrap();
+    std::fs::write(dir.join(log_name(1)), &frame[..frame.len() - 1]).unwrap();
+    on_lane(move |lane| {
+        let mut reader = FrameReader::default();
+        let pos = FramePos { ordinal: 7, file_no: 0, offset: 0 };
+        let first = reader.read(lane, &dir, pos, len).unwrap();
+        let short = FramePos { file_no: 1, ..pos };
+        assert!(matches!(reader.read(lane, &dir, short, len), Err(ReadError::Damaged(d)) if d.file_no == 1 && d.ordinal == 7));
+        assert_eq!(reader.read(lane, &dir, pos, len).unwrap(), first);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn context_opens_each_contiguous_log_once_and_replays_shared_and_amended_bodies() {
+    let env = Env::new();
+    let name = "context-open-count";
+    let w = env.create(name, None).await;
+    let compacted = rec(json!({"k":"compacted","cid":"c1","replacement":{"inline":[
+        {"iid":"r1","body":{"role":"user","content":"summary"}},
+        {"iid":"r2","body":{"role":"assistant","content":"reply"}}]}}));
+    let (w, _) = env.commit(w, vec![compacted, user("a", "before"), user("b", "last")]).await;
+    let amend = rec(json!({"k":"amend","iid":"a","refs":[],"body":{"inline":{"role":"user","content":"after"}}}));
+    let (w, _) = env.commit(w, vec![amend]).await;
+    let (_w, _) = env.commit(w, (0..1000).map(|n| item(&format!("i{n}"))).collect()).await;
+    let _ = crate::read_count::take_opens(name);
+    let messages = model_context(&env, lineage(&[(name, None)]), None, 200).await;
+    let text: Vec<_> = messages.iter().map(|(iid, body)| (iid.as_str(), body.as_str())).collect();
+    assert_eq!(text.len(), 1004);
+    assert_eq!(&text[..4], &[("r1", "summary"), ("r2", "reply"), ("a", "after"), ("b", "last")]);
+    assert_eq!(text[1003], ("i999", "i999"));
+    assert_eq!(crate::read_count::take_opens(name), 6, "one file per nonempty page");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn context_preserves_repeated_frame_entries_and_rejects_an_iid_mismatch() {
+    use crate::context::{ContextBlobs, ContextError, decode_context, finish_context};
+    const ID: &str = "contextsharedpage";
+    let env = Env::new();
+    let writer = env.create(ID, None).await;
+    let compacted = rec(json!({"k":"compacted","cid":"k1","replacement":{"inline":[
+        {"iid":"a","body":{"role":"user","content":"A"}},
+        {"iid":"b","body":{"role":"assistant","content":"B"}}]}}));
+    let (_writer, _) = env.commit(writer, vec![compacted, item("c"), item("d")]).await;
+    let (io, cpu) = (tokens().interactive_io, tokens().cpu_interactive);
+    for corrupt in [false, true] {
+        let (store, sessions) = (env.store.clone(), env.data.join("sessions"));
+        let mut page = io
+            .submit(&CancellationToken::new(), move |lane| store.context_page_on_lane(lane, &sessions, &lineage(&[(ID, None)]), None, None, 10))
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(page.rows.len(), 4);
+        page.rows.push(page.rows[2].clone());
+        let mut repeated = page.rows[0].clone();
+        if corrupt {
+            repeated.iid = "wrong".into();
+        }
+        page.rows.push(repeated);
+        let result = cpu
+            .submit(&CancellationToken::new(), move |lane| finish_context(lane, decode_context(lane, page)?, ContextBlobs::default()))
+            .unwrap()
+            .await
+            .unwrap();
+        if corrupt {
+            assert!(matches!(result, Err(ContextError::Mismatch { iid, .. }) if iid == "wrong"));
+        } else {
+            let rows = result.unwrap();
+            let texts: Vec<_> = rows.iter().map(|row| row.body["content"].as_str().unwrap()).collect();
+            assert_eq!(texts, ["A", "B", "c", "d", "c", "A"]);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paged_replay_decodes_one_replacement_across_an_amend_but_requires_each_pages_verified_blob() {
+    use crate::context::{ContextBlobs, ContextError, ContextReplay, decode_context, read_context_blobs};
+    let env = Env::new();
+    let id = "ctx_replacement";
+    let w = env.create(id, None).await;
+    let entries: Vec<_> = (0..7).map(|i| json!({"iid":format!("r{i}"),"body":{"role":"user","content":format!("{i}{}", "a".repeat(40_000))}})).collect();
+    let record = serde_json::from_value(json!({"k":"compacted","cid":"c","replacement":{"inline":entries}})).unwrap();
+    let compacted = crate::encode::encode_record(record).unwrap();
+    assert_eq!(compacted.blobs().len(), 1);
+    let amend = rec(json!({"k":"amend","iid":"r2","refs":[],"body":{"inline":{"role":"user","content":"edited"}}}));
+    let (w, _) = env.commit(w, vec![compacted]).await;
+    let (_w, _) = env.commit(w, vec![amend]).await;
+    let (io, cpu) = (tokens().interactive_io, tokens().cpu_interactive);
+    for omit_second in [false, true] {
+        let mut replay = ContextReplay::default();
+        let mut cursor = None;
+        let mut actual = Vec::new();
+        loop {
+            let (store, sessions, blobs) = (env.store.clone(), env.data.join("sessions"), BlobStore::new(&env.data));
+            let page = io
+                .submit(&CancellationToken::new(), move |l| store.context_page_on_lane(l, &sessions, &lineage(&[(id, None)]), None, cursor, 2).unwrap())
+                .unwrap()
+                .await
+                .unwrap();
+            let decoded = cpu.submit(&CancellationToken::new(), move |l| decode_context(l, page).unwrap()).unwrap().await.unwrap();
+            cursor = decoded.next;
+            let omit = omit_second && actual.len() == 2;
+            let (decoded, bytes) = io
+                .submit(&CancellationToken::new(), move |l| {
+                    let bytes = if omit { ContextBlobs::default() } else { read_context_blobs(l, &blobs, &decoded).unwrap() };
+                    (decoded, bytes)
+                })
+                .unwrap()
+                .await
+                .unwrap();
+            let (next, rows) = cpu
+                .submit(&CancellationToken::new(), move |l| {
+                    let rows = replay.finish(l, decoded, bytes);
+                    (replay, rows)
+                })
+                .unwrap()
+                .await
+                .unwrap();
+            replay = next;
+            if omit {
+                assert!(matches!(rows, Err(ContextError::Mismatch { iid, .. }) if iid == "r3"));
+                break;
+            }
+            actual.extend(rows.unwrap());
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(replay.replacement_decodes, 1);
+        assert_eq!(actual.len(), if omit_second { 2 } else { 7 });
+        for (i, row) in actual.iter().enumerate() {
+            assert_eq!(row.iid, format!("r{i}"));
+            let text = if i == 2 { "edited".to_owned() } else { format!("{i}{}", "a".repeat(40_000)) };
+            assert_eq!(row.body["content"].as_str(), Some(text.as_str()));
+        }
+    }
+}
+
 /// The `content` text of each message of `context_bodies`.
 async fn model_context(env: &Env, levels: Vec<LineageLevel>, cut: Option<u64>, limit: usize) -> Vec<(String, String)> {
     let bodies = context_bodies(env, levels, cut, limit).await;

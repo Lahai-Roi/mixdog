@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use mixdog_agent::response::ModelResponse;
-use mixdog_agent::{with_tail_reminder, without_tail_reminder};
+use mixdog_agent::{wire_request, without_tail_reminder};
 use mixdog_ai::accounts::rotation::SendContext;
 use mixdog_ai::catalog::CatalogService;
 use mixdog_ai::providers::anthropic::fast_mode;
@@ -248,6 +248,10 @@ impl SendWarmth for SessionWarmth {
     fn rested(&self, thread: &ThreadId, stored: &StoredSend) {
         self.with_chain_warm(thread, |warm| warm.rested(stored));
     }
+
+    fn rested_checked(&self, thread: &ThreadId, checked: &CheckedSend<'_>) {
+        self.with_chain_warm(thread, |warm| warm.rest_with(|provider, sent| checked.identity_for(provider, sent)));
+    }
 }
 
 impl SessionWarmth {
@@ -296,7 +300,6 @@ impl Facts {
 /// What a request let go once the store gives it again keeps: the send's own model and options, its messages' row ids and
 /// part positions, and a digest of the messages and tools the store gave. A later stored read with the same send, generation
 /// and digest is put back under those: the request as it was sent, without its tail reminder, byte for byte.
-#[derive(Clone)]
 pub(crate) struct StoredIdentity {
     provider_name: String,
     sent_at: u64,
@@ -308,7 +311,7 @@ pub(crate) struct StoredIdentity {
 
 impl StoredIdentity {
     /// The identity of `sent` (on `provider_name`) when `stored` gives its messages and tools on the same history generation.
-    pub(crate) fn of(provider_name: &str, sent: &ModelRequest, stored: &StoredSend) -> Option<Self> {
+    fn of(provider_name: &str, sent: &ModelRequest, stored: &StoredSend) -> Option<Arc<Self>> {
         let request = &stored.request;
         let (kept, sent_kept) = (mixdog_agent::kept_messages(request), mixdog_agent::kept_messages(sent));
         let same = stored.provider_name == provider_name
@@ -317,13 +320,15 @@ impl StoredIdentity {
             && kept.len() == sent_kept.len()
             && kept.iter().zip(sent_kept).all(|(stored, sent)| same_message(stored, sent))
             && request.tools == sent.tools;
-        same.then(|| Self {
-            provider_name: provider_name.to_owned(),
-            sent_at: stored.sent_at,
-            model: sent.model.clone(),
-            options: sent.options.clone(),
-            ids: sent_kept.iter().map(|message| (message.message_id.clone(), message.stored_parts.clone())).collect(),
-            digest: digest(kept, &request.tools),
+        same.then(|| {
+            Arc::new(Self {
+                provider_name: provider_name.to_owned(),
+                sent_at: stored.sent_at,
+                model: sent.model.clone(),
+                options: sent.options.clone(),
+                ids: sent_kept.iter().map(|message| (message.message_id.clone(), message.stored_parts.clone())).collect(),
+                digest: digest(kept, &request.tools),
+            })
         })
     }
 
@@ -335,6 +340,7 @@ impl StoredIdentity {
             && sent_at == self.sent_at
             && request.model == self.model
             && request.options.tail_generation == self.options.tail_generation
+            && kept.len() == self.ids.len()
             && digest(kept, &request.tools) == self.digest;
         if !same {
             return None;
@@ -350,25 +356,61 @@ impl StoredIdentity {
     }
 }
 
+/// One comparison during rest, valid only for this stored read and the exact send the slot held.
+pub struct CheckedSend<'a> {
+    pub(super) stored: &'a StoredSend,
+    provider: &'a str,
+    sent: &'a Arc<ModelRequest>,
+    pub(super) identity: Option<Arc<StoredIdentity>>,
+}
+
+impl<'a> CheckedSend<'a> {
+    pub(super) fn new(provider: &'a str, sent: &'a Arc<ModelRequest>, stored: &'a StoredSend) -> Self {
+        Self { stored, provider, sent, identity: StoredIdentity::of(provider, sent, stored) }
+    }
+
+    fn identity_for(&self, provider: &str, sent: &Arc<ModelRequest>) -> Option<Arc<StoredIdentity>> {
+        if self.provider == provider && Arc::ptr_eq(self.sent, sent) {
+            self.identity.clone()
+        } else {
+            StoredIdentity::of(provider, sent, self.stored)
+        }
+    }
+}
+
 /// A stored message is the sent one but for the row id and part positions it was read with, which no wire body carries.
 fn same_message(stored: &Message, sent: &Message) -> bool {
+    if stored.message_id == sent.message_id && stored.stored_parts == sent.stored_parts {
+        return stored == sent;
+    }
     let mut stored = stored.clone();
     stored.message_id.clone_from(&sent.message_id);
     stored.stored_parts.clone_from(&sent.stored_parts);
     stored == *sent
 }
 
+fn write_digest_input(messages: &[Message], tools: &[mixdog_core_api::domain::provider::ToolDefinition], sink: impl std::io::Write) {
+    use std::io::Write as _;
+
+    let mut bytes = std::io::BufWriter::new(sink);
+    write!(bytes, "{messages:?}{tools:?}").expect("infallible digest writer");
+    bytes.flush().expect("infallible digest writer");
+}
+
 fn digest(messages: &[Message], tools: &[mixdog_core_api::domain::provider::ToolDefinition]) -> [u8; 32] {
     use sha2::Digest;
     struct Hashed(sha2::Sha256);
-    impl std::fmt::Write for Hashed {
-        fn write_str(&mut self, text: &str) -> std::fmt::Result {
-            self.0.update(text.as_bytes());
+    impl std::io::Write for Hashed {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
     }
     let mut hashed = Hashed(sha2::Sha256::new());
-    let _ = std::fmt::Write::write_fmt(&mut hashed, format_args!("{messages:?}{tools:?}"));
+    write_digest_input(messages, tools, &mut hashed);
     hashed.0.finalize().into()
 }
 
@@ -380,7 +422,7 @@ enum Source {
     SentOnly(Arc<ModelRequest>),
     /// Read from what is stored at each warm: nothing of the request's messages is held between warms. With an identity, the
     /// [`Source::Sent`] it replaced once the store gave that request again.
-    Stored(Option<Box<StoredIdentity>>),
+    Stored(Option<Arc<StoredIdentity>>),
 }
 
 /// The request a warm replays (`side-question-store.mjs` snapshot) and the facts the warmer reads of it.
@@ -407,12 +449,16 @@ impl SavedWarm {
 
     /// The session rested: the sent request is let go in place when `stored` gives it again, the chain undisturbed.
     fn rested(&self, stored: &StoredSend) {
+        self.rest_with(|provider, sent| StoredIdentity::of(provider, sent, stored));
+    }
+
+    fn rest_with(&self, identify: impl FnOnce(&str, &Arc<ModelRequest>) -> Option<Arc<StoredIdentity>>) {
         let Some(sent) = self.sent() else { return };
-        let Some(identity) = StoredIdentity::of(&self.facts.provider_name, &sent, stored) else { return };
+        let Some(identity) = identify(&self.facts.provider_name, &sent) else { return };
         let dropped = {
             let mut source = self.source.lock().unwrap_or_else(PoisonError::into_inner);
             if matches!(&*source, Source::Sent(current) if Arc::ptr_eq(current, &sent)) {
-                Some(std::mem::replace(&mut *source, Source::Stored(Some(Box::new(identity)))))
+                Some(std::mem::replace(&mut *source, Source::Stored(Some(identity))))
             } else {
                 None
             }
@@ -479,23 +525,24 @@ impl WarmRequest for SavedWarm {
         let source = {
             match &*self.source.lock().unwrap_or_else(PoisonError::into_inner) {
                 Source::Sent(request) | Source::SentOnly(request) => Ok(request.clone()),
-                Source::Stored(identity) => Err(identity.as_deref().cloned()),
+                Source::Stored(identity) => Err(identity.clone()),
             }
         };
         match source {
             Ok(request) => {
                 let reminder = self.store.reminder(&self.session_id, &self.facts.model).await?;
-                Ok(with_tail_reminder(&without_tail_reminder(&request), reminder.as_deref()))
+                let kept = without_tail_reminder(&request);
+                Ok(wire_request(&kept.model, kept.options, kept.messages, reminder.as_deref(), kept.tools))
             }
             Err(identity) => {
-                let sent = self.store.last_sent(&self.session_id).await?.ok_or("the session's last request is no longer stored")?;
-                let reminder = sent.reminder.clone();
+                let mut sent = self.store.last_sent(&self.session_id).await?.ok_or("the session's last request is no longer stored")?;
+                let reminder = sent.reminder.take();
                 let request = match identity {
                     Some(identity) => identity.request(sent),
                     None => (sent.provider_name == self.facts.provider_name && sent.request.model == self.facts.model).then_some(sent.request),
                 };
                 let request = request.ok_or("the session's last request is no longer the one this warm repeats")?;
-                Ok(with_tail_reminder(&request, reminder.as_deref()))
+                Ok(wire_request(&request.model, request.options, request.messages, reminder.as_deref(), request.tools))
             }
         }
     }
@@ -876,6 +923,7 @@ mod tests {
 #[cfg(test)]
 mod send_warmth_tests {
     use futures::future::BoxFuture;
+    use mixdog_agent::with_tail_reminder;
     use mixdog_ai::warmer::chain::{TimerHandle, WarmDeps, WarmTimers};
     use mixdog_ai::warmer::plan::{IDLE_RETURN_LOOKBACK_MS, IDLE_RETURN_WINDOW_MS, Prices, warm_delay_ms};
     use mixdog_ai::warmer::stores::{GapRules, GapStore, TouchStore};
@@ -1121,6 +1169,71 @@ mod send_warmth_tests {
     fn material(request: Arc<ModelRequest>) -> SideMaterial {
         let provider: Arc<dyn ProviderAdapter> = Arc::new(MockProvider::new([]));
         SideMaterial { request, provider }
+    }
+
+    #[test]
+    fn stored_digest_batches_without_changing_debug_bytes() {
+        use sha2::Digest;
+
+        #[derive(Default)]
+        struct Captured {
+            bytes: Vec<u8>,
+            writes: usize,
+        }
+        impl std::io::Write for Captured {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.writes += 1;
+                self.bytes.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut message = Message::new(Role::User, Content::Text("quoted \"🗝\" 한글\n\\".into()));
+        message.stored_parts = vec![0, 4];
+        message.native_tool_search = Some(json!({"references": ["a", "b"]}));
+        let messages = vec![message; 500];
+        let tools = vec![mixdog_core_api::domain::provider::ToolDefinition {
+            name: "read".into(),
+            description: "inspect".into(),
+            input_schema: json!({"type":"object"}),
+            defer_loading: true,
+            freeform: None,
+        }];
+        let expected = format!("{messages:?}{tools:?}");
+        let mut captured = Captured::default();
+        write_digest_input(&messages, &tools, &mut captured);
+        assert_eq!(captured.bytes, expected.as_bytes());
+        assert!(captured.writes < messages.len());
+        let sha: [u8; 32] = sha2::Sha256::digest(expected.as_bytes()).into();
+        assert_eq!(digest(&messages, &tools), sha);
+    }
+
+    #[test]
+    fn only_the_same_send_and_provider_can_reuse_the_slot_comparison() {
+        let original = sent("same");
+        let disk = StoredSend {
+            request: without_tail_reminder(&original),
+            provider: material(original.clone()).provider,
+            provider_name: "anthropic".into(),
+            sent_at: 42,
+            owner_session_id: None,
+            reminder: None,
+        };
+        let checked = CheckedSend::new("anthropic", &original, &disk);
+        let shared = checked.identity_for("anthropic", &original).unwrap();
+        assert!(Arc::ptr_eq(&shared, checked.identity.as_ref().unwrap()));
+        assert!(checked.identity_for("other", &original).is_none());
+        assert!(checked.identity_for("anthropic", &sent("replaced")).is_none());
+        let mut different = Arc::unwrap_or_clone(sent("same"));
+        different.options.iteration = 7;
+        let own = checked.identity_for("anthropic", &Arc::new(different)).unwrap();
+        assert_eq!(own.options.iteration, 7);
+        assert!(!Arc::ptr_eq(&shared, &own));
+        let mut changed = disk;
+        changed.request.messages.clear();
+        assert!(shared.request(changed).is_none());
     }
 
     impl Rig {

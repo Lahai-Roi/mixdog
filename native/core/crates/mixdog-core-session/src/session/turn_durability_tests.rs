@@ -174,6 +174,100 @@ async fn a_value_marked_while_a_failed_turn_is_held_is_redacted_from_its_draft()
     assert!(!rig.store.draft_files(&handle.id).is_empty(), "the draft stays, redacted: {:?}", rig.store.draft_files(&handle.id));
 }
 
+struct SealRecovery;
+
+impl super::RunFactory for SealRecovery {
+    fn start(&self, _: super::RunStart) -> std::pin::Pin<Box<dyn std::future::Future<Output = RunOutcome> + Send>> {
+        panic!("recovery must not start a turn")
+    }
+
+    fn crashed(&self, run: super::CrashedRun) -> super::CrashedRows {
+        let Some(body) = run.draft.sealed else { return super::CrashedRows::default() };
+        let row = ItemCommit { iid: super::run::new_item_id(), role: Some("assistant".into()), model: true, visible: true, body, prompt: None };
+        super::CrashedRows { sealed: true, rows: vec![row], ..Default::default() }
+    }
+}
+
+async fn held_sealed_answer() -> (Rig, mixdog_core_api::ids::ThreadId) {
+    let rig = Rig::new();
+    let failing = rig.store.failing.clone();
+    rig.set_script(Arc::new(move |run| {
+        let failing = failing.clone();
+        Box::pin(async move {
+            run.port.input_durable().await.unwrap();
+            let body = json!({ "role": "assistant", "content": "final answer 482913" });
+            run.port.draft(json!({ "text": "final answer 482913", "sealed": body })).await.unwrap();
+            *failing.lock().unwrap() = Some("EIO: held answer".into());
+            let item = ItemCommit { iid: ItemId::from("reply"), role: Some("assistant".into()), model: true, visible: true, body, prompt: None };
+            run.port.commit_item(item).await.unwrap();
+            RunOutcome::Completed(Default::default())
+        })
+    }));
+    let directory = SessionDirectory::new(rig.deps());
+    let handle = start_thread(&directory).await;
+    turn(&handle, "question", "op-question").await;
+    crate::eventually_on!(&[&handle.cell.stepped], || (idle(&handle) && !handle.turn_busy() && rows(&handle).len() == 2).then_some(())).await;
+    assert_eq!(texts(&rig, &handle.id), ["question"]);
+    let fill = |text: &str| json!({ "name": "browser", "arguments": { "action": "fill", "input": { "sensitive": true, "text": text } } });
+    assert!(rig.sensitive.remember(handle.id.as_str(), &[fill("482913"), fill("unrelated-value")]));
+    let files = crate::eventually_on!(&[&rig.store.committed, &handle.cell.stepped], || {
+        let files = rig.store.draft_files(&handle.id);
+        files.iter().any(|(_, bodies)| bodies.iter().any(|body| body["reset"] == true)).then_some(files)
+    })
+    .await;
+    assert_eq!(files.len(), 1);
+    assert!(!format!("{files:?}").contains("482913"));
+    let replay = Rig::new();
+    for (_, record) in rig.store.records(&handle.id) {
+        replay.store.append_record(&handle.id, record);
+    }
+    for (rid, bodies) in files {
+        replay.store.drafts.lock().unwrap().insert((handle.id.as_str().to_owned(), rid), bodies);
+    }
+    (replay, handle.id.clone())
+}
+
+async fn assert_sealed_recovery(rig: &Rig, id: &mixdog_core_api::ids::ThreadId, directory: &SessionDirectory) {
+    use mixdog_store::schema::record::RunPhase;
+    let handle = directory.open_handle(id, &mixdog_core_api::call::CallContext::internal("test")).await.expect("healthy open");
+    crate::eventually_on!(&[&rig.store.committed, &handle.cell.stepped], || (handle.recovered() && rig.store.draft_files(id).is_empty()).then_some(())).await;
+    let rows = texts(rig, id);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows[1].starts_with("final answer ") && !rows[1].contains("482913"), "{rows:?}");
+    let phases = rig.store.records(id).into_iter().filter_map(|(_, record)| match record {
+        Record::Run(run) => Some(run.phase),
+        _ => None,
+    });
+    assert_eq!(phases.collect::<Vec<_>>(), [RunPhase::Started, RunPhase::Completed]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_draft_rewritten_before_the_assistant_row_lands_recovers_one_redacted_completed_answer() {
+    let (rig, id) = held_sealed_answer().await;
+    let mut deps = rig.deps_parts(rig.store.clone());
+    deps.runs = Arc::new(SealRecovery);
+    let directory = SessionDirectory::new(Arc::new(deps));
+    assert_sealed_recovery(&rig, &id, &directory).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_recovery_read_preserves_the_seal_and_refuses_work_until_a_healthy_open() {
+    let (rig, id) = held_sealed_answer().await;
+    let mut deps = rig.deps_parts(rig.store.clone());
+    deps.runs = Arc::new(SealRecovery);
+    let deps = Arc::new(deps);
+    let directory = SessionDirectory::new(deps.clone());
+    let checkpoint = rig.store.draft_files(&id);
+    rig.store.fail_context.store(true, std::sync::atomic::Ordering::SeqCst);
+    let open = directory.open_handle(&id, &mixdog_core_api::call::CallContext::internal("test")).await;
+    assert!(matches!(open, Err(CoreError::ThreadClosing { .. })));
+    assert!(directory.handle(&id).is_none());
+    assert_eq!(rig.store.draft_files(&id), checkpoint);
+    assert_eq!(rig.store.records(&id).iter().filter(|(_, record)| matches!(record, Record::Run(_))).count(), 1);
+    assert_sealed_recovery(&rig, &id, &directory).await;
+    assert_sealed_recovery(&rig, &id, &SessionDirectory::new(deps)).await;
+}
+
 /// An early tool result stays in its run's draft until its own row is on disk. The schedule: two calls' row and both early
 /// results' drafts land; the first result's row lands; the second's fails its write and is kept for a retry while the turn
 /// goes on; a value the second result holds is marked, which rewrites the draft whole; the process ends before the retry.
@@ -440,6 +534,41 @@ async fn a_completion_starts_no_turn_while_the_previous_turn_is_unsaved() {
     crate::eventually_on!(&[&handle.cell.stepped, &rig.notices.1], || (failed() > before && idle(&handle) && !handle.turn_busy()).then_some(())).await;
     assert_eq!(reached.load(std::sync::atomic::Ordering::SeqCst), 1, "no turn reached the provider while the disk refuses writes");
 }
+#[tokio::test(start_paused = true)]
+async fn a_manual_compaction_read_before_a_history_reset_cannot_restore_the_removed_prompt() {
+    use super::actor::Inbox;
+    use super::turn_ops::CompactionCommit;
+    for method in ["thread/rewind", "thread/clear"] {
+        let rig = Rig::new();
+        let directory = Arc::new(SessionDirectory::new(rig.deps()));
+        let handle = start_thread(&directory).await;
+        turn(&handle, "take this back", "op-1").await;
+        crate::eventually_on!(&[&handle.cell.stepped], || super::tests::settled_idle(&handle).then_some(())).await;
+        let item = handle.cell.view.load_full().items[0].id().clone();
+        let replacement = directory.model_context(&handle.id).read().await.expect("context");
+        assert!(!replacement.is_empty());
+        let snapshot = replacement.iter().map(|(id, _)| id.clone()).collect();
+        let compaction = super::run::Compaction { replacement, at: 5, dropped_count: 1, dropped: None };
+        let (read, ready) = tokio::sync::oneshot::channel();
+        let (resume, gate) = tokio::sync::oneshot::channel();
+        handle.inbox.send(Inbox::GateCompactionRead(read, gate)).await.expect("gate");
+        let commit = {
+            let (directory, id) = (directory.clone(), handle.id.clone());
+            tokio::spawn(async move { directory.commit_compaction(&id, snapshot, compaction, None).await })
+        };
+        ready.await.expect("old context read");
+        let mut params = json!({ "threadId": handle.id, "opId": "reset" });
+        if method == "thread/rewind" {
+            params["itemId"] = json!(item);
+        }
+        handle.request(request(method, params, "reset")).await.expect("reset");
+        resume.send(()).unwrap();
+        assert_eq!(commit.await.unwrap().unwrap(), CompactionCommit::Moved);
+        assert!(directory.model_context(&handle.id).read().await.unwrap().is_empty());
+        assert!(!rig.store.records(&handle.id).iter().any(|(_, record)| matches!(record, Record::Compacted(_))));
+    }
+}
+
 /// A manual compaction whose save fails is answered with the failure (`commitCompaction` throws) and none of its records is
 /// written later: the next write holds no replacement and no count.
 #[tokio::test(start_paused = true)]

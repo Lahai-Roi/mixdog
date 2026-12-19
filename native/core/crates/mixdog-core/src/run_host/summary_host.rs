@@ -158,7 +158,7 @@ impl SummaryServices {
                 model: text("model"),
                 context_window: window,
                 summary_model: handoff_summary_model(header, &|name| (self.deps.env)(name)),
-                account: nonempty("account"),
+                account: session_account_pin(header),
             },
         })
     }
@@ -176,6 +176,10 @@ impl SummaryServices {
             session: SessionRoute { provider: String::new(), model: String::new(), context_window: None, summary_model: None, account: None },
         })
     }
+}
+
+pub(super) fn session_account_pin(header: &Header) -> Option<String> {
+    header.get("account").and_then(Value::as_str).map(mixdog_js::js_trim).filter(|s| !s.is_empty()).map(str::to_owned)
 }
 
 struct ProcessSummaryHost {
@@ -335,6 +339,10 @@ struct RouteSummarySender {
 
 #[async_trait]
 impl SummarySender for RouteSummarySender {
+    fn account_pin(&self) -> Option<&str> {
+        self.account_pin.as_deref()
+    }
+
     async fn send(&self, system: &str, prompt: &str, call: &SummaryCall) -> Result<SummaryResponse, SummaryFailure> {
         let deps = &self.deps;
         let provider = match deps.facts.sender(None, &self.provider).await {

@@ -310,23 +310,44 @@ pub(super) fn redact_arguments(arguments: &JsonValue) -> Option<JsonValue> {
 /// Messages kept verbatim through compaction with the secrets of their tool
 /// calls redacted; structure, order and pairing are untouched.
 pub fn redact_tool_call_secrets(messages: &[AgentMessage]) -> Vec<AgentMessage> {
-    messages
-        .iter()
-        .map(|m| {
-            let mut m = m.clone();
-            for call in &mut m.message.tool_calls {
-                if let Some(redacted) = redact_arguments(&call.arguments) {
-                    call.arguments = redacted;
-                }
+    let mut copy = messages.to_vec();
+    redact_tool_call_secrets_in_place(&mut copy);
+    copy
+}
+
+pub(super) fn redact_tool_call_secrets_in_place(messages: &mut [AgentMessage]) {
+    for message in messages {
+        for call in &mut message.message.tool_calls {
+            if let Some(redacted) = redact_arguments(&call.arguments) {
+                call.arguments = redacted;
             }
-            m
-        })
-        .collect()
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::redact_raw_secret_string;
+
+    #[test]
+    fn owned_redaction_reuses_calls_and_preserves_unmodified_json_text() {
+        use mixdog_core_api::domain::provider::ToolCall;
+        use serde_json::json;
+
+        let call = |id: &str, arguments| ToolCall { id: id.into(), name: "read".into(), arguments, native_type: None };
+        let original = [super::AgentMessage::assistant(
+            "kept",
+            vec![call("a", json!({"nested":[{"password":null}]})), call("b", json!(" { \"safe\" : 1 } "))],
+        )];
+        let mut owned = original.clone();
+        let calls = owned[0].tool_calls().as_ptr();
+        super::redact_tool_call_secrets_in_place(&mut owned);
+        assert_eq!(owned[0].tool_calls().as_ptr(), calls);
+        assert_eq!(owned[0].tool_calls()[0].arguments, json!({"nested":[{"password":"[redacted]"}]}));
+        assert_eq!(owned[0].tool_calls()[1].arguments, json!(" { \"safe\" : 1 } "));
+        assert_eq!(super::redact_tool_call_secrets(&original), owned);
+        assert_eq!(original[0].tool_calls()[0].arguments, json!({"nested":[{"password":null}]}));
+    }
 
     #[test]
     fn a_powershell_environment_assignment_of_a_secret_is_masked() {

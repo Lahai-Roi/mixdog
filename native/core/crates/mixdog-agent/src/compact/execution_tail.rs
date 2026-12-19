@@ -136,11 +136,26 @@ enum KeptGroup {
 }
 
 impl KeptGroup {
-    fn slice<'a>(&'a self, messages: &'a [AgentMessage]) -> &'a [AgentMessage] {
+    fn into_messages(self, messages: &[AgentMessage]) -> Vec<AgentMessage> {
         match self {
-            Self::Original(span) => span.slice(messages),
+            Self::Original(span) => span.slice(messages).to_vec(),
             Self::Rewritten { messages, .. } => messages,
         }
+    }
+}
+
+type Kept = BTreeMap<usize, (KeptGroup, u64)>;
+
+#[derive(Clone)]
+struct Recovery {
+    messages: Vec<AgentMessage>,
+    tokens: u64,
+}
+
+impl Recovery {
+    fn new(ctx: &TailContext<'_>, reminder: Option<AgentMessage>) -> Self {
+        let messages: Vec<_> = reminder.into_iter().collect();
+        Self { tokens: execution_tokens(ctx, &messages), messages }
     }
 }
 
@@ -303,18 +318,15 @@ fn archive_reference(archive: &Artifact, group: GroupSpan, offset: usize, what: 
     )
 }
 
-fn archive_tool_result(group: GroupSpan, archive: &Artifact, offset: usize, message: &AgentMessage) -> AgentMessage {
+fn archive_tool_result(group: GroupSpan, archive: &Artifact, offset: usize, message: &AgentMessage) -> Content {
     let id = message.tool_call_id().unwrap_or_default();
-    let mut shrunk = message.clone();
-    shrunk.message.content = Content::Text(
+    Content::Text(
         format!("{} Outcome must be read from the original result if needed.]", archive_reference(archive, group, offset, "Tool result body", id)).into(),
-    );
-    shrunk.compact_stub = Some(CompactStub::ArchivedToolResult);
-    shrunk
+    )
 }
 
 // Each probe can serialize a whole replay, not just the result being archived.
-fn fitting_prefix(len: usize, fits: impl Fn(usize) -> bool) -> usize {
+fn fitting_prefix(len: usize, mut fits: impl FnMut(usize) -> bool) -> usize {
     let (mut lo, mut hi) = (1, len);
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
@@ -337,8 +349,8 @@ fn shrink_latest_group_to_fit(
     group: GroupSpan,
     mut candidate: Vec<AgentMessage>,
     archive: &Artifact,
-    fits: impl Fn(&[AgentMessage]) -> bool,
-) -> Option<Vec<AgentMessage>> {
+    fits: impl Fn(&[AgentMessage]) -> Option<u64>,
+) -> Option<(Vec<AgentMessage>, u64)> {
     let mut oversized_tools: Vec<(usize, u64)> = candidate
         .iter()
         .enumerate()
@@ -349,19 +361,26 @@ fn shrink_latest_group_to_fit(
     // Largest results are archived first; equal sizes drop earlier calls before newer ones.
     oversized_tools.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     if !oversized_tools.is_empty() {
-        let archive_prefix = |rows: &mut [AgentMessage], count: usize| {
-            for &(offset, _) in &oversized_tools[..count] {
-                rows[offset] = archive_tool_result(group, archive, offset, &rows[offset]);
+        let mut alternatives: Vec<_> = oversized_tools
+            .iter()
+            .map(|&(offset, _)| (offset, archive_tool_result(group, archive, offset, &candidate[offset]), Some(CompactStub::ArchivedToolResult)))
+            .collect();
+        let mut applied = 0usize;
+        let mut archive_prefix = |rows: &mut [AgentMessage], count: usize| {
+            for (offset, content, stub) in &mut alternatives[applied.min(count)..applied.max(count)] {
+                let row = &mut rows[*offset];
+                std::mem::swap(&mut row.message.content, content);
+                std::mem::swap(&mut row.compact_stub, stub);
             }
+            applied = count;
         };
         let count = fitting_prefix(oversized_tools.len(), |count| {
-            let mut trial = candidate.clone();
-            archive_prefix(&mut trial, count);
-            fits(&trial)
+            archive_prefix(&mut candidate, count);
+            fits(&candidate).is_some()
         });
         archive_prefix(&mut candidate, count);
-        if fits(&candidate) {
-            return Some(candidate);
+        if let Some(cost) = fits(&candidate) {
+            return Some((candidate, cost));
         }
     }
     // Level 2: strip opaque provider replay from assistant messages.
@@ -370,8 +389,8 @@ fn shrink_latest_group_to_fit(
             *message = without_replay(message);
         }
     }
-    if fits(&candidate) {
-        return Some(candidate);
+    if let Some(cost) = fits(&candidate) {
+        return Some((candidate, cost));
     }
     // Level 3: archive oversized tool call arguments.
     for (offset, message) in candidate.iter_mut().enumerate() {
@@ -390,7 +409,7 @@ fn shrink_latest_group_to_fit(
             message.compact_stub = Some(CompactStub::ArchivedToolArgs(archived_call_ids));
         }
     }
-    fits(&candidate).then_some(candidate)
+    fits(&candidate).map(|cost| (candidate, cost))
 }
 
 /// A user-role reference for a whole group: its calls, arguments, outcomes and the assistant's
@@ -422,13 +441,13 @@ struct Assemble<'a> {
 
 /// Walk from the anchor: kept groups verbatim, user instructions, unanswered
 /// task notifications, plain assistant replies, and the conversation the mode allows.
-fn assemble_tail(messages: Vec<AgentMessage>, mut kept: BTreeMap<usize, KeptGroup>, a: &Assemble<'_>) -> Vec<AgentMessage> {
+fn assemble_tail(from_anchor: impl Iterator<Item = AgentMessage>, mut kept: Kept, a: &Assemble<'_>) -> Vec<AgentMessage> {
     let mut tail = Vec::new();
-    let mut iter = messages.into_iter().enumerate().skip(a.anchor);
+    let mut iter = from_anchor.enumerate();
     let mut i = a.anchor;
     while let Some((idx, m)) = iter.next() {
-        debug_assert_eq!(idx, i);
-        if let Some(group) = kept.remove(&i) {
+        debug_assert_eq!(a.anchor + idx, i);
+        if let Some((group, _)) = kept.remove(&i) {
             match group {
                 KeptGroup::Original(span) => {
                     tail.push(m);
@@ -479,14 +498,14 @@ async fn ensure_archive(
     transcript: &[AgentMessage],
     previous: &[AgentMessage],
     archive: &mut Option<Artifact>,
-    recovery: &mut Vec<AgentMessage>,
+    recovery: &mut Recovery,
 ) -> Result<(), String> {
     if archive.is_some() {
         return Ok(());
     }
     let text = serialize_archive(ctx, transcript).await?;
     let dump = ctx.store(&text).await.ok_or(ARCHIVE_FAILED)?;
-    *recovery = vec![recovery_reminder(&dump, previous, None)];
+    *recovery = Recovery::new(ctx, Some(recovery_reminder(&dump, previous, None)));
     *archive = Some(dump);
     Ok(())
 }
@@ -495,7 +514,7 @@ pub async fn build_execution_tail(ctx: &TailContext<'_>, transcript: &[AgentMess
     build_execution_tail_fitting(ctx, transcript, options, None).await
 }
 
-type ReplayFit<'a> = (&'a (dyn Fn(&[AgentMessage]) -> usize + Sync), usize);
+type ReplayFit<'a> = (&'a (dyn Fn(Vec<AgentMessage>) -> usize + Sync), usize);
 
 pub(super) async fn build_execution_tail_fitting(
     ctx: &TailContext<'_>,
@@ -508,11 +527,11 @@ pub(super) async fn build_execution_tail_fitting(
     let groups = execution_groups(&messages);
     let stale = stale_observations(&messages);
     let previous_recovery: Vec<AgentMessage> = messages.iter().filter(|m| m.source == Some(Source::CompactExecutionRecovery)).cloned().collect();
-    let mut kept: BTreeMap<usize, KeptGroup> = BTreeMap::new();
+    let mut kept = Kept::new();
     let mut tokens = 0u64;
     let mut archive: Option<Artifact> = None;
     // One reminder at most: the newest, which replaces any earlier ones.
-    let mut recovery: Vec<AgentMessage> = previous_recovery.last().cloned().into_iter().collect();
+    let mut recovery = Recovery::new(ctx, previous_recovery.last().cloned());
 
     let latest_start = groups.last().map(|g| g.start);
     for &group in groups.iter().rev() {
@@ -536,12 +555,11 @@ pub(super) async fn build_execution_tail_fitting(
         }
     }
     // Adding the archive reference may displace an older retained group.
-    while !kept.is_empty() && tokens + execution_tokens(ctx, &recovery) > budget {
-        let oldest = *kept.keys().next().expect("non-empty");
-        let removed = kept.remove(&oldest).expect("present");
-        tokens = tokens.saturating_sub(execution_tokens(ctx, removed.slice(&messages)));
+    while !kept.is_empty() && tokens + recovery.tokens > budget {
+        let (_, (_, cost)) = kept.pop_first().expect("non-empty");
+        tokens = tokens.saturating_sub(cost);
     }
-    if execution_tokens(ctx, &recovery) > budget {
+    if recovery.tokens > budget {
         return Err("compact: tool-history budget cannot hold its recovery reference; original context preserved".into());
     }
     // A displaced latest group is refit against the final reference.
@@ -575,7 +593,7 @@ pub(super) async fn build_execution_tail_fitting(
     if let Some((measure_replay, limit)) = replay_fit
         && !groups.is_empty()
     {
-        let build_out = |kept: &BTreeMap<usize, KeptGroup>, recovery: &[AgentMessage]| -> Vec<AgentMessage> {
+        let replay_bytes = |kept: Kept, recovery: &Recovery| -> usize {
             let first_kept = kept.keys().next().copied().unwrap_or(messages.len());
             let latest_kept = latest.unwrap_or(first_kept);
             let anchor = if options.preserve_conversation {
@@ -584,41 +602,39 @@ pub(super) async fn build_execution_tail_fitting(
                 let start = request_start(&messages, first_kept.min(latest_kept)).unwrap_or(0);
                 pending_indexes.iter().copied().fold(start, usize::min)
             };
-            let tail =
-                assemble_tail(messages.clone(), kept.clone(), &Assemble { anchor, preserve_conversation: options.preserve_conversation, pending: &pending });
-            let mut out = recovery.to_vec();
+            let tail = assemble_tail(
+                messages[anchor..].iter().cloned(),
+                kept,
+                &Assemble { anchor, preserve_conversation: options.preserve_conversation, pending: &pending },
+            );
+            let mut out = recovery.messages.clone();
             out.extend(tail);
-            out
+            measure_replay(out)
         };
-        let fits_replay = |out: &[AgentMessage]| measure_replay(out) <= limit;
-        let initial_bytes = measure_replay(&build_out(&kept, &recovery));
+        let initial_bytes = replay_bytes(kept.clone(), &recovery);
         if initial_bytes > limit {
             let mut best = (initial_bytes, kept.clone(), recovery.clone(), tokens);
             ensure_archive(ctx, transcript, &previous_recovery, &mut archive, &mut recovery).await?;
-            while kept.len() > 1 && tokens + execution_tokens(ctx, &recovery) > budget {
-                let oldest = *kept.keys().next().expect("non-empty");
-                let removed = kept.remove(&oldest).expect("present");
-                tokens = tokens.saturating_sub(execution_tokens(ctx, removed.slice(&messages)));
+            while kept.len() > 1 && tokens + recovery.tokens > budget {
+                let (_, (_, cost)) = kept.pop_first().expect("non-empty");
+                tokens = tokens.saturating_sub(cost);
             }
-            let mut cand_bytes = measure_replay(&build_out(&kept, &recovery));
+            let mut cand_bytes = replay_bytes(kept.clone(), &recovery);
             if cand_bytes < best.0 {
                 best = (cand_bytes, kept.clone(), recovery.clone(), tokens);
             }
             if cand_bytes > limit && kept.len() > 1 {
                 let keys: Vec<usize> = kept.keys().copied().collect();
                 let drop_n = fitting_prefix(keys.len() - 1, |mid| {
-                    let mut trial = kept.clone();
-                    for key in &keys[..mid] {
-                        trial.remove(key);
-                    }
-                    fits_replay(&build_out(&trial, &recovery))
+                    let trial = kept.range(keys[mid]..).map(|(&index, entry)| (index, entry.clone())).collect();
+                    replay_bytes(trial, &recovery) <= limit
                 });
                 for key in &keys[..drop_n] {
-                    if let Some(removed) = kept.remove(key) {
-                        tokens = tokens.saturating_sub(execution_tokens(ctx, removed.slice(&messages)));
+                    if let Some((_, cost)) = kept.remove(key) {
+                        tokens = tokens.saturating_sub(cost);
                     }
                 }
-                cand_bytes = measure_replay(&build_out(&kept, &recovery));
+                cand_bytes = replay_bytes(kept.clone(), &recovery);
                 if cand_bytes < best.0 {
                     best = (cand_bytes, kept.clone(), recovery.clone(), tokens);
                 }
@@ -626,43 +642,45 @@ pub(super) async fn build_execution_tail_fitting(
             if cand_bytes > limit
                 && let Some(&latest_group) = groups.last()
             {
-                let current_latest =
-                    kept.remove(&latest_group.start).map_or_else(|| latest_group.slice(&messages).to_vec(), |entry| entry.slice(&messages).to_vec());
+                let current_latest = kept
+                    .remove(&latest_group.start)
+                    .map_or_else(|| latest_group.slice(&messages).to_vec(), |(entry, _)| entry.into_messages(&messages));
                 tokens = 0;
                 let dump = archive.as_ref().expect("ensured");
-                let fits_latest = |cand: &[AgentMessage], rec: &[AgentMessage]| -> bool {
-                    if execution_tokens(ctx, cand) + execution_tokens(ctx, rec) > budget {
-                        return false;
+                let fits_latest = |cand: &[AgentMessage], rec: &Recovery| -> Option<u64> {
+                    let cost = execution_tokens(ctx, cand);
+                    if cost + rec.tokens > budget {
+                        return None;
                     }
-                    let mut trial = BTreeMap::new();
-                    trial.insert(latest_group.start, KeptGroup::Rewritten { end: latest_group.end, messages: cand.to_vec() });
-                    fits_replay(&build_out(&trial, rec))
+                    let mut trial = Kept::new();
+                    trial.insert(latest_group.start, (KeptGroup::Rewritten { end: latest_group.end, messages: cand.to_vec() }, cost));
+                    (replay_bytes(trial, rec) <= limit).then_some(cost)
                 };
                 let mut found = shrink_latest_group_to_fit(ctx, latest_group, current_latest, dump, |cand| fits_latest(cand, &recovery));
                 if found.is_none() {
                     let standin = vec![group_stand_in(latest_group, dump)];
-                    if fits_latest(&standin, &recovery) {
-                        found = Some(standin);
+                    if let Some(cost) = fits_latest(&standin, &recovery) {
+                        found = Some((standin, cost));
                     } else {
-                        let named = vec![recovery_reminder(dump, &previous_recovery, Some(latest_group))];
-                        if execution_tokens(ctx, &named) <= budget {
+                        let named = Recovery::new(ctx, Some(recovery_reminder(dump, &previous_recovery, Some(latest_group))));
+                        if named.tokens <= budget {
                             recovery = named;
-                            let empty_fits = fits_latest(&[], &recovery);
+                            let empty_fits = fits_latest(&[], &recovery).is_some();
                             if !empty_fits && !options.preserve_conversation && latest.is_some_and(|l| latest_group.end <= l) {
                                 // Earlier completed turn's tool group is covered by the summary and archive;
                                 // let anchor advance to the latest request / pending notifications.
                                 found = None;
                             } else {
-                                found = Some(Vec::new());
+                                found = Some((Vec::new(), 0));
                             }
                         }
                     }
                 }
-                if let Some(shrunk) = found {
-                    tokens = execution_tokens(ctx, &shrunk);
-                    kept.insert(latest_group.start, KeptGroup::Rewritten { end: latest_group.end, messages: shrunk });
+                if let Some((shrunk, cost)) = found {
+                    tokens = cost;
+                    kept.insert(latest_group.start, (KeptGroup::Rewritten { end: latest_group.end, messages: shrunk }, cost));
                 }
-                cand_bytes = measure_replay(&build_out(&kept, &recovery));
+                cand_bytes = replay_bytes(kept.clone(), &recovery);
             }
             // When nothing fits the replay limit, keep the smallest-byte tail so archiving a tiny exchange into a larger recovery reminder cannot understate failed room.
             if cand_bytes > limit && best.0 < cand_bytes {
@@ -682,10 +700,11 @@ pub(super) async fn build_execution_tail_fitting(
     };
     let retained_groups = kept.len();
     let omitted_groups = groups.len().saturating_sub(retained_groups);
-    let tail = assemble_tail(messages, kept, &Assemble { anchor, preserve_conversation: options.preserve_conversation, pending: &pending });
+    let assembly = Assemble { anchor, preserve_conversation: options.preserve_conversation, pending: &pending };
+    let tail = assemble_tail(messages.into_iter().skip(anchor), kept, &assembly);
     // Signed thinking the rewrite invalidates is dropped by the caller, against the request it sends.
-    let tool_tokens = tokens + execution_tokens(ctx, &recovery);
-    let mut out = recovery;
+    let tool_tokens = tokens + recovery.tokens;
+    let mut out = recovery.messages;
     out.extend(tail);
     Ok(TailOutput { messages: out, tool_tokens, tool_budget: budget, retained_groups, omitted_groups })
 }
@@ -703,9 +722,9 @@ async fn keep_group(
     is_latest: bool,
     budget: u64,
     tokens: &mut u64,
-    kept: &mut BTreeMap<usize, KeptGroup>,
+    kept: &mut Kept,
     archive: &mut Option<Artifact>,
-    recovery: &mut Vec<AgentMessage>,
+    recovery: &mut Recovery,
 ) -> Result<bool, String> {
     // An observation a later one of the same page or window replaced keeps
     // only its outcome and a reference to the archived original.
@@ -728,17 +747,18 @@ async fn keep_group(
                 .collect(),
         );
     }
-    let fits = |selected: &[AgentMessage], recovery: &[AgentMessage], tokens: u64| {
-        tokens + execution_tokens(ctx, selected) + execution_tokens(ctx, recovery) <= budget
+    let fits = |selected: &[AgentMessage], recovery: &Recovery, tokens: u64| {
+        let cost = execution_tokens(ctx, selected);
+        (tokens + cost + recovery.tokens <= budget).then_some(cost)
     };
     let current = observed.as_deref().unwrap_or_else(|| group.slice(messages));
-    if fits(current, recovery, *tokens) {
-        *tokens += execution_tokens(ctx, current);
+    if let Some(cost) = fits(current, recovery, *tokens) {
+        *tokens += cost;
         let entry = match observed {
             Some(rewritten) => KeptGroup::Rewritten { end: group.end, messages: rewritten },
             None => KeptGroup::Original(group),
         };
-        kept.insert(group.start, entry);
+        kept.insert(group.start, (entry, cost));
         return Ok(true);
     }
     ensure_archive(ctx, transcript, previous_recovery, archive, recovery).await?;
@@ -754,20 +774,20 @@ async fn keep_group(
     // replaces it (the archive is already written), so a retry is not the same failure again.
     if found.is_none() {
         let standin = vec![group_stand_in(group, dump)];
-        if fits(&standin, recovery, *tokens) {
-            found = Some(standin);
+        if let Some(cost) = fits(&standin, recovery, *tokens) {
+            found = Some((standin, cost));
         } else {
             // Two notices exceed the budget: the recovery reminder names the group's lines itself.
-            let named = vec![recovery_reminder(dump, previous_recovery, Some(group))];
-            if fits(&[], &named, *tokens) {
+            let named = Recovery::new(ctx, Some(recovery_reminder(dump, previous_recovery, Some(group))));
+            if fits(&[], &named, *tokens).is_some() {
                 *recovery = named;
-                found = Some(Vec::new());
+                found = Some((Vec::new(), 0));
             }
         }
     }
-    let Some(shrunk) = found else { return Ok(false) };
-    *tokens += execution_tokens(ctx, &shrunk);
-    kept.insert(group.start, KeptGroup::Rewritten { end: group.end, messages: shrunk });
+    let Some((shrunk, cost)) = found else { return Ok(false) };
+    *tokens += cost;
+    kept.insert(group.start, (KeptGroup::Rewritten { end: group.end, messages: shrunk }, cost));
     Ok(true)
 }
 
@@ -823,6 +843,51 @@ mod tests {
         fn redact(&self, rows: Vec<JsonValue>) -> Vec<JsonValue> {
             rows
         }
+    }
+
+    #[tokio::test]
+    async fn retained_groups_and_the_unchanged_recovery_are_priced_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingRows(AtomicUsize);
+        impl MessageRows for CountingRows {
+            fn row(&self, _: &AgentMessage) -> JsonValue {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                JsonValue::Null
+            }
+        }
+        let owner = ProviderId::from("openai");
+        let meter = MessageMeter { media: &NoMedia, replay_owner: &owner };
+        let rows = CountingRows(AtomicUsize::new(0));
+        let ctx = TailContext { meter: &meter, rows: &rows, archive: &MemoryArchive, redactor: &NoRedaction, preview: false };
+        let mut messages = vec![AgentMessage::sourced(Source::CompactExecutionRecovery, "prior"), AgentMessage::user("go")];
+        for i in 0..250 {
+            let call = ToolCall { id: i.to_string(), name: "shell".into(), arguments: serde_json::json!({}), native_type: None };
+            messages.push(AgentMessage::assistant("", vec![call]));
+            messages.push(AgentMessage::tool_text(i.to_string(), "ok", ToolKind::Normal));
+        }
+        let options = TailOptions { context_window: 1_000_000, preserve_conversation: false };
+        let out = build_execution_tail(&ctx, &messages, &options).await.unwrap();
+        assert_eq!(out.retained_groups, 250);
+        assert_eq!(out.messages, messages);
+        assert_eq!(out.tool_tokens, meter.message(&messages[0]) + meter.messages(&messages[2..]));
+        assert_eq!(rows.0.load(Ordering::Relaxed), 501);
+    }
+
+    #[test]
+    fn shrinking_backtracks_without_leaving_a_stale_stub() {
+        let owner = ProviderId::from("openai");
+        let meter = MessageMeter { media: &NoMedia, replay_owner: &owner };
+        let ctx = TailContext { meter: &meter, rows: &RawRows, archive: &MemoryArchive, redactor: &NoRedaction, preview: false };
+        let archive = Artifact { display_path: "a".into(), path: "a".into(), lines: 6, sha256: "digest".into() };
+        let group = GroupSpan { start: 0, end: 6 };
+        let original: Vec<_> = (0..6).map(|i| AgentMessage::tool_text(i.to_string(), "z".repeat(2000), ToolKind::Normal)).collect();
+        let (rows, _) = shrink_latest_group_to_fit(&ctx, group, original.clone(), &archive, |rows| {
+            (rows.iter().filter(|row| row.compact_stub.is_some()).count() >= 2).then_some(1)
+        })
+        .unwrap();
+        assert!(rows[..2].iter().all(|row| row.compact_stub == Some(CompactStub::ArchivedToolResult)));
+        assert_eq!(&rows[2..], &original[2..]);
     }
 
     /// Defect caught: an `acp-antigravity` tool group of ~45 KB plain text fits

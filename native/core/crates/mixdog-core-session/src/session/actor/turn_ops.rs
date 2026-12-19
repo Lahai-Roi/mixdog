@@ -62,8 +62,8 @@ type BackgroundWaiters = Vec<(Option<OpId>, Waiter)>;
 /// The side questions in flight on the session, which has one side run.
 #[derive(Default)]
 pub(super) struct SideAsks {
-    /// Questions of the user's still asked.
-    user: u32,
+    user: Option<Arc<super::super::turn_ops::SideIntent>>,
+    user_generation: u64,
     /// Turn generation bound to background suggestion coalescing and late completions.
     generation: u64,
     /// The one a client asked on its own: `(generation, waiters)` for the in-flight background job.
@@ -82,7 +82,7 @@ impl SideAsks {
         self.answered = None;
         self.last_turn_completed = None;
         let taken = self.background.take();
-        let cancel = taken.is_some() && self.user == 0;
+        let cancel = taken.is_some() && self.user.is_none();
         let waiters = taken.map_or_else(Vec::new, |(_, waiters)| waiters);
         (cancel, waiters)
     }
@@ -92,7 +92,22 @@ impl SideAsks {
     }
 }
 
+impl Drop for SideAsks {
+    fn drop(&mut self) {
+        if let Some(intent) = self.user.take() {
+            intent.cancel();
+        }
+    }
+}
+
 impl SessionActor {
+    pub(super) fn cancel_side(&mut self) {
+        if let Some(intent) = self.side_asks.user.take() {
+            intent.cancel();
+        }
+        self.deps.side.cancel(&self.id);
+    }
+
     /// Routes one of [`super::super::turn_ops::is_actor_method`].
     pub(super) fn turn_op(&mut self, req: CoreRequest, tx: Waiter) -> Result<(), (CoreError, Waiter)> {
         let done = match req.method.as_str() {
@@ -115,7 +130,22 @@ impl SessionActor {
                     Ok(params) => params,
                     Err(error) => return Err((error, tx)),
                 };
-                self.deps.side.cancel(params.target_thread_id.as_ref().unwrap_or(&self.id));
+                if let Some(target) = params.target_thread_id.filter(|id| id != &self.id) {
+                    if let Some(handle) = self.ch.directory.upgrade().and_then(|dir| dir.loaded_handle(&target)) {
+                        let (jobs, op) = (self.jobs_tx.clone(), req.op);
+                        tokio::spawn(async move {
+                            let (ack, done) = oneshot::channel();
+                            if handle.inbox.send(Inbox::CancelSide(ack)).await.is_ok() {
+                                let _ = done.await;
+                            }
+                            answer(&jobs, JobDone::Replied { op, tx, result: Ok(Value::Null) });
+                        });
+                        return Ok(());
+                    }
+                    self.deps.side.cancel(&target);
+                } else {
+                    self.cancel_side();
+                }
                 Ok(Value::Null)
             }
             "thread/compact/start" => {
@@ -202,11 +232,11 @@ impl SessionActor {
             Err(error) => return Err((error, tx)),
         };
         let background = params.background == Some(true);
-        let generation = self.side_asks.generation;
-        if background {
+        let (generation, intent) = if background {
+            let generation = self.side_asks.generation;
             // The session's one side run is the user's question: it is not ended for a guess. A turn under way has
             // moved on from the conversation the guess is of, and a failed or interrupted turn skips suggestions.
-            if self.side_asks.user > 0 || self.turn_busy() || self.side_asks.last_turn_completed == Some(false) {
+            if self.side_asks.user.is_some() || self.turn_busy() || self.side_asks.last_turn_completed == Some(false) {
                 self.effect_done(Effect::Reply { op: req.op, tx: Some(tx), value: json!({ "text": "" }) });
                 return Ok(());
             }
@@ -222,17 +252,27 @@ impl SessionActor {
                 return Ok(());
             }
             self.side_asks.background = Some((generation, Vec::new()));
+            (generation, None)
         } else {
-            self.side_asks.user += 1;
-        }
+            if mixdog_js::js_trim(&params.question).is_empty() {
+                self.replied(req.op, tx, Err(super::super::turn_ops::failure("Side question is empty.")));
+                return Ok(());
+            }
+            let intent = Arc::new(super::super::turn_ops::SideIntent::new());
+            if let Some(previous) = self.side_asks.user.replace(intent.clone()) {
+                previous.cancel();
+            }
+            self.side_asks.user_generation = self.side_asks.user_generation.wrapping_add(1);
+            (self.side_asks.user_generation, Some(intent))
+        };
         let (side, thread, jobs, op) = (self.deps.side.clone(), self.id.clone(), self.jobs_tx.clone(), req.op.clone());
         // A cold transcript is compacted before the question only while nothing else runs on the session.
         let idle = !self.turn_busy() && !self.compacting();
         tokio::spawn(async move {
-            let answer = if background {
-                super::super::turn_ops::ask_in_background(side.as_ref(), &thread, &params.question).await
+            let answer = if let Some(intent) = intent {
+                super::super::turn_ops::ask_with_intent(side.as_ref(), &thread, &params.question, idle, &intent).await
             } else {
-                super::super::turn_ops::ask_side_question(side.as_ref(), &thread, &params.question, idle).await
+                super::super::turn_ops::ask_in_background(side.as_ref(), &thread, &params.question).await
             };
             let result = answer.map(|text| json!({ "text": text }));
             let _ = jobs.send(JobDone::SideAnswered { background, generation, op, tx, result });
@@ -244,7 +284,10 @@ impl SessionActor {
     /// it: the text, or none where it failed or a question of the user's took its place.
     pub(super) fn side_answered(&mut self, background: bool, generation: u64, op: Option<OpId>, tx: Waiter, result: Result<Value, CoreError>) {
         if !background {
-            self.side_asks.user -= 1;
+            if self.side_asks.user_generation != generation || self.side_asks.user.take().is_none() {
+                use super::super::turn_ops::{SIDE_QUESTION_CANCELED, failure};
+                return self.replied(op, tx, Err(failure(SIDE_QUESTION_CANCELED)));
+            }
             return self.replied(op, tx, result);
         }
         if generation != self.side_asks.generation {
@@ -1034,7 +1077,7 @@ impl SessionActor {
         tx: oneshot::Sender<Result<super::super::turn_ops::CompactionCommit, CoreError>>,
     ) {
         use super::super::turn_ops::CompactionCommit;
-        if self.compaction_blocked() {
+        if self.compaction_blocked() || self.history_pending() {
             return drop(tx.send(Ok(CompactionCommit::Moved)));
         }
         let context = ModelContext {
@@ -1044,11 +1087,22 @@ impl SessionActor {
             thread: self.id.clone(),
             input: mixdog_core_api::ids::ItemId::from(String::new()),
         };
-        let (jobs, begun) = (self.jobs_tx.clone(), self.runs_begun);
+        let (jobs, begun, epoch) = (self.jobs_tx.clone(), self.runs_begun, self.history_epoch);
+        #[cfg(test)]
+        let gate = self.compaction_read_gate.take();
         tokio::spawn(async move {
             let rows = context.read().await;
-            let _ = jobs.send(JobDone::CompactionRows(Box::new(CommitRows { snapshot, compaction, header, begun, rows, tx })));
+            #[cfg(test)]
+            if let Some((read, resume)) = gate {
+                let _ = read.send(());
+                let _ = resume.await;
+            }
+            let _ = jobs.send(JobDone::CompactionRows(Box::new(CommitRows { snapshot, compaction, header, begun, epoch, rows, tx })));
         });
+    }
+
+    fn history_pending(&self) -> bool {
+        !self.producers.places.is_empty() || self.outbox.records().any(super::changes_history)
     }
 
     /// `isSessionCompactionBlocked`: a turn's provider or tool work runs now, or the thread is going.
@@ -1058,13 +1112,16 @@ impl SessionActor {
 
     pub(super) fn compaction_rows(&mut self, done: CommitRows) {
         use super::super::turn_ops::CompactionCommit;
-        let CommitRows { snapshot, mut compaction, header, begun, rows, tx } = done;
+        let CommitRows { snapshot, mut compaction, header, begun, epoch, rows, tx } = done;
+        if self.compaction_blocked() || self.runs_begun != begun || self.history_epoch != epoch || self.history_pending() {
+            return drop(tx.send(Ok(CompactionCommit::Moved)));
+        }
         let rows = match rows {
             Ok(rows) => rows,
             Err(error) => return drop(tx.send(Err(error))),
         };
         let extends = rows.len() >= snapshot.len() && rows.iter().zip(&snapshot).all(|((iid, _), planned)| iid == planned);
-        if self.compaction_blocked() || self.runs_begun != begun || !extends {
+        if !extends {
             return drop(tx.send(Ok(CompactionCommit::Moved)));
         }
         let appended: Vec<_> = rows.into_iter().skip(snapshot.len()).collect();

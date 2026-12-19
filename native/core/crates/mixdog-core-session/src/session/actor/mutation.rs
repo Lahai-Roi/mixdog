@@ -903,6 +903,17 @@ impl SessionActor {
         })
     }
 
+    fn forget_transcript(&mut self) {
+        self.deps.side.forget(&self.id, crate::session::turn_ops::SideEnd::Transcript);
+        let (cancel, waiters) = self.side_asks.turn_starts();
+        if cancel {
+            self.deps.side.cancel(&self.id);
+        }
+        for (op, tx) in waiters {
+            self.effect_done(Effect::Reply { op, tx: Some(tx), value: json!({ "text": "" }) });
+        }
+    }
+
     /// Today's `rewindToItem`: the target is a user row; it and everything after it leave the
     /// lineage, and its text goes back to the composer (and out of the Up-arrow list).
     pub(super) fn rewind(&mut self, req: &CoreRequest) -> Result<Plan, CoreError> {
@@ -932,7 +943,7 @@ impl SessionActor {
         let cards = self.owner_opens_after_rewind(ordinal, &cut);
         self.transcript_rewritten = true;
         // The saved request carried the truncated transcript (`session-crud.mjs:475`).
-        self.deps.side.forget(&self.id, crate::session::turn_ops::SideEnd::Transcript);
+        self.forget_transcript();
         let note = self.history_reset(HistoryResetReason::Rewind, previous);
         let mut records = vec![(record, Class::Normal, Display::None, vec![note])];
         // The provider continuation is keyed on the truncated prefix (`session-crud.mjs:473`).
@@ -961,7 +972,7 @@ impl SessionActor {
         let record = Record::Rewind(RewindRecord { to_ordinal, reason: RewindReason::Clear, op: self.op_ref(req, Some(&value))? });
         self.transcript_rewritten = true;
         // The saved request carried the cleared transcript (`session-crud.mjs:345`).
-        self.deps.side.forget(&self.id, crate::session::turn_ops::SideEnd::Transcript);
+        self.forget_transcript();
         let note = self.history_reset(HistoryResetReason::Clear, None);
         let mut records = vec![(record, Class::Normal, Display::None, vec![note])];
         // A cleared session starts without provider state (`session-crud.mjs:137`), and with its

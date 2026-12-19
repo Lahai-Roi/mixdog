@@ -14,6 +14,7 @@
 #![allow(clippy::disallowed_types, reason = "mixdog-store::context reads the sqlite projection")]
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::path::Path;
 
 use mixdog_rt::CpuInteractive;
@@ -26,13 +27,15 @@ use serde_json::Value;
 
 use crate::blobs::BlobError;
 use crate::blobs::BlobStore;
+use crate::log::CheckedFrame;
+use crate::log::FrameReader;
 use crate::log::ReadError;
 use crate::log::parse_frame_payload;
-use crate::log::read_frame_payload;
 use crate::schema::blob::BodyBlob;
 use crate::schema::blob::Slot;
 use crate::schema::checkpoint::FramePos;
 use crate::schema::record::Record;
+use crate::schema::record::ReplacementEntry;
 use crate::sqlite::DbError;
 use crate::sqlite::LineageLevel;
 use crate::sqlite::PAGE_MAX_BYTES;
@@ -63,7 +66,7 @@ pub struct ContextRow {
 #[derive(Debug)]
 pub struct ContextPage {
     pub rows: Vec<ContextRow>,
-    frames: HashMap<(String, u64), Vec<u8>>,
+    frames: HashMap<(String, u64), CheckedFrame>,
     pub next: Option<ContextCursor>,
 }
 
@@ -245,13 +248,11 @@ pub(crate) fn read_frames(
     next: Option<ContextCursor>,
 ) -> Result<ContextPage, ContextError> {
     let mut frames = HashMap::new();
+    let mut reader = FrameReader::default();
     for row in &rows {
-        let key = (row.session.clone(), row.body.ordinal);
-        if frames.contains_key(&key) {
-            continue;
+        if let Entry::Vacant(entry) = frames.entry((row.session.clone(), row.body.ordinal)) {
+            entry.insert(reader.checked(lane, &sessions.join(&row.session), row.body, row.frame_len)?);
         }
-        let payload = read_frame_payload(lane, &sessions.join(&row.session), row.body, row.frame_len)?;
-        frames.insert(key, payload);
     }
     Ok(ContextPage { rows, frames, next })
 }
@@ -263,7 +264,7 @@ pub struct DecodedContext {
     pub next: Option<ContextCursor>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum Pending {
     Body(Value),
     /// An out-of-line item or amend body.
@@ -284,44 +285,111 @@ impl DecodedContext {
             Pending::Blob(b) | Pending::Entry(b, _) => Some(b),
         })
     }
+
+    fn ordered_replacement(&self) -> bool {
+        let mut entries = self.messages.iter().filter_map(|(_, pos, pending)| match pending {
+            Pending::Entry(blob, idx) => Some((pos, blob, *idx)),
+            _ => None,
+        });
+        let Some((pos, blob, mut last)) = entries.next() else { return true };
+        entries.all(|(at, source, idx)| {
+            let follows = at == pos && source == blob && idx > last;
+            last = idx;
+            follows
+        })
+    }
 }
 
 /// The out-of-line bodies of a decoded page, by digest.
 #[derive(Debug, Default)]
 pub struct ContextBlobs(HashMap<String, Vec<u8>>);
 
+struct ReplacementRows {
+    rows: Vec<ReplacementEntry>,
+    emitted: HashMap<u32, usize>,
+}
+
+impl ReplacementRows {
+    fn new(rows: Vec<ReplacementEntry>) -> Self {
+        Self { rows, emitted: HashMap::new() }
+    }
+
+    fn take(&mut self, idx: u32, iid: &str, at: usize, duplicate: impl FnOnce(usize) -> Value) -> Option<Value> {
+        let row = self.rows.get_mut(idx as usize).filter(|row| row.iid == iid)?;
+        Some(match self.emitted.entry(idx) {
+            Entry::Vacant(first) => {
+                first.insert(at);
+                row.body.take()
+            }
+            Entry::Occupied(first) => duplicate(*first.get()),
+        })
+    }
+}
+
+enum FrameSource {
+    Single(usize),
+    Inline(ReplacementRows),
+    Blob(BodyBlob),
+}
+
 /// Step 2 (interactive CPU): parses the page's records and takes each row's body.
-pub fn decode_context(lane: &InLane<CpuInteractive>, page: ContextPage) -> Result<DecodedContext, ContextError> {
-    let mut records: HashMap<(String, u64), Record> = HashMap::new();
-    let mut messages = Vec::with_capacity(page.rows.len());
+pub fn decode_context(lane: &InLane<CpuInteractive>, mut page: ContextPage) -> Result<DecodedContext, ContextError> {
+    let mut sources = HashMap::new();
+    let mut messages: Vec<(String, FramePos, Pending)> = Vec::with_capacity(page.rows.len());
     for row in page.rows {
-        let key = (row.session.clone(), row.body.ordinal);
-        if !records.contains_key(&key) {
-            let record = parse_frame_payload(lane, row.body, &page.frames[&key])?;
-            records.insert(key.clone(), record);
-        }
         let mismatch = |reason: &str| ContextError::Mismatch { iid: row.iid.clone(), pos: row.body, reason: reason.to_owned() };
-        let pending = match &records[&key] {
-            Record::Item(r) if r.iid.as_str() == row.iid => slot(&r.body),
-            Record::Amend(r) if r.iid.as_str() == row.iid => slot(&r.body),
-            Record::Compacted(r) => match &r.replacement {
-                Slot::Inline(entries) => match entries.get(row.idx as usize) {
-                    Some(e) if e.iid == row.iid => Pending::Body(e.body.clone()),
-                    _ => return Err(mismatch("no such replacement entry")),
-                },
-                Slot::Blob(b) => Pending::Entry(b.clone(), row.idx),
-            },
-            _ => return Err(mismatch("not the row's item, amend or compaction")),
+        let wrong_record = || mismatch("not the row's item, amend or compaction");
+        let source = match sources.entry((row.session, row.body.ordinal)) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let frame = page.frames.remove(entry.key()).ok_or_else(wrong_record)?;
+                let record = parse_frame_payload(lane, row.body, frame.payload())?;
+                match record {
+                    Record::Compacted(r) => entry.insert(match r.replacement {
+                        Slot::Inline(entries) => FrameSource::Inline(ReplacementRows::new(entries)),
+                        Slot::Blob(b) => FrameSource::Blob(b),
+                    }),
+                    single => {
+                        let body = match single {
+                            Record::Item(r) if r.iid.as_str() == row.iid => r.body,
+                            Record::Amend(r) if r.iid.as_str() == row.iid => r.body,
+                            _ => return Err(wrong_record()),
+                        };
+                        entry.insert(FrameSource::Single(messages.len()));
+                        messages.push((row.iid, row.body, slot(body)));
+                        continue;
+                    }
+                }
+            }
+        };
+        let pending = match source {
+            FrameSource::Single(at) => {
+                let (iid, _, body) = &messages[*at];
+                if iid != &row.iid {
+                    return Err(wrong_record());
+                }
+                body.clone()
+            }
+            FrameSource::Inline(entries) => {
+                let body = entries
+                    .take(row.idx, &row.iid, messages.len(), |at| match &messages[at].2 {
+                        Pending::Body(body) => body.clone(),
+                        _ => unreachable!("inline replacement emitted an inline body"),
+                    })
+                    .ok_or_else(|| mismatch("no such replacement entry"))?;
+                Pending::Body(body)
+            }
+            FrameSource::Blob(b) => Pending::Entry(b.clone(), row.idx),
         };
         messages.push((row.iid, row.body, pending));
     }
     Ok(DecodedContext { messages, next: page.next })
 }
 
-fn slot(s: &Slot<Value>) -> Pending {
+fn slot(s: Slot<Value>) -> Pending {
     match s {
-        Slot::Inline(v) => Pending::Body(v.clone()),
-        Slot::Blob(b) => Pending::Blob(b.clone()),
+        Slot::Inline(v) => Pending::Body(v),
+        Slot::Blob(b) => Pending::Blob(b),
     }
 }
 
@@ -338,31 +406,72 @@ pub fn read_context_blobs(lane: &InLane<InteractiveIo>, blobs: &BlobStore, page:
 }
 
 /// Step 4 (interactive CPU): the page's messages, in context order.
-pub fn finish_context(_lane: &InLane<CpuInteractive>, page: DecodedContext, blobs: ContextBlobs) -> Result<Vec<ContextMessage>, ContextError> {
-    let mut entries: HashMap<String, Vec<crate::schema::record::ReplacementEntry>> = HashMap::new();
-    let mut out = Vec::with_capacity(page.messages.len());
-    for (iid, pos, pending) in page.messages {
-        let bad = |reason: String| ContextError::Mismatch { iid: iid.clone(), pos, reason };
-        let bytes = |b: &BodyBlob| {
-            let d = b.descriptor().digest.as_str();
-            blobs.0.get(d).ok_or_else(|| bad(format!("blob {d} not read")))
-        };
-        let body = match pending {
-            Pending::Body(v) => v,
-            Pending::Blob(b) => serde_json::from_slice(bytes(&b)?).map_err(|e| bad(e.to_string()))?,
-            Pending::Entry(b, idx) => {
-                let d = b.descriptor().digest.as_str().to_owned();
-                if !entries.contains_key(&d) {
-                    let parsed = serde_json::from_slice(bytes(&b)?).map_err(|e| bad(e.to_string()))?;
-                    entries.insert(d.clone(), parsed);
+pub fn finish_context(lane: &InLane<CpuInteractive>, page: DecodedContext, blobs: ContextBlobs) -> Result<Vec<ContextMessage>, ContextError> {
+    ContextReplay::default().finish(lane, page, blobs)
+}
+
+/// One logical read only. A cursor restart discards the decoded suffix; every page still verifies its own blobs.
+#[derive(Default)]
+pub struct ContextReplay {
+    replacement: Option<Replacement>,
+    #[cfg(test)]
+    pub(crate) replacement_decodes: usize,
+}
+
+struct Replacement {
+    pos: FramePos,
+    blob: BodyBlob,
+    next: usize,
+    entries: std::vec::IntoIter<ReplacementEntry>,
+}
+
+impl ContextReplay {
+    pub fn finish(&mut self, _lane: &InLane<CpuInteractive>, page: DecodedContext, blobs: ContextBlobs) -> Result<Vec<ContextMessage>, ContextError> {
+        let ordered = page.ordered_replacement();
+        let mut suffix = self.replacement.take().filter(|_| ordered);
+        let mut entries: HashMap<String, ReplacementRows> = HashMap::new();
+        let mut out: Vec<ContextMessage> = Vec::with_capacity(page.messages.len());
+        for (iid, pos, pending) in page.messages {
+            let bad = |reason: String| ContextError::Mismatch { iid: iid.clone(), pos, reason };
+            let bytes = |b: &BodyBlob| {
+                let d = b.descriptor().digest.as_str();
+                blobs.0.get(d).ok_or_else(|| bad(format!("blob {d} not read")))
+            };
+            let body = match pending {
+                Pending::Body(v) => v,
+                Pending::Blob(b) => serde_json::from_slice(bytes(&b)?).map_err(|e| bad(e.to_string()))?,
+                Pending::Entry(b, idx) if ordered => {
+                    let verified = bytes(&b)?;
+                    let idx = idx as usize;
+                    if suffix.as_ref().is_none_or(|r| r.pos != pos || r.blob != b || idx < r.next) {
+                        let parsed: Vec<ReplacementEntry> = serde_json::from_slice(verified).map_err(|e| bad(e.to_string()))?;
+                        #[cfg(test)]
+                        {
+                            self.replacement_decodes += 1;
+                        }
+                        suffix = Some(Replacement { pos, blob: b, next: 0, entries: parsed.into_iter() });
+                    }
+                    let r = suffix.as_mut().expect("verified replacement");
+                    let entry = r.entries.nth(idx - r.next).filter(|e| e.iid == iid).ok_or_else(|| bad("no such replacement entry".into()))?;
+                    r.next = idx + 1;
+                    entry.body
                 }
-                match entries[&d].get(idx as usize) {
-                    Some(e) if e.iid == iid => e.body.clone(),
-                    _ => return Err(bad("no such replacement entry".into())),
+                Pending::Entry(b, idx) => {
+                    let rows = match entries.entry(b.descriptor().digest.as_str().to_owned()) {
+                        Entry::Occupied(entry) => entry.into_mut(),
+                        Entry::Vacant(entry) => {
+                            let parsed = serde_json::from_slice(bytes(&b)?).map_err(|e| bad(e.to_string()))?;
+                            entry.insert(ReplacementRows::new(parsed))
+                        }
+                    };
+                    rows.take(idx, &iid, out.len(), |at| out[at].body.clone()).ok_or_else(|| bad("no such replacement entry".into()))?
                 }
-            }
-        };
-        out.push(ContextMessage { iid, body });
+            };
+            out.push(ContextMessage { iid, body });
+        }
+        if let Some(next) = page.next {
+            self.replacement = suffix.filter(|r| next.from.0 == r.pos.ordinal && !r.entries.as_slice().is_empty());
+        }
+        Ok(out)
     }
-    Ok(out)
 }

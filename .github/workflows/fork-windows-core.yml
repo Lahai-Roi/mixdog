@@ -120,6 +120,7 @@ jobs:
             -p mixdog-core-api \
             -p mixdog-core-config \
             -p mixdog-core-domains \
+            -p mixdog-core-run \
             -p mixdog-core-session \
             -p mixdog-store
 

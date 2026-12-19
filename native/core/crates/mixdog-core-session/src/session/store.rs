@@ -19,9 +19,9 @@ use mixdog_store::context::ContextBlobs;
 use mixdog_store::context::ContextCursor;
 use mixdog_store::context::ContextError;
 use mixdog_store::context::ContextPage;
+use mixdog_store::context::ContextReplay;
 use mixdog_store::context::DecodedContext;
 use mixdog_store::context::decode_context;
-use mixdog_store::context::finish_context;
 use mixdog_store::context::read_context_blobs;
 use mixdog_store::encode::EncodeError;
 use mixdog_store::encode::Encoded;
@@ -605,17 +605,26 @@ fn anchor_iids(shown: &str) -> Vec<String> {
 /// rows it dropped, and the display rows (a turn's end) of a turn none of whose messages is left.
 fn archived_ordinals(rows: &[HistoryRow]) -> Vec<u64> {
     use std::collections::HashSet;
-    let turn_of = |row: &HistoryRow| row.turn.clone();
-    let gone: HashSet<String> = rows.iter().filter(|row| row.model && row.archived).filter_map(turn_of).collect();
-    let live: HashSet<String> = rows.iter().filter(|row| row.model && !row.archived).filter_map(turn_of).collect();
+    let gone: HashSet<&str> = rows.iter().filter(|row| row.model && row.archived).filter_map(|row| row.turn.as_deref()).collect();
+    let live: HashSet<&str> = rows.iter().filter(|row| row.model && !row.archived).filter_map(|row| row.turn.as_deref()).collect();
     rows.iter()
-        .filter(|row| match (row.model, &row.turn) {
+        .filter(|row| match (row.model, row.turn.as_deref()) {
             (true, _) => row.archived,
             (false, Some(turn)) => gone.contains(turn) && !live.contains(turn),
             (false, None) => false,
         })
         .map(|row| row.ordinal)
         .collect()
+}
+
+/// Rows arrive newest first, dividers oldest first; keep the as-yet uncounted prefix.
+fn advance_divider(shown: &mut &[(usize, u64)], level: usize, boundary: u64) {
+    while let Some((&(home, ordinal), rest)) = shown.split_last() {
+        if home < level || (home == level && ordinal >= boundary) {
+            break;
+        }
+        *shown = rest;
+    }
 }
 
 /// Context rows read per page.
@@ -626,6 +635,7 @@ struct ContextState {
     lineage: Vec<LineageLevel>,
     cut: Option<u64>,
     first: bool,
+    replay: ContextReplay,
     at: ContextAt,
     /// The read gate's generation its first job read under.
     generation: u64,
@@ -718,6 +728,17 @@ fn prompt_row(text: String) -> ItemRecord {
 mod archived_tests {
     use super::*;
     use mixdog_store::schema::record::Form;
+
+    #[test]
+    fn divider_ranks_follow_lineage_and_exclude_the_boundary_itself() {
+        let rows = [(0, 12), (0, 9), (1, 7), (2, 4), (2, 2)];
+        let mut left = rows.as_slice();
+        let ranks = [(2, 2), (2, 3), (2, 3), (1, 0), (1, 7), (0, 9), (0, 13)].map(|(level, boundary)| {
+            advance_divider(&mut left, level, boundary);
+            rows.len() - left.len()
+        });
+        assert_eq!(ranks, [0, 1, 1, 2, 2, 3, 5]);
+    }
 
     fn row(ordinal: u64, turn: &str, model: bool, archived: bool) -> HistoryRow {
         HistoryRow {
@@ -1111,6 +1132,19 @@ mod projector_tests {
         let rig = crate::session::testing::Rig::new();
         let directory = crate::session::SessionDirectory::new(rig.deps_on(threads.clone()));
         (data, rig, threads, directory)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resolving_inline_history_keeps_the_parsed_text_allocation() {
+        let (_data, _rig, threads, _directory) = kept_rig().await;
+        mixdog_core_base::support::on_lane_wait(mixdog_rt::testing::tokens().interactive_io, &mixdog_rt::CancellationToken::new(), move |lane| {
+            let body = serde_json::json!({"content": "x".repeat(8192)});
+            let text = body["content"].as_str().unwrap().as_ptr();
+            let resolved = threads.resolve(lane, Slot::Inline(body)).expect("inline");
+            assert_eq!(resolved["content"].as_str().unwrap().as_ptr(), text);
+        })
+        .await
+        .expect("job");
     }
 
     /// Reads of `id` that keep what they read: its shape, one list of header members and its context length.
@@ -2908,15 +2942,18 @@ impl StoreThreads {
         }
     }
 
-    /// An out-of-line slot read back from the blob store.
-    fn resolve<T: DeserializeOwned + Clone, L: IoLane>(&self, lane: &InLane<L>, slot: &Slot<T>) -> Result<Slot<T>, CoreError> {
+    fn resolve<T: DeserializeOwned, L: IoLane>(&self, lane: &InLane<L>, slot: Slot<T>) -> Result<T, CoreError> {
         match slot {
-            Slot::Inline(_) => Ok(slot.clone()),
+            Slot::Inline(value) => Ok(value),
             Slot::Blob(blob) => {
                 let bytes = self.blobs.read(lane, &blob.descriptor().digest).map_err(|e| internal("blob", &e))?;
-                serde_json::from_slice(&bytes).map(Slot::Inline).map_err(|e| internal("blob", &e))
+                serde_json::from_slice(&bytes).map_err(|e| internal("blob", &e))
             }
         }
+    }
+
+    fn resolve_optional<T: DeserializeOwned, L: IoLane>(&self, lane: &InLane<L>, slot: Option<Slot<T>>) -> Result<Option<Slot<T>>, CoreError> {
+        slot.map(|value| self.resolve(lane, value).map(Slot::Inline)).transpose()
     }
 
     /// `[session, base, base's base, …]` with each base's fork point (FORMAT.md §5.3).
@@ -2947,19 +2984,17 @@ impl StoreThreads {
         let mut from = started;
         loop {
             let read = log::read_forward(lane, dir, from, 1 << 20).map_err(|e| internal("drafts", &e))?;
-            for (record, _, _) in &read.frames {
+            for (record, _, _) in read.frames {
                 match record {
                     Record::Draft(record) if record.rid.as_str() == rid => {
-                        if let Slot::Inline(body) = self.resolve(lane, &record.body)? {
-                            draft.apply(&body);
-                        }
+                        draft.apply(&self.resolve(lane, record.body)?);
                     }
                     Record::Item(item) if item.turn.as_ref().is_some_and(|turn| turn.as_str() == rid) => match item.role.as_ref().map(|role| role.as_str()) {
                         Some("assistant") => {
                             landed.insert(item.iid.as_str().to_owned());
                             draft.message_committed();
                         }
-                        Some("tool") => tool_rows.push(item.body.clone()),
+                        Some("tool") => tool_rows.push(item.body),
                         _ => {}
                     },
                     _ => {}
@@ -2979,10 +3014,9 @@ impl StoreThreads {
             bodies.iter().filter_map(|body| body.get("results").and_then(Value::as_array)).flatten().filter_map(call_of).collect();
         let mut answered = std::collections::HashSet::new();
         if !drafted.is_empty() {
-            for body in &tool_rows {
-                if let Slot::Inline(row) = self.resolve(lane, body)?
-                    && let Some(call) = call_of(&row).filter(|call| drafted.contains(call))
-                {
+            for body in tool_rows {
+                let row = self.resolve(lane, body)?;
+                if let Some(call) = call_of(&row).filter(|call| drafted.contains(call)) {
                     answered.insert(call);
                 }
             }
@@ -3157,8 +3191,8 @@ impl StoreThreads {
                 return Ok(Some(entry.qid.clone()));
             }
             if let Ok(Record::Queue(queue)) = self.frame_at(lane, id, &dir, entry.current())
-                && let Some(slot) = &queue.entry
-                && let Ok(Slot::Inline(body)) = self.resolve(lane, slot)
+                && let Some(slot) = queue.entry
+                && let Ok(body) = self.resolve(lane, slot)
             {
                 let sub = body.pointer("/options/clientSubmissionId").and_then(Value::as_str).map(mixdog_js::js_trim).filter(|s| !s.is_empty());
                 if sub.is_some_and(|sub| sub == shown || ids.iter().any(|candidate| candidate == sub)) {
@@ -3270,11 +3304,12 @@ impl StoreThreads {
         trailing: bool,
         dividers: bool,
     ) -> Result<Vec<super::seams::RowDecor>, CoreError> {
-        let archived = if complete && trailing { archived_ordinals(rows) } else { self.archived_among(lane, lineage, cut, rows)? };
+        let mut archived = if complete && trailing { archived_ordinals(rows) } else { self.archived_among(lane, lineage, cut, rows)? };
+        archived.sort_unstable();
         let mut decor: Vec<super::seams::RowDecor> = rows
             .iter()
             .rev()
-            .map(|row| super::seams::RowDecor { archived: archived.contains(&row.ordinal), dividers_after: Vec::new(), end: row.end })
+            .map(|row| super::seams::RowDecor { archived: archived.binary_search(&row.ordinal).is_ok(), dividers_after: Vec::new(), end: row.end })
             .collect();
         if !dividers {
             return Ok(decor);
@@ -3299,15 +3334,19 @@ impl StoreThreads {
         use std::collections::HashSet;
         let left: HashSet<&str> = rows.iter().filter(|row| row.model && !row.archived).filter_map(|row| row.turn.as_deref()).collect();
         let mut asked: Vec<String> = Vec::new();
+        let mut positions = std::collections::HashMap::new();
         for row in rows.iter().filter(|row| !row.model) {
             let Some(turn) = row.turn.as_deref() else { continue };
-            if !left.contains(turn) && !asked.iter().any(|asked| asked == turn) {
-                asked.push(turn.to_owned());
+            if !left.contains(turn) {
+                positions.entry(turn).or_insert_with(|| {
+                    asked.push(turn.to_owned());
+                    asked.len() - 1
+                });
             }
         }
         let found =
             if asked.is_empty() { Vec::new() } else { self.index.turn_messages_on_lane(lane, lineage, cut, &asked).map_err(|e| internal("history", &e))? };
-        let gone_whole = |turn: &str| asked.iter().position(|asked| asked == turn).is_some_and(|at| found[at].0 && !found[at].1);
+        let gone_whole = |turn: &str| positions.get(turn).is_some_and(|&at| found[at].0 && !found[at].1);
         Ok(rows
             .iter()
             .filter(|row| match (row.model, &row.turn) {
@@ -3339,25 +3378,23 @@ impl StoreThreads {
             let Record::Amend(amend) = reader.read(lane, &dir, pos, len).map_err(|e| Self::read_error(id, e))? else {
                 return Err(unexpected("amend"));
             };
-            match self.resolve(lane, &amend.body)? {
-                Slot::Inline(body) if super::transcript::is_extension(&body) => extensions.push(body),
-                body => {
-                    replaced = Some(body);
-                    break;
-                }
+            let body = self.resolve(lane, amend.body)?;
+            if !super::transcript::is_extension(&body) {
+                replaced = Some(body);
+                break;
             }
+            extensions.push(body);
         }
-        if let Some(body) = replaced {
-            item.body = body;
-        }
-        item.body = self.resolve(lane, &item.body)?;
-        if !extensions.is_empty()
-            && let Slot::Inline(body) = &mut item.body
-        {
+        let mut body = match replaced {
+            Some(body) => body,
+            None => self.resolve(lane, item.body)?,
+        };
+        if !extensions.is_empty() {
             extensions.reverse();
-            *body = super::transcript::amended_body(item.iid.as_str(), std::mem::take(body), &extensions);
+            body = super::transcript::amended_body(item.iid.as_str(), body, &extensions);
         }
-        item.prompt = item.prompt.map(|prompt| self.resolve(lane, &prompt)).transpose()?;
+        item.body = Slot::Inline(body);
+        item.prompt = self.resolve_optional(lane, item.prompt)?;
         super::transcript::fold_model_switches(&mut item, &row.model_switches);
         Ok(item)
     }
@@ -3388,21 +3425,17 @@ impl StoreThreads {
             if is_model_user && matches!(amend.body, Slot::Blob(_)) {
                 return Ok(true);
             }
-            match self.resolve(lane, &amend.body)? {
-                Slot::Inline(body) if super::transcript::is_extension(&body) => extensions.push(body),
-                body => {
-                    replaced = Some(body);
-                    break;
-                }
+            let body = self.resolve(lane, amend.body)?;
+            if !super::transcript::is_extension(&body) {
+                replaced = Some(body);
+                break;
             }
+            extensions.push(body);
         }
-        let slot = replaced.unwrap_or(item.body);
-        if is_model_user && matches!(slot, Slot::Blob(_)) {
-            return Ok(true);
-        }
-        let body = match self.resolve(lane, &slot)? {
-            Slot::Inline(body) => body,
-            Slot::Blob(_) => return Err(unexpected("item body")),
+        let body = match replaced {
+            Some(body) => body,
+            None if is_model_user && matches!(item.body, Slot::Blob(_)) => return Ok(true),
+            None => self.resolve(lane, item.body)?,
         };
         let body = if extensions.is_empty() {
             body
@@ -3422,7 +3455,8 @@ impl StoreThreads {
         has_older: bool,
         trailing: bool,
     ) -> Result<Vec<super::seams::WindowDivider>, CoreError> {
-        let level_of = |row: &HistoryRow| lineage.iter().position(|level| level.session == row.session);
+        let levels: std::collections::HashMap<_, _> = lineage.iter().enumerate().rev().map(|(i, level)| (level.session.as_str(), i)).collect();
+        let level_of = |row: &HistoryRow| levels.get(row.session.as_str()).copied();
         let shown: Vec<(usize, u64)> = rows.iter().filter_map(|row| level_of(row).map(|level| (level, row.ordinal))).collect();
         let (deepest, from) = match rows.last().and_then(|row| level_of(row).map(|level| (level, row.ordinal))) {
             Some((level, ordinal)) if has_older => (level, ordinal),
@@ -3431,6 +3465,7 @@ impl StoreThreads {
         // Without the dividers that follow the newest row, none past it is asked for: a page deep in a long thread
         // does not list every compaction since.
         let newest = shown.first().copied().filter(|_| !trailing);
+        let mut left = shown.as_slice();
         let mut out = Vec::new();
         for level in (0..=deepest).rev() {
             let from = if level == deepest { from } else { 0 };
@@ -3441,9 +3476,9 @@ impl StoreThreads {
             };
             let found = self.index.dividers_on_lane(lane, lineage, cut, level, from, to).map_err(|e| internal("dividers", &e))?;
             for divider in found {
-                let before = shown.iter().filter(|(shown, ordinal)| *shown > level || (*shown == level && *ordinal < divider.boundary)).count();
+                advance_divider(&mut left, level, divider.boundary);
                 out.push(super::seams::WindowDivider {
-                    before,
+                    before: shown.len() - left.len(),
                     ordinal: divider.pos.ordinal,
                     cid: divider.cid,
                     at: divider.at,
@@ -3451,8 +3486,6 @@ impl StoreThreads {
                 });
             }
         }
-        // Stable: at one place, a deeper level's dividers first, each level's in boundary order.
-        out.sort_by_key(|divider| divider.before);
         Ok(out)
     }
 }
@@ -3468,13 +3501,14 @@ impl StoreThreads {
             self.index.context_page_from_on_lane(lane, &self.sessions, &lineage, cut, skip)
         }
         .map_err(|e| internal("context", &e))?;
-        Ok(ContextState { lineage, cut, first: true, at: ContextAt::Page(page), generation, skip })
+        Ok(ContextState { lineage, cut, first: true, replay: ContextReplay::default(), at: ContextAt::Page(page), generation, skip })
     }
 
     /// The cpu end of a page: its messages, then the next page or the whole context.
     fn context_finish(lane: &InLane<CpuInteractive>, mut state: ContextState, decoded: DecodedContext, blobs: ContextBlobs) -> Result<ContextStep, CoreError> {
         let next = decoded.next;
-        let rows = finish_context(lane, decoded, blobs).map_err(|e| internal("context", &e))?.into_iter().map(|m| (ItemId::from(m.iid), m.body)).collect();
+        let messages = state.replay.finish(lane, decoded, blobs).map_err(|e| internal("context", &e))?;
+        let rows = messages.into_iter().map(|m| (ItemId::from(m.iid), m.body)).collect();
         let first = state.first;
         let next = next.map(|cursor| {
             state.first = false;
@@ -3505,14 +3539,8 @@ impl StoreThreads {
         let op_ref = super::thread_ops::op_ref_of(&record);
         let result = op_ref.and_then(|o| o.result.as_ref()).map(|r| r.get().clone());
         let audience = op_ref.and_then(|o| o.audience.as_ref()).map(|a| a.as_str().to_owned());
-        let detail = match &record {
-            Record::Op(r) => match &r.detail {
-                Some(slot) => match self.resolve(lane, slot)? {
-                    Slot::Inline(value) => Some(value),
-                    Slot::Blob(_) => return Err(internal("thread-op", &"detail left out of line")),
-                },
-                None => None,
-            },
+        let detail = match record {
+            Record::Op(r) => r.detail.map(|slot| self.resolve(lane, slot)).transpose()?,
             _ => None,
         };
         Ok(Some(StoredOp { method: row.method, digest: row.payload_digest, audience, state: row.state, seq: row.pos.ordinal, result, detail }))
@@ -3779,9 +3807,7 @@ impl ThreadStore for StoreThreads {
             let Record::Run(mut record) = self.frame_at(lane, id, dir, run.started)? else {
                 return Err(unexpected("run"));
             };
-            if let Some(detail) = &record.detail {
-                record.detail = Some(self.resolve(lane, detail)?);
-            }
+            record.detail = self.resolve_optional(lane, record.detail)?;
             let mut draft = self.run_draft(lane, dir, &run.rid, run.started)?;
             // The run's input row is the row just before its start; past the window (a turn of many rows) it is read here.
             if let Some(cursor) = cursor {
@@ -3797,9 +3823,7 @@ impl ThreadStore for StoreThreads {
             let Record::Approval(mut record) = self.frame_at(lane, id, dir, approval.requested)? else {
                 return Err(unexpected("approval"));
             };
-            if let Some(body) = &record.body {
-                record.body = Some(self.resolve(lane, body)?);
-            }
+            record.body = self.resolve_optional(lane, record.body)?;
             approvals.push((approval.requested.ordinal, record));
         }
         let mut queue = Vec::new();
@@ -3809,9 +3833,7 @@ impl ThreadStore for StoreThreads {
             };
             // The window holds the entry as it stands, queued once at its place.
             record.action = mixdog_store::schema::record::QueueAction::Enqueue;
-            if let Some(slot) = &record.entry {
-                record.entry = Some(self.resolve(lane, slot)?);
-            }
+            record.entry = self.resolve_optional(lane, record.entry)?;
             queue.push((entry.enqueued.ordinal, record));
         }
         Ok(WindowRead(Box::new(Window { window, ends, archived, dividers, has_older, prompts, runs, drafts, approvals, queue })))
@@ -4174,20 +4196,11 @@ impl ThreadStore for StoreThreads {
         let mut from = log::first_frame(lane, &dir).map_err(|e| internal("thread-op", &e))?;
         loop {
             let read = log::read_forward(lane, &dir, from, 1 << 20).map_err(|e| internal("thread-op", &e))?;
-            for (record, pos, _) in &read.frames {
-                let Some(found) = super::thread_ops::op_ref_of(record).filter(|found| found.id.as_str() == op) else { continue };
-                let (state, detail) = match record {
-                    Record::Op(r) => {
-                        let detail = match &r.detail {
-                            Some(slot) => match self.resolve(lane, slot)? {
-                                Slot::Inline(value) => Some(value),
-                                Slot::Blob(_) => return Err(internal("thread-op", &"detail left out of line")),
-                            },
-                            None => None,
-                        };
-                        (r.state, detail)
-                    }
-                    _ => (mixdog_store::schema::record::OpState::Applied, None),
+            for (record, pos, _) in read.frames {
+                let Some(found) = super::thread_ops::op_ref_of(&record).filter(|found| found.id.as_str() == op) else { continue };
+                let state = match &record {
+                    Record::Op(r) => r.state,
+                    _ => mixdog_store::schema::record::OpState::Applied,
                 };
                 return Ok(Some(StoredOp {
                     method: found.method.as_str().to_owned(),
@@ -4196,7 +4209,10 @@ impl ThreadStore for StoreThreads {
                     state,
                     seq: pos.ordinal,
                     result: found.result.as_ref().map(|r| r.get().clone()),
-                    detail,
+                    detail: match record {
+                        Record::Op(r) => r.detail.map(|slot| self.resolve(lane, slot)).transpose()?,
+                        _ => None,
+                    },
                 }));
             }
             match read.next {
@@ -4422,8 +4438,8 @@ impl ThreadStore for StoreThreads {
 
     fn context_cpu(&self, lane: &InLane<CpuInteractive>, read: ContextRead) -> Result<ContextStep, CoreError> {
         let state = *read.0.downcast::<ContextState>().expect("StoreThreads context");
-        let ContextState { lineage, cut, first, at, generation, skip } = state;
-        let rest = |at| ContextState { lineage, cut, first, at, generation, skip };
+        let ContextState { lineage, cut, first, replay, at, generation, skip } = state;
+        let rest = |at| ContextState { lineage, cut, first, replay, at, generation, skip };
         match at {
             ContextAt::Page(page) => {
                 let decoded = decode_context(lane, page).map_err(|e| internal("context", &e))?;

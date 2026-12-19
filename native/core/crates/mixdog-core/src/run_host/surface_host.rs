@@ -342,11 +342,14 @@ fn port(thread: &ThreadId, error: PortError) -> CoreError {
 /// `finalizeSessionToolList` for a non-agent session: the caller's allowlist, then its denylist,
 /// by lower-cased name.
 fn finalize_docs(docs: Vec<Value>, allowed: Option<&[String]>, denied: &[String], agent: Option<&HashMap<String, Value>>) -> Vec<Value> {
+    let names = |items: &[String]| items.iter().map(|name| name.to_lowercase()).collect::<HashSet<_>>();
+    let allowed = allowed.map(names);
+    let denied = names(denied);
     let mut kept: Vec<Value> = docs
         .into_iter()
         .filter(|doc| {
             let name = tool_name(doc).to_lowercase();
-            allowed.is_none_or(|allowed| allowed.iter().any(|a| a.to_lowercase() == name)) && !denied.iter().any(|d| d.to_lowercase() == name)
+            allowed.as_ref().is_none_or(|allowed| allowed.contains(&name)) && !denied.contains(&name)
         })
         .collect();
     if let Some(agent) = agent {
@@ -406,7 +409,7 @@ fn rule_omissions(header: &Header, denied: &[String]) -> Vec<String> {
 fn omitted_names(denied: &[String], restricted: bool, routing: &[Arc<dyn Tool>], resolved: &[Arc<dyn Tool>]) -> Vec<String> {
     let mut omit = denied.to_vec();
     if restricted {
-        let visible: Vec<String> = resolved.iter().map(|tool| tool.spec().name.to_lowercase()).collect();
+        let visible: HashSet<String> = resolved.iter().map(|tool| tool.spec().name.to_lowercase()).collect();
         omit.extend(routing.iter().map(|tool| tool.spec().name.clone()).filter(|name| !name.is_empty() && !visible.contains(&name.to_lowercase())));
     }
     omit
@@ -1916,14 +1919,17 @@ fn tail_expired(header: &Header, now_ms: i64) -> bool {
 fn roster_revision(target: &WorkflowTarget) -> String {
     let mut hash = Sha256::new();
     for slice in [&target.agent_catalog_context, &target.contact_catalog_context] {
-        hash.update(format!("{slice}\0"));
+        hash.update(slice.as_bytes());
+        hash.update(b"\0");
     }
-    hash.finalize().iter().take(12).map(|byte| format!("{byte:02x}")).collect()
+    let mut revision = format!("{:x}", hash.finalize());
+    revision.truncate(24);
+    revision
 }
 
 fn land_prompt(session: &mut Value, mut composed: SessionPrompt, model: &str) -> Result<(), String> {
-    let messages = session.get("messages").and_then(Value::as_array).cloned().unwrap_or_default();
-    composed.blocks = SystemBlocks::from_node_messages(&messages).map_err(|error| format!("{error:?}"))?;
+    let messages = session.get("messages").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    composed.blocks = SystemBlocks::from_node_messages(messages).map_err(|error| format!("{error:?}"))?;
     let header = session.as_object_mut().ok_or_else(|| "the session is not an object".to_owned())?;
     composed.write(header);
     let mut routed = header.clone();

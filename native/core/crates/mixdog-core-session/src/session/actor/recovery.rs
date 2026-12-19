@@ -90,6 +90,8 @@ impl SessionActor {
             let context = super::super::run::read_context(&store, &lanes, &thread).await;
             let mut ended = Vec::new();
             for (rid, draft) in runs {
+                let sealed = draft.sealed.is_some();
+                let started = draft.started;
                 let context_tokens = draft.context_tokens;
                 let loop_started_at = draft.loop_started_at;
                 // The run's own stored messages: what the context holds after its input row.
@@ -114,7 +116,7 @@ impl SessionActor {
                         None
                     }
                 };
-                // A recovery that could not run closes the run without what it left ([`SessionActor::close_unfinalized`]).
+                // An unreadable partial stream closes before new work. A seal is a finished answer, not a partial stream.
                 match crashed {
                     Some(job) => match job.await {
                         Ok(rows) => {
@@ -128,12 +130,18 @@ impl SessionActor {
                             ended.push((rid, super::super::seams::CrashedRows { context_tokens, ..rows }, end));
                         }
                         Err(error) => {
-                            tracing::error!(
-                                "session {}: the crashed turn {rid} was not finalized, it is closed without what it left: {error:?}",
-                                thread.as_str()
-                            )
+                            tracing::error!("session {}: finalizing the crashed turn {rid} failed: {error:?}", thread.as_str());
+                            if started || sealed {
+                                let _ = jobs.send(JobDone::RecoveryUnavailable);
+                                return;
+                            }
                         }
                     },
+                    None if sealed || (started && context.is_ok()) => {
+                        tracing::error!("session {}: the crashed turn {rid} needs another open to recover its draft", thread.as_str());
+                        let _ = jobs.send(JobDone::RecoveryUnavailable);
+                        return;
+                    }
                     None => tracing::error!("session {}: the crashed turn {rid} was not finalized, it is closed without what it left", thread.as_str()),
                 }
             }

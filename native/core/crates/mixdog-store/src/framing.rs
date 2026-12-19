@@ -414,7 +414,8 @@ fn covering_group(buf: &[u8], written: usize, at: usize, buf_is_file_start: bool
     let mut end = at;
     while end > floor {
         let start = line_start(buf, end, buf_is_file_start)?;
-        if let Some((ordinal, marker)) = frame_at(&buf[start..end]).and_then(|(ordinal, payload)| Some((ordinal, parse_group_marker(payload).ok()??)))
+        if let Some((ordinal, payload)) = frame_at(&buf[start..end], |p| p.starts_with(GROUP_MARKER))
+            && let Ok(Some(marker)) = parse_group_marker(payload)
             && marker.bytes <= GROUP_IN_PLACE_MAX
         {
             let extent = end as u64 + marker.bytes;
@@ -427,9 +428,9 @@ fn covering_group(buf: &[u8], written: usize, at: usize, buf_is_file_start: bool
     None
 }
 
-/// The ordinal and payload of `line` when it is a frame on its own.
-fn frame_at(line: &[u8]) -> Option<(u64, &[u8])> {
-    if line.len() < FRAME_OVERHEAD {
+/// Reject unrelated lines before CRC work; only `check_frame` can accept a candidate.
+fn frame_at(line: &[u8], candidate: impl FnOnce(&[u8]) -> bool) -> Option<(u64, &[u8])> {
+    if line.len() < FRAME_OVERHEAD || !candidate(&line[HEADER_LEN..line.len() - 1]) {
         return None;
     }
     let ordinal_digits = &line[ORDINAL_AT..ORDINAL_AT + ORDINAL_DIGITS];
@@ -441,8 +442,8 @@ fn frame_at(line: &[u8]) -> Option<(u64, &[u8])> {
 }
 
 fn anchor_at(line: &[u8], start: usize) -> Option<Anchor> {
-    let (ordinal, payload) = frame_at(line)?;
-    is_anchor(payload).then_some(Anchor { start, ordinal })
+    let (ordinal, _) = frame_at(line, is_anchor)?;
+    Some(Anchor { start, ordinal })
 }
 
 #[cfg(test)]
@@ -489,7 +490,8 @@ mod tests {
         // A damaged checkpoint line, then a torn tail and zeros.
         let mut bad = Vec::new();
         encode_into(&mut bad, 4, br#"{"k":"checkpoint","state":{}}"#);
-        bad[50] ^= 1;
+        let state_end = bad.len() - 3;
+        bad[state_end] ^= 1;
         buf.extend_from_slice(&bad);
         buf.extend_from_slice(b"0000000000000005 0000");
         buf.extend_from_slice(&[0; 64]);

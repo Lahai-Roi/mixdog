@@ -1078,6 +1078,9 @@ pub(crate) fn stale_compacting_change(header: &mixdog_store::schema::record::Hea
 
 /// A request routed to the actor.
 pub(crate) enum Inbox {
+    CancelSide(oneshot::Sender<()>),
+    #[cfg(test)]
+    GateCompactionRead(oneshot::Sender<()>, oneshot::Receiver<()>),
     /// Releases the session's HEAD watch when its `cwd` lies at or under any path in `roots`.
     ReleaseHeadUnder {
         roots: Vec<std::path::PathBuf>,
@@ -1395,6 +1398,7 @@ pub(in crate::session) enum JobDone {
     ProjectMoved(Result<(), CoreError>),
     /// What the runs the process died in leave, by run id ([`SessionActor::recover`]).
     Recovered(Vec<RecoveredRun>),
+    RecoveryUnavailable,
     /// A send of submission `id` got its answer ([`Submissions::admit`]): `answer` when it succeeded, its receipt.
     SubmissionSettled {
         id: String,
@@ -1640,6 +1644,10 @@ pub(in crate::session) enum JobDone {
     Pruned,
 }
 
+fn changes_history(record: &Record) -> bool {
+    matches!(record, Record::Item(_) | Record::Amend(_) | Record::Rewind(_) | Record::Compacted(_))
+}
+
 /// A manual compaction's result and the context read to reconcile it with.
 pub(crate) struct CommitRows {
     snapshot: Vec<mixdog_core_api::ids::ItemId>,
@@ -1647,6 +1655,7 @@ pub(crate) struct CommitRows {
     header: Option<super::turn_ops::CompactionHeader>,
     /// `runs_begun` when the read started: a turn begun since owns the context.
     begun: u64,
+    epoch: u64,
     rows: Result<Vec<(mixdog_core_api::ids::ItemId, Value)>, CoreError>,
     tx: oneshot::Sender<Result<super::turn_ops::CompactionCommit, CoreError>>,
 }
@@ -2331,6 +2340,9 @@ pub(crate) struct SessionActor {
     retry_prior: Option<super::quota_lane::Prior>,
     /// Turns begun so far: a manual compaction's commit is refused when one began since its read.
     runs_begun: u64,
+    history_epoch: u64,
+    #[cfg(test)]
+    compaction_read_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     /// A model call of the running turn already counted its own usage (`usageMetricsTurnIncremental`),
     /// so the turn's end adds no totals.
     usage_incremental: bool,
@@ -2657,6 +2669,9 @@ impl SessionActor {
             retry_provenance: None,
             retry_prior: None,
             runs_begun: 0,
+            history_epoch: 0,
+            #[cfg(test)]
+            compaction_read_gate: None,
             usage_incremental: false,
             runtime: 0,
             deps,
@@ -2893,6 +2908,9 @@ impl SessionActor {
     }
 
     fn accept_record_with_final(&mut self, record: Record, class: Class, display: Display, notes: Vec<Note>, effects: Vec<Effect>, turn_final: bool) -> u64 {
+        if changes_history(&record) {
+            self.history_epoch = self.history_epoch.wrapping_add(1);
+        }
         if matches!(&record, Record::Queue(queue) if matches!(queue.action, QueueAction::Enqueue | QueueAction::Prioritize)) {
             self.restored_queue = false;
         }
@@ -3146,6 +3164,14 @@ impl SessionActor {
 
     /// [`Self::accept_view`], with `effects` that run when the change is released.
     fn accept_view_with(&mut self, change: Change, notes: Vec<Note>, effects: Vec<Effect>) {
+        for effect in &effects {
+            if let Effect::Draft(super::turn_draft::DraftWrite::Append { rid, body }, _) = effect
+                && let Some(iid) = body.get("committed").and_then(Value::as_str)
+                && let Some(run) = self.run.as_mut().filter(|run| run.turn.as_str() == rid.as_str())
+            {
+                run.journal.committing(iid);
+            }
+        }
         self.accept_view_after(None, change, notes, effects);
     }
 
@@ -3403,6 +3429,12 @@ impl SessionActor {
     fn apply_job(&mut self, done: JobDone) {
         match done {
             JobDone::Recovered(ended) => self.recovered(ended),
+            // publish_opened rejects a closed cell. Abandon unwritten boot/recovery records and drop the open waiter so load never hangs.
+            JobDone::RecoveryUnavailable => {
+                self.cell.close();
+                self.exit_unwritten(CoreError::ThreadClosing { thread_id: self.id.clone() }, "recovery unavailable");
+                let _ = self.opened.take();
+            }
             JobDone::SubmissionSettled { id, answer } => self.submissions.settled(&id, answer),
             JobDone::SubmissionJoined { req, tx, answer } => self.submission_joined(req, tx, answer),
             JobDone::SubmissionLooked { id, req, tx, found } => self.lookup_answered(id, req, tx, found),
@@ -3497,6 +3529,12 @@ impl SessionActor {
             JobDone::RecoveryDone(done) => {
                 if let Err(error) = done {
                     tracing::warn!("[session] the recovered turn of {} could not be saved: {error:?}", self.id.as_str());
+                    if self.acked.runs.values().any(|draft| draft.sealed.is_some()) {
+                        self.cell.close();
+                        self.exit_unwritten(CoreError::ThreadClosing { thread_id: self.id.clone() }, "recovery save failed");
+                        let _ = self.opened.take();
+                        return;
+                    }
                 }
                 self.recovery_ended();
             }
@@ -4827,6 +4865,17 @@ impl SessionActor {
         self.save_risk.acked(&ordinals);
         for &(id, ordinal) in &ordinals {
             self.outbox.acked(id, ordinal);
+            if let Some(Change::Record { record, .. }) = self.outbox.get(id).map(|entry| &entry.change)
+                && let Record::Item(row) = &**record
+                && row.role.as_ref().is_some_and(|role| role.as_str() == "assistant")
+                && let Some(rid) = row.turn.as_ref().map(|turn| turn.as_str())
+            {
+                if let Some(run) = self.run.as_mut().filter(|run| run.turn.as_str() == rid) {
+                    run.journal.message_landed(row.iid.as_str());
+                } else if let Some((journal, _)) = self.ended_drafts.get_mut(rid) {
+                    journal.message_landed(row.iid.as_str());
+                }
+            }
             if let Some((rid, call)) = self.draft_results.remove(&id) {
                 let journal = match self.run.as_mut().filter(|run| run.turn.as_str() == rid) {
                     Some(run) => Some(&mut run.journal),
@@ -6044,6 +6093,12 @@ impl SessionActor {
                     .collect();
                 let _ = tx.send(rows);
             }
+            Inbox::CancelSide(ack) => {
+                self.cancel_side();
+                let _ = ack.send(());
+            }
+            #[cfg(test)]
+            Inbox::GateCompactionRead(read, resume) => self.compaction_read_gate = Some((read, resume)),
             Inbox::CommitCompaction { snapshot, compaction, header, tx } => self.commit_compaction(snapshot, compaction, header, tx),
             Inbox::PushToast { text, tone, notice, tx } => {
                 // The caller is told when the toast is published, not when it is queued: an earlier unacknowledged record holds it back.

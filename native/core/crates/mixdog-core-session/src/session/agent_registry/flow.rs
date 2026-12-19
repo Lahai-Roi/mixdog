@@ -777,14 +777,32 @@ mod tests {
         let root = mixdog_workspace::pathguard::canonical(dir.path()).unwrap();
         let file = root.join("made.txt");
         std::fs::write(&file, "x").unwrap();
+        let previous = root.join("earlier.txt");
+        std::fs::write(&previous, "earlier").unwrap();
         let rig = crate::session::testing::Rig::new();
         let path = file.to_string_lossy().into_owned();
+        let old_path = previous.to_string_lossy().into_owned();
+        let first = std::sync::atomic::AtomicBool::new(true);
         rig.set_script(Arc::new(move |run| {
-            let path = path.clone();
+            let prior = first.swap(false, Ordering::SeqCst);
+            let path = if prior { old_path.clone() } else { path.clone() };
             Box::pin(async move {
                 run.port.input_durable().await.expect("input durable");
+                if prior {
+                    let note = json!({ "role": "assistant", "content": "starting" });
+                    run.port.commit_item(assistant_reply("earlier-note", note)).await.expect("prior history");
+                } else {
+                    let summary = json!({ "role": "user", "content": "summary" });
+                    let compact = crate::session::run::Compaction {
+                        replacement: vec![(mixdog_core_api::ids::ItemId::from("summary"), summary)],
+                        at: 1,
+                        dropped_count: 3,
+                        dropped: None,
+                    };
+                    run.port.compacted(compact).await.expect("compact during the turn");
+                }
                 let body = json!({ "role": "assistant", "content": "done", "toolCalls": [{ "name": "edit", "arguments": { "file_path": path } }] });
-                run.port.commit_item(assistant_reply("a-1", body)).await.expect("commit");
+                run.port.commit_item(assistant_reply(if prior { "a-1" } else { "a-2" }, body)).await.expect("commit");
                 crate::session::RunOutcome::Completed(Box::new(TurnResult { content: "done".into(), iterations: 1, ..Default::default() }))
             })
         }));
@@ -802,6 +820,9 @@ mod tests {
         let worker = directory.handle(&ThreadId::from(subscribe.result["thread"]["id"].as_str().expect("thread id"))).expect("loaded");
         let turns =
             SessionTurns::new(directory.clone(), Arc::new(Released(Mutex::default()))).with_files(mixdog_rt::testing::tokens().durability_io, Vec::new());
+        let earlier = turns.run_turn(worker_request(&worker.id, "earlier", "sub-earlier", None)).await.expect("prior turn");
+        assert!(earlier.report_text().contains("earlier.txt"));
+        let before = directory.model_context(&worker.id).len().await.unwrap();
         let heard: Arc<Mutex<Vec<String>>> = Arc::default();
         let sink = heard.clone();
         let request = worker_request(
@@ -811,7 +832,10 @@ mod tests {
             Some(Arc::new(move |result: &TurnResult| sink.lock().unwrap().push(result.report_text().to_owned()))),
         );
         let result = turns.run_turn(request).await.expect("turn");
-        assert!(result.report_text().contains("Files produced:") && result.report_text().contains("made.txt"), "{}", result.report_text());
+        assert!(directory.model_context(&worker.id).len().await.unwrap() < before);
+        assert!(result.report_text().contains("Files produced:"), "{}", result.report_text());
+        assert_eq!(result.report_text().lines().filter(|line| line.contains("made.txt")).count(), 1);
+        assert!(!result.report_text().contains("earlier.txt"));
         assert_eq!(*heard.lock().unwrap(), [result.report_text().to_owned()]);
     }
     /// A job is told the turn its request started, by the id the session runs it under: what its cancellation closes.
@@ -1860,9 +1884,49 @@ impl SessionTurns {
         self
     }
 
-    /// `turnArtifactLines`: the `Files produced:` lines for the files the turn that began at `message_start` created or
-    /// modified and `report` does not name; none on any failure to read it (the handoff still goes out).
+    /// An explicit suffix of the current model context, not a boundary that survives a turn.
     pub async fn produced_file_lines(&self, handle: &crate::session::handle::SessionHandle, message_start: usize, report: &str) -> Vec<String> {
+        if self.files.is_none() {
+            return Vec::new();
+        }
+        let messages = self.messages_from(handle.id.as_str(), message_start).await;
+        self.file_lines(handle, messages, report).await
+    }
+
+    /// `turnArtifactLines`: the turn's own committed rows survive compaction even when its model-context offset does not.
+    async fn turn_file_lines(&self, handle: &crate::session::handle::SessionHandle, turn: &str, report: &str) -> Vec<String> {
+        use mixdog_core_base::support::on_lane_wait;
+        use mixdog_store::schema::blob::Slot;
+        if self.files.is_none() {
+            return Vec::new();
+        }
+        let deps = self.directory.deps();
+        let (store, thread, turn) = (deps.store.clone(), handle.id.clone(), turn.to_owned());
+        store.unheld(&thread).await;
+        let rows = on_lane_wait(deps.lanes.io, &mixdog_rt::CancellationToken::new(), move |lane| {
+            let (_, rows) = store.history_rows(lane, &thread)?;
+            let messages = rows.into_iter().filter_map(|row| {
+                if !row.model || row.turn.as_ref()?.as_str() != turn.as_str() || row.role.as_ref()?.as_str() != "assistant" {
+                    return None;
+                }
+                match row.body {
+                    Slot::Inline(body) => Some(body),
+                    Slot::Blob(_) => None,
+                }
+            });
+            Ok::<_, mixdog_core_api::CoreError>(messages.collect::<Vec<_>>())
+        })
+        .await;
+        match rows {
+            Ok(Ok(rows)) => self.file_lines(handle, deps.sensitive.redacted(&handle.id, &rows), report).await,
+            Ok(Err(error)) | Err(error) => {
+                tracing::warn!(session = %handle.id, ?error, "the worker's produced files could not be read");
+                Vec::new()
+            }
+        }
+    }
+
+    async fn file_lines(&self, handle: &crate::session::handle::SessionHandle, rows: Vec<Value>, report: &str) -> Vec<String> {
         use mixdog_services::task_reports::collect::{Options, collect_unreported_writes, session_roots};
         let Some((lane, scopes)) = &self.files else { return Vec::new() };
         let header = handle.live_header().header();
@@ -1875,7 +1939,7 @@ impl SessionTurns {
             text(workspace.and_then(|w| w.get("worktreePath"))),
             text(header.get("desktopSession").and_then(|d| d.get("projectPath"))),
         ];
-        let messages = Value::Array(self.messages_from(handle.id.as_str(), message_start).await);
+        let messages = Value::Array(rows);
         let (scopes, report) = (scopes.clone(), report.to_owned());
         let Ok(found) = mixdog_rt::LaneToken::submit(*lane, &mixdog_rt::CancellationToken::new(), move |lane| {
             let options = Options { cwd, roots: session_roots(&candidates), scopes };
@@ -2027,8 +2091,7 @@ impl SessionTurns {
             .await
             .map_err(TurnError::new)?
             .map_err(|error| ended(&stages, format!("agent session {} is unavailable: {error}", request.session_id)))?;
-        // Where the turn's own rows begin, for the files it produced.
-        let message_start = stages.pass(TurnStage::Counting, self.message_count(thread.as_str())).await.map_err(TurnError::new)?;
+        stages.pass(TurnStage::Counting, self.message_count(thread.as_str())).await.map_err(TurnError::new)?;
         // After `entryForSession` (`:108`), and again before the turn is submitted (`:116`, after
         // the transcript length is read).
         self.admitted(thread.as_str(), epoch)?;
@@ -2101,7 +2164,7 @@ impl SessionTurns {
             Self::take_waiting(&handle, &submission);
             ended(&stages, message)
         };
-        match started {
+        let worker_turn = match started {
             // The turn this request started, named to its submitter: what a cancellation of the job stops.
             Ok(Reply::Value(value)) if value["kind"] == "started" => {
                 // The actor takes the start before it answers a turn it started: one still waiting was answered with the receipt
@@ -2128,6 +2191,7 @@ impl SessionTurns {
                         submitted(turn);
                     }
                 }
+                value["turnId"].as_str().map(str::to_owned)
             }
             Ok(Reply::Value(value)) => {
                 if let Some(queued) = value["queuedId"].as_str() {
@@ -2141,12 +2205,15 @@ impl SessionTurns {
                 return Err(TurnError { wake_taken: true, ..unstarted(format!("agent session {} has no completion left for this wake", request.session_id)) });
             }
             Err(error) => return Err(unstarted(format!("the turn did not start: {error:?}"))),
-        }
+        };
         match outcome.await {
             Ok(RunOutcome::Completed(result)) => {
                 // The owner gets the turn's whole report with the files the turn produced (`agent-turns.mjs`).
                 let mut result = report_redacted(&*marks, &thread, &result);
-                let files = self.produced_file_lines(&handle, message_start, result.report_text()).await;
+                let files = match worker_turn {
+                    Some(turn) => self.turn_file_lines(&handle, &turn, result.report_text()).await,
+                    None => Vec::new(),
+                };
                 if !files.is_empty() {
                     result.content = [result.report_text().to_owned(), files.join("\n")].join("\n\n");
                     result.report_content = None;

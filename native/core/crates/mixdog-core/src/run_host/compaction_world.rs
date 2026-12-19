@@ -23,7 +23,7 @@ use super::compaction_redactor::SensitiveRedactor;
 use super::compactors::{CompactionFacts, CompactionWorld};
 use super::media::{AttachmentFacts, MediaLowering};
 use super::side_question_store::{NoSavedRequest, SideQuestionStore};
-use super::summary_host::SummaryServices;
+use super::summary_host::{SummaryServices, session_account_pin};
 use super::summary_routes::{ForkSender, SavedRequest, SessionFork, SummaryRoutes};
 use mixdog_core_config::config::Config;
 use mixdog_core_ports::ports::route_facts::RouteFacts;
@@ -568,7 +568,7 @@ pub(crate) mod tests {
             model: "m".into(),
             messages: messages.iter().map(AgentMessage::wire).collect(),
             tools: Vec::new(),
-            options: RequestOptions::default(),
+            options: RequestOptions { account_pin: Some("A".into()), ..Default::default() },
         };
         let reply = |content: &str| ModelResponse { content: content.into(), ..ModelResponse::default() };
         let provider = |text: &str| Arc::new(MockProvider::new([MockAttempt::Body(format!("t:{text}\ndone\n").into_bytes())]));
@@ -578,6 +578,7 @@ pub(crate) mod tests {
         let compactors = SessionCompactors::new(Arc::new(ProcessCompactionWorld::new(services)), Arc::new(Fixed));
         let mut header = header("openai");
         header.insert("contextWindow".into(), json!(200_000));
+        header.insert("account".into(), json!("A"));
         let compactor = compactors
             .compactor(
                 &thread,
@@ -602,7 +603,7 @@ pub(crate) mod tests {
             ),
             AgentMessage::tool_text("check", "Build succeeded", ToolKind::Normal),
         ];
-        tap(thread, latest.clone()).begin(&request(&messages)).settle(&reply("second round"));
+        tap(thread.clone(), latest.clone()).begin(&request(&messages)).settle(&reply("second round"));
         messages.push(AgentMessage::assistant("second round", Vec::new()));
         let other = provider("summary of a different session");
         tap(ThreadId::from("other"), other.clone()).begin(&request(&messages)).settle(&reply("unrelated reply"));
@@ -626,6 +627,9 @@ pub(crate) mod tests {
         assert!(output.messages.iter().any(|m| content_text(&m.message.content).contains("summary of the settled work")));
         let calls = |provider: &MockProvider| provider.attempts.load(std::sync::atomic::Ordering::Relaxed);
         assert_eq!((calls(&latest), calls(&old), calls(&other)), (1, 0, 0));
+        assert!(side.store.compaction_fork(&thread).is_some());
+        compactor.adopted(&output.messages).await;
+        assert!(side.store.compaction_fork(&thread).is_none());
     }
 
     #[tokio::test]
@@ -959,8 +963,9 @@ struct FoldHandoff {
     clock: Arc<dyn Clock>,
     store: Arc<SideQuestionStore>,
     summaries: Arc<SummaryServices>,
-    /// The provider and model the session is seated on: the only route whose saved request this fold may fork.
+    /// Only the session's seated route and account may supply a cached prefix.
     seated: (String, String),
+    account_pin: Option<String>,
 }
 
 /// The provider and model a session header seats it on.
@@ -972,9 +977,13 @@ fn seated_identity(header: &Header) -> (String, String) {
 /// The saved request a fold may fork, given the one the store offers (its own selection and forgetting rules are
 /// unchanged): only a request sent on the route the session is seated on. The entry a model fallback left behind was sent on
 /// the departing route, so it forks nothing here until a request of the destination replaces it and settles.
-fn fork_on_seated(seated: &(String, String), offered: Option<(SavedRequest, Arc<dyn ForkSender>)>) -> (Option<SavedRequest>, Arc<dyn ForkSender>) {
+fn fork_on_seated(
+    seated: &(String, String),
+    account_pin: Option<&str>,
+    offered: Option<(SavedRequest, Arc<dyn ForkSender>)>,
+) -> (Option<SavedRequest>, Arc<dyn ForkSender>) {
     match offered {
-        Some((saved, sender)) if saved.provider_name == seated.0 && saved.model == seated.1 => (Some(saved), sender),
+        Some((saved, sender)) if saved.provider_name == seated.0 && saved.model == seated.1 && sender.account_pin() == account_pin => (Some(saved), sender),
         _ => (None, Arc::new(NoSavedRequest) as _),
     }
 }
@@ -1003,10 +1012,11 @@ mod seated_fork_tests {
     #[test]
     fn only_a_request_sent_on_the_seated_route_is_forked() {
         let seated = ("openai-oauth".to_owned(), "gpt-6.2-astra".to_owned());
-        assert!(fork_on_seated(&seated, entry("anthropic-oauth", "claude-fable-5-2")).0.is_none());
-        assert!(fork_on_seated(&seated, entry("openai-oauth", "gpt-6.2-sol")).0.is_none(), "the same provider's other model is another route");
-        assert_eq!(fork_on_seated(&seated, entry("openai-oauth", "gpt-6.2-astra")).0.map(|saved| saved.prompt_tokens), Some(9));
-        assert!(fork_on_seated(&seated, None).0.is_none());
+        assert!(fork_on_seated(&seated, None, entry("anthropic-oauth", "claude-fable-5-2")).0.is_none());
+        assert!(fork_on_seated(&seated, None, entry("openai-oauth", "gpt-6.2-sol")).0.is_none(), "the same provider's other model is another route");
+        assert_eq!(fork_on_seated(&seated, None, entry("openai-oauth", "gpt-6.2-astra")).0.map(|saved| saved.prompt_tokens), Some(9));
+        assert!(fork_on_seated(&seated, Some("B"), entry("openai-oauth", "gpt-6.2-astra")).0.is_none());
+        assert!(fork_on_seated(&seated, None, None).0.is_none());
     }
 }
 
@@ -1047,10 +1057,11 @@ impl HandoffSource for FoldHandoff {
             store: self.store.clone(),
             summaries: self.summaries.clone(),
             seated: next_seated,
+            account_pin: session_account_pin(&seated.header),
         }))
     }
     async fn handoff(&self, messages: &[AgentMessage], budget_tokens: u64, spent: Option<&SummarySpendLog>) -> Result<Handoff, CompactError> {
-        let (saved, sender) = fork_on_seated(&self.seated, self.store.compaction_fork(&self.thread));
+        let (saved, sender) = fork_on_seated(&self.seated, self.account_pin.as_deref(), self.store.compaction_fork(&self.thread));
         // The loop can settle more tool rounds after assembly. Warmth, sizing and the send
         // must all use this fold's entry, not independently look up whatever is latest.
         let planned = PlannedHandoff {
@@ -1097,6 +1108,7 @@ impl CompactionWorld for ProcessCompactionWorld {
             store: self.services.requests.saved.clone(),
             summaries: self.services.summaries.clone(),
             seated: seated_identity(header),
+            account_pin: session_account_pin(header),
         })
     }
 

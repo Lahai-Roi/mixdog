@@ -648,6 +648,128 @@ async fn a_side_question_in_flight_is_canceled_by_cancel_side_or_a_newer_questio
     assert_eq!(call(&handle, "thread/askSide", json!({ "question": "three" }), "s-4").await.expect("answered"), json!({ "text": "done" }));
     assert_eq!(plain_error(second.await.expect("joined").expect_err("replaced")), "Side question canceled.");
 }
+#[derive(Default)]
+struct ValidatingSide {
+    first: std::sync::atomic::AtomicBool,
+    validating: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+    sending: tokio::sync::Notify,
+    finish: tokio::sync::Notify,
+    begins: std::sync::atomic::AtomicUsize,
+    calls: std::sync::atomic::AtomicUsize,
+    active: std::sync::Mutex<Option<CancellationToken>>,
+    forgotten: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl super::turn_ops::SideQuestions for ValidatingSide {
+    async fn has_request(&self, _: &mixdog_core_api::ids::ThreadId) -> bool {
+        if !self.first.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            self.validating.notify_one();
+            self.resume.notified().await;
+        }
+        true
+    }
+
+    fn begin(&self, thread: &mixdog_core_api::ids::ThreadId) -> super::turn_ops::SideRun {
+        self.begins.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.cancel(thread);
+        let cancel = CancellationToken::new();
+        *super::testing::lock(&self.active) = Some(cancel.clone());
+        super::turn_ops::SideRun { cancel, end: Box::new(()) }
+    }
+
+    fn begin_free(&self, thread: &mixdog_core_api::ids::ThreadId) -> Option<super::turn_ops::SideRun> {
+        Some(self.begin(thread))
+    }
+
+    fn cancel(&self, _: &mixdog_core_api::ids::ThreadId) -> bool {
+        super::testing::lock(&self.active).take().map(|cancel| cancel.cancel()).is_some()
+    }
+
+    fn forget(&self, _: &mixdog_core_api::ids::ThreadId, end: super::turn_ops::SideEnd) {
+        if matches!(end, super::turn_ops::SideEnd::Transcript) {
+            self.forgotten.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    fn background_cache_eligible(&self, _: &mixdog_core_api::ids::ThreadId) -> bool {
+        !self.forgotten.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    async fn send(
+        &self,
+        _: &mixdog_core_api::ids::ThreadId,
+        prompt: &str,
+        _: &str,
+        _: bool,
+        _: &CancellationToken,
+    ) -> Result<super::turn_ops::SideReply, super::turn_ops::SideFailure> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if prompt.contains("newer") {
+            self.sending.notify_one();
+            self.finish.notified().await;
+        }
+        Ok(super::turn_ops::SideReply { content: "answer".into(), tool_call: false })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_side_question_still_validating_cannot_start_after_cancel_or_displace_a_newer_ask() {
+    for replace in [false, true] {
+        let rig = Rig::new();
+        let side = Arc::new(ValidatingSide::default());
+        let mut deps = rig.deps_parts(rig.store.clone());
+        deps.side = side.clone();
+        let directory = SessionDirectory::new(Arc::new(deps));
+        let handle = start_thread(&directory).await;
+        let ask = |question: &'static str| {
+            let handle = handle.clone();
+            tokio::spawn(async move { call(&handle, "thread/askSide", json!({ "question": question }), question).await })
+        };
+        let older = ask("older");
+        side.validating.notified().await;
+        let newer = if replace {
+            let newer = ask("newer");
+            side.sending.notified().await;
+            Some(newer)
+        } else {
+            call(&handle, "thread/cancelSide", json!({}), "cancel").await.expect("cancel acknowledged");
+            None
+        };
+        side.resume.notify_one();
+        assert_eq!(plain_error(older.await.unwrap().expect_err("cancelled")), "Side question canceled.");
+        assert_eq!(side.begins.load(std::sync::atomic::Ordering::SeqCst), usize::from(replace));
+        assert_eq!(side.calls.load(std::sync::atomic::Ordering::SeqCst), usize::from(replace));
+        if let Some(newer) = newer {
+            side.finish.notify_one();
+            assert_eq!(newer.await.unwrap().expect("not displaced"), json!({ "text": "answer" }));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_history_reset_drops_the_previous_transcripts_background_answer() {
+    for method in ["thread/clear", "thread/rewind"] {
+        let rig = Rig::new();
+        let side = Arc::new(ValidatingSide::default());
+        let mut deps = rig.deps_parts(rig.store.clone());
+        deps.side = side.clone();
+        let directory = SessionDirectory::new(Arc::new(deps));
+        let handle = start_thread(&directory).await;
+        turn(&handle, "work", "start").await;
+        eventually_on!(&[&handle.cell.stepped], || super::tests::settled_idle(&handle).then_some(())).await;
+        let guess = |op| call(&handle, "thread/askSide", json!({ "question": "guess", "background": true }), op);
+        side.resume.notify_one();
+        assert_eq!(guess("before").await.unwrap(), json!({ "text": "answer" }));
+        let item = handle.cell.view.load_full().items[0].id().clone();
+        let params = if method == "thread/clear" { json!({}) } else { json!({ "itemId": item }) };
+        call(&handle, method, params, "reset").await.expect("reset");
+        assert_eq!(guess("after").await.unwrap(), json!({ "text": "" }));
+        assert_eq!(side.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+}
+
 /// A question the client asks on its own (`background`) never takes the session's side run: beside the user's question
 /// it is answered with nothing, a second one asked while the first runs waits for the first's answer instead of
 /// starting, and a turn that starts ends it.

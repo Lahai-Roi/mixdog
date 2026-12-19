@@ -187,6 +187,10 @@ pub struct SavedRequest {
 /// Sends the forked request on a route. Cancel-safe.
 #[async_trait]
 pub trait ForkSender: Send + Sync {
+    fn account_pin(&self) -> Option<&str> {
+        None
+    }
+
     async fn send(&self, route: &SummaryRoute) -> Result<SummaryResponse, SummaryFailure>;
 }
 
@@ -211,6 +215,10 @@ impl SessionFork {
 
 #[async_trait]
 impl ForkSource for SessionFork {
+    fn account_pin(&self) -> Option<&str> {
+        self.sender.account_pin()
+    }
+
     fn warm(&self) -> bool {
         let request =
             self.forkable().map(|r| (request_cache_lifetime(&r.provider_name, r.cache_strategy.as_ref(), r.catalog_supports_prompt_caching), r.sent_at));

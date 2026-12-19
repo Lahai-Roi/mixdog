@@ -1417,6 +1417,10 @@ impl ResponsesSend {
             || error.exposure.text_emitted
             || error.exposure.tool_dispatched
             || error.exposure.tool_input_cut
+            // A model that answered stays what it answered, whatever unsent upgrade refusal came before.
+            || error.kind == ErrorKind::ContextOverflow
+            || (error.delivery == DeliveryState::Accepted
+                && self.first_failure.as_ref().is_some_and(|first| first.delivery == DeliveryState::NotSent && first.ws_phase == Some(WsPhase::Handshake)))
             // A connection retirement must neither mask nor be masked by another failure.
             || [Some(&error), self.first_failure.as_ref()].into_iter().flatten().any(super::error::connection_limit);
         if !current && let Some(first) = self.first_failure.take() {

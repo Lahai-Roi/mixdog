@@ -89,7 +89,7 @@ pub enum TurnEnd {
         tool_calls: u64,
     },
     /// The agent's context reached Mixdog's compaction trigger mid-turn at a quiet point; the old prompt was cancelled
-    /// and its response observed so the caller can compact Mixdog's transcript and continue on a fresh session.
+    /// and answered or its session retired so the caller can compact Mixdog's transcript and continue on a fresh session.
     CompactNeeded {
         due: crate::runs::Due,
         effective_window: u64,
@@ -777,6 +777,18 @@ enum MidTurnCompact {
     /// `session/cancel` was already sent, then a live `usage_update` below the trigger arrived before the prompt closed
     /// (before Mixdog's rollover began): continue in the same already-compacted session.
     Withdrawn,
+}
+
+struct CancelWait {
+    grace: Duration,
+    deadline: Option<tokio::time::Instant>,
+}
+
+impl CancelWait {
+    fn send(&mut self, session: &AgentSession) {
+        self.deadline.get_or_insert_with(|| tokio::time::Instant::now() + self.grace);
+        session.tell("session/cancel", json!({ "sessionId": session.session_id }));
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -1976,9 +1988,9 @@ impl Reply<'_> {
     }
 
     /// Sends the rollover's `session/cancel` at a quiet point: what the agent sends from here answers the cancel.
-    fn cancel_for_rollover(&mut self, due: crate::runs::Due, effective_window: u64) {
+    fn cancel_for_rollover(&mut self, due: crate::runs::Due, effective_window: u64, wait: &mut CancelWait) {
         self.mid_turn_compact = Some(MidTurnCompact::Cancelling { due, effective_window });
-        self.session.tell("session/cancel", json!({ "sessionId": self.session.session_id }));
+        wait.send(self.session);
     }
 
     fn is_quiet(&self) -> bool {
@@ -2748,12 +2760,31 @@ async fn handle_permission_request(
 
 /// Runs one turn on `session` and reports it to `surface`.
 pub async fn run(session: &Arc<AgentSession>, surface: Arc<dyn TurnSurface>, ask: Ask, context: TurnContext) -> TurnEnd {
-    // Keep the turn loop's state machine off the caller's stack so concurrent turns on one runtime thread
-    // (shared-server sessions, tests) never accumulate per-turn frames on the stack.
-    Box::pin(run_inner(session, surface, ask, context)).await
+    let left_behind = context.mid_turn_compaction.as_ref().map(|cfg| cfg.left_behind.clone()).unwrap_or_default();
+    run_segment(session, surface, ask, context, crate::agents::CANCEL_CLOSE_GRACE, &left_behind).await
 }
 
-async fn run_inner(session: &Arc<AgentSession>, surface: Arc<dyn TurnSurface>, ask: Ask, mut context: TurnContext) -> TurnEnd {
+pub(crate) async fn run_segment(
+    session: &Arc<AgentSession>,
+    surface: Arc<dyn TurnSurface>,
+    ask: Ask,
+    context: TurnContext,
+    cancel_close_grace: Duration,
+    left_behind: &std::sync::atomic::AtomicBool,
+) -> TurnEnd {
+    // Keep the turn loop's state machine off the caller's stack so concurrent turns on one runtime thread
+    // (shared-server sessions, tests) never accumulate per-turn frames on the stack.
+    Box::pin(run_inner(session, surface, ask, context, cancel_close_grace, left_behind)).await
+}
+
+async fn run_inner(
+    session: &Arc<AgentSession>,
+    surface: Arc<dyn TurnSurface>,
+    ask: Ask,
+    mut context: TurnContext,
+    cancel_close_grace: Duration,
+    left_behind: &std::sync::atomic::AtomicBool,
+) -> TurnEnd {
     let record = context.record.take();
     let started_at_ms = (context.now_ms)();
     let (waiting, mut stream, owed) = session.attach_reported(matches!(ask, Ask::Prompt(_)));
@@ -2913,6 +2944,19 @@ async fn run_inner(session: &Arc<AgentSession>, surface: Arc<dyn TurnSurface>, a
     // the answer to the prompt.
     let mut backlog = !replying && !queued.is_empty();
     let mut send_now_cancelling: Option<mixdog_core_api::ids::QueuedId> = None;
+    let mut cancel_wait = CancelWait { grace: cancel_close_grace, deadline: None };
+    let cancel_expired = |qid, compact| {
+        session.cancel(prompt);
+        left_behind.store(true, std::sync::atomic::Ordering::SeqCst);
+        // An exposed steering request can be waiting on session.gone() before the turn can detach.
+        session.end();
+        match (qid, compact) {
+            (Some(qid), _) => Ended::SendNow(qid, None),
+            (_, Some(MidTurnCompact::Cancelling { due, effective_window })) => Ended::Compact(due, effective_window, Value::Null),
+            (_, Some(MidTurnCompact::Withdrawn)) => Ended::CompactionWithdrawn(Value::Null),
+            _ => unreachable!("only send now and rollover wait for session/cancel"),
+        }
+    };
     let mut steering_fallback = false;
     let mut steering_check_needed = session.steering_supported() && !replying && prompt.is_some();
     let mut in_flight_steering: Option<tokio::task::JoinHandle<SteeringStep>> = None;
@@ -2936,7 +2980,7 @@ async fn run_inner(session: &Arc<AgentSession>, surface: Arc<dyn TurnSurface>, a
                 if port.can_send_now(&qid).await {
                     send_now_cancelling = Some(qid);
                     stop.cancel();
-                    session.tell("session/cancel", json!({ "sessionId": session.session_id }));
+                    cancel_wait.send(session);
                     break;
                 }
             }
@@ -2963,7 +3007,7 @@ async fn run_inner(session: &Arc<AgentSession>, surface: Arc<dyn TurnSurface>, a
             match Box::pin(reply.launch_ended(row)).await {
                 Ok(Some(ask)) => {
                     if let Some(MidTurnCompact::Trigger { due, effective_window }) = reply.mid_turn_compact {
-                        reply.cancel_for_rollover(due, effective_window);
+                        reply.cancel_for_rollover(due, effective_window, &mut cancel_wait);
                     }
                     ask.refuse(COMPACTED);
                 }
@@ -2981,7 +3025,7 @@ async fn run_inner(session: &Arc<AgentSession>, surface: Arc<dyn TurnSurface>, a
             && send_now_cancelling.is_none()
             && let Some(MidTurnCompact::Trigger { due, effective_window }) = reply.mid_turn_compact
         {
-            reply.cancel_for_rollover(due, effective_window);
+            reply.cancel_for_rollover(due, effective_window, &mut cancel_wait);
         }
         if backlog && queued.is_empty() {
             backlog = false;
@@ -2991,6 +3035,13 @@ async fn run_inner(session: &Arc<AgentSession>, surface: Arc<dyn TurnSurface>, a
             if let Err(err) = reply.end_text(surface.as_ref()).await {
                 break Ended::Surface(err);
             }
+        }
+        let cancel_deadline = cancel_wait.deadline;
+        if cancel_deadline.is_some_and(|at| tokio::time::Instant::now() >= at) {
+            if context.cancel.is_cancelled() {
+                break Ended::Stopped;
+            }
+            break cancel_expired(send_now_cancelling.take(), reply.mid_turn_compact);
         }
         let incoming = match queued.pop_front() {
             Some(incoming) => incoming,
@@ -3011,6 +3062,7 @@ async fn run_inner(session: &Arc<AgentSession>, surface: Arc<dyn TurnSurface>, a
                     enum IdleEvent {
                         Incoming(Incoming),
                         Ended(Ended),
+                        CancelExpired,
                         WriteDraft,
                         Prioritized(mixdog_core_api::ids::QueuedId),
                         CheckSteering,
@@ -3028,6 +3080,10 @@ async fn run_inner(session: &Arc<AgentSession>, surface: Arc<dyn TurnSurface>, a
                                     biased;
                                     () = cancel.cancelled() => {
                                         *idle_slot = Some(IdleEvent::Ended(Ended::Stopped));
+                                        false
+                                    }
+                                    () = until(cancel_deadline) => {
+                                        *idle_slot = Some(IdleEvent::CancelExpired);
                                         false
                                     }
                                     qid = async {
@@ -3086,6 +3142,7 @@ async fn run_inner(session: &Arc<AgentSession>, surface: Arc<dyn TurnSurface>, a
                     match idle {
                         Some(IdleEvent::Incoming(incoming)) => incoming,
                         Some(IdleEvent::Ended(ended)) => break ended,
+                        Some(IdleEvent::CancelExpired) => break cancel_expired(send_now_cancelling.take(), reply.mid_turn_compact),
                         Some(IdleEvent::WriteDraft) => {
                             if let Err(err) = reply.write_draft(true).await {
                                 break Ended::Surface(err);
@@ -3098,7 +3155,7 @@ async fn run_inner(session: &Arc<AgentSession>, surface: Arc<dyn TurnSurface>, a
                             {
                                 send_now_cancelling = Some(qid);
                                 stop.cancel();
-                                session.tell("session/cancel", json!({ "sessionId": session.session_id }));
+                                cancel_wait.send(session);
                             }
                             continue;
                         }
@@ -3121,6 +3178,7 @@ async fn run_inner(session: &Arc<AgentSession>, surface: Arc<dyn TurnSurface>, a
                     tokio::select! {
                         biased;
                         () = context.cancel.cancelled() => break Ended::Stopped,
+                        () = until(cancel_deadline) => break cancel_expired(send_now_cancelling.take(), reply.mid_turn_compact),
                         qid = async {
                             if watch_send_now && let Some(port) = steer_port {
                                 port.wait_prioritized().await
@@ -3133,7 +3191,7 @@ async fn run_inner(session: &Arc<AgentSession>, surface: Arc<dyn TurnSurface>, a
                             {
                                 send_now_cancelling = Some(qid);
                                 stop.cancel();
-                                session.tell("session/cancel", json!({ "sessionId": session.session_id }));
+                                cancel_wait.send(session);
                             }
                             continue;
                         }
@@ -3166,7 +3224,7 @@ async fn run_inner(session: &Arc<AgentSession>, surface: Arc<dyn TurnSurface>, a
                             match Box::pin(reply.launch_ended(row)).await {
                                 Ok(Some(ask)) => {
                                     if let Some(MidTurnCompact::Trigger { due, effective_window }) = reply.mid_turn_compact {
-                                        reply.cancel_for_rollover(due, effective_window);
+                                        reply.cancel_for_rollover(due, effective_window, &mut cancel_wait);
                                     }
                                     ask.refuse(COMPACTED);
                                 }
@@ -3277,7 +3335,7 @@ async fn run_inner(session: &Arc<AgentSession>, surface: Arc<dyn TurnSurface>, a
                             | MidTurnCompact::Observing { due, effective_window, settled: true },
                         ) if reply.is_quiet() => {
                             reply.note_call_started_without_card();
-                            reply.cancel_for_rollover(due, effective_window);
+                            reply.cancel_for_rollover(due, effective_window, &mut cancel_wait);
                             ask.refuse(COMPACTED);
                             Ok(())
                         }
@@ -3306,6 +3364,9 @@ async fn run_inner(session: &Arc<AgentSession>, surface: Arc<dyn TurnSurface>, a
     };
     reply.turn_end.cancel();
     if let Some(handle) = in_flight_steering.take() {
+        if left_behind.load(std::sync::atomic::Ordering::SeqCst) {
+            handle.abort();
+        }
         let _ = handle.await;
     }
     // Any prompt written to stdin that ended without an agent acknowledgement or update has an unknown
@@ -6707,6 +6768,15 @@ mod tests {
     /// settle, and records the prioritized `QueuedId` in `context.send_now` with `stop_reason: "cancelled"`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn send_now_prioritize_cancels_active_prompt_waits_for_settle_and_records_qid() {
+        check_send_now_cancel(true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn send_now_retires_an_agent_that_ignores_cancel_and_records_qid() {
+        check_send_now_cancel(false).await;
+    }
+
+    async fn check_send_now_cancel(answer_cancel: bool) {
         use mixdog_core_api::ThreadHandle;
         use mixdog_core_api::call::CallContext;
         use mixdog_core_api::call::CoreRequest;
@@ -6755,11 +6825,15 @@ mod tests {
                             "sessionUpdate": "agent_message_chunk",
                             "content": { "type": "text", "text": "The request was cancelled by the client." }
                         })));
-                        session_agent.take(prompt_ends(prompt_id, "cancelled"));
+                        if answer_cancel {
+                            session_agent.take(prompt_ends(prompt_id, "cancelled"));
+                        }
                     });
 
                     let end = run(&session, surface, hi(), ctx).await;
                     agent.await.expect("agent");
+                    assert_eq!(session.holds_cancelled_prompt(), !answer_cancel);
+                    assert_eq!(session.gone().is_cancelled(), !answer_cancel);
                     *observed_send_now.lock().unwrap() = send_now_slot.lock().unwrap().take();
                     *observed_end.lock().unwrap() = Some(end);
                     RunOutcome::Completed(Default::default())
@@ -6805,7 +6879,12 @@ mod tests {
 
         mixdog_core_api::RunControl::steer(handle.as_ref(), None, json!({ "queuedId": qid }), OpId::from("op-sn-prio")).expect("prioritize");
 
-        wait_until_notified(handle.stepped(), &rig.store.committed, || observed_end.lock().unwrap().is_some()).await;
+        let settled = wait_until_notified(handle.stepped(), &rig.store.committed, || observed_end.lock().unwrap().is_some());
+        if answer_cancel {
+            settled.await;
+        } else {
+            mixdog_rt::time::timeout(crate::agents::CANCEL_CLOSE_GRACE * 2, settled).await.expect("send now stuck waiting for cancel");
+        }
         assert_eq!(observed_send_now.lock().unwrap().as_ref().map(|q| q.as_str()), Some(qid.as_str()), "send_now slot must record the prioritized queuedId");
         let end = observed_end.lock().unwrap().clone().expect("turn end");
         assert!(
@@ -6813,6 +6892,40 @@ mod tests {
             "send-now cancel must settle cleanly without surfacing cancel-ack text: {end:?}"
         );
         directory.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mid_turn_rollover_retires_an_agent_that_ignores_cancel_even_after_withdrawal() {
+        for withdraw in [false, true] {
+            let (session, mut written, _events, _incoming) = interactive_session().await;
+            let mut ctx = test_context(CancellationToken::new());
+            let left_behind = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            ctx.mid_turn_compaction = Some(MidTurnCompaction { trigger: Arc::new(|_| Some(500)), after_rollover: false, left_behind: left_behind.clone() });
+            let agent = async {
+                assert_eq!(written.recv().await.unwrap()["method"], "session/prompt");
+                session.take(agent_says(json!({
+                    "sessionUpdate": "tool_call", "toolCallId": "r1", "title": "Read a.txt", "kind": "read", "status": "in_progress"
+                })));
+                session.take(context_report(900));
+                session.take(agent_says(json!({ "sessionUpdate": "tool_call_update", "toolCallId": "r1", "status": "completed" })));
+                assert_eq!(written.recv().await.unwrap()["method"], "session/cancel");
+                if withdraw {
+                    session.take(context_report(100));
+                }
+            };
+            let turn = run(&session, Arc::new(CloseProbeSurface::new(None, None)), hi(), ctx);
+            let (end, ()) = mixdog_rt::time::timeout(crate::agents::CANCEL_CLOSE_GRACE * 2, async { tokio::join!(turn, agent) })
+                .await
+                .expect("compaction stuck waiting for cancel");
+            if withdraw {
+                assert!(matches!(end, TurnEnd::CompactionWithdrawn { .. }), "{end:?}");
+            } else {
+                assert!(matches!(end, TurnEnd::CompactNeeded { due, effective_window: 1000, .. } if due.used == 900 && due.trigger == 500), "{end:?}");
+            }
+            assert!(left_behind.load(std::sync::atomic::Ordering::SeqCst));
+            assert!(session.holds_cancelled_prompt());
+            assert!(session.gone().is_cancelled());
+        }
     }
 
     /// Unknown-outcome rule on `session/prompt`: when a continuation prompt carrying a queued entry is written

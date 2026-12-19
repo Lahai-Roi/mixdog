@@ -1060,9 +1060,9 @@ impl Continuation {
     fn retry(&mut self, err: &ProviderError, midstream: bool) -> Option<std::time::Duration> {
         use mixdog_core_api::domain::retry::{RetryDecider, Verdict};
         let hop = self.hop.as_mut().filter(|hop| !hop.shown)?;
-        // The turn's exposure is the earlier hops'; this hop exposed nothing.
+        // The turn's exposure is the earlier hops'; only this hop's cut tool call is its own, and it is never replayed.
         let mut own = err.clone();
-        own.exposure = mixdog_core_api::domain::provider::Exposure::default();
+        own.exposure = mixdog_core_api::domain::provider::Exposure { tool_input_cut: err.exposure.tool_input_cut, ..Default::default() };
         let state = if midstream { &mut hop.stream } else { &mut hop.connect };
         let decision = crate::retry::StandardRetryDecider.verdict(&own, state, &self.policy, crate::retry::random_samples());
         *state = decision.next;
@@ -1605,7 +1605,7 @@ impl GoogleStream {
             return None;
         }
         let mut own = err.clone();
-        own.exposure = mixdog_core_api::domain::provider::Exposure::default();
+        own.exposure = mixdog_core_api::domain::provider::Exposure { tool_input_cut: err.exposure.tool_input_cut, ..Default::default() };
         let shown = self.continuation.as_ref().and_then(|c| c.hop.as_ref()).is_none_or(|hop| hop.shown);
         if shown || !unary_recoverable(&own) {
             self.fail_turn(err);
@@ -1708,7 +1708,7 @@ impl ModelStream for GoogleStream {
                 Some(Err(fault)) => {
                     // A phase deadline of the driver ended the body: its one failure, as the adapter classified it.
                     let exposure = self.decoder.wire().exposure();
-                    let err = self.body.expired(exposure).unwrap_or_else(|| {
+                    let mut err = self.body.expired(exposure).unwrap_or_else(|| {
                         let mut err = ProviderError::transport(fault, DeliveryState::Accepted);
                         // Node reads the body through `fetch` (gemini-rest-stream), whose socket failure is undici's.
                         err.message = crate::transport::link::TERMINATED.to_owned();
@@ -1717,6 +1717,9 @@ impl ModelStream for GoogleStream {
                         err.h2_end = self.body.h2_end().map(Box::new);
                         err
                     });
+                    if let Decoder::Gemini(decoder) = &self.decoder {
+                        decoder.stamp_failure(&mut err);
+                    }
                     self.failed(err).await;
                 }
                 None => {

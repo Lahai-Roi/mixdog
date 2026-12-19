@@ -3914,6 +3914,72 @@ impl ThreadState for HeldStamps {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn closing_a_worker_marks_only_the_turn_actually_aborted_after_the_detach() {
+    use crate::session::seams::RunOutcome;
+    use crate::session::tests::{settled_idle, start_thread, turn};
+    use mixdog_agent::agent_tool::host::{CloseOptions, Sessions};
+
+    let srig = crate::session::testing::Rig::new();
+    let finish = Arc::new(tokio::sync::Notify::new());
+    let started = Arc::new(tokio::sync::Notify::new());
+    let (gate, ready) = (finish.clone(), started.clone());
+    srig.set_script(Arc::new(move |run| {
+        let (gate, ready) = (gate.clone(), ready.clone());
+        Box::pin(async move {
+            run.port.input_durable().await.unwrap();
+            ready.notify_one();
+            tokio::select! {
+                () = gate.notified() => RunOutcome::Completed(Default::default()),
+                _ = run.cancel.cancelled() => RunOutcome::Interrupted,
+            }
+        })
+    }));
+    let directory = Arc::new(crate::session::SessionDirectory::new(srig.deps()));
+    let handle = start_thread(&directory).await;
+    let id = handle.id.as_str();
+    let rig = Rig::new();
+    rig.store.write(id, Some(worker_row(id, "w1", json!({ "parentSessionId": "lead", "ownerSessionId": "lead" }))));
+    let registry = Arc::new(AgentRegistry::new(rig.store.clone(), directory.clone(), Arc::new(Hour), rig.clock.clone()));
+    registry.refresh_tags_from_sessions(false, &lead("lead")).await.unwrap();
+    assert!(srig.turn_starts.bind(registry.clone()).is_ok());
+    let threads = Arc::new(HeldStamps::default());
+    let sessions = AgentSessions::new(
+        directory,
+        threads.clone(),
+        registry.clone(),
+        Arc::new(Statusline::default()),
+        rig.clock.clone(),
+        Arc::new(ClosedShells::default()),
+        Arc::new(mixdog_tools::fs::ReadState::default()),
+    );
+    let options = CloseOptions { tombstone: false, owner_close: false };
+    for (op, completes) in [("op-finish", true), ("op-abort", false)] {
+        turn(&handle, "work", op).await;
+        started.notified().await;
+        let run = handle.cell.run.load_full().expect("turn is running");
+        let (told, stamping) = tokio::sync::oneshot::channel();
+        let (resume, held) = tokio::sync::oneshot::channel();
+        *threads.hold_of.lock().unwrap() = Some((id.to_owned(), told, held));
+        let (closed, ()) = tokio::join!(sessions.close_session(id, "agent-task-cancel", options), async {
+            stamping.await.unwrap();
+            if completes {
+                finish.notify_one();
+                crate::eventually_on!(&[&handle.cell.stepped], || settled_idle(&handle).then_some(())).await;
+            }
+            resume.send(()).unwrap();
+        });
+        assert!(closed);
+        crate::eventually_on!(&[&handle.cell.stepped], || settled_idle(&handle).then_some(())).await;
+        assert_eq!(run.cancel.is_aborted(), !completes);
+        assert_eq!(rig.store.map(id).expect("worker row").contains_key("cancelledAt"), !completes);
+        let row = registry.session_of(id).await.expect("worker");
+        for key in ["status", "stage"] {
+            assert_eq!(row.get(key) == Some(&json!("cancelled")), !completes);
+        }
+    }
+}
+
 const CLEANUP_WORKERS: usize = 240;
 
 struct CleanupWorld {

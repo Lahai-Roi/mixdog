@@ -917,7 +917,8 @@ async fn serve_with_refusal(
         segment_context.defer_final = Some(defer_slot.clone());
         segment_context.defer_cut_short_notice = true;
         segment_context.prompt_permit = prompt_permit.take();
-        let segment_end = crate::turn::run(&session, surface.clone(), Ask::Prompt(prompt), segment_context).await;
+        let segment_end =
+            crate::turn::run_segment(&session, surface.clone(), Ask::Prompt(prompt), segment_context, agents.cancel_close_grace(), &left_behind).await;
         // Only a window the agent reported in this turn is the turn's model's.
         if let Some(reported) = session.context_use().filter(|_| session.reported_context_reports() > reports) {
             let capped = preset.quirks.effective_context_window_for(&model, session.models().current.as_deref(), reported.size);
@@ -970,6 +971,9 @@ async fn serve_with_refusal(
                 if context.cancel.is_cancelled() {
                     left_behind.store(true, std::sync::atomic::Ordering::SeqCst);
                     break TurnEnd::Interrupted;
+                }
+                if left_behind.load(std::sync::atomic::Ordering::SeqCst) {
+                    break Refusal::Fault(session.closed()).to_turn_end(preset);
                 }
                 prompt = withdrawn_compaction_continuation_prompt(withheld_tool_results);
                 continue;
@@ -1088,6 +1092,9 @@ async fn serve_with_refusal(
                 emit_compaction_limit_notice(&context.compaction_guard, &surface).await;
                 match rollover {
                     Rollover::Threshold { withheld_tool_results, .. } => {
+                        if left_behind.load(std::sync::atomic::Ordering::SeqCst) {
+                            break Refusal::Fault(session.closed()).to_turn_end(preset);
+                        }
                         tracing::warn!(
                             "[acp] {}'s context reached the mid-turn compaction trigger ({} of {} tokens) with nothing to compact; continuing on agent session {}",
                             preset.id,
@@ -1117,6 +1124,9 @@ async fn serve_with_refusal(
                 emit_compaction_limit_notice(&context.compaction_guard, &surface).await;
                 match rollover {
                     Rollover::Threshold { withheld_tool_results, .. } => {
+                        if left_behind.load(std::sync::atomic::Ordering::SeqCst) {
+                            break Refusal::Fault(session.closed()).to_turn_end(preset);
+                        }
                         tracing::warn!(
                             "[acp] {}'s context reached the mid-turn compaction trigger ({} of {} tokens) and was not summarized: {why}; continuing on agent session {}",
                             preset.id,

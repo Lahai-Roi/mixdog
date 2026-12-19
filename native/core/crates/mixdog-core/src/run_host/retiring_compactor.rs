@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use mixdog_agent::env::{CompactError, CompactOutput, CompactRequest, CompactTrigger, Compactor};
+use mixdog_agent::env::{CompactError, CompactOutput, CompactRequest, Compactor};
 use mixdog_agent::message::AgentMessage;
 use mixdog_core_api::ids::ThreadId;
 
@@ -35,15 +35,11 @@ impl Compactor for RetiringCompactor {
     }
 
     async fn compact(&self, request: CompactRequest<'_>) -> Result<CompactOutput, CompactError> {
-        let copy = matches!(request.trigger, CompactTrigger::Heir(_));
-        let output = self.inner.compact(request).await?;
-        if !copy && !output.skipped {
-            self.world.retire_fork(&self.thread);
-        }
-        Ok(output)
+        self.inner.compact(request).await
     }
 
     async fn adopted(&self, messages: &[AgentMessage]) {
+        self.world.retire_fork(&self.thread);
         self.inner.adopted(messages).await;
     }
 

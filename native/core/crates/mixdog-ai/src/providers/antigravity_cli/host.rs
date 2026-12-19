@@ -841,7 +841,7 @@ impl AgyHost {
         let mut detached_usage = None;
         for attempt in 0..2 {
             let allow_lost_retry = attempt == 0;
-            let rotating = self.session.as_ref().is_some_and(|s| s.credential_version != params.credential_version);
+            let rotating = self.session.as_ref().is_some_and(|s| s.credential_version != params.credential_version || s.binary != params.binary);
             let plan = if let Some(prompt) = isolated_summary_prompt(&request) {
                 TurnPlan::Fresh { system_prompt: system_prompt.clone(), replay_blocks: content_to_acp_blocks(prompt) }
             } else {
@@ -1453,7 +1453,7 @@ impl AgyHost {
                         parked_replies.push((parked, reply));
                     }
                 }
-            } else if self.delayed_call_ids.remove(&result.tool_call_id) {
+            } else if self.delayed_call_ids.contains(&result.tool_call_id) {
                 delayed.push(result);
             }
         }
@@ -1575,6 +1575,7 @@ impl AgyHost {
             reject_parked_calls(&mut self.parked_calls, "Stale tool call cancelled before delayed result delivery.");
             reject_queued_calls(&mut self.queued_calls, "Stale tool call cancelled before delayed result delivery.");
             self.drain_buffered_mcp_calls("Stale tool call cancelled before delayed result delivery.");
+            let delivered_ids: Vec<_> = delayed.iter().map(|result| result.tool_call_id.clone()).collect();
             let prompt_blocks =
                 detached_prompt(MessageDelta { tool_results: delayed, steering_messages: vec![steer_blocks], prompt_messages: delta.prompt_messages });
             check_prompt_size(&prompt_blocks).map_err(|err| (err, false))?;
@@ -1589,6 +1590,9 @@ impl AgyHost {
                     return Err((err, is_lost));
                 }
             };
+            for id in delivered_ids {
+                self.delayed_call_ids.remove(&id);
+            }
             self.active_prompt = Some(prompt_fut);
             self.prompt_timing.start_prompt(prompt_start);
             if let Some(session) = &mut self.session {
@@ -4520,6 +4524,7 @@ mod tests {
         session_config: AgySessionConfig,
         init_result: Mutex<Value>,
         prompts_tx: mpsc::UnboundedSender<FakePromptCall>,
+        prompt_error: Mutex<Option<AcpRpcError>>,
         session_metas: Mutex<Vec<Option<Value>>>,
         load_error: Mutex<Option<AcpRpcError>>,
         fork_calls: Mutex<Vec<(String, PathBuf, Vec<Value>)>>,
@@ -4594,6 +4599,7 @@ mod tests {
                     session_config: cfg,
                     init_result: Mutex::new(json!({ "protocolVersion": 1 })),
                     prompts_tx,
+                    prompt_error: Mutex::new(None),
                     session_metas: Mutex::new(Vec::new()),
                     load_error: Mutex::new(None),
                     fork_calls: Mutex::new(Vec::new()),
@@ -4785,6 +4791,9 @@ mod tests {
         }
 
         fn prompt(&self, session_id: &str, blocks: &[AcpContentBlock]) -> Result<PromptFuture, AcpRpcError> {
+            if let Some(err) = lock(&self.prompt_error).take() {
+                return Err(err);
+            }
             let (tx, rx) = oneshot::channel();
             let _ = self.prompts_tx.send(FakePromptCall { session_id: session_id.to_owned(), blocks: blocks.to_vec(), responder: tx });
             Ok(Box::pin(async move { rx.await.unwrap_or_else(|_| Err(AcpRpcError::Closed { exit_code: None, stderr_tail: String::new() })) }))
@@ -7515,6 +7524,64 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn delayed_result_retries_on_the_live_session_when_replay_would_overflow() {
+        let _ = mixdog_rt::testing::tokens();
+        let (conn, mut prompts) = FakeAcpConnection::new("delayed");
+        let (updates, incoming) = mpsc::unbounded_channel();
+        let (tools, calls) = mpsc::unbounded_channel();
+        let transport = FakeAgyTransport::single(conn.clone(), incoming, calls);
+        let timers = AgyHostTimers::default();
+        let mut host = AgyHost::with_transport(timers, transport.clone());
+        let mut messages = vec![Message::new(Role::User, Content::Text("x".repeat(PROMPT_TEXT_LIMIT - 2).into()))];
+        let (reply, stub) = oneshot::channel();
+        tools.send(ParkedToolCall::new("slow".into(), "read_file".into(), json!({"path":"slow.txt"}), reply)).unwrap();
+        let (tx, events) = mpsc::channel(16);
+        host.run_step(make_step_params(messages.clone(), sample_tools()), tx, CancellationToken::new()).await;
+        let mut assistant = Message::new(Role::Assistant, Content::Text("".into()));
+        for event in collect_events(events).await {
+            if let StreamEvent::ToolCallDone(call) = event.unwrap() {
+                assistant.tool_calls.push(call);
+            }
+        }
+        assert_eq!(assistant.tool_calls.len(), 1);
+        let prompt = prompts.try_recv().unwrap();
+        assert!(wait_for_condition(&conn.cancel_notify(), timers.hold_limit + timers.cancel_timeout, || conn.cancel_count() == 1).await);
+        prompt.responder.send(Ok(PromptResult { stop_reason: Some("cancelled".into()), ..Default::default() })).unwrap();
+        assert!(stub.await.unwrap().is_error);
+
+        let mut result = Message::new(Role::Tool, Content::Text("late output".into()));
+        result.tool_call_id = Some("slow".into());
+        messages.extend([assistant, result]);
+        assert!(fresh_prompt_text_bytes(&messages) > PROMPT_TEXT_LIMIT);
+        let params = make_step_params(messages, sample_tools());
+        *lock(&conn.prompt_error) = Some(AcpRpcError::Rpc { code: -32000, message: "429 Too Many Requests".into(), data: Value::Null });
+        let (tx, events) = mpsc::channel(16);
+        host.run_step(params.clone(), tx, CancellationToken::new()).await;
+        let events = collect_events(events).await;
+        assert!(matches!(events.as_slice(), [Err(err)] if err.kind == ErrorKind::RateLimited && err.should_retry == Some(true)));
+        assert!(host.delayed_call_ids.contains("slow"));
+
+        let (tx, events) = mpsc::channel(16);
+        {
+            let step = host.run_step(params, tx, CancellationToken::new());
+            tokio::pin!(step);
+            let late = tokio::select! {
+                () = &mut step => panic!("retry failed before dispatch: {:?}", collect_events(events).await),
+                prompt = prompts.recv() => prompt.unwrap(),
+            };
+            assert_eq!(late.session_id, "delayed");
+            assert!(late.blocks.iter().any(|b| matches!(b, AcpContentBlock::Text { text } if text.contains("late output"))));
+            updates.send(AcpIncoming::Update { session_id: late.session_id, update: AcpNotification::TextChunk("Done".into()) }).unwrap();
+            late.responder.send(Ok(PromptResult::default())).unwrap();
+            step.await;
+        }
+        assert!(matches!(collect_events(events).await.last(), Some(Ok(StreamEvent::Completed { .. }))));
+        assert!(host.delayed_call_ids.is_empty());
+        assert_eq!(transport.start_count(), 1);
+        host.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn owned_detached_tool_survives_idle_and_pool_sweep_until_result_or_cancellation() {
         let _ = mixdog_rt::testing::tokens();
         for resume in [true, false] {
@@ -7629,6 +7696,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_host_reports_its_build_while_running_and_never_reuses_another_builds_transport() {
+        check_binary_switch(true).await;
+    }
+
+    #[tokio::test]
+    async fn a_resumable_follow_up_switches_to_the_selected_binary() {
+        check_binary_switch(false).await;
+    }
+
+    async fn check_binary_switch(change_system: bool) {
         let (first, mut first_prompts) = FakeAcpConnection::with_session_capabilities("first", false, true);
         let (second, mut second_prompts) = FakeAcpConnection::with_session_capabilities("second", false, true);
         let (in1, rx1) = mpsc::unbounded_channel();
@@ -7636,19 +7712,22 @@ mod tests {
         let (_tools1_tx, tools1) = mpsc::unbounded_channel();
         let (_tools2_tx, tools2) = mpsc::unbounded_channel();
         let transport = FakeAgyTransport::sequence(vec![
-            FakeSessionSlot { connection: first, incoming_rx: rx1, mcp_rx: tools1 },
+            FakeSessionSlot { connection: first.clone(), incoming_rx: rx1, mcp_rx: tools1 },
             FakeSessionSlot { connection: second, incoming_rx: rx2, mcp_rx: tools2 },
         ]);
         let mut host = AgyHost::with_transport(AgyHostTimers::default(), transport.clone());
         let running = Arc::clone(&host.running_binary);
         let mut history = vec![Message::new(Role::System, Content::Text("Sys".into()))];
         for (n, binary) in ["builds/1.5.9/agy", "builds/1.6.0/agy"].into_iter().enumerate() {
-            if n == 1 {
+            if n == 1 && change_system {
                 history[0] = Message::new(Role::System, Content::Text("Changed".into()));
             }
             history.push(Message::new(Role::User, Content::Text(format!("prompt {n}").into())));
             let mut params = make_step_params(history.clone(), sample_tools());
             params.binary = PathBuf::from(binary);
+            if n == 1 && !change_system {
+                assert!(matches!(plan_turn(host.ledger.as_ref(), &params.request), TurnPlan::Resume(_)));
+            }
             let (tx, rx) = mpsc::channel(32);
             let driver = async {
                 let call = tokio::select! {
@@ -7671,6 +7750,7 @@ mod tests {
             history.push(Message::new(Role::Assistant, Content::Text("ok".into())));
         }
         assert_eq!(transport.start_count(), 2);
+        assert!(first.was_shut_down());
         host.shutdown().await;
     }
 

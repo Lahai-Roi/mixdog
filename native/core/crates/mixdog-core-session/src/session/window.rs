@@ -341,16 +341,19 @@ pub(crate) fn wire_ranges(ranges: &[GrantRange]) -> Vec<WindowRange> {
 
 /// Whole units dropped from the far end (`front`: the oldest) until at most `rows` rows are left, never the last unit.
 fn trim(units: &mut Vec<StoredUnit>, rows: usize, front: bool) -> bool {
-    let mut trimmed = false;
-    while units.len() > 1 && units.iter().map(|unit| unit.items.len()).sum::<usize>() > rows.max(1) {
-        if front {
-            units.remove(0);
-        } else {
-            units.pop();
-        }
-        trimmed = true;
+    let mut total = units.iter().map(|unit| unit.items.len()).sum::<usize>();
+    let mut cut = 0;
+    while cut + 1 < units.len() && total > rows.max(1) {
+        let at = if front { cut } else { units.len() - cut - 1 };
+        total -= units[at].items.len();
+        cut += 1;
     }
-    trimmed
+    if front {
+        units.drain(..cut);
+    } else {
+        units.truncate(units.len() - cut);
+    }
+    cut != 0
 }
 
 /// The range `units` make: `None` when there are none.
@@ -478,26 +481,42 @@ fn preview_changed_params<'a>(
 fn preview_frame_len(id: &ThreadId, params: &ThreadWindowSetParams, held: &Grant, feed_id: &FeedId, demand: &Demand, include_units: bool) -> usize {
     let preview = preview_changed_params(id, params, held, demand, include_units);
     let epoch = FeedEpoch::from(WORST_CASE_EPOCH);
-    super::frames::frame(&super::frames::Note::new(WINDOW_CHANGED, &preview), feed_id, &epoch, u64::MAX).len()
+    let empty = super::frames::Note::new(WINDOW_CHANGED, &());
+    let envelope = super::frames::frame(&empty, feed_id, &epoch, u64::MAX).len() - empty.params.len();
+    let params_bytes = reads::json_bytes(&preview);
+    assert_ne!(params_bytes, 0, "window params must serialize");
+    envelope + params_bytes
 }
 
-fn drop_one_unit(wanted: &mut Wanted) -> bool {
-    let Some(units) = wanted.units.as_mut() else { return false };
-    let (cut_older, cut_newer) = if wanted.keep > 0 {
-        units.remove(0);
-        wanted.keep -= 1;
-        (true, false)
-    } else if units.len() > 1 {
-        units.pop();
-        (false, true)
-    } else {
-        return false;
-    };
-    let (reaches_start, reaches_end) = (wanted.range.older.is_none() && !cut_older, wanted.range.newer.is_none() && !cut_newer);
-    if let Some(range) = range_of(&wanted.range.id, units, reaches_start, reaches_end) {
+fn trim_optional(wanted: &mut Wanted, mut bytes: usize, limit: usize, exact_frame: bool) -> usize {
+    let Some(units) = wanted.units.as_mut() else { return bytes };
+    let (mut lo, mut hi) = (0, units.len());
+    let (mut reaches_start, mut reaches_end) = (wanted.range.older.is_none(), wanted.range.newer.is_none());
+    while hi > lo + 1 && bytes > limit {
+        let (dropped, changed, position) = if lo < wanted.keep {
+            lo += 1;
+            reaches_start = false;
+            (&units[lo - 1], &mut wanted.range.older, &units[lo].position)
+        } else {
+            hi -= 1;
+            reaches_end = false;
+            (&units[hi], &mut wanted.range.newer, &units[hi - 1].position)
+        };
+        if exact_frame {
+            bytes -= dropped.encoded_bytes() + 1 + reads::json_bytes(&edge(changed));
+            *changed = Some(Arc::clone(position));
+            bytes += reads::json_bytes(&edge(changed));
+        } else {
+            bytes -= dropped.bytes + 1;
+        }
+    }
+    if let Some(range) = range_of(&wanted.range.id, &units[lo..hi], reaches_start, reaches_end) {
         wanted.range = range;
     }
-    true
+    units.truncate(hi);
+    units.drain(..lo);
+    wanted.keep -= lo;
+    bytes
 }
 
 fn optional_units_bytes(units: &[StoredUnit], keep: usize) -> usize {
@@ -524,29 +543,20 @@ pub(crate) fn fit_demand(
     let mut optional_room = budget.saturating_sub(base_envelope.saturating_add(required_anchor_bytes));
     // Pass 2: allocate remaining room to optional units across ranges, keeping every range's anchor intact.
     for wanted in demand.ranges.iter_mut() {
-        let Some(units) = wanted.units.as_mut() else { continue };
-        let (mut cut_older, mut cut_newer) = (false, false);
-        while optional_units_bytes(units, wanted.keep) > optional_room {
-            if wanted.keep > 0 {
-                units.remove(0);
-                wanted.keep -= 1;
-                cut_older = true;
-            } else if units.len() > 1 {
-                units.pop();
-                cut_newer = true;
-            } else {
+        let Some(units) = wanted.units.as_ref() else { continue };
+        let optional = optional_units_bytes(units, wanted.keep);
+        optional_room = optional_room.saturating_sub(trim_optional(wanted, optional, optional_room, false));
+    }
+    // Pass 3: enforce the exact serialized frame length against `budget` after continuation edges settle.
+    let mut frame_bytes = preview_frame_len(id, params, held, feed_id, demand, true);
+    if frame_bytes > budget {
+        for wanted in demand.ranges.iter_mut().rev() {
+            frame_bytes = trim_optional(wanted, frame_bytes, budget, true);
+            if frame_bytes <= budget {
                 break;
             }
         }
-        optional_room = optional_room.saturating_sub(optional_units_bytes(units, wanted.keep));
-        let (reaches_start, reaches_end) = (wanted.range.older.is_none() && !cut_older, wanted.range.newer.is_none() && !cut_newer);
-        if let Some(range) = range_of(&wanted.range.id, units, reaches_start, reaches_end) {
-            wanted.range = range;
-        }
-    }
-    // Pass 3: enforce the exact serialized frame length against `budget` after continuation edges settle.
-    while preview_frame_len(id, params, held, feed_id, demand, true) > budget {
-        if !demand.ranges.iter_mut().rev().any(drop_one_unit) {
+        if preview_frame_len(id, params, held, feed_id, demand, true) > budget {
             return Err(invalid("want", "ranges whose records fit one window change"));
         }
     }
@@ -1301,6 +1311,33 @@ mod tests {
             base_window_version: 1,
             want: mixdog_app_protocol::v2::thread::WindowWant { ranges: Vec::new(), pinned: Vec::new(), follow_tail: false },
         }
+    }
+
+    #[test]
+    fn refit_counts_escaped_edges_and_stops_at_the_exact_wire_boundary() {
+        let params = test_params("req\"한글".into());
+        let held = Grant { version: 1, lineage: 1, ranges: Vec::new(), tail_from: None };
+        let feed = FeedId::from("feed_window_edges");
+        let units: Vec<_> = (1..=5)
+            .map(|n| StoredUnit::unmeasured(n, format!("h1:0:\"\\한글{n}"), tool_unit(n, "u", "c").items))
+            .collect();
+        let make = |units: Vec<StoredUnit>, keep, start, end| {
+            let range = range_of("r", &units, start, end).unwrap();
+            Demand { ranges: vec![Wanted { range, units: Some(units), keep }], tail_from: None }
+        };
+        let expected = make(units[2..4].to_vec(), 0, false, false);
+        let epoch = FeedEpoch::from(WORST_CASE_EPOCH);
+        let encoded = |demand: &Demand| {
+            let preview = preview_changed_params(&params.thread_id, &params, &held, demand, true);
+            super::super::frames::frame(&super::super::frames::Note::new(WINDOW_CHANGED, &preview), &feed, &epoch, u64::MAX)
+        };
+        let expected_frame = encoded(&expected);
+        let mut demand = make(units, 2, true, true);
+        fit_demand(&params.thread_id, &params, &held, &feed, &mut demand, expected_frame.len()).expect("exact fit");
+        assert_eq!(encoded(&demand), expected_frame);
+        fit_demand(&params.thread_id, &params, &held, &feed, &mut demand, expected_frame.len() - 1).expect("anchor fits");
+        assert_eq!(demand.ranges[0].units.as_ref().unwrap().len(), 1);
+        assert_eq!(demand.ranges[0].range.first, 3);
     }
 
     #[test]

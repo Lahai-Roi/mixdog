@@ -8,6 +8,7 @@ use mixdog_core_api::call::CoreRequest;
 use mixdog_core_api::ids::Method;
 use mixdog_core_api::ids::OpId;
 use mixdog_core_api::ids::ThreadId;
+use mixdog_core_api::ids::TurnId;
 use mixdog_core_ports::ports::threads::FencedPatch;
 use mixdog_core_ports::ports::threads::RunFence;
 use mixdog_core_ports::ports::threads::ThreadState;
@@ -175,8 +176,7 @@ pub const IDLE_SWEEP_REASON: &str = "idle-sweep";
 /// queued input goes (`_dropPendingMessageState`) and its read caches are released
 /// (`releaseSessionReadCaches`: pure caches a resumed turn rebuilds; the stored snapshots stay).
 /// The queue goes before the abort: an aborted turn that settled before the drop would start the
-/// next queued entry. The abort always takes effect (it does not go through the control lane); a
-/// turn that ended meanwhile is the only reason it is not delivered.
+/// next queued entry. `stopped` hears only the abort this close won, before another turn can start.
 pub(crate) async fn stop_session_work(
     directory: &SessionDirectory,
     shells: &dyn OwnedShells,
@@ -184,10 +184,12 @@ pub(crate) async fn stop_session_work(
     thread: &ThreadId,
     reason: &str,
     caller: &'static str,
-) {
+    stopped: impl FnOnce(&TurnId),
+) -> bool {
     shells.cancel_owned(thread);
-    abort_and_drop(directory, thread, reason, caller).await;
+    let aborted = abort_and_drop(directory, thread, reason, caller, stopped).await;
     read_state.release_session(thread.as_str());
+    aborted
 }
 
 /// [`stop_session_work`] of a thread a close found idle, done only if it still is: decided at the thread's start gate, so a
@@ -220,15 +222,33 @@ pub(crate) fn stop_idle_work(
     stopped.is_some()
 }
 
-async fn abort_and_drop(directory: &SessionDirectory, thread: &ThreadId, reason: &str, caller: &'static str) {
-    let Some(handle) = directory.handle(thread) else { return };
+async fn abort_and_drop(directory: &SessionDirectory, thread: &ThreadId, reason: &str, caller: &'static str, stopped: impl FnOnce(&TurnId)) -> bool {
+    let Some(handle) = directory.handle(thread) else { return false };
     handle.cell.abort_compaction(&mixdog_agent::cancel::Abort::close_session(thread.as_str(), reason));
     let queued: Vec<String> = handle.cell.queued.load().iter().cloned().collect();
     drop_queued(&handle, thread, queued, caller, "close").await;
-    if let Some(run) = handle.cell.run.load_full() {
-        // The only error is a turn that ended since the load above.
-        let _ = handle.cell.abort(&run.turn, &mixdog_agent::cancel::Abort::close_session(thread.as_str(), reason));
+    abort_running(&handle, None, reason, stopped)
+}
+
+pub(super) fn abort_running(handle: &super::SessionHandle, expected: Option<&TurnId>, reason: &str, stopped: impl FnOnce(&TurnId)) -> bool {
+    let Some(run) = handle.cell.run.load_full().filter(|run| expected.is_none_or(|turn| turn == &run.turn)) else { return false };
+    let abort = mixdog_agent::cancel::Abort::close_session(handle.id.as_str(), reason);
+    // The run leaves this gate before its published handle disappears. Do not re-enter it through abort_first.
+    let won = handle.cell.stop_latches.while_running(&handle.id, &run.turn, || {
+        if run.cancel.is_aborted() {
+            return false;
+        }
+        run.cancel.abort_with(&abort);
+        if run.cancel.reason() != abort.message {
+            return false;
+        }
+        stopped(&run.turn);
+        true
+    });
+    if won.is_some() {
+        let _ = handle.cell.ctl_tx.try_send(Ctl::Abort { turn: run.turn.clone() });
     }
+    won == Some(true)
 }
 
 /// Drops each of `queued` from the thread's queue without restoring it, as `caller`; `when` names the stop in the log of an
@@ -309,7 +329,7 @@ impl SessionClose {
     /// What a landed close (`end`: a tombstone or a detach) does to the runtime: its work stops, its side checkouts and
     /// provider connections go and the actor learns the thread is closed.
     async fn teardown(&self, thread: &ThreadId, reason: &str, end: crate::session::turn_ops::SideEnd) {
-        stop_session_work(&self.directory, &*self.shells, &self.read_state, thread, reason, "session-close").await;
+        stop_session_work(&self.directory, &*self.shells, &self.read_state, thread, reason, "session-close", |_| {}).await;
         self.directory.deps().side.forget(thread, end);
         self.providers.release_session(thread.as_str());
         self.directory.deps().deletion.release_mcp_scope(thread.as_str());
