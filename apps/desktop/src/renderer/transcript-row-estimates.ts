@@ -42,39 +42,84 @@ function textOf(item: TranscriptItem | undefined): string {
   return typeof item?.text === 'string' ? item.text : '';
 }
 
+const markdownByItem = new WeakMap<TranscriptItem, { text: string; features: string }>();
+const shapesByRow = new WeakMap<TranscriptRowModel, { text: string; shape: string }>();
+
+const FENCE = /^[^\S\r\n\u2028\u2029]*(?:```|~~~)/gm;
+const TABLE = /^[^\S\r\n\u2028\u2029]*\|.*\|\s*$/gm;
+const LIST = /^[^\S\r\n\u2028\u2029]*(?:[-*+]|\d+[.)])\s+/gm;
+const HEADING = /^[^\S\r\n\u2028\u2029]*#{1,6}\s/gm;
+const CONTENT = /\S/g;
+const BREAK = /\n\s*\n/g;
+
+function countBlocks(text: string, pattern: RegExp, saturated = 8): number {
+  pattern.lastIndex = 0;
+  let count = 0;
+  while (count < saturated && pattern.test(text)) count += 1;
+  return count;
+}
+
+function paragraphCount(text: string): number {
+  CONTENT.lastIndex = 0;
+  let count = 0;
+  while (count < 8 && CONTENT.test(text)) {
+    count += 1;
+    BREAK.lastIndex = CONTENT.lastIndex;
+    if (!BREAK.test(text)) break;
+    CONTENT.lastIndex = BREAK.lastIndex;
+  }
+  return count;
+}
+
+function bucket(count: number): number {
+  if (count === 0) return 0;
+  if (count < 3) return 1;
+  return count < 8 ? 2 : 3;
+}
+
 /** Markdown block features that change a reply's height beyond its length. */
-function markdownFeatures(text: string): string {
-  const fences = (text.match(/^\s*(```|~~~)/gm)?.length ?? 0) >> 1;
-  const tableRows = text.match(/^\s*\|.*\|\s*$/gm)?.length ?? 0;
-  const listItems = text.match(/^\s*(?:[-*+]|\d+[.)])\s+/gm)?.length ?? 0;
-  const headings = text.match(/^\s*#{1,6}\s/gm)?.length ?? 0;
-  const paragraphs = text.split(/\n\s*\n/).filter((part) => part.trim()).length;
-  const bucket = (count: number) => {
-    if (count === 0) return 0;
-    if (count < 3) return 1;
-    return count < 8 ? 2 : 3;
-  };
-  return `${Math.min(fences, 3)}${bucket(tableRows)}${bucket(listItems)}${bucket(headings)}${bucket(paragraphs)}`;
+function markdownFeatures(item: TranscriptItem, text: string): string {
+  const held = markdownByItem.get(item);
+  if (held?.text === text) return held.features;
+  const fences = countBlocks(text, FENCE, 6) >> 1;
+  const tableRows = countBlocks(text, TABLE);
+  const listItems = countBlocks(text, LIST);
+  const headings = countBlocks(text, HEADING);
+  const paragraphs = paragraphCount(text);
+  const features = `${fences}${bucket(tableRows)}${bucket(listItems)}${bucket(headings)}${bucket(paragraphs)}`;
+  if (item) markdownByItem.set(item, { text, features });
+  return features;
 }
 
 /** Coarse content signature: rows with one shape render to similar heights. */
 export function transcriptRowShape(row: TranscriptRowModel): string {
+  const text = row._tag === 'UserMessage' || row._tag === 'AssistantPart' ? textOf(row.item) : '';
+  const held = shapesByRow.get(row);
+  if (held?.text === text) return held.shape;
+  const shape = shapeOf(row, text);
+  shapesByRow.set(row, { text, shape });
+  return shape;
+}
+
+function shapeOf(row: TranscriptRowModel, text: string): string {
   switch (row._tag) {
     case 'TurnGap':
     case 'Thinking':
       return row._tag;
     case 'UserMessage': {
-      const text = textOf(row.item);
-      const lines = Math.min(8, text.split('\n').length);
+      let lines = 1;
+      for (let at = -1; lines < 8; lines += 1) {
+        at = text.indexOf('\n', at + 1);
+        if (at < 0) break;
+      }
       // A steer line (waiting, sending or read) adds one fixed-height line.
       const steerLine = row.item?.steer || row.item?.steered === true || row.item?.fromQueue === true ? 1 : 0;
       return `user:${lengthBucket(text)}:${lines}:${row.attachedUser ? 1 : 0}:${steerLine}`;
     }
     case 'AssistantPart': {
-      const text = textOf(row.item);
       // A room's typing bubble, quiet pass and speech are all empty-or-short
       // notices of very different heights: one shape would blend them.
-      return `reply:${row.item?.kind ?? ''}${row.item?.room?.kind ? `/${row.item.room.kind}` : ''}:${lengthBucket(text)}:${markdownFeatures(text)}:${row.completion ? 1 : 0}:${row.turnChanges ? 1 : 0}`;
+      return `reply:${row.item?.kind ?? ''}${row.item?.room?.kind ? `/${row.item.room.kind}` : ''}:${lengthBucket(text)}:${markdownFeatures(row.item, text)}:${row.completion ? 1 : 0}:${row.turnChanges ? 1 : 0}`;
     }
     case 'ToolActivity': {
       const count = row.items.length;
@@ -252,6 +297,7 @@ export function createTranscriptRowHeightStore(
       if (!row || !(width > 0)) return deterministicRowBasePrior(row, surface) ?? TRANSCRIPT_ROW_ESTIMATE;
       const known = keys.get(keyAt(row, width, surface, variant));
       if (known !== undefined) return known;
+      if (!medians.size) return deterministicRowBasePrior(row, surface) ?? TRANSCRIPT_ROW_ESTIMATE;
       return (
         medians.get(shapeAt(row, width, surface, variant)) ??
         medians.get(kindAt(row, width, surface, variant)) ??
@@ -261,7 +307,10 @@ export function createTranscriptRowHeightStore(
     },
     knows(row, width, surface, variant) {
       if (!row || !(width > 0)) return false;
-      return keys.has(keyAt(row, width, surface, variant)) || medians.has(shapeAt(row, width, surface, variant));
+      return (
+        keys.has(keyAt(row, width, surface, variant)) ||
+        (medians.size > 0 && medians.has(shapeAt(row, width, surface, variant)))
+      );
     },
     remembers(row, width, surface, variant) {
       return width > 0 && keys.has(keyAt(row, width, surface, variant));

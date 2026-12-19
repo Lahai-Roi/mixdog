@@ -1,5 +1,5 @@
 import { type MutableRefObject, type RefObject, useCallback, useEffect, useLayoutEffect, useRef } from 'react';
-import { handoffLinesAt, roomPassIsQuiet, routineReplyIsQuiet, taskReportHidden } from './agent-chat-place';
+import { handoffVariantAt, roomPassIsQuiet, routineReplyIsQuiet } from './agent-chat-place';
 import { holdsAskUser } from './ask-user-record';
 import { browserOpenedPage, savedSignInSites } from './browser-peek-line';
 import { connectorCardIds } from './connectors-model';
@@ -25,13 +25,10 @@ const variesWithContext = (row: TranscriptRowModel | undefined) =>
 export function transcriptRowVariant(
   rows: readonly TranscriptRowModel[],
   index: number,
-  /** Sessions waiting for the user now: a wait report shows only for them. */
-  waiting: ReadonlySet<string>
+  _waiting: ReadonlySet<string>
 ): string {
   if (!variesWithContext(rows[index])) return '';
-  if (taskReportHidden(rows, index, waiting)) return 'hidden';
-  const lines = handoffLinesAt(rows, index).length;
-  return lines ? `lines:${lines}` : '';
+  return handoffVariantAt(rows, index);
 }
 
 const paintsNothing = (row: TranscriptRowModel, variant: string, surface: TranscriptRowSurface) =>

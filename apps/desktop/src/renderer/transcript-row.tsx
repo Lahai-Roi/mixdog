@@ -213,7 +213,8 @@ function extractWebhookPayload(text: string): { text: string; payload: string } 
 export function userTranscriptDisplayText(item: TranscriptItem): string {
   // A bot's message shows what it said, not the envelope it travelled in.
   const said = item.fromAgent ? stripAgentMessageEnvelope(item.text) : String(item.text || '');
-  return stripInjectedDisplayText(stripSessionEnvelope(said))
+  const body = said.startsWith('#') ? stripSessionEnvelope(said) : said;
+  return (body.includes('<') ? stripInjectedDisplayText(body) : body)
     .replace(/[ \t]+\r?\n/g, '\n')
     .replace(/\r?\n{3,}/g, '\n\n')
     .trim();

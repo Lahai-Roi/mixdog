@@ -13,7 +13,7 @@ const FLAG_TEXT = 2;
 
 export function encodeRelayBinaryFrame({ clientId, data, droppable = false, text = false }) {
   const id = Buffer.from(String(clientId || ''), 'utf8');
-  const payload = Buffer.from(data);
+  const payload = Buffer.isBuffer(data) ? data : Buffer.from(data);
   if (id.length < 1 || id.length > 64) throw new TypeError('clientId is invalid.');
   const frame = Buffer.allocUnsafe(HEADER_BYTES + id.length + payload.length);
   MAGIC.copy(frame, 0);
@@ -24,19 +24,24 @@ export function encodeRelayBinaryFrame({ clientId, data, droppable = false, text
   return frame;
 }
 
-export function decodeRelayBinaryFrame(raw) {
-  const frame = Buffer.from(raw);
+export function decodeRelayBinaryFrame(raw, { borrow = false } = {}) {
+  const frame = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
   if (frame.length < HEADER_BYTES + 1 || !frame.subarray(0, 4).equals(MAGIC)) return null;
   const idLength = frame[5];
   if (idLength < 1 || idLength > 64 || frame.length < HEADER_BYTES + idLength) return null;
   const clientId = frame.subarray(HEADER_BYTES, HEADER_BYTES + idLength).toString('utf8');
   if (!isRoutingId(clientId)) return null;
+  // A queued slice must not pin an unrelated receive slab on the phone's payload budget.
+  const whole = borrow && Buffer.isBuffer(raw) && raw.byteOffset === 0 && raw.byteLength === raw.buffer.byteLength;
+  const start = HEADER_BYTES + idLength;
+  const data = whole ? frame.subarray(start) : Buffer.allocUnsafeSlow(frame.length - start);
+  if (!whole) frame.copy(data, 0, start);
   return {
     clientId,
     droppable: (frame[4] & FLAG_DROPPABLE) === FLAG_DROPPABLE,
     // Older senders never set this bit, so an old frame decodes exactly as it
     // did before: `text` is false and `data` stays bytes.
     text: (frame[4] & FLAG_TEXT) === FLAG_TEXT,
-    data: frame.subarray(HEADER_BYTES + idLength),
+    data,
   };
 }

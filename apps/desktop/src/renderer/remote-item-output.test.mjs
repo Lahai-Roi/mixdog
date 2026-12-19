@@ -45,3 +45,20 @@ test('the whole output is fetched from the core by item id, and a stored large f
 test('a row the core no longer has reads as nothing', async () => {
   assert.equal(await readWholeToolOutput({ call: async () => ({ items: [] }) }, 't1', 'i1'), null);
 });
+
+test('one whole-output request downloads repeated text blobs once, not once per field', async () => {
+  const ref = () => ({ blob: { digest: 'd1', bytes: 8, mediaType: 'text/plain' } });
+  let reads = 0;
+  const reader = {
+    call: async () => ({ items: [{ ...wireItem, output: ref(), run: { result: ref(), rawResult: ref() } }] }),
+    readBlob: async () => {
+      reads++;
+      return new TextEncoder().encode('raw body');
+    },
+  };
+  const expected = { id: 'i1', result: 'raw body', rawResult: 'raw body' };
+  assert.deepEqual(await readWholeToolOutput(reader, 't1', 'i1'), expected);
+  assert.equal(reads, 1);
+  assert.deepEqual(await readWholeToolOutput(reader, 't1', 'i1'), expected);
+  assert.equal(reads, 2, 'no data held over to a later request');
+});

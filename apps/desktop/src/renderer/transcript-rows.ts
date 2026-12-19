@@ -228,10 +228,10 @@ function toolActivityRowKey(
   pending: readonly PendingToolActivityItem[]
 ): string {
   const first = pending[0] as PendingToolActivityItem;
-  const ids = pending
-    .map(({ item }) => item?.id)
-    .filter((id) => id !== undefined && id !== null)
-    .map(String);
+  const ids: string[] = [];
+  for (const { item } of pending) {
+    if (item?.id != null) ids.push(String(item.id));
+  }
   const own = `${transcriptRowKey(sessionKey, first.item, first.index)}:tool-activity`;
   if (ids.length === 0) return own;
   const memory = builder.groupKeyMemory;
@@ -527,7 +527,7 @@ export function createSettledProjector(): { project(input: SettledTranscriptInpu
       const facts = turns.get(turnKey);
       let next: TurnFacts = facts ?? { first: index, lastAssistant: undefined, dones: NO_DONES, lastEnd: undefined };
       if (item?.kind === 'assistant' && isVisibleTranscriptItem(item)) next = { ...next, lastAssistant: index };
-      else if (item?.kind === 'tool' && isVisibleTranscriptItem(item) && next.lastAssistant !== undefined) {
+      else if (item?.kind === 'tool' && next.lastAssistant !== undefined && isVisibleTranscriptItem(item)) {
         // A visible tool round after a preamble leaves no trailing reply for turndone to fold back onto.
         next = { ...next, lastAssistant: undefined };
       } else if (item?.kind === 'turndone') {
@@ -536,7 +536,7 @@ export function createSettledProjector(): { project(input: SettledTranscriptInpu
           : { ...next, lastEnd: index };
       }
       if (next !== facts) {
-        if (!turnsBefore.has(turnKey)) turnsBefore.set(turnKey, facts);
+        if (kept > 0 && !turnsBefore.has(turnKey)) turnsBefore.set(turnKey, facts);
         turns.set(index, turnKey, next);
       }
       if (failedTurns.has(turnKey)) reaches(next.first);
@@ -556,14 +556,15 @@ export function createSettledProjector(): { project(input: SettledTranscriptInpu
             ? item.checkpointId
             : promptCheckpoints.get(turnKey);
         if (checkpointId) {
-          if (!ownersBefore.has(checkpointId)) ownersBefore.set(checkpointId, cardOwners.get(checkpointId));
+          if (kept > 0 && !ownersBefore.has(checkpointId)) ownersBefore.set(checkpointId, cardOwners.get(checkpointId));
           cardOwners.set(index, checkpointId, index);
           endCheckpoints.set(index, index, checkpointId);
           ends.push(index);
         }
       }
     }
-    for (const item of oldItems.slice(kept)) {
+    for (let index = kept; index < oldItems.length; index += 1) {
+      const item = oldItems[index];
       if (item?.id != null && !itemIds.has(item.id)) groupKeyMemory.delete(String(item.id));
     }
     // A turn's end folds into its last reply, and moves there when the reply or the ends change.
@@ -600,7 +601,7 @@ export function createSettledProjector(): { project(input: SettledTranscriptInpu
     }
     // And only while no visible prompt follows it: the cards between the last prompt before and the last one now.
     const lastPrompt = visiblePrompts.at(-1) ?? -1;
-    if (lastPrompt !== promptBefore) {
+    if (kept > 0 && lastPrompt !== promptBefore) {
       const low = Math.min(lastPrompt, promptBefore);
       const high = Math.max(lastPrompt, promptBefore);
       for (let at = ends.length - 1; at >= 0 && (ends[at] as number) > low; at -= 1) {
@@ -700,20 +701,21 @@ export function createSettledProjector(): { project(input: SettledTranscriptInpu
       if (facts.lastEnd !== finalDone) return null;
       let card: TurnChangesRef | undefined;
       for (let at = facts.dones.length - 1; at >= 0 && !card; at -= 1) card = cardAt(facts.dones[at] as number);
-      const replies: string[] = [];
+      let copyText: string | undefined;
       for (let at = facts.first; at <= index; at += 1) {
         const reply = items[at];
         if (reply?.kind === 'assistant' && keyAt(at) === turnKey && isVisibleTranscriptItem(reply)) {
-          replies.push(String(reply.text || ''));
+          const text = String(reply.text || '');
+          copyText = copyText === undefined ? text : `${copyText}\n\n${text}`;
         }
       }
-      return { completion: items[finalDone], card, copyText: replies.join('\n\n') };
+      return { completion: items[finalDone], card, copyText: copyText ?? '' };
     };
     let pendingToolActivity: PendingToolActivityItem[] = [];
     // Each failed turn's last row placed so far: the fallback failure row's item.
     const lastShownByTurn = new Map<string, TranscriptItem>();
     const pushContentItem = (item: TranscriptItem, index: number, turnKey: string) => {
-      const closed = closing(index, turnKey);
+      const closed = item.kind === 'assistant' ? closing(index, turnKey) : null;
       pushBuilderItem(
         builder,
         sessionKey,
@@ -727,6 +729,7 @@ export function createSettledProjector(): { project(input: SettledTranscriptInpu
       if (failed(turnKey)) lastShownByTurn.set(turnKey, item);
     };
     const flushToolActivity = () => {
+      if (pendingToolActivity.length === 0) return;
       pushToolActivity(builder, sessionKey, pendingToolActivity);
       pendingToolActivity = [];
     };
@@ -775,7 +778,7 @@ export function createSettledProjector(): { project(input: SettledTranscriptInpu
       }
       const item = items[index] as TranscriptItem;
       const turnKey = keyAt(index);
-      if (workerOpenOf(item)) workerOpens = true;
+      if (prior && !workerOpens && workerOpenOf(item)) workerOpens = true;
       placeItem(item, index, turnKey);
       // A turn that failed without ever emitting a completion marker still owes
       // the reader one status row where it ends, whatever its last item shows.
@@ -864,7 +867,7 @@ export function appendLiveTranscriptRows({
   turnRunning?: boolean;
 }): TranscriptRowModel[] {
   const builder: TranscriptRowBuilder = {
-    rows: [...settled.rows],
+    rows: settled.rows.slice(),
     currentTurnKey: settled.currentTurnKey,
     previousRowWasUser: settled.previousRowWasUser,
     toolGroupKeys: new Set(),
@@ -903,7 +906,7 @@ export function appendLiveTranscriptRows({
       sessionKey,
       steerItems.length ? builder.currentTurnKey : activeTurnKey,
       prior?.at(-1),
-      steerItems.length && opening ? builder.currentTurnKey : runTurnKey(builder.rows, activeTurnKey)
+      steerItems.length && opening ? undefined : activeTurnKey
     );
   }
   settledUnder.set(builder.rows, { rows: settled.rows, opened });
@@ -915,6 +918,8 @@ export function appendLiveTranscriptRows({
       if (at >= 0 && at < kept && builder.rows[at] !== prior[at]) kept = at;
     }
     noteCarried(builder.rows, prior, kept);
+  } else {
+    noteCarried(builder.rows, settled.rows, opened < 0 ? settled.rows.length : Math.min(opened, settled.rows.length));
   }
   return builder.rows;
 }
@@ -969,13 +974,15 @@ function pushThinkingRow(
   turnKey: string,
   held?: TranscriptRowModel,
   /** The running turn the band stands for: its identity while messages queue under it and leave. */
-  keyTurn = turnKey
+  activeTurnKey?: string
 ): void {
-  beginBuilderTurn(builder, sessionKey, turnKey);
   // A band that stood in the list before is the same row for as long as one is shown: the turn it stands for is renamed
   // by its end, and passes to the turn that follows with no pause.
   const stands = held?._tag === 'Thinking' && held.key.startsWith(`${sessionKey}:thinking:`);
-  const key = stands ? held.key : thinkingRowKey(sessionKey, keyTurn);
+  const key = stands
+    ? held.key
+    : thinkingRowKey(sessionKey, activeTurnKey === undefined ? turnKey : runTurnKey(builder.rows, activeTurnKey));
+  beginBuilderTurn(builder, sessionKey, turnKey);
   builder.rows.push(
     held?._tag === 'Thinking' && held.key === key && held.turnKey === turnKey
       ? held

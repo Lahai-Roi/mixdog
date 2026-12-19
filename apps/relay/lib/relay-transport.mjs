@@ -290,6 +290,9 @@ export function trackLegIngress(socket, rawSocket, options = {}) {
     announced: false,
     // One entry per message that completed on the wire, in delivery order.
     announcedQueue: [],
+    reservedQueue: [],
+    reservedCompleted: 0,
+    overflowDeliveries: 0,
     progressAt: Date.now(),
     waitingSince: 0,
     ceiling,
@@ -326,7 +329,8 @@ function consumeIngressBytes(socket, chunk) {
   while (offset < chunk.length) {
     if (state.payloadRemaining > 0) {
       const take = Math.min(state.payloadRemaining, chunk.length - offset);
-      captureIngressHead(state, chunk, offset, take);
+      // Only a later fragment or a transport refusal in progress can still need the routing head.
+      if (!state.control && (!state.fin || state.refusalDue)) captureIngressHead(state, chunk, offset, take);
       state.payloadSeen += take;
       state.payloadRemaining -= take;
       offset += take;
@@ -370,7 +374,7 @@ function decodeFrameHeader(header) {
     opcode: header[0] & 0x0f,
     fin: (header[0] & 0x80) === 0x80,
     length,
-    mask: (header[1] & 0x80) === 0x80 ? Buffer.from(header.subarray(cursor, cursor + 4)) : null,
+    mask: (header[1] & 0x80) === 0x80 ? header.subarray(cursor, cursor + 4) : null,
   };
 }
 
@@ -442,7 +446,14 @@ function finishIngressFrame(socket) {
   flushIngressRefusal(socket, true);
   if (!state.fin) return;
   state.announcedQueue.push(state.announced);
-  if (state.announcedQueue.length > MAX_ANNOUNCED_QUEUE) state.announcedQueue.shift();
+  const needed = state.pending > state.window;
+  state.reservedQueue.push(needed);
+  if (needed) state.reservedCompleted += 1;
+  if (state.announcedQueue.length > MAX_ANNOUNCED_QUEUE) {
+    state.announcedQueue.shift();
+    if (state.reservedQueue.shift()) state.reservedCompleted -= 1;
+    state.overflowDeliveries += 1;
+  }
   state.announced = false;
   // The bytes stop being in flight here; the reservation goes back on delivery.
   state.pending = 0;
@@ -522,8 +533,15 @@ export function noteIngressDelivery(socket) {
   const state = socket.ingress;
   if (!state) return false;
   state.progressAt = Date.now();
-  releaseIngressReservation(socket);
-  return state.announcedQueue.length > 0 ? state.announcedQueue.shift() : false;
+  let announced = false;
+  if (state.overflowDeliveries > 0) {
+    state.overflowDeliveries -= 1;
+  } else {
+    if (state.reservedQueue.shift()) state.reservedCompleted -= 1;
+    announced = state.announcedQueue.shift() ?? false;
+  }
+  if (!state.overflowDeliveries && !state.reservedCompleted && state.pending <= state.window) releaseIngressReservation(socket);
+  return announced;
 }
 
 /** A leg that goes away (or is cut) hands its slice of the pool back, and the
@@ -537,6 +555,10 @@ export function releaseIngressLeg(socket) {
     if (index >= 0) ingressWaiting.splice(index, 1);
   }
   state.pending = 0;
+  state.reservedQueue.length = 0;
+  state.reservedCompleted = 0;
+  state.announcedQueue.length = 0;
+  state.overflowDeliveries = 0;
   socket.legPausedIngress = false;
   applyLegFlow(socket);
   releaseIngressReservation(socket);
@@ -596,6 +618,12 @@ export function sendToPhone(phone, data, droppable, pressure = 'cut') {
   return true;
 }
 
+export function resetPhoneUplink(phone) {
+  phone.uplinkBytes = 0;
+  phone.uplinkEpoch = (phone.uplinkEpoch || 0) + 1;
+  resumeLeg(phone);
+}
+
 /** Phone -> desktop: bytes are charged to the desktop socket, the pause applies to the producing phone leg and is lifted by its flush. */
 export function sendUplink(phone, desktop, payload) {
   if (!desktop || desktop.readyState !== desktop.OPEN) return false;
@@ -613,9 +641,14 @@ export function sendUplink(phone, desktop, payload) {
     return false;
   }
   phone.uplinkBytes = queued + size;
+  const phoneEpoch = phone.uplinkEpoch;
   const release = chargeFrame(desktop, size);
+  let settled = false;
   const settle = () => {
+    if (settled) return;
+    settled = true;
     release();
+    if (phone.uplinkEpoch !== phoneEpoch) return;
     phone.uplinkBytes = Math.max(0, (phone.uplinkBytes || 0) - size);
     if ((phone.uplinkBytes || 0) <= UPLINK_PAUSE_BYTES) resumeLeg(phone);
   };

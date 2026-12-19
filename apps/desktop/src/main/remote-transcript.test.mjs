@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import { mergeToolRows, mergeToolRowsFrom, rowsHeldFrom } from '../../../../packages/protocol-client/src/rows.ts';
 import {
   REMOTE_OUTPUT_TRUNCATED_FIELD,
   REMOTE_PROMPT_HISTORY_BUDGET_CHARS,
@@ -86,6 +87,47 @@ test('the cut never splits a surrogate pair and is stable for an unchanged row',
   assert.doesNotMatch(result, /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u);
   const snapshot = toolSnapshot();
   assert.equal(remoteTranscriptSnapshot(snapshot).items[1], remoteTranscriptSnapshot(snapshot).items[1]);
+});
+
+test('an output-only tool keeps its preview in history and can be read in full as a result', () => {
+  const output = `1\n2\n3\n4\n5\n6\n${'x'.repeat(10_000)}\nend`;
+  const tool = { kind: 'tool', id: 't', tool: 'shell', output };
+  const source = { items: [tool] };
+  const [tail] = remoteTranscriptSnapshot(source).items;
+  const [past] = remoteTranscriptSnapshot(source, 1).items;
+  assert.equal(past.output, '1\n2\n3\n4\n5\n6');
+  assert.equal(past.remoteOutputTruncated, output.length);
+  assert.equal(past.remoteOutputNotes.output.omitted, output.length - past.output.length);
+  assert.ok(tail.output.endsWith('\nend'));
+  assert.equal(tail.output.length, REMOTE_TOOL_OUTPUT_CAP_CHARS);
+  assert.deepEqual(remoteToolOutput(source, 't'), { id: 't', result: output });
+  const [changed] = remoteTranscriptSnapshot({ items: [{ ...tool, output: output.replace('x', 'y') }] }, 1).items;
+  assert.notEqual(past.remoteOutputRevision, changed.remoteOutputRevision);
+});
+
+test('a phone merge carries only its projected prefix, never a private source or a different role', () => {
+  const raw = [
+    { kind: 'user', id: 'a', text: 'first', providerReplay: ['private'] },
+    { kind: 'tool', id: 'b', name: 'read', result: LONG },
+    { kind: 'assistant', id: 'c', text: 'last' },
+  ];
+  const first = mergeToolRows(raw);
+  const shown = remoteTranscriptSnapshot({ items: first }).items;
+  const next = mergeToolRowsFrom(first, [...raw, { kind: 'user', id: 'd', text: 'extra' }], raw.length);
+  const appended = remoteTranscriptSnapshot({ items: next }).items;
+  assert.equal(rowsHeldFrom(appended, shown), 3);
+  assert.equal(rowsHeldFrom(appended, first), undefined);
+  assert.equal(rowsHeldFrom(next, first), 3);
+  assert.equal(appended[0], shown[0]);
+  assert.equal(Object.hasOwn(appended[0], 'providerReplay'), false);
+  assert.equal(appended[1], shown[1]);
+  const older = remoteTranscriptSnapshot({ items: next }, 2).items;
+  assert.ok(older[1].result.length < shown[1].result.length);
+  assert.equal(rowsHeldFrom(older, shown), undefined);
+  const fork = mergeToolRowsFrom(first, [raw[0], { ...raw[1], result: 'edited' }, raw[2]], 1);
+  const forked = remoteTranscriptSnapshot({ items: fork }).items;
+  assert.equal(forked[1].result, 'edited');
+  assert.equal(rowsHeldFrom(forked, appended), undefined);
 });
 
 test('the prompt history a phone is sent is bounded: newest entries that fit, oversized ones skipped', () => {

@@ -1,9 +1,11 @@
 import { useLayoutEffect, useMemo, useRef } from 'react';
+import { carriedFirsts, keptFrom } from './list-carry';
 import type { TranscriptFlowModel } from './transcript-flow-virtualizer';
 import { isThreadDivider } from './transcript-primitives';
 import type { TranscriptRowModel } from './transcript-rows';
 
 const NO_ARRIVALS: ReadonlySet<unknown> = new Set();
+const rowKeysOf = carriedFirsts((row: TranscriptRowModel) => row.key);
 
 /** The keys eligible to ease in that `committed` did not have, drawn after the first of its rows that `rows` keeps: rows arriving
  *  live (history drawn in comes before it). None when the transcript shows another session, showed nothing, or keeps
@@ -21,9 +23,10 @@ function liveArrivals(
     if (first >= 0) break;
   }
   if (first < 0) return NO_ARRIVALS;
-  const known = new Set(committed.rows.map((row) => row.key));
+  const known = rowKeysOf(committed.rows);
+  const from = Math.max(first + 1, keptFrom(rows, committed.rows));
   const arrived = new Set<unknown>();
-  for (let at = first + 1; at < rows.length; at += 1) {
+  for (let at = from; at < rows.length; at += 1) {
     const row = rows[at];
     if (known.has(row.key)) continue;
     if (row._tag === 'TurnGap') {

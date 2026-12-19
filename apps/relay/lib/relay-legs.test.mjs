@@ -4,7 +4,8 @@ import test from 'node:test';
 
 import { decodeRelayBinaryFrame, encodeRelayBinaryFrame } from './relay-binary-frame.mjs';
 import { DESKTOP_HANDSHAKE_STALLED_CLOSE, isTransportFrame, runClientLeg, runDesktopLeg } from './relay-legs.mjs';
-import { newUplinkLeg } from './relay-transport.mjs';
+import { newUplinkLeg, relayInflightBytes, sendUplink } from './relay-transport.mjs';
+import { attachDesktop } from '../server.mjs';
 
 function fakeSocket() {
   const socket = new EventEmitter();
@@ -109,6 +110,38 @@ function desktopLeg(entry, socket, options = {}) {
 }
 
 const sentTypes = (socket) => socket.sent.map((raw) => JSON.parse(raw).type);
+
+test('a replacement desktop starts a fresh uplink independent of old flush callbacks', (t) => {
+  const old = fakeSocket();
+  const next = fakeSocket();
+  const phone = fakeSocket();
+  phone.pause = () => {};
+  phone.resume = t.mock.fn();
+  const entry = { socket: old, clients: new Map([['phone', phone]]), media: new Map() };
+  desktopLeg(entry, old);
+  let oldFlush;
+  old.send = (_, callback) => { oldFlush = callback; };
+  assert.ok(sendUplink(phone, old, Buffer.alloc(8 * 1024 * 1024 + 1)));
+  assert.equal(phone.legPausedUplink, true);
+  old.bufferedAmount = old.pendingBytes;
+  old.terminate = t.mock.fn();
+  const relay = { liveDesktops: new Map([['dev', entry]]), uplinkCapacityCeiling: 64 * 1024 };
+  desktopLeg(entry, next, { liveDesktops: relay.liveDesktops, attachDesktop: attachDesktop.bind(null, relay) });
+  assert.equal(old.terminate.mock.callCount(), 1);
+  assert.equal(relayInflightBytes(), 0);
+  assert.equal(phone.uplinkBytes, 0);
+  assert.equal(phone.resume.mock.callCount(), 1);
+  let nextFlush;
+  next.send = (_, callback) => { nextFlush = callback; };
+  assert.ok(sendUplink(phone, next, Buffer.from('hello')));
+  oldFlush();
+  assert.equal(phone.uplinkBytes, 5);
+  nextFlush();
+  assert.equal(phone.uplinkBytes, 0);
+  assert.equal(phone.closed, null);
+  attachDesktop(relay, 'dev', fakeSocket());
+  assert.deepEqual(next.closed, { code: 4000, reason: 'superseded' });
+});
 
 test('a phone the PC rejected never holds the PC to a handshake turn, even if it withholds its close', async () => {
   const desktop = fakeSocket();
@@ -282,6 +315,26 @@ test('isTransportFrame recognises MXT\\x01 in clear and nothing else', () => {
   assert.equal(isTransportFrame(Buffer.from([0x4d, 0x58, 0x54, 0x02])), false);
   assert.equal(isTransportFrame(Buffer.from([0x4d, 0x58, 0x54])), false);
   assert.equal(isTransportFrame('MXT\x01 text'), false);
+});
+
+test('only the desktop router borrows complete messages, never a view into a larger receive slab', () => {
+  const { desktop, phone, clientId } = routedPhone();
+  const frame = encodeRelayBinaryFrame({ clientId, data: TRANSPORT_BYTES });
+  const owned = Buffer.alloc(frame.length);
+  frame.copy(owned);
+  assert.notEqual(decodeRelayBinaryFrame(owned).data.buffer, owned.buffer);
+  desktop.emit('message', owned, true);
+  assert.equal(phone.sent.at(-1).buffer, owned.buffer);
+  const slab = Buffer.alloc(64 * 1024);
+  for (const offset of [0, 17]) {
+    const slice = slab.subarray(offset, offset + frame.length);
+    frame.copy(slice);
+    desktop.emit('message', slice, true);
+    const sent = phone.sent.at(-1);
+    assert.notEqual(sent.buffer, slab.buffer);
+    slice.fill(0);
+    assert.deepEqual(sent, TRANSPORT_BYTES);
+  }
 });
 
 test('a transport frame marked droppable is still delivered to a phone past the push-skip mark', () => {

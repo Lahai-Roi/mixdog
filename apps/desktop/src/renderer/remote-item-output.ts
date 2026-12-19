@@ -1,4 +1,5 @@
 import { rowOf } from '../../../../packages/protocol-client/src/index.ts';
+import { isBlobStub } from '../../../../packages/protocol-client/src/client.ts';
 import { findToolRecord, REMOTE_OUTPUT_TRUNCATED_FIELD } from '../main/remote-transcript';
 import { record } from './record-utils';
 
@@ -15,11 +16,6 @@ export function outputCutByCore(state: unknown, itemId: string): boolean {
   return typeof held?.[REMOTE_OUTPUT_TRUNCATED_FIELD] === 'number';
 }
 
-async function textOf(reader: WholeOutputReader, value: unknown): Promise<unknown> {
-  const stub = record(value);
-  return stub.blob !== undefined && reader.readBlob ? new TextDecoder().decode(await reader.readBlob(stub as { blob: unknown })) : value;
-}
-
 /** The uncut output of one tool row, read from the core: what "show full output" shows. Null when the core no longer has the row. */
 export async function readWholeToolOutput(
   reader: WholeOutputReader,
@@ -32,16 +28,31 @@ export async function readWholeToolOutput(
   const item = (Array.isArray(reply.items) ? reply.items : []).map(record).find((candidate) => candidate.id === coreItemId);
   if (!item) return null;
   const run = record(item.run);
+  // A run can repeat the same content-addressed text in several fields. Never reuse a read across requests.
+  const texts = new Map<string, Promise<string>>();
+  const textOf = async (value: unknown): Promise<unknown> => {
+    const stub = record(value);
+    if (stub.blob === undefined || !reader.readBlob) return value;
+    if (!isBlobStub(value)) return new TextDecoder().decode(await reader.readBlob(stub as { blob: unknown }));
+    const { digest, bytes, mediaType } = value.blob;
+    const key = JSON.stringify([digest, bytes, mediaType]);
+    let read = texts.get(key);
+    if (!read) {
+      read = reader.readBlob(value).then((data) => new TextDecoder().decode(data));
+      texts.set(key, read);
+    }
+    return read;
+  };
   const whole = {
     ...item,
-    ...(item.output === undefined ? {} : { output: await textOf(reader, item.output) }),
+    ...(item.output === undefined ? {} : { output: await textOf(item.output) }),
     run: {
       ...run,
       ...Object.fromEntries(
         await Promise.all(
           (['result', 'rawResult', 'uiDiff'] as const)
             .filter((field) => run[field] !== undefined)
-            .map(async (field) => [field, await textOf(reader, run[field])] as const)
+            .map(async (field) => [field, await textOf(run[field])] as const)
         )
       ),
     },

@@ -20,6 +20,6 @@ export function remoteOutputNotice(item: TranscriptItem): string {
   if (!isRecord(notes)) return '';
   if (Object.values(notes).some((note) => isRecord(note) && note.kind === 'withheld')) return withheldText();
   if (!(typeof item.remoteOutputTruncated === 'number' && item.remoteOutputTruncated > 0)) return '';
-  const note = notes[item.result != null ? 'result' : 'rawResult'];
+  const note = notes[item.result != null ? 'result' : 'rawResult'] ?? notes.output;
   return isOmitted(note) ? omittedText(note.omitted) : '';
 }

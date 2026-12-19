@@ -660,7 +660,7 @@ export function createLocalRelayHost(deps: LocalRelayHostDeps = {}): LocalRelayH
           return { started: false, adopted: false, pid: null };
         }
         if (managedPid !== null) {
-          if (!hasChildExited(spawnedChild)) {
+          if (spawnedChild ? !hasChildExited(spawnedChild) : isPidAliveFn(managedPid)) {
             return { started: false, adopted: false, pid: managedPid };
           }
           managedPid = null;

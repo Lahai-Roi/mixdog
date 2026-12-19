@@ -559,6 +559,33 @@ export function handoffLinesAt(rows: readonly TranscriptRowModel[], index: numbe
   return handoffIndexOf(rows).lines.get(index) ?? NO_HANDOFFS;
 }
 
+/** A late report or a new anchor can change the variant of a row left in place above it. */
+export function visitChangedHandoffVariants(
+  before: readonly TranscriptRowModel[],
+  after: readonly TranscriptRowModel[],
+  changed: (index: number) => void
+): void {
+  const old = handoffIndexOf(before);
+  const next = handoffIndexOf(after);
+  if (old.lines !== next.lines) {
+    for (const [index, lines] of old.lines) {
+      if (next.lines.get(index)?.length !== lines.length) changed(index);
+    }
+    for (const index of next.lines.keys()) if (!old.lines.has(index)) changed(index);
+  }
+  if (old.hiddenReports !== next.hiddenReports) {
+    for (const index of old.hiddenReports) if (!next.hiddenReports.has(index)) changed(index);
+    for (const index of next.hiddenReports) if (!old.hiddenReports.has(index)) changed(index);
+  }
+}
+
+export function handoffVariantAt(rows: readonly TranscriptRowModel[], index: number): string {
+  const layout = handoffIndexOf(rows);
+  if (layout.hiddenReports.has(index)) return 'hidden';
+  const lines = layout.lines.get(index)?.length;
+  return lines ? `lines:${lines}` : '';
+}
+
 /** A hand-off line and the open hand-offs it stands for. */
 export type HandoffGroup = {
   /** The target and kind: stable while the group's members come and go, so

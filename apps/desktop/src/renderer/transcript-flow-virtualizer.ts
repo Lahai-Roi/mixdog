@@ -1,3 +1,4 @@
+import { carriedFrom, keptFrom } from './list-carry';
 import { ceilRowHeight } from './transcript-list-geometry';
 import type { TranscriptRowModel } from './transcript-rows';
 import {
@@ -49,17 +50,19 @@ export function flowMountedWindowsEqual(a: FlowWindow, b: FlowWindow): boolean {
  * Mounted rows `[window.start .. window.end]` flow natively in CSS so streaming,
  * markdown parse, disclosure toggles, and pane resizes lay out in one browser
  * pass without clipping or per-row `top` writes. Unmounted rows above and below
- * are represented by two spacer divs whose heights come from `offsets`.
+ * are represented by two spacer divs whose heights come from prefix sums.
  */
 export class TranscriptFlowModel {
   private rows: readonly TranscriptRowModel[] = [];
   private estimateRow: (index: number) => number = () => TRANSCRIPT_ROW_ESTIMATE;
   private measured = new Map<unknown, number>();
+  private sizes: number[] = [];
+  private sums: number[] = [0];
   private offsets = new Float64Array(1);
-  private offsetsDirty = true;
+  private offsetsThrough = 0;
   private cachedMeasurements: TranscriptVirtualMeasurement[] | null = null;
   private indexByKey = new Map<unknown, number>();
-  private keyIndexDirty = true;
+  private previousIndex = new Map<number, number>();
   /** Rows easing their height (transcript-height-motion.tsx): what each paints this frame less the size it lands at,
    *  which is its measurement. Kept beside the offsets, so a frame costs as many steps as rows move, not as rows exist;
    *  a row that stops before landing keeps the size it lands at. */
@@ -74,24 +77,62 @@ export class TranscriptFlowModel {
     return this.rows;
   }
 
-  setRows(rows: readonly TranscriptRowModel[], estimateRow: (index: number) => number): void {
-    const changed = rows !== this.rows;
-    this.rows = rows;
+  setRows(
+    rows: readonly TranscriptRowModel[],
+    estimateRow: (index: number) => number,
+    /** Visit unchanged rows above the new suffix whose estimates depend on it. */
+    revisit?: (
+      before: readonly TranscriptRowModel[],
+      after: readonly TranscriptRowModel[],
+      changed: (index: number) => void
+    ) => void
+  ): void {
+    if (estimateRow !== this.estimateRow) this.invalidateEstimates();
     this.estimateRow = estimateRow;
-    if (changed) {
-      this.offsetsDirty = true;
-      this.keyIndexDirty = true;
-      this.cachedMeasurements = null;
-      this.easingAt = null;
-      if (this.measured.size > rows.length) {
-        const liveKeys = new Set<unknown>(rows.map((row) => row.key));
-        for (const key of [...this.measured.keys()]) {
-          if (!liveKeys.has(key)) this.measured.delete(key);
+    const prior = this.rows;
+    if (rows === prior) return;
+    const nextBase = carriedFrom(rows);
+    const priorBase = nextBase && nextBase.prior !== prior ? carriedFrom(prior) : undefined;
+    const kept =
+      priorBase && priorBase.prior === nextBase?.prior
+        ? Math.min(priorBase.kept, nextBase.kept)
+        : keptFrom(rows, prior);
+    this.truncateSizes(kept);
+    if (!kept) {
+      this.indexByKey.clear();
+      this.previousIndex.clear();
+      for (let i = 0; i < rows.length; i += 1) this.indexByKey.set(rows[i]!.key, i);
+      if (this.indexByKey.size !== rows.length) this.indexByKey.clear();
+    } else {
+      for (let i = prior.length - 1; i >= kept; i -= 1) {
+        const key = prior[i]!.key;
+        const previous = this.previousIndex.get(i);
+        if (previous === undefined) this.indexByKey.delete(key);
+        else {
+          this.indexByKey.set(key, previous);
+          this.previousIndex.delete(i);
         }
       }
-      for (const key of [...this.easing.keys()]) {
-        if (this.indexOfKey(key) < 0) this.easing.delete(key);
-      }
+    }
+    for (let i = kept || this.indexByKey.size; i < rows.length; i += 1) {
+      const key = rows[i]!.key;
+      const previous = this.indexByKey.get(key);
+      if (previous !== undefined) this.previousIndex.set(i, previous);
+      this.indexByKey.set(key, i);
+    }
+    this.rows = rows;
+    this.cachedMeasurements = null;
+    this.easingAt = null;
+    if (this.measured.size > rows.length) {
+      for (const key of this.measured.keys()) if (!this.indexByKey.has(key)) this.measured.delete(key);
+    }
+    for (const key of this.easing.keys()) {
+      if (!this.indexByKey.has(key)) this.easing.delete(key);
+    }
+    if (this.sizes.length) {
+      revisit?.(prior, rows, (index) => {
+        if (index < this.sizes.length) this.replaceSize(index, this.landingSizeAt(index));
+      });
     }
   }
 
@@ -102,12 +143,11 @@ export class TranscriptFlowModel {
         this.measured.set(item.key, item.size);
       }
     }
-    this.offsetsDirty = true;
-    this.cachedMeasurements = null;
+    this.invalidateEstimates();
   }
 
   invalidateEstimates(): void {
-    this.offsetsDirty = true;
+    this.truncateSizes(0);
     this.cachedMeasurements = null;
   }
 
@@ -116,25 +156,17 @@ export class TranscriptFlowModel {
     if (!keepKeys || keepKeys.size === 0) {
       this.easing.clear();
       this.easingAt = null;
-      if (this.measured.size > 0) {
-        this.measured.clear();
-        this.offsetsDirty = true;
-        this.cachedMeasurements = null;
-      }
+      this.measured.clear();
+      this.invalidateEstimates();
       return;
     }
-    let removed = false;
-    for (const key of [...this.measured.keys()]) {
+    for (const key of this.measured.keys()) {
       if (!keepKeys.has(key)) {
         this.measured.delete(key);
         if (this.easing.delete(key)) this.easingAt = null;
-        removed = true;
       }
     }
-    if (removed) {
-      this.offsetsDirty = true;
-      this.cachedMeasurements = null;
-    }
+    this.invalidateEstimates();
   }
 
   hasMeasured(key: unknown): boolean {
@@ -150,7 +182,9 @@ export class TranscriptFlowModel {
     const prev = this.measured.get(key);
     if (prev !== undefined && Math.abs(prev - next) < 0.01) return false;
     this.measured.set(key, next);
-    this.offsetsDirty = true;
+    for (let i = this.indexByKey.get(key); i !== undefined; i = this.previousIndex.get(i)) {
+      if (i < this.sizes.length) this.replaceSize(i, next);
+    }
     this.cachedMeasurements = null;
     return true;
   }
@@ -192,8 +226,7 @@ export class TranscriptFlowModel {
   /** The top of row `index` (`count` for the end) as painted: the offsets, with each easing row above it at the size
    *  it paints. */
   private at(index: number): number {
-    const offsets = this.ensureOffsets();
-    let value = offsets[index] ?? 0;
+    let value = this.prefix(index);
     for (const row of this.easingRows()) {
       if (row.index >= index) break;
       value += row.delta;
@@ -205,48 +238,87 @@ export class TranscriptFlowModel {
     if (hint >= 0 && hint < this.rows.length && Object.is(this.rows[hint]?.key, key)) {
       return hint;
     }
-    if (this.keyIndexDirty) {
-      this.indexByKey.clear();
-      for (let i = 0; i < this.rows.length; i += 1) {
-        this.indexByKey.set(this.rows[i]!.key, i);
-      }
-      this.keyIndexDirty = false;
-    }
     return this.indexByKey.get(key) ?? -1;
   }
 
   sizeAt(index: number): number {
     const row = this.rows[index];
     if (!row) return 0;
-    return this.landingSizeAt(index) + (this.easing.get(row.key) ?? 0);
+    return (this.sizes[index] ?? this.landingSizeAt(index)) + (this.easing.get(row.key) ?? 0);
   }
 
   /** Row `index`'s size once whatever eases in it has landed. */
   private landingSizeAt(index: number): number {
     const row = this.rows[index];
     if (!row) return 0;
-    const known = this.measured.get(row.key);
-    if (known !== undefined) return known;
+    if (this.measured.size) {
+      const known = this.measured.get(row.key);
+      if (known !== undefined) return known;
+    }
     const est = this.estimateRow(index);
     return Number.isFinite(est) && est >= 0 ? est : TRANSCRIPT_ROW_ESTIMATE;
   }
 
-  ensureOffsets(): Float64Array {
-    if (!this.offsetsDirty && this.offsets.length === this.rows.length + 1) {
-      return this.offsets;
+  private truncateSizes(kept: number): void {
+    this.sizes.length = Math.min(this.sizes.length, kept);
+    this.sums.length = Math.min(this.sums.length, kept + 1);
+    this.offsetsThrough = Math.min(this.offsetsThrough, kept);
+  }
+
+  private replaceSize(index: number, next: number): void {
+    const delta = next - this.sizes[index]!;
+    if (!delta) return;
+    this.sizes[index] = next;
+    this.offsetsThrough = Math.min(this.offsetsThrough, index);
+    if (!Number.isSafeInteger(next)) this.sums.length = Math.min(this.sums.length, index + 1);
+    for (let at = index + 1; at < this.sums.length; at += at & -at) {
+      const sum = this.sums[at]! + delta;
+      if (!Number.isSafeInteger(sum)) {
+        this.sums.length = at;
+        break;
+      }
+      this.sums[at] = sum;
     }
+  }
+
+  /** One-based Fenwick nodes cover [end - lowbit(end), end). Append from the disjoint nodes already built. */
+  private ensureSizes(): void {
+    for (let i = this.sizes.length; i < this.rows.length; i += 1) {
+      let sum = this.landingSizeAt(i);
+      this.sizes.push(sum);
+      const end = i + 1;
+      if (this.sums.length !== end || !Number.isSafeInteger(sum)) continue;
+      const start = end - (end & -end);
+      for (let at = i; at > start; at -= at & -at) sum += this.sums[at]!;
+      if (Number.isSafeInteger(sum)) this.sums.push(sum);
+    }
+  }
+
+  private prefix(index: number): number {
+    if (this.sizes.length !== this.rows.length) this.ensureSizes();
+    if (index < this.sums.length && Number.isInteger(index)) {
+      let value = 0;
+      for (let at = index; at > 0; at -= at & -at) value += this.sums[at]!;
+      if (Number.isSafeInteger(value)) return value;
+    }
+    // Fractional device pixels must add left to right: reassociation can move a strict viewport boundary.
+    return this.ensureOffsets()[index] ?? 0;
+  }
+
+  ensureOffsets(): Float64Array {
+    this.ensureSizes();
     const n = this.rows.length;
     if (this.offsets.length !== n + 1) {
-      this.offsets = new Float64Array(n + 1);
+      const next = new Float64Array(n + 1);
+      next.set(this.offsets.subarray(0, this.offsetsThrough + 1));
+      this.offsets = next;
     }
-    let acc = 0;
-    this.offsets[0] = 0;
-    for (let i = 0; i < n; i += 1) {
-      acc += this.landingSizeAt(i);
+    let acc = this.offsets[this.offsetsThrough]!;
+    for (let i = this.offsetsThrough; i < n; i += 1) {
+      acc += this.sizes[i]!;
       this.offsets[i + 1] = acc;
     }
-    this.offsetsDirty = false;
-    this.cachedMeasurements = null;
+    this.offsetsThrough = n;
     return this.offsets;
   }
 
@@ -281,10 +353,33 @@ export class TranscriptFlowModel {
     return Math.max(0, total - this.at(after)) + tailPad;
   }
 
+  /** Largest row start below y (or equal for a bottom-edge search); -1 if painted offsets are needed. */
+  private rank(y: number, inclusive: boolean): number {
+    const n = this.rows.length;
+    if (this.easing.size) return -1;
+    if (this.sizes.length !== n) this.ensureSizes();
+    if (this.sums.length <= n) return -1;
+    let index = 0;
+    let value = 0;
+    for (let step = 1 << (31 - Math.clz32(n)); step; step >>>= 1) {
+      const next = index + step;
+      if (next >= n) continue;
+      const edge = value + this.sums[next]!;
+      if (!Number.isSafeInteger(edge)) return -1;
+      if (inclusive ? edge <= y : edge < y) {
+        index = next;
+        value = edge;
+      }
+    }
+    return index;
+  }
+
   /** First row index `0 .. n-1` whose bottom edge exceeds `y`. */
   findRowEndingAfter(y: number): number {
     const n = this.rows.length;
     if (n === 0) return -1;
+    const rank = this.rank(y, true);
+    if (rank >= 0) return rank;
     let low = 0;
     let high = n - 1;
     while (low < high) {
@@ -300,6 +395,8 @@ export class TranscriptFlowModel {
     const n = this.rows.length;
     if (n === 0) return -1;
     let low = Math.max(0, Math.min(fromIndex, n - 1));
+    const rank = this.rank(y, false);
+    if (rank >= 0 && Number.isInteger(low)) return Math.max(low, rank);
     let high = n - 1;
     while (low < high) {
       const mid = (low + high + 1) >> 1;
@@ -310,10 +407,10 @@ export class TranscriptFlowModel {
   }
 
   getMeasurements(): TranscriptVirtualMeasurement[] {
-    if (!this.offsetsDirty && this.cachedMeasurements) {
+    if (this.cachedMeasurements) {
       return this.cachedMeasurements;
     }
-    this.ensureOffsets();
+    this.ensureSizes();
     const n = this.rows.length;
     const items: TranscriptVirtualMeasurement[] = new Array(n);
     let start = 0;

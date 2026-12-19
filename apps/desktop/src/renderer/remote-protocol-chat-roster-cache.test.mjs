@@ -80,6 +80,21 @@ async function attached(r, rows) {
   await settle();
 }
 
+test('a roster read started during snapshot announcements serves that snapshot, not a replacement at the same seq', async () => {
+  const r = rig([row('a', 30)]);
+  let stamp = { id: 'app', epoch: 'e', seq: 1 };
+  r.client.store.appFeed = () => stamp;
+  const first = r.feed.listFirst(r.client);
+  r.store({ type: 'appSnapshot' });
+  assert.deepEqual(await first, ['a:a']);
+  assert.equal(r.requests.length, 1);
+
+  stamp = { ...stamp };
+  await attached(r, [row('b', 40)]);
+  assert.equal(r.requests.length, 2);
+  assert.deepEqual(r.feed.current(), ['b:b']);
+});
+
 test('an unchanged restore sends no request: a restored subscription (a replay) reads nothing and the page is answered from the held list', async () => {
   const r = rig();
   await attached(r, [row('a', 30), row('b', 20), row('c', 10)]);

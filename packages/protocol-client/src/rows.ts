@@ -629,7 +629,7 @@ const holdHiddenOfRun = (card: Obj, members: NonEmptyRunMembers): void => {
 };
 /** Where the merge of a list can go on from, by the merged list: pairs of (rows read, merged rows made) after each row that
  *  ends every run before it and is not itself a tool or live-only row. No run, held row or unsealed card reaches across one. */
-const mergeMarks = new WeakMap<readonly Obj[], number[]>();
+const mergeMarks = new WeakMap<readonly unknown[], number[]>();
 /** A merged list's place in the lists merged on from one another (`mergeToolRowsFrom`): the line they share, and how many of
  *  them came before it. The line holds, for its newest lists, how many leading rows each took over from the one before. */
 interface MergeLine {
@@ -638,7 +638,7 @@ interface MergeLine {
   first: number;
   latest: number;
 }
-const mergeLines = new WeakMap<readonly Obj[], { line: MergeLine; version: number }>();
+const mergeLines = new WeakMap<readonly unknown[], { line: MergeLine; version: number }>();
 /** A line would otherwise gain a number with every merge of a thread followed for long. A reader is one merge behind (each
  *  frame published is one merge, and it reads each frame); one further behind than this many (a window that was not told of
  *  the thread meanwhile) is answered "not known" and compares the whole list once, as it does a list of another fold. The
@@ -711,6 +711,11 @@ export function mergeToolRowsFrom(
     }
   }
   if (mergeCount) mergeCount.copied += merged.length;
+  continueLine(held, merged, kept);
+  return merged;
+}
+
+function continueLine(held: readonly unknown[], merged: readonly unknown[], kept: number): void {
   // Two lists merged on from the same one are two lines: only the first goes on with `held`'s.
   const before = mergeLines.get(held);
   const line = before && before.version === before.line.latest ? before.line : { kept: [], first: 1, latest: 0 };
@@ -722,15 +727,14 @@ export function mergeToolRowsFrom(
   }
   if (line !== before?.line) mergeLines.set(held, { line, version: 0 });
   mergeLines.set(merged, { line, version: line.latest });
-  return merged;
 }
 
 /** How many leading rows of `rows` are the rows of `held`, in the same places, when `rows` was merged on from `held`
  *  (`mergeToolRowsFrom`, in any number of steps the line still holds); undefined when that is not known. */
 export function rowsHeldFrom(rows: readonly unknown[], held: readonly unknown[]): number | undefined {
   if (rows === held) return rows.length;
-  const next = mergeLines.get(rows as readonly Obj[]);
-  const prior = mergeLines.get(held as readonly Obj[]);
+  const next = mergeLines.get(rows);
+  const prior = mergeLines.get(held);
   if (!next || !prior || next.line !== prior.line || next.version <= prior.version) return undefined;
   const { kept, first } = next.line;
   if (prior.version + 1 < first) return undefined;
@@ -740,6 +744,43 @@ export function rowsHeldFrom(rows: readonly unknown[], held: readonly unknown[])
     if (keptAt !== undefined) count = Math.min(count, keptAt);
   }
   return count;
+}
+
+/** A pure one-to-one projection of immutable rows, with its own lineage for copied lists. */
+export function createMergedRowProjection<K>(projectFor: (key: K) => (row: unknown, index: number) => unknown) {
+  const cache = new WeakMap<readonly unknown[], { key: K; rows: unknown[]; firstChange: number }>();
+  const recent = new WeakMap<object, WeakRef<unknown[]>>();
+  return (rows: unknown[], key: K): unknown[] => {
+    const known = cache.get(rows);
+    if (known && known.key === key) return known.rows;
+    // A shared first row locates a candidate; only the merge line can certify a prefix, including across skipped merges.
+    const first = rows[0];
+    const anchor = first && typeof first === 'object' && mergeMarks.has(rows) ? first : null;
+    const prior = anchor ? recent.get(anchor)?.deref() : undefined;
+    const previous = prior && cache.get(prior);
+    const kept = prior && previous && previous.key === key ? (rowsHeldFrom(rows, prior) ?? 0) : 0;
+    let firstChange = previous && previous.firstChange < kept ? previous.firstChange : Infinity;
+    let copy = previous && firstChange < kept ? previous.rows.slice(0, kept) : undefined;
+    const project = projectFor(key);
+    for (let index = kept; index < rows.length; index++) {
+      if (!(index in rows)) continue;
+      const item = rows[index];
+      const next = project(item, index);
+      if (!copy && next !== item) {
+        firstChange = index;
+        copy = rows.slice(0, index);
+      }
+      if (copy) copy[index] = next;
+    }
+    if (copy) {
+      copy.length = rows.length;
+      if (kept && previous && previous.rows !== prior) continueLine(previous.rows, copy, kept);
+    }
+    const result = copy ?? rows;
+    cache.set(rows, { key, rows: result, firstChange });
+    if (anchor) recent.set(anchor, new WeakRef(rows));
+    return result;
+  };
 }
 
 export function* mergeToolRowsSteps(

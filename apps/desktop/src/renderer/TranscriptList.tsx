@@ -10,6 +10,7 @@ import {
   useState,
 } from 'react';
 import { flushSync } from 'react-dom';
+import { visitChangedHandoffVariants } from './agent-chat-place';
 import { useActiveRowIndexes } from './transcript-list-active-rows';
 import { useSessionAttentionIndex } from './session-attention-index';
 import { useSurfaceActive } from './surface-activity';
@@ -305,6 +306,7 @@ export function TranscriptList({
   const reconcileInitialWidthCache = useCallback(
     (layoutWidth: number) => {
       if (layoutWidth <= 0) return;
+      model.invalidateEstimates();
       const seeded = hydratedWidthRef.current;
       if (seeded !== null && seeded > 0 && Math.abs(layoutWidth - seeded) <= 2) {
         return;
@@ -326,7 +328,7 @@ export function TranscriptList({
     surfaceRef,
     onRelearn: () => onEstimatesRelearned.current(),
   });
-  model.setRows(rows, estimateRow);
+  model.setRows(rows, estimateRow, visitChangedHandoffVariants);
 
   const { arrivalsRef, replacedBand } = useLiveArrivals(model, rows, sessionKey, history);
   const bandHeight =

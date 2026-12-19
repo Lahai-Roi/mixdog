@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { REMOTE_TRANSCRIPT_ROW_MAX_BYTES } from './remote-transcript.ts';
+import { REMOTE_TRANSCRIPT_ROW_MAX_BYTES, remoteTranscriptRow, remoteTranscriptSnapshot } from './remote-transcript.ts';
 import * as support from './desktop-support.ts';
 import * as shared from '../shared/desktop-transcript-limits.ts';
 
@@ -22,6 +22,24 @@ test('the transcript byte count equals Buffer.byteLength for every kind of text'
     assert.equal(encoder.encode(serialized).length, Buffer.byteLength(serialized, 'utf8'));
   }
   assert.equal(REMOTE_TRANSCRIPT_ROW_MAX_BYTES, 128_000);
+});
+
+test('redaction leaves message weighing to the first request for the projected row size', () => {
+  let encoded = 0;
+  const meta = {
+    toJSON() {
+      encoded++;
+      return 'ok';
+    },
+  };
+  const message = { kind: 'user', text: '😺\né', meta, providerReplay: ['private'] };
+  const [shown] = remoteTranscriptSnapshot({ items: [message] }).items;
+  assert.equal(Object.hasOwn(shown, 'providerReplay'), false);
+  assert.equal(encoded, 0);
+  const size = Buffer.byteLength('{"kind":"user","text":"😺\\né","meta":"ok"}');
+  assert.equal(remoteTranscriptRow(message, false).bytes, size);
+  assert.equal(remoteTranscriptRow(message, false).bytes, size);
+  assert.equal(encoded, 1);
 });
 
 test('desktop-support still exports what moved to shared, unchanged', () => {

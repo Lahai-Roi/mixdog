@@ -8,9 +8,12 @@ export interface RosterClient {
   call(method: string, params: unknown): Promise<unknown>;
   on(listener: (event: { type: string; notification?: { method: string; params?: unknown } }) => void): () => void;
   readonly store: {
+    appFeed?(): object | undefined;
     subscribe(listener: (change: { type: string; feedId?: string; state?: string }) => void): () => void;
   };
 }
+
+type RosterReader = Pick<RosterClient, 'call'> & Partial<Pick<RosterClient, 'store'>>;
 
 const PAGE_LIMIT = 1000; // the core's largest `thread/list` page (thread_list.rs MAX_PAGE_LIMIT)
 const idOf = (row: ThreadRow): string => String(row.id ?? '');
@@ -122,6 +125,7 @@ export function createRosterFeed<S>(options: {
   // Whether the page was ever handed a whole list by this feed: only before that does it have nothing to lose by a first page.
   let everKnown = false;
   let reading: Promise<S[]> | null = null;
+  let readStamp: object | undefined;
   // The current read's first page (resolved only while the page has no list from this feed, and a later page is still to come).
   let firstPage: Promise<S[]> | null = null;
   // A first page was (or is about to be) handed to a caller: it is handed once, so every other read, a retry after a failed walk
@@ -151,7 +155,7 @@ export function createRosterFeed<S>(options: {
   };
 
   /** `client` is the caller's own (a phone call's request carries that call's claim). */
-  const list = (client: Pick<RosterClient, 'call'>, afresh = false): Promise<S[]> => {
+  const list = (client: RosterReader, afresh = false): Promise<S[]> => {
     if (retired) return Promise.reject(remoteConnectionInterruptedError());
     if (reading && !afresh) return reading;
     if (afresh) {
@@ -160,6 +164,9 @@ export function createRosterFeed<S>(options: {
       edges.clear();
       pendingArchive.clear();
     }
+    // The client commits the stamp before announcing sections and appSnapshot. Only a clean read of that very
+    // snapshot may serve the announcement; another snapshot at the same sequence has a different stamp.
+    readStamp = !afresh && !known && !edges.size && !pendingArchive.size ? client.store?.appFeed?.() : undefined;
     const mine = generation;
     const superseded = (): Promise<S[]> => {
       if (retired) return Promise.reject(remoteConnectionInterruptedError());
@@ -260,7 +267,7 @@ export function createRosterFeed<S>(options: {
     /** `list`, answered with the first page when the page has had no list from this feed yet and more pages follow: the page paints
      *  from it, and the whole list reaches it by `publish` when the read ends. Any other time (a refresh, a reconnect) the answer
      *  is the whole list, since the page treats a catalog it is handed as exact (a session missing from it was deleted). */
-    listFirst(client: Pick<RosterClient, 'call'>): Promise<S[]> {
+    listFirst(client: RosterReader): Promise<S[]> {
       const whole = list(client);
       if (!firstPage || partialGiven) return whole;
       partialGiven = true;
@@ -279,6 +286,7 @@ export function createRosterFeed<S>(options: {
     retire(): void {
       retired = true;
       generation += 1;
+      readStamp = undefined;
       held = new Map();
       known = false;
       reading = null;
@@ -312,12 +320,17 @@ export function createRosterFeed<S>(options: {
         if (change.type === 'subscription' && change.feedId !== 'app') return;
         if (change.type === 'subscription' && change.state === 'lost') {
           generation += 1;
+          readStamp = undefined;
           reading = null;
           known = false;
         }
         // A snapshot is the core's answer that it cannot continue the position the list stood at (a restart, a gap, a first attach):
         // the list is read, in pages, and what arrives meanwhile is laid over it. A replay is the changes since, and needs no read.
         else if (change.type === 'appSnapshot') {
+          if (readStamp && readStamp === client.store.appFeed?.() && (reading || known)) {
+            readStamp = undefined;
+            return;
+          }
           known = false;
           void list(client, true).catch(() => undefined); // a connection that ends mid-read is read again by the next reconnect
         } else if (change.type === 'subscription' && change.state === 'restored' && !known) {

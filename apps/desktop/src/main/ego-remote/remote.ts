@@ -80,6 +80,7 @@ interface EgoTab {
   frameSize: { width: number; height: number };
   viewport: { width: number; height: number };
   view: View | null;
+  fitChangesInFlight?: number;
 }
 class EgoUnavailableError extends Error {}
 
@@ -601,18 +602,22 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
   }
 
   async function applyFit(tab: EgoTab, view: View, options: DesktopRemoteBrowserStreamOptions): Promise<void> {
-    if (options.fit === undefined) return;
-    if (options.fit === null) {
-      await cdp(tab, 'Emulation.clearDeviceMetricsOverride').catch(() => undefined);
-      view.fit = 'none';
-      return;
-    }
-    const { width, height, deviceScaleFactor } = options.fit;
+    tab.fitChangesInFlight = (tab.fitChangesInFlight ?? 0) + 1;
     try {
-      await cdp(tab, 'Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor, mobile: false });
-      view.fit = 'settled';
-    } catch {
-      view.fit = 'failed';
+      if (options.fit == null) {
+        await cdp(tab, 'Emulation.clearDeviceMetricsOverride').catch(() => undefined);
+        view.fit = 'none';
+        return;
+      }
+      const { width, height, deviceScaleFactor } = options.fit;
+      try {
+        await cdp(tab, 'Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor, mobile: false });
+        view.fit = 'settled';
+      } catch {
+        view.fit = 'failed';
+      }
+    } finally {
+      tab.fitChangesInFlight = Math.max(0, (tab.fitChangesInFlight ?? 1) - 1);
     }
   }
 
@@ -624,11 +629,13 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
   ): Promise<void> {
     const stale = (): boolean => mine !== epoch || tabs.get(tab.id) !== tab || tab.viewSeq !== seq;
     const previous = tab.view;
-    // A renewal omitting `fit` keeps the take-over; only a changed size or fit restarts the picture.
+    const hadFit = previous && (previous.fit !== 'none' || previous.options.fit != null);
+    const fitPending = (tab.fitChangesInFlight ?? 0) > 0;
     if (
       previous &&
+      !fitPending &&
       sameStream(previous.options, options) &&
-      (options.fit === undefined || sameFit(previous.options.fit, options.fit))
+      (options.fit ? sameFit(previous.options.fit, options.fit) : !hadFit)
     ) {
       // A picture that failed to start is started again by the renewal.
       try {
@@ -650,13 +657,18 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
       if (stale()) return;
     }
     const view: View = {
-      options: { ...options, fit: options.fit === undefined ? previous?.options.fit : options.fit },
-      fit: previous?.fit ?? 'none',
+      options: { ...options, fit: options.fit ?? undefined },
+      fit: 'none',
       screencast: false,
     };
-    await applyFit(tab, view, options);
+    if (options.fit || hadFit || fitPending) await applyFit(tab, view, options);
     if (stale()) {
-      if (options.fit && tabs.get(tab.id) === tab && mine === epoch && !tab.view) {
+      if (
+        options.fit &&
+        tabs.get(tab.id) === tab &&
+        mine === epoch &&
+        (!tab.view || (tab.view.fit === 'none' && !tab.view.options.fit))
+      ) {
         void cdp(tab, 'Emulation.clearDeviceMetricsOverride').catch(() => undefined);
       }
       return;

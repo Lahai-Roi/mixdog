@@ -3,9 +3,10 @@ import { patchSectionDigests } from '../shared/patch-digests.mjs';
 import { normalizeToolName } from '../../../../packages/protocol-client/src/rows/tool-primitives.mjs';
 import { deferredElapsed, outputFactsOf, REMOTE_OUTPUT_FACTS_FIELD } from '../shared/tool-output-facts';
 import { REMOTE_TRANSCRIPT_TAIL_BYTES } from '../shared/desktop-transcript-limits';
+import { createMergedRowProjection } from '../../../../packages/protocol-client/src/rows.ts';
 import { cutOutputStatsOf, paddedToWholeLines } from '../../../../packages/protocol-client/src/rows/cut-output';
 import { REMOTE_TOOL_OUTPUT_DISPLAY } from '../shared/remote-tool-output-display';
-import { wholeOutputRevision } from '../shared/tool-output-revision';
+import { outputOnly, wholeOutputRevision } from '../shared/tool-output-revision';
 
 const REMOTE_TRANSCRIPT_DROP_FIELDS = ['thinkingBlocks', 'providerReplay'] as const;
 /** A row's phone copy and its serialized size (UTF-8 bytes of its JSON). */
@@ -16,7 +17,11 @@ export interface RemoteTranscriptRow {
 // One copy per row and role: a phone's window gives each row one role for as
 // long as it holds it (remote-transcript-window.ts), so no row it holds is
 // ever re-sent slimmer or fuller.
-const projectedTranscriptItems = new WeakMap<object, { tail?: RemoteTranscriptRow; history?: RemoteTranscriptRow }>();
+interface ProjectedItem {
+  row: unknown;
+  bytes?: number;
+}
+const projectedTranscriptItems = new WeakMap<object, { tail?: ProjectedItem; history?: ProjectedItem }>();
 
 // Tool output is what a phone pays for. Measured on 39 real desktop sessions
 // (3,465 tool rows, 51 MB restored): tool rows were 95% of the transcript
@@ -28,6 +33,9 @@ export const REMOTE_TOOL_OUTPUT_CAP_CHARS = 8_192;
 const REMOTE_TOOL_OUTPUT_HEAD_CHARS = 6_144;
 const REMOTE_TOOL_OUTPUT_TAIL_CHARS = REMOTE_TOOL_OUTPUT_CAP_CHARS - REMOTE_TOOL_OUTPUT_HEAD_CHARS;
 const REMOTE_TOOL_OUTPUT_FIELDS = ['result', 'rawResult'] as const;
+const OUTPUT_ONLY_FIELDS = ['output'] as const;
+const outputFields = (record: Record<string, unknown>) =>
+  outputOnly(record) ? OUTPUT_ONLY_FIELDS : REMOTE_TOOL_OUTPUT_FIELDS;
 /** Rows a history page reveals above the rows a phone opened on (its window,
  *  remote-transcript-window.ts) reach it collapsed-sized: `rawResult` goes when it
  *  repeats `result` verbatim, and each output keeps its first lines, at most
@@ -40,7 +48,7 @@ const HISTORY_OUTPUT_LINES = REMOTE_TOOL_OUTPUT_DISPLAY.lines;
 const HISTORY_COMMAND_LINES = 6;
 const HISTORY_COMMAND_TOOLS = new Set(['shell', 'bash', 'bash_session', 'shell_command']);
 const HISTORY_WHOLE_OUTPUT =
-  /^\s*(?:\{|\[\s*(?:[[{"\]\d-]|true|false|null)|background tasks?\b|agent task:|User (?:has answered|replied in chat))|task-notification>/i;
+  /^\s*(?:\{|\[\s*(?:[[{"\]\d-]|true|false|null)|background tasks?\b|agent task:|User (?:has answered|replied in chat))/i;
 /** Set on a capped tool row: the length of its longest output before the cut. */
 export const REMOTE_OUTPUT_TRUNCATED_FIELD = 'remoteOutputTruncated';
 /** Set on a row whose `uiDiff` the phone's copy replaced with per-section digests. */
@@ -75,7 +83,7 @@ function capToolOutput(text: string): { text: string; note: RemoteOutputNote } {
 }
 
 function capHistoryOutput(text: string, lines: number): { text: string; note: RemoteOutputNote } | null {
-  if (HISTORY_WHOLE_OUTPUT.test(text)) return null;
+  if (HISTORY_WHOLE_OUTPUT.test(text) || /task-notification>/i.test(text)) return null;
   let end = Math.min(text.length, REMOTE_HISTORY_OUTPUT_CHARS);
   let newline = -1;
   for (let line = 0; line < lines; line++) {
@@ -137,11 +145,13 @@ function cappedToolRecord(record: Record<string, unknown>, history = false): Rec
     capped ??= { ...record };
     delete capped.rawResult;
   }
+  const fields = outputFields(record);
+  const name = record.name ?? (fields === OUTPUT_ONLY_FIELDS ? record.tool : undefined);
   const lines =
-    history && HISTORY_COMMAND_TOOLS.has(String(normalizeToolName(record.name ?? '')))
+    history && HISTORY_COMMAND_TOOLS.has(String(normalizeToolName(name ?? '')))
       ? HISTORY_COMMAND_LINES
       : HISTORY_OUTPUT_LINES;
-  for (const field of REMOTE_TOOL_OUTPUT_FIELDS) {
+  for (const field of fields) {
     if (duplicateRaw && field === 'rawResult') continue;
     const value = record[field];
     if (typeof value !== 'string') continue;
@@ -167,7 +177,7 @@ function cappedToolRecord(record: Record<string, unknown>, history = false): Rec
     capped[REMOTE_OUTPUT_NOTES_FIELD] = { ...asRecord(record[REMOTE_OUTPUT_NOTES_FIELD]), ...notes };
     // An older row's header reads what the whole output gives, wherever its
     // cut text gives other (the newest rows keep the copy the desktop sends).
-    const facts = history ? wholeOutputFacts(record, capped) : null;
+    const facts = history && fields === REMOTE_TOOL_OUTPUT_FIELDS ? wholeOutputFacts(record, capped) : null;
     if (facts) capped[REMOTE_OUTPUT_FACTS_FIELD] = facts;
   }
   const carried = coreCutFacts(capped ?? record);
@@ -179,7 +189,11 @@ function cappedToolRecord(record: Record<string, unknown>, history = false): Rec
 }
 
 /** A tool row (or an aggregate's members) with its outputs capped. */
-function cappedToolItem(item: Record<string, unknown>, history: boolean): Record<string, unknown> {
+function cappedToolItem(
+  item: Record<string, unknown>,
+  history: boolean,
+  identities?: Map<string, string>
+): Record<string, unknown> {
   let capped = cappedToolRecord(item, history);
   if (Array.isArray(item.toolMembers)) {
     let changed = false;
@@ -193,7 +207,7 @@ function cappedToolItem(item: Record<string, unknown>, history: boolean): Record
   }
   if (capped === item) return item;
   // The phone keys what it read in full by this: the cut copy alone cannot tell two revisions apart.
-  const marked: Record<string, unknown> = { ...capped, remoteOutputRevision: wholeOutputRevision(item) };
+  const marked: Record<string, unknown> = { ...capped, remoteOutputRevision: wholeOutputRevision(item, identities) };
   // A grouped card carries the last diff of its members under its own (first member's) id: its digest is read back by the member the
   // diff is of.
   if (REMOTE_DIFF_DIGEST_FIELD in marked && Array.isArray(item.toolMembers) && typeof item.uiDiff === 'string') {
@@ -210,14 +224,18 @@ function cappedToolItem(item: Record<string, unknown>, history: boolean): Record
 export const REMOTE_TRANSCRIPT_ROW_MAX_BYTES = REMOTE_TRANSCRIPT_TAIL_BYTES;
 
 const utf8 = new TextEncoder();
-const serializedBytes = (value: unknown): number => utf8.encode(JSON.stringify(value ?? null) ?? 'null').length;
+const nonAscii = /[\u0080-\uffff]/;
+function serializedBytes(value: unknown): number {
+  const json = JSON.stringify(value ?? null) ?? 'null';
+  return nonAscii.test(json) ? utf8.encode(json).length : json.length;
+}
 
 function headCutRecord(record: Record<string, unknown>, cap: number): Record<string, unknown> {
   let cut: Record<string, unknown> | null = null;
   const prior = asRecord(record[REMOTE_OUTPUT_NOTES_FIELD]) ?? {};
   const notes: Record<string, unknown> = { ...prior };
   let longest = Number(record[REMOTE_OUTPUT_TRUNCATED_FIELD]) || 0;
-  for (const field of REMOTE_TOOL_OUTPUT_FIELDS) {
+  for (const field of outputFields(record)) {
     const value = record[field];
     if (typeof value !== 'string' || value.length <= cap) continue;
     const earlier = asRecord(prior[field]);
@@ -251,12 +269,14 @@ function oversizedRow(row: Record<string, unknown>): Record<string, unknown> {
   let low = 0;
   let high = Math.max(
     0,
-    ...[row, ...(Array.isArray(row.toolMembers) ? row.toolMembers : [])].flatMap((record) =>
-      REMOTE_TOOL_OUTPUT_FIELDS.map((field) => {
-        const value = asRecord(record)?.[field];
+    ...[row, ...(Array.isArray(row.toolMembers) ? row.toolMembers : [])].flatMap((entry) => {
+      const record = asRecord(entry);
+      if (!record) return [];
+      return outputFields(record).map((field) => {
+        const value = record[field];
         return typeof value === 'string' ? value.length : 0;
-      })
-    )
+      });
+    })
   );
   while (low < high) {
     const cap = Math.ceil((low + high) / 2);
@@ -270,6 +290,12 @@ function oversizedRow(row: Record<string, unknown>): Record<string, unknown> {
  *  every later one) or as revealed history, and its serialized size. */
 export function remoteTranscriptRow(item: unknown, history: boolean): RemoteTranscriptRow {
   if (!item || typeof item !== 'object') return { row: item, bytes: serializedBytes(item) };
+  const result = projectRow(item, history);
+  result.bytes ??= serializedBytes(result.row);
+  return result as RemoteTranscriptRow;
+}
+
+function projectRow(item: object, history: boolean, identities?: Map<string, string>): ProjectedItem {
   let cached = projectedTranscriptItems.get(item);
   if (!cached) {
     cached = {};
@@ -285,9 +311,14 @@ export function remoteTranscriptRow(item: unknown, history: boolean): RemoteTran
     delete projected[field];
   }
   const base = projected ?? (item as Record<string, unknown>);
-  let row = base.kind === 'tool' ? cappedToolItem(base, history) : base;
+  if (base.kind !== 'tool') {
+    const message = { row: base };
+    cached[role] = message;
+    return message;
+  }
+  let row = cappedToolItem(base, history, identities);
   let bytes = serializedBytes(row);
-  if (base.kind === 'tool' && bytes > REMOTE_TRANSCRIPT_ROW_MAX_BYTES) {
+  if (bytes > REMOTE_TRANSCRIPT_ROW_MAX_BYTES) {
     row = oversizedRow(row);
     bytes = serializedBytes(row);
   }
@@ -330,6 +361,7 @@ export function remoteToolOutput(
   return {
     id: itemId,
     ...(Object.hasOwn(record, 'result') ? { result: record.result } : {}),
+    ...(outputOnly(record) ? { result: record.output } : {}),
     ...(Object.hasOwn(record, 'rawResult') ? { rawResult: record.rawResult } : {}),
     ...(Object.hasOwn(record, 'uiDiff') ? { uiDiff: record.uiDiff } : {}),
   };
@@ -392,20 +424,18 @@ export function remoteTranscriptSnapshot(snapshot: unknown, historyEnd = 0): unk
   };
 }
 
-const projectedRows = new WeakMap<readonly unknown[], { historyEnd: number; rows: unknown[] }>();
+const projectedRows = createMergedRowProjection((historyEnd: number) => {
+  const identities = new Map<string, string>();
+  return (item, index) => {
+    if (!item || typeof item !== 'object') return item;
+    const tool = (item as Record<string, unknown>).kind === 'tool';
+    if (!tool && !REMOTE_TRANSCRIPT_DROP_FIELDS.some((field) => Object.hasOwn(item, field))) return item;
+    return projectRow(item, index < historyEnd, identities).row;
+  };
+});
+
 /** `rows` as the phone is shown them (`remoteTranscriptRow`), the first `historyEnd` as history; the list itself when no row
  *  changes, and the same projection for the same list. */
 function remoteRows(rows: unknown, historyEnd: number): unknown {
-  if (!Array.isArray(rows)) return rows;
-  const known = projectedRows.get(rows);
-  if (known && known.historyEnd === historyEnd) return known.rows;
-  let dropped = false;
-  const projected = rows.map((item, index) => {
-    const next = remoteTranscriptRow(item, index < historyEnd).row;
-    if (next !== item) dropped = true;
-    return next;
-  });
-  const result = dropped ? projected : rows;
-  projectedRows.set(rows, { historyEnd, rows: result });
-  return result;
+  return Array.isArray(rows) ? projectedRows(rows, historyEnd) : rows;
 }

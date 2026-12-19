@@ -195,11 +195,27 @@ test('a fitted view applies the phone viewport and every frame says so, with ful
   assert.equal(frame.image.mimeType, 'image/jpeg');
   await flush();
   assert.deepEqual(f.log.cdp.at(-1), ['T1', 'Page.screencastFrameAck', { sessionId: 5 }]);
-  // A renewal that omits the fit keeps the take-over and the picture running.
   const starts = f.log.cdp.filter(([, method]) => method === 'Page.startScreencast').length;
-  await f.remote.stream(id, OPTIONS);
+  await f.remote.stream(id, { ...OPTIONS, fit: { ...FIT } });
   assert.equal(f.log.cdp.filter(([, method]) => method === 'Page.startScreencast').length, starts);
 });
+
+for (const [release, options] of [['omitted', OPTIONS], ['null', { ...OPTIONS, fit: null }]]) {
+  test(`a renewal with ${release} fit restores the desktop viewport`, async () => {
+    const f = fixture();
+    const id = await openTab(f, { ...OPTIONS, fit: FIT });
+    await f.remote.stream(id, options);
+    assert.equal(f.log.cdp.filter(([, method]) => method === 'Emulation.clearDeviceMetricsOverride').length, 1);
+    f.emit('T1', 'Page.screencastFrame', {
+      data: JPEG_BASE64,
+      sessionId: 1,
+      metadata: { deviceWidth: 800, deviceHeight: 600 },
+    });
+    const frame = f.log.frames.at(-1);
+    assert.equal(frame.image.mimeType, 'image/jpeg');
+    assert.equal(frame.fitSettled, undefined);
+  });
+}
 
 test('a fit the page refuses is reported as failed, and the frames say so', async () => {
   const f = fixture({ cdpFails: { 'Emulation.setDeviceMetricsOverride': true } });
@@ -218,7 +234,10 @@ test('a fit the page refuses is reported as failed, and the frames say so', asyn
 
 test('a watching view takes no fit and flags neither field', async () => {
   const f = fixture();
-  await openTab(f);
+  const id = await openTab(f);
+  await f.remote.stream(id, OPTIONS);
+  assert.equal(f.log.cdp.filter(([, method]) => method === 'Page.startScreencast').length, 1);
+  assert.ok(!f.log.cdp.some(([, method]) => method === 'Emulation.clearDeviceMetricsOverride'));
   assert.ok(!f.log.cdp.some(([, method]) => method === 'Emulation.setDeviceMetricsOverride'));
   f.emit('T1', 'Page.screencastFrame', {
     data: JPEG_BASE64,

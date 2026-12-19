@@ -121,6 +121,29 @@ test('adopts previously managed relay after release-core reload and stops it on 
   assert.deepEqual(killed, [[55111, 'SIGTERM']]);
 });
 
+test('starts a fresh relay after an adopted process exits', async (t) => {
+  const fx = makeFixture(t);
+  const state = join(fx.dataDir, 'managed-relay.json');
+  writeFileSync(state, JSON.stringify({ pid: 55111, port: 9800 }));
+  let alive = true;
+  const host = createLocalRelayHost({
+    env: {
+      MIXDOG_RELAY_URL: 'wss://example.ts.net',
+      MIXDOG_LOCAL_RELAY_DIR: fx.relayDir,
+      MIXDOG_LOCAL_RELAY_ENV: fx.envFile,
+    },
+    isPortListening: async () => alive,
+    verifyRelayProcess: async ({ pid }) => pid === 55111 && alive,
+    isPidAlive: (pid) => pid === 55111 && alive,
+    spawnImpl: () => ({ pid: 55112 }),
+  });
+  assert.deepEqual(await host.start(), { started: false, adopted: true, pid: 55111 });
+  assert.deepEqual(await host.start(), { started: false, adopted: false, pid: 55111 });
+  alive = false;
+  assert.deepEqual(await host.start(), { started: true, adopted: false, pid: 55112 });
+  assert.equal(JSON.parse(readFileSync(state, 'utf8')).pid, 55112);
+});
+
 test('does not stop an externally started relay', async (t) => {
   const fx = makeFixture(t);
   const killed = [];
