@@ -460,7 +460,7 @@ test('a collapsed Recent section keeps its actions, and the Archived header open
   }
 });
 
-test('with no saved order, Recent (open) comes before Projects', async () => {
+test('with project folders, the sessions outside them list in No project, after the folders by default', async () => {
   const { restore } = installDom();
   const { SessionSidebar } = await import('./session-sidebar.tsx');
   const root = createRoot(document.getElementById('root'));
@@ -511,9 +511,19 @@ test('with no saved order, Recent (open) comes before Projects', async () => {
       [...document.querySelectorAll('.session-sidebar-scroll > section')].map((section) =>
         section.getAttribute('aria-label')
       ),
-      ['Recent sessions', 'Beta']
+      ['Beta', 'No project']
     );
-    assert.equal(document.querySelectorAll('section[aria-label="Recent sessions"] .session-row').length, 1);
+    assert.equal(document.querySelector('#recent-session-list'), null, 'no Recent beside the folders');
+    const noProject = document.querySelector('section[data-project-key=":no-project"]');
+    assert.ok(noProject.classList.contains('project-group'));
+    assert.equal(noProject.dataset.unclassified, 'true');
+    assert.deepEqual(
+      [...noProject.querySelectorAll('.session-row[data-session-id]')].map((row) => row.dataset.sessionId),
+      ['one']
+    );
+    // No path to show: no tooltip on its heading; the + still starts a task.
+    assert.equal(noProject.querySelector('.project-folder-toggle').hasAttribute('data-tooltip'), false);
+    assert.ok(noProject.querySelector('.project-folder-new'));
   } finally {
     await act(async () => root.unmount());
     restore();
@@ -572,8 +582,8 @@ test('each session lists once: favourites, status groups by recency, then quiet 
       ['Favorites', ['star-in-project']],
       ['Needs you', ['unread-loose', 'unread-in-project']],
       ['Working', ['running-in-project']],
-      ['Recent sessions', ['quiet-loose']],
       ['Alpha', ['quiet-in-project']],
+      ['No project', ['quiet-loose']],
     ]);
     // The turn ends and is seen: the session comes back to its folder, and an empty group goes.
     await act(async () =>
@@ -588,8 +598,8 @@ test('each session lists once: favourites, status groups by recency, then quiet 
     assert.deepEqual(sections(), [
       ['Favorites', ['star-in-project']],
       ['Working', ['unread-loose']],
-      ['Recent sessions', ['quiet-loose']],
       ['Alpha', ['running-in-project', 'unread-in-project', 'quiet-in-project']],
+      ['No project', ['quiet-loose']],
     ]);
   } finally {
     await act(async () => root.unmount());
@@ -672,10 +682,10 @@ test('a rename in progress keeps its editor and draft while its session changes 
     });
     // A turn starts: the row being renamed stays put instead of moving to 작업 중.
     await list.render({ workingSessionIds: new Set(['loose']) });
-    assert.deepEqual(list.sections()[0], ['Recent sessions', ['loose', 'other']]);
+    assert.deepEqual(list.sections()[0], ['No project', ['loose', 'other']]);
     // The catalog moves it into the project: the row in its folder still holds the editor and draft.
     await list.render({ sessions: [{ ...sessions[0], projectPath: 'C:/Work/Alpha' }, sessions[1]] });
-    assert.ok(input()?.closest('.project-group'), 'the editor moved with its row');
+    assert.ok(input()?.closest('section[aria-label="Alpha"]'), 'the editor moved with its row');
     assert.equal(input().value, 'half typed');
     await act(async () => {
       input().dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
@@ -734,17 +744,17 @@ test('a folded 작업 중 stays folded when the open session starts a turn, and 
     );
     assert.deepEqual(list.sections(), [
       ['Working', []],
-      ['Recent sessions', ['other']],
+      ['No project', ['other']],
     ]);
-    // The turn ends: the session is back in Recent, where it shows.
+    // The turn ends: the session is back in No project, where it shows.
     await list.render({ workingSessionIds: new Set() });
-    assert.deepEqual(list.sections(), [['Recent sessions', ['open', 'other']]]);
+    assert.deepEqual(list.sections(), [['No project', ['open', 'other']]]);
   } finally {
     await list.cleanup();
   }
 });
 
-test('with 즐겨찾기 hidden a custom Recent order keeps the starred sessions it now lists', async () => {
+test('with 즐겨찾기 hidden a custom order keeps the starred sessions it now lists; No project starts from Recent’s', async () => {
   const list = await renderPlacementSidebar(
     [placementRow('a', 5), placementRow('star', 4, { favorite: true }), placementRow('b', 3)],
     {},
@@ -755,9 +765,10 @@ test('with 즐겨찾기 hidden a custom Recent order keeps the starred sessions 
     }
   );
   try {
-    assert.deepEqual(list.sections()[0], ['Recent sessions', ['star', 'b', 'a']]);
+    assert.deepEqual(list.sections()[0], ['No project', ['star', 'b', 'a']]);
     const stored = JSON.parse(window.localStorage.getItem('mixdog:session-sidebar-session-custom-order'));
     assert.deepEqual(stored.recent, ['star', 'b', 'a'], 'the starred session holds its place from now on');
+    assert.deepEqual(stored['project::no-project'], ['star', 'b', 'a'], 'No project keeps the arranged order');
   } finally {
     await list.cleanup();
   }
@@ -782,7 +793,7 @@ test('a pointer click on a project folder releases its focus; keyboard activatio
   }
 });
 
-test('with 즐겨찾기 hidden a favourite lists where it rests, in its folder or in Recent', async () => {
+test('with 즐겨찾기 hidden a favourite lists where it rests, in its folder or in No project', async () => {
   const list = await renderPlacementSidebar(
     [
       placementRow('star-project', 3, { favorite: true, projectPath: 'C:/Work/Alpha' }),
@@ -793,15 +804,15 @@ test('with 즐겨찾기 hidden a favourite lists where it rests, in its folder o
   );
   try {
     assert.deepEqual(list.sections(), [
-      ['Recent sessions', ['star-loose']],
       ['Alpha', ['star-project']],
+      ['No project', ['star-loose']],
     ]);
   } finally {
     await list.cleanup();
   }
 });
 
-test('registered projects list as folders; Recent keeps the sessions outside them', async () => {
+test('registered projects list as folders; No project keeps the sessions outside them among the folders', async () => {
   const { restore } = installDom();
   const { SessionSidebar } = await import('./session-sidebar.tsx');
   const root = createRoot(document.getElementById('root'));
@@ -819,8 +830,9 @@ test('registered projects list as folders; Recent keeps the sessions outside the
     ...fields,
   });
   const started = [];
-  // A saved category order puts Recent above Projects; categories it does not
-  // name keep their default places after it.
+  const plain = [];
+  // A saved category order puts Recent above Projects: Recent's rows now sit
+  // in No project, so only the folders show.
   window.localStorage.setItem('mixdog:session-sidebar-section-order', JSON.stringify(['recent', 'projects']));
   try {
     await act(async () =>
@@ -843,7 +855,9 @@ test('registered projects list as folders; Recent keeps the sessions outside the
             started.push(path);
           },
           selection: { kind: 'new' },
-          onNewTask() {},
+          onNewTask() {
+            plain.push('task');
+          },
           onResumeSession() {},
           async onRenameSession() {},
           async onArchiveSession() {},
@@ -853,37 +867,47 @@ test('registered projects list as folders; Recent keeps the sessions outside the
     );
     const ids = (node) =>
       [...node.querySelectorAll('.session-row[data-session-id]')].map((row) => row.dataset.sessionId);
-    const recent = document.querySelector('section[aria-label="Recent sessions"]');
-    assert.deepEqual(ids(recent), ['loose']);
+    assert.equal(document.querySelector('section[aria-label="Recent sessions"]'), null);
     assert.deepEqual(
       [...document.querySelectorAll('.session-sidebar-scroll > section')].map((section) =>
         section.getAttribute('aria-label')
       ),
-      ['Recent sessions', 'alpha-app', 'Beta']
+      ['alpha-app', 'Beta', 'No project']
     );
-    assert.equal(recent.querySelector('.sidebar-category-header').getAttribute('draggable'), 'true');
-    // Each project is its own top-level category; its heading is the grip.
+    // Each project is its own top-level category; its heading is the grip. No project is one of them.
     const groups = () => [...document.querySelectorAll('.session-sidebar-scroll > .project-group')];
     assert.deepEqual(
       groups().map((group) => group.querySelector('.project-folder-toggle').textContent),
-      ['alpha-app', 'Beta']
+      ['alpha-app', 'Beta', 'No project']
     );
     assert.equal(groups()[0].querySelector('.project-folder').getAttribute('draggable'), 'true');
+    assert.equal(groups()[2].querySelector('.project-folder').getAttribute('draggable'), 'true');
     assert.equal(document.querySelector('section[aria-label="Projects"]'), null);
     // Folders start open: their sessions show. A project with no session has no folder.
     assert.deepEqual(ids(groups()[0]), ['alpha-cwd', 'alpha-old']);
+    assert.deepEqual(ids(groups()[2]), ['loose']);
     // Collapsing stores the explicit choice.
     await act(async () => {
       groups()[0].querySelector('.project-folder-toggle').click();
     });
+    await act(async () => {
+      groups()[2].querySelector('.project-folder-toggle').click();
+    });
     assert.deepEqual(ids(groups()[0]), []);
+    assert.deepEqual(ids(groups()[2]), []);
     assert.deepEqual(JSON.parse(window.localStorage.getItem('mixdog:session-sidebar-project-open')), {
       'c:/work/alpha': false,
+      ':no-project': false,
     });
     await act(async () => {
       groups()[1].querySelector('.project-folder-new').click();
     });
-    assert.deepEqual(started, ['C:/Work/Beta']);
+    // No project's + stages an explicit No project ('').
+    await act(async () => {
+      groups()[2].querySelector('.project-folder-new').click();
+    });
+    assert.deepEqual(started, ['C:/Work/Beta', '']);
+    assert.deepEqual(plain, []);
   } finally {
     await act(async () => root.unmount());
     restore();
@@ -1148,7 +1172,13 @@ test('sections and folders default open, persist choices, and a selected session
   window.localStorage.setItem('mixdog:session-sidebar-project-open', JSON.stringify({ 'c:/work/alpha': false }));
   const props = (selection) => ({
     open: true,
-    sessions: [row('a1'), row('a2'), row('b1', { cwd: 'C:/Work/Beta' }), row('loose', { cwd: 'D:/elsewhere' })],
+    sessions: [
+      row('a1'),
+      row('a2'),
+      row('b1', { cwd: 'C:/Work/Beta' }),
+      row('loose', { cwd: 'D:/elsewhere' }),
+      row('parked', { cwd: 'D:/elsewhere', archived: true }),
+    ],
     sessionsReady: true,
     projects: [
       { name: 'Alpha', path: 'C:/Work/Alpha', alias: null },
@@ -1180,11 +1210,23 @@ test('sections and folders default open, persist choices, and a selected session
     assert.deepEqual(alphaIds(), []);
     await act(async () => root.render(React.createElement(SessionSidebar, props({ kind: 'session', id: 'a2' }))));
     assert.deepEqual(alphaIds(), []);
+    // A session outside the projects reveals the folded No project the same way.
+    const noProjectIds = () =>
+      [...document.querySelectorAll('section[aria-label="No project"] .session-row[data-session-id]')].map(
+        (node) => node.dataset.sessionId
+      );
+    await act(async () => {
+      document.querySelector('section[aria-label="No project"] .project-folder-toggle').click();
+    });
+    assert.deepEqual(noProjectIds(), []);
+    await act(async () => root.render(React.createElement(SessionSidebar, props({ kind: 'session', id: 'loose' }))));
+    assert.deepEqual(noProjectIds(), ['loose']);
+    assert.equal(stored()[':no-project'], true);
     // Section choices persist as a map; Archived is the only default-closed section.
-    const recentToggle = document.querySelector('section[aria-label="Recent sessions"] .sidebar-heading-toggle');
-    await act(async () => recentToggle.click());
+    const archivedToggle = document.querySelector('section[aria-label="Archived sessions"] .sidebar-heading-toggle');
+    await act(async () => archivedToggle.click());
     assert.deepEqual(JSON.parse(window.localStorage.getItem('mixdog:session-sidebar-section-open')), {
-      recent: false,
+      archived: true,
     });
   } finally {
     await act(async () => root.unmount());

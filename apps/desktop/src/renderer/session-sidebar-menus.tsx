@@ -11,7 +11,7 @@ import { MxIcon } from './MxIcon';
 import { sessionProjectKey } from './project-catalog-cache';
 import type { ScmContextMenuItem, ScmContextMenuState } from './ScmContextMenu';
 import { sessionLabel } from './session-sidebar-rows';
-import type { ProjectSessionGroup } from './session-sidebar-sections';
+import { NO_PROJECT_GROUP_KEY, type ProjectSessionGroup } from './session-sidebar-sections';
 import { isOpen, type OpenMap } from './sidebar-open-state';
 import { copyTextToClipboard } from './text-format';
 import { useStableEvent } from './use-stable-event';
@@ -40,6 +40,9 @@ interface ProjectMenuActions {
   onNewProjectTask?(projectPath: string): void;
   onNewTask(): void;
   toggleProject(key: string): void;
+  /** No project's Archive all (Recent's own, over the folder's resting rows). */
+  archiveDisabled: boolean;
+  onArchiveRows(rows: readonly DesktopSessionSummary[]): void;
   onRevealProject?(projectPath: string): void;
   onRenameProject?(projectPath: string, alias: string): void;
   onOpenProjectSettings?(projectPath: string): void;
@@ -139,7 +142,11 @@ export function sessionMenuItems(
   shownTitle = sessionLabel(session)
 ): ScmContextMenuItem[] {
   const { onOpenSessionInSplit, onInheritSession, onArchiveSession, onFavoriteSession, onAddProject } = actions;
-  const { projectGroups, moveSession } = actions;
+  const { moveSession } = actions;
+  // No project is no project to move to, copy the name of, or remove from.
+  const projectGroups = actions.projectGroups.filter((group) => !group.unclassified);
+  const groupKey = actions.sessionGroupKeys.get(session.id) ?? '';
+  const currentKey = groupKey === NO_PROJECT_GROUP_KEY ? '' : groupKey;
   const label = sessionLabel(session);
   const archived = session.archived === true;
   const items: ScmContextMenuItem[] = [
@@ -194,7 +201,7 @@ export function sessionMenuItems(
       ...projectMoveItems({
         sessionId: session.id,
         groups: projectGroups,
-        currentKey: actions.sessionGroupKeys.get(session.id) ?? '',
+        currentKey,
         moveSession,
         onAddProject,
       })
@@ -235,6 +242,17 @@ function projectMenuItems(
       onSelect: () => actions.toggleProject(group.key),
     },
   ];
+  // No project has no folder, name or settings of its own: Recent's Archive all instead.
+  if (group.unclassified) {
+    items.push({
+      id: 'archive-all',
+      label: t('Archive all'),
+      separatorBefore: true,
+      disabled: actions.archiveDisabled || group.rows.length === 0,
+      onSelect: () => actions.onArchiveRows(group.rows),
+    });
+    return items;
+  }
   if (onRevealProject) {
     items.push({
       id: 'reveal',

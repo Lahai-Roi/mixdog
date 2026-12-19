@@ -54,9 +54,10 @@ import {
   SidebarPanelHeaderSlot,
   sidebarResizeHandle,
   type SidebarResizeStart,
+  folderBranchRows,
   groupProjectSessions,
+  NO_PROJECT_GROUP_KEY,
   projectBranchKey,
-  splitBranchRows,
   type ProjectSessionGroup,
   type SectionSessionDrop,
   type SessionGapDrop,
@@ -485,10 +486,12 @@ function useBulkArchiveActions(
 
 /** Registered projects as sidebar folders over the session rows: grouping and
  *  the user's folder order. A folder shows the project's sessions no placing
- *  group (즐겨찾기, a status group) shows. */
+ *  group (즐겨찾기, a status group) shows. With `noProject`, the sessions
+ *  outside every project form the No project folder among them. */
 function useProjectGroups({
   allRows,
   projects,
+  noProject,
   revealedProject,
   orderPrefs,
   customOrders,
@@ -497,6 +500,7 @@ function useProjectGroups({
 }: {
   allRows: readonly DesktopSessionSummary[];
   projects: readonly DesktopProjectSummary[];
+  noProject: boolean;
   revealedProject: { path: string; nonce: number } | undefined;
   orderPrefs: SessionOrderPrefs;
   customOrders: CustomSessionOrders;
@@ -511,11 +515,17 @@ function useProjectGroups({
         ? []
         : groupProjectSessions(
             projects,
-            allRows.filter((session) => !session.archived)
+            allRows.filter((session) => !session.archived),
+            noProject
           ),
-    [allRows, projects]
+    [allRows, projects, noProject]
   );
-  const activityProjectKeys = useMemo(() => activityProjectGroups.map((group) => group.key), [activityProjectGroups]);
+  // No project keeps its place in the order while hidden (Show sections), so
+  // a drop made then does not forget where the user put it.
+  const activityProjectKeys = useMemo(() => {
+    const keys = activityProjectGroups.filter((group) => !group.unclassified).map((group) => group.key);
+    return keys.length > 0 ? [...keys, NO_PROJECT_GROUP_KEY] : keys;
+  }, [activityProjectGroups]);
   const projectOrder = useSharedSidebarOrder(
     SIDEBAR_PROJECT_PREFIX,
     'mixdog:session-sidebar-project-order',
@@ -525,7 +535,9 @@ function useProjectGroups({
   const projectOrders = useMemo(() => {
     const orders = new Map<string, DesktopSessionSummary[]>();
     for (const group of activityProjectGroups) {
-      orders.set(group.key, applySessionOrder(group.rows, orderPrefs.sessions, customOrders[`project:${group.key}`]));
+      // No project starts from 최근's custom order until it has its own (useCustomOrderSync seeds it).
+      const stored = customOrders[`project:${group.key}`] ?? (group.unclassified ? customOrders.recent : undefined);
+      orders.set(group.key, applySessionOrder(group.rows, orderPrefs.sessions, stored));
     }
     return orders;
   }, [activityProjectGroups, customOrders, orderPrefs.sessions]);
@@ -588,7 +600,7 @@ function useSelectedSessionReveal({
     }
     // In a project split by branch, the session's branch sub-category opens
     // and shows all its rows; else the folder shows the fork groups up to it.
-    const branch = splitBranchRows(group.rows).branches.find((candidate) => holds(candidate.rows));
+    const branch = folderBranchRows(group).branches.find((candidate) => holds(candidate.rows));
     updateProjectOpen((current) => {
       const opened = withOpen(current, group.key, true);
       return branch ? withOpen(opened, projectBranchKey(group.key, branch.name), true) : opened;
@@ -646,8 +658,9 @@ function nearestDropZone(event: React.DragEvent<HTMLElement>): string {
   return best;
 }
 
-/** Dragging a session row onto a project folder moves it there; onto
- *  Favorites, it stars it; onto Recent, it leaves the grouping it came from. */
+/** Dragging a session row onto a project folder moves it there (onto No
+ *  project, out of its project); onto Favorites, it stars it; a favourite
+ *  dragged out of Favorites onto its own folder, or onto Recent, is unstarred. */
 function useSessionFolderDrop(
   activityProjectGroups: readonly ProjectSessionGroup[],
   onMoveSessionToProject: ((sessionId: string, projectPath: string) => Promise<void>) | undefined,
@@ -656,8 +669,9 @@ function useSessionFolderDrop(
   onFavoriteSession: (sessionId: string, favorite: boolean) => Promise<void>
 ) {
   // Dragging a session row over a project folder moves it there. Only the
-  // folder the session is not already in is a valid target; anything else
-  // gets no highlight and no drop.
+  // folder the session is not already in is a valid target (or, for a
+  // favourite dragged out of Favorites, its own); anything else gets no
+  // highlight and no drop.
   const sessionGroupKeys = useMemo(() => {
     const keys = new Map<string, string>();
     for (const group of activityProjectGroups) for (const session of group.rows) keys.set(session.id, group.key);
@@ -693,8 +707,10 @@ function useSessionFolderDrop(
   const moveSession = (sessionId: string, projectPath: string) => {
     void onMoveSessionToProject?.(sessionId, projectPath).catch(() => {});
   };
+  const fromFavorites = dragged.from === 'favorites';
   const canDropSession = (group: ProjectSessionGroup) =>
-    Boolean(onMoveSessionToProject && draggedSessionId) && sessionGroupKeys.get(draggedSessionId) !== group.key;
+    Boolean(onMoveSessionToProject && draggedSessionId) &&
+    (fromFavorites || sessionGroupKeys.get(draggedSessionId) !== group.key);
   const sessionDrop = onMoveSessionToProject && {
     activeKey: sessionDropKey,
     dragging: Boolean(draggedSessionId),
@@ -709,9 +725,12 @@ function useSessionFolderDrop(
     onDragLeave: (group: ProjectSessionGroup, event: React.DragEvent<HTMLElement>) => leave(event, group.key),
     onDrop: (group: ProjectSessionGroup, event: React.DragEvent<HTMLElement>) => {
       if (!canDropSession(group)) return false;
+      const home = sessionGroupKeys.get(draggedSessionId) === group.key;
       const sessionId = takeDrop(event);
       updateProjectOpen((current) => withOpen(current, group.key, true));
-      moveSession(sessionId, group.path);
+      // A favourite brought home leaves Favorites and rests in its folder.
+      if (home) void onFavoriteSession(sessionId, false).catch(() => {});
+      else moveSession(sessionId, group.path);
       return true;
     },
   };
@@ -744,16 +763,14 @@ function useSessionFolderDrop(
     Boolean(draggedSessionId) && favoriteCandidateIds.has(draggedSessionId),
     (sessionId) => void onFavoriteSession(sessionId, true).catch(() => {})
   );
-  // Recent takes a session back out of the grouping its drag started in: out
-  // of Favorites it is unstarred, out of a project folder it leaves the
-  // project (the menu's Remove from project). Recent's own rows keep
-  // reordering the list.
-  const fromFavorites = dragged.from === 'favorites';
-  const fromProject = Boolean(onMoveSessionToProject) && dragged.from.startsWith('project:');
-  const recentDrop = sectionDrop(RECENT_DROP_KEY, fromFavorites || fromProject, (sessionId) => {
-    if (fromFavorites) void onFavoriteSession(sessionId, false).catch(() => {});
-    else moveSession(sessionId, '');
-  });
+  // Recent (shown while No project is not among the folders) takes a favourite
+  // back out of Favorites, unstarred; Recent's own rows keep reordering the list.
+  const hostsNoProject = activityProjectGroups.some((group) => group.unclassified);
+  const recentDrop = sectionDrop(
+    RECENT_DROP_KEY,
+    fromFavorites && !hostsNoProject,
+    (sessionId) => void onFavoriteSession(sessionId, false).catch(() => {})
+  );
   const sectionDrops = [favoriteDrop, recentDrop];
   const gapTarget = (event: React.DragEvent<HTMLElement>) => {
     const zone = event.target === event.currentTarget ? nearestDropZone(event) : '';
@@ -1045,9 +1062,13 @@ export const SessionSidebar = React.memo(function SessionSidebar({
     { dropAnchor: ':scope > .sidebar-category-header', placeNewAtDefault: true }
   );
   const folders = useProjectFolderState();
+  const projectsShown = !hiddenSections.has('projects');
+  // Beside the project folders, the sessions outside them sit in a No project
+  // folder among them instead of 최근; hiding 최근 (Show sections) hides it.
   const { activityProjectGroups, projectOrder, projectGroups, projectOrders } = useProjectGroups({
     allRows,
     projects,
+    noProject: projectsShown && !hiddenSections.has('recent'),
     revealedProject,
     orderPrefs,
     customOrders,
@@ -1078,8 +1099,7 @@ export const SessionSidebar = React.memo(function SessionSidebar({
     activityProjectGroups,
     updateCustomOrders,
   });
-  // 최근 leaves a project's sessions to its folder, unless the folders are hidden.
-  const projectsShown = !hiddenSections.has('projects');
+  // 최근 leaves a project's sessions (and No project's) to its folder, unless the folders are hidden.
   const recentRows = useMemo(
     () => restingRows(rows, statusPlacement, projectsShown ? sessionGroupKeys : undefined),
     [rows, statusPlacement, projectsShown, sessionGroupKeys]
@@ -1184,6 +1204,8 @@ export const SessionSidebar = React.memo(function SessionSidebar({
     onNewProjectTask,
     onNewTask,
     toggleProject: folders.toggleProject,
+    archiveDisabled: Boolean(bulk.bulkAction),
+    onArchiveRows: (targets) => void bulk.updateSessionArchives('archive-recent', targets, true),
     onRevealProject,
     onRenameProject,
     onOpenProjectSettings,
@@ -1298,7 +1320,8 @@ export const SessionSidebar = React.memo(function SessionSidebar({
           updateShowAgents,
           hiddenSections,
           toggleSectionHidden,
-          onAddProject && (() => onAddProject())
+          onAddProject && (() => onAddProject()),
+          projectsShown && activityProjectGroups.length > 0
         ),
         onNewTask,
       })}

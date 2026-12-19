@@ -19,7 +19,8 @@ const row = (id, extra = {}) => ({
   ...extra,
 });
 
-async function mount(t, sessions = [row('star', { favorite: true }), row('free')]) {
+/** `projects` [] is the fallback layout: no folders, every session in Recent. */
+async function mount(t, sessions = [row('star', { favorite: true }), row('free')], projects = []) {
   const { root, document, window } = installTestDom(t, { rootId: 'root', expose: ['HTMLElement', 'CustomEvent'] });
   window.requestAnimationFrame = globalThis.requestAnimationFrame;
   window.cancelAnimationFrame = globalThis.cancelAnimationFrame;
@@ -32,7 +33,7 @@ async function mount(t, sessions = [row('star', { favorite: true }), row('free')
         open: true,
         sessions,
         sessionsReady: true,
-        projects: [A],
+        projects,
         selection: { kind: 'new' },
         onNewTask() {},
         onResumeSession() {},
@@ -63,6 +64,8 @@ const recentRow = (document, id) => document.querySelector(`.recent-session-list
 const favoriteRow = (document, id) => document.querySelector(`.favorite-session-list [data-session-id="${id}"]`);
 const projectRow = (document, id) => document.querySelector(`.project-group [data-session-id="${id}"]`);
 const recentSection = (document) => document.querySelector('#recent-session-list').closest('section');
+const noProject = (document) => document.querySelector('section[data-project-key=":no-project"]');
+const alpha = (document) => document.querySelector('section[aria-label="Alpha"]');
 
 test('a favorite dragged onto Recent is unfavorited', async (t) => {
   const { document, window, favorited, moves } = await mount(t);
@@ -79,32 +82,89 @@ test('a favorite dragged onto Recent is unfavorited', async (t) => {
   assert.equal(recent.dataset.sessionDrop, undefined);
 });
 
-test('a session dragged out of a project folder onto Recent leaves the project', async (t) => {
-  const { document, window, favorited, moves } = await mount(t, [row('inA', { cwd: 'C:\\Work\\Alpha' })]);
-  assert.equal(document.querySelector('#recent-session-list'), null, 'an empty Recent is hidden beside a project');
-  // The drag brings Recent out as a target.
+test('a session dragged out of a project folder onto No project leaves the project', async (t) => {
+  const { document, window, favorited, moves } = await mount(t, [row('inA', { cwd: 'C:\\Work\\Alpha' })], [A]);
+  assert.equal(noProject(document), null, 'an empty No project is hidden beside a project');
+  assert.equal(document.querySelector('#recent-session-list'), null, 'Recent never stands beside the folders');
+  // The drag brings No project out as a target; Recent stays away.
   await act(async () => void fire(window, projectRow(document, 'inA'), 'dragstart'));
-  const recent = recentSection(document);
-  await act(async () => void fire(window, recent, 'dragover'));
-  assert.equal(recent.dataset.sessionDrop, 'true');
-  await act(async () => void fire(window, recent, 'drop'));
+  assert.equal(document.querySelector('#recent-session-list'), null);
+  const target = noProject(document);
+  assert.equal(target.dataset.sessionDropZone, ':no-project');
+  const over = fire(window, target, 'dragover');
+  await act(async () => void 0);
+  assert.equal(over.defaultPrevented, true, 'No project accepts the drop');
+  assert.equal(target.dataset.sessionDrop, 'true');
+  await act(async () => void fire(window, target, 'drop'));
   assert.deepEqual(moves, [['inA', '']]);
   assert.deepEqual(favorited, []);
   assert.equal(document.querySelector('[data-session-drop="true"]'), null);
 });
 
-test('a favorite in a project dragged from Favorites onto an empty Recent is unfavorited and stays in its project', async (t) => {
-  const { document, window, favorited, moves } = await mount(t, [
-    row('starA', { cwd: 'C:\\Work\\Alpha', favorite: true }),
-  ]);
-  assert.equal(document.querySelector('#recent-session-list'), null, 'Recent lists no session, so it is hidden');
+test('a No project session dragged onto a project folder moves there; No project itself is no target', async (t) => {
+  const { document, window, favorited, moves } = await mount(
+    t,
+    [row('loose'), row('inA', { cwd: 'C:\\Work\\Alpha' })],
+    [A]
+  );
+  const loose = noProject(document).querySelector('[data-session-id="loose"]');
+  await act(async () => void fire(window, loose, 'dragstart'));
+  // Its own folder: no highlight, the drag stays a reorder inside the list.
+  const own = fire(window, noProject(document), 'dragover');
+  await act(async () => void 0);
+  assert.equal(own.defaultPrevented, false);
+  assert.equal(noProject(document).dataset.sessionDrop, undefined);
+  await act(async () => void fire(window, alpha(document), 'dragover'));
+  assert.equal(alpha(document).dataset.sessionDrop, 'true');
+  await act(async () => void fire(window, alpha(document), 'drop'));
+  assert.deepEqual(moves, [['loose', 'C:\\Work\\Alpha']]);
+  assert.deepEqual(favorited, []);
+});
+
+test('a favorite in a project dragged from Favorites onto its own folder is unfavorited and stays in its project', async (t) => {
+  const { document, window, favorited, moves } = await mount(
+    t,
+    [row('starA', { cwd: 'C:\\Work\\Alpha', favorite: true })],
+    [A]
+  );
+  assert.equal(document.querySelector('#recent-session-list'), null);
   await act(async () => void fire(window, favoriteRow(document, 'starA'), 'dragstart'));
-  const recent = recentSection(document);
-  await act(async () => void fire(window, recent, 'dragover'));
-  assert.equal(recent.dataset.sessionDrop, 'true');
-  await act(async () => void fire(window, recent, 'drop'));
+  assert.equal(document.querySelector('#recent-session-list'), null, 'no Recent target beside the folders');
+  await act(async () => void fire(window, alpha(document), 'dragover'));
+  assert.equal(alpha(document).dataset.sessionDrop, 'true');
+  await act(async () => void fire(window, alpha(document), 'drop'));
   assert.deepEqual(favorited, [['starA', false]]);
   assert.deepEqual(moves, []);
+});
+
+test('a favorite with no project dragged from Favorites onto No project is unfavorited; onto a folder it moves', async (t) => {
+  const { document, window, favorited, moves } = await mount(
+    t,
+    [row('star', { favorite: true }), row('inA', { cwd: 'C:\\Work\\Alpha' })],
+    [A]
+  );
+  await act(async () => void fire(window, favoriteRow(document, 'star'), 'dragstart'));
+  await act(async () => void fire(window, noProject(document), 'dragover'));
+  assert.equal(noProject(document).dataset.sessionDrop, 'true');
+  await act(async () => void fire(window, noProject(document), 'drop'));
+  assert.deepEqual(favorited, [['star', false]]);
+  assert.deepEqual(moves, []);
+  await act(async () => void fire(window, favoriteRow(document, 'star'), 'dragstart'));
+  await act(async () => void fire(window, alpha(document), 'drop'));
+  assert.deepEqual(moves, [['star', 'C:\\Work\\Alpha']], 'a favourite still moves into another folder');
+  assert.deepEqual(favorited, [['star', false]]);
+});
+
+test('the gap beside No project resolves to it like a folder', async (t) => {
+  const { document, window, moves } = await mount(t, [row('loose'), row('inA', { cwd: 'C:\\Work\\Alpha' })], [A]);
+  const scroller = document.querySelector('.session-sidebar-sessions > .session-sidebar-scroll');
+  noProject(document).getBoundingClientRect = () => rect(300, 400);
+  alpha(document).getBoundingClientRect = () => rect(100, 200);
+  await act(async () => void fire(window, projectRow(document, 'inA'), 'dragstart'));
+  await act(async () => void fire(window, scroller, 'dragover', { clientY: 290 }));
+  assert.equal(noProject(document).dataset.sessionDrop, 'true');
+  await act(async () => void fire(window, scroller, 'drop', { clientY: 290 }));
+  assert.deepEqual(moves, [['inA', '']]);
 });
 
 test('a session dragged from Recent is no Recent target and leaves the gap to its neighbours', async (t) => {

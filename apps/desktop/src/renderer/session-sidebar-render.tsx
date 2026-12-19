@@ -386,7 +386,9 @@ export function sessionsSurface({
   );
 }
 
-/** The Sessions header ⋯ menu: sort mode of the session lists and of Favorites. */
+/** The Sessions header ⋯ menu: sort mode of the session lists and of Favorites.
+ *  With `noProjectFolder` (project folders shown), the sessions outside every
+ *  project sit in the No project folder, so Recent's toggle is named for it. */
 export function sessionOrderMenuItems(
   orderPrefs: SessionOrderPrefs,
   updateOrderPrefs: (update: Partial<SessionOrderPrefs>) => void,
@@ -394,7 +396,8 @@ export function sessionOrderMenuItems(
   updateShowAgents: (show: boolean) => void,
   hiddenSections: ReadonlySet<string> = new Set(),
   toggleSectionHidden: (section: string) => void = () => {},
-  onAddProject?: () => void
+  onAddProject?: () => void,
+  noProjectFolder = false
 ): React.ComponentProps<typeof RowOverflowMenu>['items'] {
   const sectionLabels: readonly (readonly [string, string])[] = [
     ['agents', t('Bots')],
@@ -402,7 +405,7 @@ export function sessionOrderMenuItems(
     ['needs', t('Needs you')],
     ['working', t('Working')],
     ['projects', t('Projects')],
-    ['recent', t('Recent')],
+    ['recent', noProjectFolder ? t('No project') : t('Recent')],
     ['archived', t('Archived')],
   ];
   return [

@@ -368,8 +368,8 @@ export interface SessionGapDrop {
   onDrop(event: React.DragEvent<HTMLElement>): void;
 }
 
-/** A session row dragged onto Favorites stars it; onto Recent, it leaves the
- *  grouping its drag started in. */
+/** A session row dragged onto Favorites stars it; a favourite dragged out of
+ *  Favorites onto Recent is unstarred. */
 export interface SectionSessionDrop {
   /** Drop-zone key of the section (never a project key). */
   key: string;
@@ -584,15 +584,23 @@ export type ProjectSessionGroup = {
   rows: DesktopSessionSummary[];
   /** The project's sessions another group shows (즐겨찾기, a status group). */
   shownElsewhere?: number;
+  /** The No project folder: the sessions outside every registered project (`path` ''). */
+  unclassified?: boolean;
 };
+
+/** Order and drop key of the No project folder: not a path, so no project key clashes with it. */
+export const NO_PROJECT_GROUP_KEY = ':no-project';
 
 /** Registered projects as sidebar folders. A session belongs to the project
  *  the user moved it to, else the deepest project containing its projectPath,
- *  worktree project or cwd; other sessions stay in Recent only. Folders come newest-activity first; the user's drag order is
- *  applied on top of that. Expects activity-desc rows. */
+ *  worktree project or cwd; other sessions go to the No project folder
+ *  (`noProject`, listed last) or stay in Recent only. Folders come
+ *  newest-activity first; the user's drag order is applied on top of that.
+ *  Expects activity-desc rows. */
 export function groupProjectSessions(
   projects: readonly DesktopProjectSummary[],
-  activityOrderedRows: readonly DesktopSessionSummary[]
+  activityOrderedRows: readonly DesktopSessionSummary[],
+  noProject = false
 ): ProjectSessionGroup[] {
   const byKey = new Map<string, ProjectSessionGroup>();
   for (const project of projects) {
@@ -602,16 +610,23 @@ export function groupProjectSessions(
     byKey.set(key, { key, path: project.path, name, rows: [] });
   }
   const keys = [...byKey.keys()];
+  const unclassified: ProjectSessionGroup | undefined =
+    noProject && byKey.size > 0
+      ? { key: NO_PROJECT_GROUP_KEY, path: '', name: t('No project'), rows: [], unclassified: true }
+      : undefined;
   for (const session of activityOrderedRows) {
-    byKey.get(sessionProjectKey(session, keys))?.rows.push(session);
+    (byKey.get(sessionProjectKey(session, keys)) ?? unclassified)?.rows.push(session);
   }
   const newest = (group: ProjectSessionGroup) =>
     group.rows.length ? Number(group.rows[0].activityAt) || group.rows[0].updatedAt : 0;
-  return [...byKey.values()].sort((left, right) => newest(right) - newest(left));
+  const groups = [...byKey.values()].sort((left, right) => newest(right) - newest(left));
+  return unclassified ? [...groups, unclassified] : groups;
 }
 
 interface ProjectsSectionProps {
-  /** A session row dragged over a folder moves it into that project. */
+  /** A session row dragged over a folder moves it into that project (No
+   *  project: out of its project); a favourite dragged out of Favorites onto
+   *  its own folder is unstarred. */
   sessionDrop?: {
     /** Key of the folder currently highlighted as the drop target. */
     activeKey: string;
@@ -674,6 +689,11 @@ export function splitBranchRows(rows: readonly DesktopSessionSummary[]) {
     (a, b) => Number(b.name === checkout) - Number(a.name === checkout) || b.newest - a.newest
   );
   return { branches };
+}
+
+/** A folder's branch sub-categories: none for No project, whose sessions share no checkout. */
+export function folderBranchRows(group: ProjectSessionGroup) {
+  return group.unclassified ? { branches: [] } : splitBranchRows(group.rows);
 }
 
 /** Open-state key of a branch sub-category inside a project folder. */
@@ -745,13 +765,16 @@ function projectFolderGroup(
     group.rows.map((session) => session.id),
     attentionOf
   );
-  const { branches } = splitBranchRows(group.rows);
+  const { branches } = folderBranchRows(group);
+  // No project has no name or path of its own to rename or show.
+  const renaming = !group.unclassified && rename?.key === group.key;
   return (
     <section
       className="sidebar-recent project-group"
       key={group.key}
       aria-label={group.name}
       data-project-key={group.key}
+      data-unclassified={group.unclassified ? 'true' : undefined}
       data-session-drop={sessionDrop?.activeKey === group.key ? 'true' : undefined}
       data-session-drop-zone={sessionDrop ? group.key : undefined}
       {...reorderTarget(reorder)}
@@ -772,7 +795,7 @@ function projectFolderGroup(
       {/* biome-ignore lint/a11y/noStaticElementInteractions: right-click is a pointer shortcut; the folder button inside opens the same menu from the keyboard (Menu / Shift+F10). */}
       <div
         className="sidebar-category-header project-folder"
-        {...(rename?.key === group.key ? {} : reorderHandle(reorder))}
+        {...(renaming ? {} : reorderHandle(reorder))}
         onContextMenu={
           onFolderMenu
             ? (event) => {
@@ -782,14 +805,14 @@ function projectFolderGroup(
             : undefined
         }
       >
-        {rename?.key === group.key && <ProjectFolderRename rename={rename} group={group} />}
+        {renaming && rename && <ProjectFolderRename rename={rename} group={group} />}
         <button
           type="button"
           className="sidebar-recent-heading sidebar-heading-toggle project-folder-toggle"
           aria-expanded={expanded}
           aria-haspopup={onFolderMenu ? 'menu' : undefined}
-          data-tooltip={group.path}
-          hidden={rename?.key === group.key}
+          data-tooltip={group.unclassified ? undefined : group.path}
+          hidden={renaming}
           onClick={toggleHeading(() => onToggleProject(group.key))}
           onKeyDown={(event) => {
             if (!onFolderMenu || !isContextMenuKey(event)) return;
@@ -860,8 +883,9 @@ function projectFolderGroup(
   );
 }
 
-/** One top-level category per registered project. The heading is the drag
- *  handle for reordering and its hover + starts a task in that project. */
+/** One top-level category per registered project, and No project among them.
+ *  The heading is the drag handle for reordering and its hover + starts a task
+ *  in that project. */
 export function projectsSection(props: ProjectsSectionProps) {
   // A project with no sessions has no folder, except while a session is
   // dragged, so it can be dropped into one.

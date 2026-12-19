@@ -12,7 +12,7 @@ import {
   type SessionOrderPrefs,
 } from './session-order';
 import { RECENT_SESSION_PAGE_ROWS } from './session-sidebar-scroll';
-import { PROJECT_SESSION_PAGE_ROWS, type ProjectSessionGroup } from './session-sidebar-sections';
+import { NO_PROJECT_GROUP_KEY, PROJECT_SESSION_PAGE_ROWS, type ProjectSessionGroup } from './session-sidebar-sections';
 import {
   FORK_OPEN_KEY,
   PROJECT_OPEN_KEY,
@@ -222,8 +222,16 @@ export function useCustomOrderSync({
     return next;
   }, [favoriteIds, projectLists, recentIds]);
   useEffect(() => {
-    if (lists.length) updateCustomOrders((current) => syncCustomOrders(current, lists));
+    if (lists.length) updateCustomOrders((current) => syncCustomOrders(seedNoProjectOrder(current, lists), lists));
   }, [lists, updateCustomOrders]);
+}
+
+/** No project takes over 최근's sessions: its first custom order is 최근's,
+ *  so a list the user arranged keeps its arrangement in the folder. */
+function seedNoProjectOrder(orders: CustomSessionOrders, lists: readonly { key: string }[]): CustomSessionOrders {
+  const key = `project:${NO_PROJECT_GROUP_KEY}`;
+  if (orders[key] || !orders.recent || !lists.some((list) => list.key === key)) return orders;
+  return { ...orders, [key]: orders.recent };
 }
 
 /** Drag-reorder of session rows inside their own list (Favorites, Recent, one
