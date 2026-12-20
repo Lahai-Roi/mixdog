@@ -55,31 +55,64 @@ function selectUiLanguage(preference, systemLocales) {
 /** Tablets (iPad, Android tablets) and split-view/slide-over windows below this
  *  layout width use the phone layout; wider ones get the desktop layout. */
 const SURFACE_TABLET_PHONE_MAX_WIDTH = 640;
+/** Minimum viewport height alongside `SURFACE_TABLET_PHONE_MAX_WIDTH` to distinguish
+ *  an unfolded foldable from a landscape bar phone (~360–450px tall). */
+const SURFACE_FOLDABLE_MIN_HEIGHT = 560;
+/** Android `sw600dp` short-side floor and near-square aspect ceiling used to recognize
+ *  an unfolded foldable display from `window.screen` even while an IME shrinks height. */
+const SURFACE_FOLDABLE_SCREEN_SHORT_SIDE = 600;
+const SURFACE_FOLDABLE_MAX_SCREEN_ASPECT = 1.6;
+const UNFOLDED_FOLDABLE_VIEWPORT_QUERY = `(min-width: ${SURFACE_TABLET_PHONE_MAX_WIDTH}px) and (min-height: ${SURFACE_FOLDABLE_MIN_HEIGHT}px) and (max-aspect-ratio: 8/5) and (min-aspect-ratio: 5/8)`;
 /** Unidentified coarse-pointer touch devices follow the usual tablet cut-off. */
 const SURFACE_COARSE_TOUCH_PHONE_MAX_WIDTH = 768;
 function readSurfaceProbe(nav, win) {
-    var _a;
+    var _a, _b, _c, _d;
     let coarsePointer = false;
+    let wideSquareViewport = false;
     try {
         coarsePointer = ((_a = win.matchMedia) === null || _a === void 0 ? void 0 : _a.call(win, '(pointer: coarse)').matches) === true;
+        wideSquareViewport = ((_b = win.matchMedia) === null || _b === void 0 ? void 0 : _b.call(win, UNFOLDED_FOLDABLE_VIEWPORT_QUERY).matches) === true;
     }
     catch {
         coarsePointer = false;
+        wideSquareViewport = false;
+    }
+    let unfoldedScreen = false;
+    try {
+        const sw = Number((_c = win.screen) === null || _c === void 0 ? void 0 : _c.width) || 0;
+        const sh = Number((_d = win.screen) === null || _d === void 0 ? void 0 : _d.height) || 0;
+        if (sw > 0 && sh > 0) {
+            const shortSide = Math.min(sw, sh);
+            const longSide = Math.max(sw, sh);
+            unfoldedScreen =
+                shortSide >= SURFACE_FOLDABLE_SCREEN_SHORT_SIDE && longSide / shortSide <= SURFACE_FOLDABLE_MAX_SCREEN_ASPECT;
+        }
+    }
+    catch {
+        unfoldedScreen = false;
     }
     return {
         userAgent: String(nav.userAgent || ''),
         platform: String(nav.platform || ''),
         maxTouchPoints: Number(nav.maxTouchPoints) || 0,
         coarsePointer,
+        unfoldedFoldableViewport: wideSquareViewport || unfoldedScreen,
+        unfoldedViewportMatch: wideSquareViewport,
     };
 }
 /** iPhone, iPod and iPad, including the desktop-class MacIntel iPad UA. */
 function isIosDevice(probe) {
     return /iPad|iPhone|iPod/iu.test(probe.userAgent) || (probe.platform === 'MacIntel' && probe.maxTouchPoints > 1);
 }
-/** Phones keep the phone layout in both orientations. */
+/** Phones keep the phone layout in both orientations, except Android foldables
+ *  whose WebView UA still carries `Mobile` from a cover-screen launch after unfolding. */
 function isPhoneDevice(probe) {
-    return (/iPhone|iPod/iu.test(probe.userAgent) || (/Android/iu.test(probe.userAgent) && /Mobile/iu.test(probe.userAgent)));
+    if (/iPhone|iPod/iu.test(probe.userAgent))
+        return true;
+    if (/Android/iu.test(probe.userAgent) && /Mobile/iu.test(probe.userAgent)) {
+        return !probe.unfoldedFoldableViewport;
+    }
+    return false;
 }
 /** Device class, independent of layout width: phones, tablets and other
  *  coarse-touch devices (install/entry gates key on this). */

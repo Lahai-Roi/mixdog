@@ -241,7 +241,12 @@ export function useAppShellPanels(activeBottomPanelPaneId: string) {
     if (activeSidePanelLayout.sidebarLockedOpen) return true;
     return !responsiveSidePanels && readSidebarOpen();
   });
-  const desktopSidebarOpen = useRef(sidebarOpen);
+  const desktopSidebarOpen = useRef<boolean | null>(null);
+  if (desktopSidebarOpen.current === null) {
+    desktopSidebarOpen.current =
+      desktopFeatureEnabled('sessions') &&
+      (sidePanelLayout(preferredSidePanelMode).sidebarLockedOpen || readSidebarOpen());
+  }
   const persistSidebarState = useCallback(() => {
     if (narrowOverlay || wasNarrowShell.current) return;
     desktopSidebarOpen.current = sidebarOpen;
@@ -364,7 +369,7 @@ export function useAppShellPanels(activeBottomPanelPaneId: string) {
       if (sidebarOpenIntent.current) applySidebarOpen(false, 'instant');
       return;
     }
-    if (desktopSidebarOpen.current !== sidebarOpenIntent.current) {
+    if (desktopSidebarOpen.current !== null && desktopSidebarOpen.current !== sidebarOpenIntent.current) {
       applySidebarOpen(desktopSidebarOpen.current, 'instant');
     }
   }, [narrowOverlay, applySidebarOpen]);
