@@ -11,6 +11,7 @@ import { deleteSessionImagePreviews } from './image-preview-store';
 import type { NavigationSelection, WorkspaceTab } from './navigation';
 import { purgeSessionChanges } from './session-changes-store';
 import type { SessionTabsClosed } from './session-tab-cleanup';
+import type { PendingSessionRename } from './app-session-catalog';
 import { navigationKey } from './text-format';
 import { useStableEvent } from './use-stable-event';
 import { logViewChange, viewLabel } from './view-change-log';
@@ -46,7 +47,7 @@ export function useAppSessionActions({
   setTabs: Dispatch<SetStateAction<WorkspaceTab[]>>;
   setError: Dispatch<SetStateAction<string>>;
   refreshSessions(): Promise<DesktopSessionSummary[]>;
-  pendingRenames: MutableRefObject<Map<string, { title: string }>>;
+  pendingRenames: MutableRefObject<Map<string, PendingSessionRename>>;
   pendingArchives: MutableRefObject<Map<string, { archived: boolean }>>;
   pendingDeletes: MutableRefObject<Set<string>>;
   invalidateSessionListings(): void;

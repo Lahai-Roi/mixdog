@@ -4,6 +4,7 @@
 import { startTransition, useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 
 import type { DesktopSessionRecord, DesktopSessionSummary } from '../shared/contract';
+import { normalizeSessionTitle, sessionSummaryTitle } from '../shared/session-title.mjs';
 import {
   IncompleteCatalogError,
   isPartialCatalog,
@@ -93,6 +94,14 @@ export function takeSessionRecord(sessionId: string, record: DesktopSessionRecor
   publishSessionStores(listedSessions);
 }
 
+export interface PendingSessionRename {
+  title: string;
+  /** True once the rename RPC succeeded and only stale fallback rows should remain masked. */
+  committed?: boolean;
+  /** Prompt-derived fallback title to keep masking after commit until the core echoes the user title. */
+  fallbackTitle?: string;
+}
+
 interface SessionCatalog {
   sessions: DesktopSessionSummary[];
   setSessions: Dispatch<SetStateAction<DesktopSessionSummary[]>>;
@@ -101,7 +110,7 @@ interface SessionCatalog {
   stageCreatedSession: (session: DesktopSessionSummary) => void;
   refreshSessions: () => Promise<DesktopSessionSummary[]>;
   /** Sessions renamed locally but not yet reconciled with the engine. */
-  pendingRenames: React.MutableRefObject<Map<string, { title: string }>>;
+  pendingRenames: React.MutableRefObject<Map<string, PendingSessionRename>>;
   /** Sessions archived/restored locally but not yet reconciled with the engine. */
   pendingArchives: React.MutableRefObject<Map<string, { archived: boolean }>>;
   /** Sessions deleted locally but not yet gone from the engine listing. */
@@ -132,7 +141,7 @@ export function useSessionCatalog(
     return cached;
   });
   const sessionsRef = useRef<DesktopSessionSummary[]>(sessions);
-  const pendingRenames = useRef(new Map<string, { title: string }>());
+  const pendingRenames = useRef(new Map<string, PendingSessionRename>());
   const pendingArchives = useRef(new Map<string, { archived: boolean }>());
   const pendingDeletes = useRef(new Set<string>());
   const pendingCreates = useRef(new Map<string, DesktopSessionSummary>());
@@ -160,10 +169,21 @@ export function useSessionCatalog(
         pendingCreates.current.delete(session.id);
         const rename = pendingRenames.current.get(session.id);
         const archive = pendingArchives.current.get(session.id);
-        if (!rename && !archive) return session;
+        let effectiveRename = rename;
+        if (rename?.committed) {
+          const incomingTitle = sessionSummaryTitle(session, '');
+          const expectedTitle = normalizeSessionTitle(rename.title, '');
+          const staleFallback =
+            !incomingTitle || (Boolean(rename.fallbackTitle) && incomingTitle === rename.fallbackTitle);
+          if (incomingTitle === expectedTitle || !staleFallback) {
+            pendingRenames.current.delete(session.id);
+            effectiveRename = undefined;
+          }
+        }
+        if (!effectiveRename && !archive) return session;
         return {
           ...session,
-          ...(rename ? { title: rename.title } : {}),
+          ...(effectiveRename ? { title: effectiveRename.title } : {}),
           ...(archive ? { archived: archive.archived } : {}),
         };
       });
@@ -337,6 +357,7 @@ export function useSessionCatalog(
     if (typeof host?.subscribeSessionDeleted !== 'function') return;
     return host.subscribeSessionDeleted((sessionId) => {
       deletedSessions.add(sessionId);
+      pendingRenames.current.delete(sessionId);
       // A listing still in flight was read before the deletion.
       refreshVersion.current += 1;
       unlistedSessions.delete(sessionId);

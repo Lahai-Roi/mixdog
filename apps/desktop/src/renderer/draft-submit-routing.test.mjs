@@ -14,6 +14,7 @@ installTestDom(null, {
 });
 
 const { useAppSubmitRouting } = await import('./use-app-submit-routing.ts');
+const { useSessionCatalog } = await import('./app-session-catalog.ts');
 const { draftTitle, retainDraftTitles, setDraftTitle } = await import('./draft-title-store.ts');
 
 const DRAFT = { kind: 'new', draftId: 'd1' };
@@ -297,5 +298,198 @@ test('a draft whose tab left every pane drops its title; an open draft keeps it'
   } finally {
     await mounted.cleanup();
     retainDraftTitles(() => false);
+  }
+});
+
+test('a named draft holds pendingRenames through commit and reconciles stale fallback vs committed/remote titles in useSessionCatalog', async () => {
+  let releaseRename = () => {};
+  const renameGate = new Promise((resolve) => {
+    releaseRename = resolve;
+  });
+  let pushSessions = () => {};
+  let listedRows = [{ id: 's5', title: '이름바꾸기 테스트', preview: '이름바꾸기 테스트', updatedAt: 1, messageCount: 1 }];
+  let routing = null;
+  let catalog = null;
+  window.mixdogDesktop = {
+    async submitNewTask() {
+      return { accepted: true, sessionId: 's5', snapshot: { sessionId: 's5' } };
+    },
+    async submitToSession() {
+      return true;
+    },
+    async renameSession() {
+      await renameGate;
+    },
+    async listSessions() {
+      return listedRows;
+    },
+    subscribeSessions(listener) {
+      pushSessions = listener;
+      return () => {};
+    },
+    subscribeSessionDeleted() {
+      return () => {};
+    },
+  };
+  function Harness() {
+    const selectionRef = useRef(DRAFT);
+    const focusedLeafIdRef = useRef('leaf-1');
+    const paneLeavesRef = useRef([{ type: 'leaf', id: 'leaf-1', tabs: [DRAFT], activeKey: 'new:d1' }]);
+    const navigationEpoch = useRef(0);
+    catalog = useSessionCatalog(() => {});
+    routing = useAppSubmitRouting({
+      selectionRef,
+      focusedLeafIdRef,
+      paneLeavesRef,
+      navigationEpoch,
+      resolvedDraftPrefsFor: () => ({ projectPath: '', modelSelection: null, workflow: null, orchestrationMode: undefined }),
+      effectiveDraftProjectPath: (candidate) => String(candidate || ''),
+      clearNewTaskPreferences: () => {},
+      setNewTaskDeferred: () => {},
+      stageCreatedSession: catalog.stageCreatedSession,
+      pendingRenames: catalog.pendingRenames,
+      refreshSessions: catalog.refreshSessions,
+      activateSelection: () => {},
+      promoteSelectionInLeaf: () => {},
+      registerWorkspaceSelection: () => {},
+      seedCreatedSessionLane: () => {},
+    });
+    return null;
+  }
+  const container = document.createElement('main');
+  document.body.append(container);
+  const root = createRoot(container);
+  try {
+    await act(async () => root.render(React.createElement(Harness, null)));
+    setDraftTitle('new:d1', '가나다');
+    await act(async () => {
+      assert.equal(await routing.paneDraftSubmitFor(DRAFT, 'leaf-1')('이름바꾸기 테스트', { id: 'submit-1' }), true);
+    });
+    assert.equal(catalog.pendingRenames.current.get('s5')?.title, '가나다');
+    assert.equal(catalog.sessions.find((s) => s.id === 's5')?.title, '가나다');
+
+    // Early fallback push while renameSession is still in flight is masked.
+    await act(async () => {
+      pushSessions([{ id: 's5', title: '이름바꾸기 테스트', preview: '이름바꾸기 테스트', updatedAt: 2, messageCount: 1 }]);
+    });
+    assert.equal(catalog.sessions.find((s) => s.id === 's5')?.title, '가나다');
+
+    // renameSession resolves, but listSessions still returns stale cached fallback (mobile web / coalesced read): still masked.
+    await act(async () => {
+      releaseRename();
+      await settle();
+    });
+    assert.equal(catalog.pendingRenames.current.get('s5')?.committed, true);
+    assert.equal(catalog.sessions.find((s) => s.id === 's5')?.title, '가나다');
+
+    // A late thread/started fallback edge after commit is still masked.
+    await act(async () => {
+      pushSessions([{ id: 's5', title: '이름바꾸기 테스트', preview: '이름바꾸기 테스트', updatedAt: 3, messageCount: 1 }]);
+    });
+    assert.equal(catalog.sessions.find((s) => s.id === 's5')?.title, '가나다');
+    assert.equal(catalog.pendingRenames.current.has('s5'), true);
+
+    // Once the core echoes the user title, the pending entry graduates cleanly.
+    await act(async () => {
+      pushSessions([{ id: 's5', title: '가나다', preview: '이름바꾸기 테스트', updatedAt: 4, messageCount: 1 }]);
+    });
+    assert.equal(catalog.sessions.find((s) => s.id === 's5')?.title, '가나다');
+    assert.equal(catalog.pendingRenames.current.has('s5'), false);
+
+    // A concurrent rename from another device (distinct from fallbackTitle) is not masked after commit.
+    setDraftTitle('new:d1', '가나다');
+    listedRows = [{ id: 's5', title: '다른기기 제목', preview: '이름바꾸기 테스트', updatedAt: 5, messageCount: 1 }];
+    catalog.pendingRenames.current.set('s5', { title: '가나다', fallbackTitle: '이름바꾸기 테스트', committed: true });
+    await act(async () => {
+      await catalog.refreshSessions();
+    });
+    assert.equal(catalog.sessions.find((s) => s.id === 's5')?.title, '다른기기 제목');
+    assert.equal(catalog.pendingRenames.current.has('s5'), false);
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    retainDraftTitles(() => false);
+  }
+});
+
+test('a newer manual rename supersedes the draft lock without being cleared when the draft save finishes', async () => {
+  let releaseRename = () => {};
+  const renameGate = new Promise((resolve) => {
+    releaseRename = resolve;
+  });
+  const pendingRenames = { current: new Map() };
+  let refreshes = 0;
+  const mounted = mountRouting(
+    {
+      async submitNewTask() {
+        return { accepted: true, sessionId: 's6', snapshot: { sessionId: 's6' } };
+      },
+      async submitToSession() {
+        return true;
+      },
+      async renameSession() {
+        await renameGate;
+      },
+    },
+    NO_PICK,
+    {
+      pendingRenames,
+      refreshSessions: async () => {
+        refreshes += 1;
+        return [];
+      },
+    }
+  );
+  try {
+    await mounted.render();
+    setDraftTitle('new:d1', '가나다');
+    assert.equal(await mounted.submitDraft('이름바꾸기 테스트'), true);
+    const manual = { title: '다라마' };
+    pendingRenames.current.set('s6', manual);
+    releaseRename();
+    await settle();
+    assert.equal(pendingRenames.current.get('s6'), manual, 'newer manual rename entry stays intact');
+    assert.equal(refreshes, 0, 'superseded draft save skips refreshSessions');
+  } finally {
+    await mounted.cleanup();
+  }
+});
+
+test('a failed draft title save clears pendingRenames and refreshes back to the core title', async () => {
+  const pendingRenames = { current: new Map() };
+  let refreshes = 0;
+  let pendingDuringRefresh = true;
+  const mounted = mountRouting(
+    {
+      async submitNewTask() {
+        return { accepted: true, sessionId: 's7', snapshot: { sessionId: 's7' } };
+      },
+      async submitToSession() {
+        return true;
+      },
+      async renameSession() {
+        throw new Error('rename refused');
+      },
+    },
+    NO_PICK,
+    {
+      pendingRenames,
+      refreshSessions: async () => {
+        refreshes += 1;
+        pendingDuringRefresh = pendingRenames.current.has('s7');
+        return [];
+      },
+    }
+  );
+  try {
+    await mounted.render();
+    setDraftTitle('new:d1', '가나다');
+    assert.equal(await mounted.submitDraft('이름바꾸기 테스트'), true);
+    await settle();
+    assert.equal(pendingRenames.current.has('s7'), false);
+    assert.equal(refreshes, 1, 'failed save refreshes catalog so unsaved title is not left stale');
+    assert.equal(pendingDuringRefresh, false, 'pendingRenames was cleared before reprojection');
+  } finally {
+    await mounted.cleanup();
   }
 });

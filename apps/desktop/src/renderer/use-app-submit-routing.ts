@@ -6,6 +6,7 @@ import type {
   SessionSnapshot,
 } from '../shared/contract';
 import { promptTitle } from '../shared/session-title.mjs';
+import type { PendingSessionRename } from './app-session-catalog';
 import { displaySessionTitle } from './session-display-title';
 import type { NavigationSelection } from './navigation';
 import type { PaneLeaf } from './pane-layout';
@@ -42,11 +43,44 @@ function cachedSubmit(cache: Map<string, SubmitFn>, key: string, make: SubmitFn)
 }
 
 /** Saves a draft's user title as the created session's name (`thread/name/set`),
- *  which the core keeps over its own titles from then on. The session is already
- *  created and shown under that title: a failed call leaves its promotion as it is. */
-function lockCreatedSessionTitle(host: NonNullable<Window['mixdogDesktop']>, sessionId: string, title: string): void {
+ *  which the core keeps over its own titles from then on. While the save is in
+ *  flight `pendingRenames` masks fallback pushes; once committed it stays active
+ *  only against stale fallback rows until the catalog echoes the saved title
+ *  (or a newer rename from another device). On failure it clears and refreshes. */
+function lockCreatedSessionTitle(
+  host: NonNullable<Window['mixdogDesktop']>,
+  sessionId: string,
+  title: string,
+  fallbackTitle: string,
+  pendingRenames?: MutableRefObject<Map<string, PendingSessionRename>>,
+  refreshSessions?: () => Promise<unknown>
+): void {
+  const pending: PendingSessionRename = { title, fallbackTitle };
+  pendingRenames?.current.set(sessionId, pending);
   void Promise.resolve()
-    .then(() => host.renameSession(sessionId, title))
+    .then(async () => {
+      try {
+        await host.renameSession(sessionId, title);
+      } catch {
+        if (pendingRenames?.current.get(sessionId) === pending) {
+          pendingRenames.current.delete(sessionId);
+          try {
+            await refreshSessions?.();
+          } catch {
+            // Best-effort reprojection back to the core's actual title.
+          }
+        }
+        return;
+      }
+      if (!pendingRenames || pendingRenames.current.get(sessionId) === pending) {
+        pending.committed = true;
+        try {
+          await refreshSessions?.();
+        } catch {
+          // The persisted optimistic title remains authoritative if reconciliation is unavailable.
+        }
+      }
+    })
     .catch(() => undefined);
 }
 
@@ -60,6 +94,8 @@ export function useAppSubmitRouting({
   clearNewTaskPreferences,
   setNewTaskDeferred,
   stageCreatedSession,
+  pendingRenames,
+  refreshSessions,
   activateSelection,
   promoteSelectionInLeaf,
   registerWorkspaceSelection,
@@ -74,6 +110,8 @@ export function useAppSubmitRouting({
   clearNewTaskPreferences(target?: NavigationSelection): void;
   setNewTaskDeferred(value: boolean): void;
   stageCreatedSession(session: DesktopSessionSummary): void;
+  pendingRenames?: MutableRefObject<Map<string, PendingSessionRename>>;
+  refreshSessions?(): Promise<unknown>;
   activateSelection(selection: NavigationSelection, title: string, replaceKey?: string): void;
   promoteSelectionInLeaf(leafId: string, selection: NavigationSelection, replaceKey?: string): void;
   registerWorkspaceSelection(selection: NavigationSelection, title: string, replaceKey?: string): void;
@@ -176,7 +214,17 @@ export function useAppSubmitRouting({
             noteDraftPromotion(draftPrefsKey, startedSessionId);
             draftTitle = takeDraftTitle(draftKey);
             // A user title locks the session's name: the core's auto-titling never replaces it.
-            if (draftTitle) lockCreatedSessionTitle(host, startedSessionId, draftTitle);
+            if (draftTitle) {
+              const fallbackTitle = promptTitle(content, options?.displayText || '');
+              lockCreatedSessionTitle(
+                host,
+                startedSessionId,
+                draftTitle,
+                fallbackTitle,
+                pendingRenames,
+                refreshSessions
+              );
+            }
           }
           if (result.accepted && draftStillSelected()) {
             clearNewTaskPreferences(routeSelection);
@@ -235,6 +283,7 @@ export function useAppSubmitRouting({
       clearNewTaskPreferences,
       effectiveDraftProjectPath,
       promoteSelectionInLeaf,
+      refreshSessions,
       registerWorkspaceSelection,
       resolvedDraftPrefsFor,
       stageCreatedSession,
