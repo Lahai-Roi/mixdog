@@ -191,8 +191,6 @@ export const isConflict = (message: string): boolean => /CONFLICT/.test(message)
 export const isConflictFailure = (failed: BundleApplyResult['failed']): boolean =>
   Boolean(failed?.message.startsWith('INSTRUCTION_FILE_CONFLICT'));
 
-// ── client section ──────────────────────────────────────────────────────────
-
 /** Display and behavior preferences this device keeps in localStorage. Layout
  *  sizes, drafts, caches and per-session state stay out, as do pairing keys. */
 export const CLIENT_PREFERENCE_KEYS: readonly string[] = [
@@ -459,7 +457,6 @@ const pad = (value: number) => String(value).padStart(2, '0');
 export const bundleFileName = (now: Date): string =>
   `freedog-settings-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}.json`;
 
-/** A change value as one short line. */
 export function changeText(value: unknown, limit = 120): string {
   if (value === '') return '""';
   const text = typeof value === 'string' ? value : (JSON.stringify(value) ?? String(value));

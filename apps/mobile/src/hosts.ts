@@ -282,7 +282,6 @@ const FAILURE_RANK: Record<Extract<RedeemResult, { ok: false }>['reason'], numbe
   'rate-limited': 3,
 };
 
-/** Redeems a 6-digit code across candidate relays in order, stopping at the first match. */
 export async function redeemCodeAt(
   origins: readonly string[],
   code: string,

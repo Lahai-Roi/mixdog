@@ -531,7 +531,6 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
     }
   }
 
-  /** Reconciles the worker's tab list with the minted tabs; a change is announced. */
   function sync(): Promise<void> {
     syncing ??= (async () => {
       let changed = false;
@@ -912,7 +911,6 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
             await page(tab, control);
         }
       })(),
-    /** Closes a tab (`release`). */
     release: (tabId: string): Promise<void> =>
       (async () => {
         if (!deps.enabled()) throw new Error(EGO_DISABLED_MESSAGE);

@@ -63,7 +63,6 @@ export function toggleChatInline(sessionId: string, card: ChatInlineCard): void 
   else expandChatInline(sessionId, card);
 }
 
-/** Drops the session's previews whose card is no longer its tab's newest. */
 export function pruneChatInline(sessionId: string): void {
   const kept = newestOf(sessionId);
   if (kept.length !== cardsOf(sessionId).length) write(sessionId, kept);
