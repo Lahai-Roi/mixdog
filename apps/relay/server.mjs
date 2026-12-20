@@ -295,6 +295,9 @@ export async function startRelay({
   // TURN_AUTH_SECRET / TURN_HOST / TURN_PORT / TURN_TLS_PORT. Explicit like the
   // other environments: only the CLI entry hands over the real one.
   turnEnv = {},
+  // Called with { deviceId, clientId, hold } when a paired phone connects
+  // while its desktop leg is down. Never awaited; failures are swallowed.
+  onDesktopWake = null,
 } = {}) {
   const feedback = await createFeedbackService({
     dataDir: resolve(dataDir),
@@ -322,6 +325,7 @@ export async function startRelay({
   relay.nativePush = nativePush ?? createNativePush({ env: nativePushEnv });
   relay.webPush = createRelayWebPush(relay, dataDir, webPushFetch);
   relay.ice = createRelayIce(turnEnv);
+  relay.onDesktopWake = typeof onDesktopWake === 'function' ? onDesktopWake : null;
   const server = createListener(guardedHttpHandler(relay), tlsCert, tlsKey);
   const closeHttpServer = trackHttpConnections(server, Boolean(tlsCert && tlsKey));
   relay.wss = new WebSocketServer({
@@ -674,6 +678,7 @@ function upgradePhoneLeg(relay, request, url, rawSocket, head) {
   }
   if (!holdOffline && !desktopLegOpen(entry)) {
     closeOfflinePhone(relay, deviceId, request, rawSocket, head, refuse);
+    notifyDesktopWake(relay, { deviceId, clientId: access.clientId, hold: false });
     return;
   }
   if (!phoneClientCapacityAvailable(entry?.clients.size || 0)) {
@@ -703,6 +708,24 @@ function upgradePhoneLeg(relay, request, url, rawSocket, head) {
       ingress: relay.legIngress,
       rawSocket,
     });
+    if (holdOffline && !desktopLegOpen(target)) {
+      notifyDesktopWake(relay, { deviceId, clientId: access.clientId, hold: true });
+    }
+  });
+}
+
+function notifyDesktopWake(relay, info) {
+  const hook = relay.onDesktopWake;
+  if (!hook) return;
+  setImmediate(() => {
+    try {
+      const result = hook(info);
+      if (result && typeof result.catch === 'function') {
+        result.catch((error) => console.log(`[relay] desktop wake hook failed: ${error?.message || error}`));
+      }
+    } catch (error) {
+      console.log(`[relay] desktop wake hook failed: ${error?.message || error}`);
+    }
   });
 }
 
@@ -919,7 +942,7 @@ async function finishRelayStart({ server, closeHttpServer, wss, store, liveDeskt
     closed = true;
     await closeRelay({ heartbeat, socketDiagnostics, wss, closeHttpServer, store, liveDesktops, liveHooks, feedback });
   };
-  return { port: boundPort, store, close };
+  return { port: boundPort, store, liveDesktops, close };
 }
 
 const invokedDirectly = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(process.argv[1]).href;
