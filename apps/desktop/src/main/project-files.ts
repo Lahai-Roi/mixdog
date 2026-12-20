@@ -8,7 +8,7 @@ import { basename, dirname, join, resolve, sep } from 'node:path';
 import { toUSVString } from 'node:util';
 
 import { isFileFsyncUnsupported } from '../../../../src/runtime/shared/atomic-file.mjs';
-import { comparablePath } from './project-entry-path';
+import { comparablePath, projectRelSeparators } from './project-entry-path';
 import { ProjectRecoveryError } from '../shared/project-recovery';
 import { withFileIdentities, withProjectMutationPaths } from './project-mutation-queue';
 import {
@@ -133,7 +133,7 @@ function isWithinRoot(root: string, path: string): boolean {
 /** Traversal- and symlink-guarded absolute path for a project-relative entry. */
 export function projectEntryPathIn(root: string, relPath: string): string {
   const absoluteRoot = resolve(root);
-  const rel = String(relPath || '').replace(/\\/g, '/');
+  const rel = projectRelSeparators(String(relPath || ''));
   const target = resolve(absoluteRoot, rel);
   if (!isWithinRoot(absoluteRoot, target)) {
     throw new Error('Path is outside the project.');
@@ -385,7 +385,7 @@ export async function writeProjectTextFilesThrough(
   if (!Array.isArray(writes) || writes.length < 1 || writes.length > 100) {
     throw new TypeError('Workspace edit files are invalid.');
   }
-  const normalized = writes.map((write) => ({ ...write, relPath: String(write.relPath || '').replace(/\\/g, '/') }));
+  const normalized = writes.map((write) => ({ ...write, relPath: projectRelSeparators(String(write.relPath || '')) }));
   if (new Set(normalized.map((write) => write.relPath.toLocaleLowerCase())).size !== normalized.length) {
     throw new TypeError('Workspace edit contains duplicate files.');
   }
@@ -669,7 +669,7 @@ export async function writeProjectTextFilesIn(
     throw new TypeError('Workspace edit files are invalid.');
   }
   const normalized = writes.map((write) => ({
-    relPath: String(write.relPath || '').replace(/\\/g, '/'),
+    relPath: projectRelSeparators(String(write.relPath || '')),
     content: write.content,
     expectedContent: write.expectedContent,
   }));
@@ -972,7 +972,7 @@ export async function renameProjectEntryIn(root: string, relPath: string, newNam
   }
   const source = projectEntryPathIn(root, relPath);
   if (source === resolve(root)) throw new Error('Cannot rename the project root.');
-  const destinationRel = join(dirname(relPath.replace(/\\/g, '/')), trimmed);
+  const destinationRel = join(dirname(projectRelSeparators(relPath)), trimmed);
   return mutateProjectEntries(root, [relPath, destinationRel], async () => {
     const from = projectEntryPathIn(root, relPath);
     const destination = projectEntryPathIn(root, destinationRel);

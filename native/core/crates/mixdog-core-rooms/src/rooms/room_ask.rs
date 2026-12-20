@@ -90,6 +90,16 @@ pub trait Intake: Send {
 pub trait AskScheduler: Send + Sync {
     fn intake(&self, room_id: &str) -> Box<dyn Intake>;
     fn route(&self, room_id: &str, request: Request);
+
+    fn route_intake(&self, room_id: &str, request: Request, intake: &dyn Intake) {
+        if intake.stopped() {
+            for call in request.calls {
+                call.settle("cancelled");
+            }
+        } else {
+            self.route(room_id, request);
+        }
+    }
 }
 
 struct CallsIntake<R: CallRunner + 'static> {
@@ -118,6 +128,10 @@ impl<R: CallRunner + 'static> AskScheduler for Arc<RoomCalls<R>> {
 
     fn route(&self, room_id: &str, request: Request) {
         RoomCalls::route(self, room_id, request);
+    }
+
+    fn route_intake(&self, room_id: &str, request: Request, intake: &dyn Intake) {
+        self.route_checked(room_id, request, || intake.stopped());
     }
 }
 
@@ -243,11 +257,8 @@ impl RoomAsk for RoomAsks {
         room.set_last_at(at);
         let (mut call, _) = RoomCall::new(agent_id, &ask.id, ask.hop, &from_name, "", ask.follow);
         call.on_settled = ask.on_settled;
-        if intake.stopped() {
-            call.settle("cancelled");
-        } else {
-            self.scheduler.route(&room_id, Request { to: vec![agent_id.to_owned()], everyone: false, waiting: true, only: true, calls: vec![call] });
-        }
+        let request = Request { to: vec![agent_id.to_owned()], everyone: false, waiting: true, only: true, calls: vec![call] };
+        self.scheduler.route_intake(&room_id, request, intake.as_ref());
         drop(intake);
         room.persist().await?;
         room.republish_catalog();

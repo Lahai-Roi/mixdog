@@ -254,9 +254,17 @@ impl Inner {
     /// `armDeadline` over an observer's read of the record.
     pub async fn arm_observed(self: &Arc<Self>, id: &str) -> GoalResult<()> {
         let slot = self.slot(id);
+        let generation = *slot.timer_generation();
         let goal = self.cached(&slot, id).await?;
-        self.arm_deadline(&slot, id, goal);
+        self.arm_if_current(&slot, id, goal, generation);
         Ok(())
+    }
+
+    pub(super) fn arm_if_current(self: &Arc<Self>, slot: &Arc<Slot>, id: &str, goal: Option<Goal>, generation: u64) {
+        let current = slot.timer_generation();
+        if *current == generation {
+            self.arm_deadline(slot, id, goal);
+        }
     }
 
     /// The heartbeat of a running Goal, a warning timer, and the cap's deadline.
@@ -439,10 +447,12 @@ impl Tx<'_> {
         if self.inner.is_closed() || self.slot.is_deleted() {
             return Ok(());
         }
-        let Some(mut goal) = self.read_stored()? else { return Ok(()) };
-        if string(&goal, "status") != "active" || !truthy(goal.get("lastStartedAt")) {
+        let Some(mut goal) = self.read_stored()?.filter(|goal| string(goal, "status") == "active" && truthy(goal.get("lastStartedAt"))) else {
+            let mut generation = self.slot.timer_generation();
+            *generation += 1;
+            self.inner.close_deadlines(&mut self.slot.mem());
             return Ok(());
-        }
+        };
         let at = self.now();
         if self.inner.drop_suspended(self.slot, self.id, &mut goal, at) {
             self.commit(Some(goal.clone()), None)?;

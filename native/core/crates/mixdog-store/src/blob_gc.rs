@@ -435,7 +435,7 @@ fn scan_all_roots(data: &Path, cancel: &CancellationToken, marks: &mut Marks, ho
 }
 
 fn is_sessions_backup_dir_name(name: &str) -> bool {
-    name.len() >= "sessions-backup".len() && name[.."sessions-backup".len()].eq_ignore_ascii_case("sessions-backup")
+    name.as_bytes().get(.."sessions-backup".len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"sessions-backup"))
 }
 
 fn unexpected_entry_err(path: &Path, reason: &'static str) -> IoError {

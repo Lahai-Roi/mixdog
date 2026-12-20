@@ -214,6 +214,90 @@ pub(crate) fn scheduler(runner: &Arc<Fake>) -> Arc<RoomCalls<Fake>> {
     RoomCalls::new(runner.clone(), Arc::new(|_| {}))
 }
 #[tokio::test]
+async fn a_finishing_run_cannot_unmark_between_route_lookup_and_handoff() {
+    let runner = Arc::new(Fake::default());
+    runner.holds.store(1, Ordering::SeqCst);
+    let calls = scheduler(&runner);
+    calls.route("room01", Request::default());
+    runner.entered.notified().await;
+    let (call, settled) = relay("bench", "ask_1");
+    calls.route_checked("room01", Request { calls: vec![call], ..Request::default() }, || {
+        assert!(matches!(calls.state.try_lock(), Err(std::sync::TryLockError::WouldBlock)));
+        runner.release.notify_one();
+        false
+    });
+    calls.settled("room01").await;
+    assert_eq!(status(settled).await, "done");
+    assert_eq!(runner.seen.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_route_into_a_sealed_run_settles_once_without_leaving_a_pending_handoff() {
+    let runner = Arc::new(Fake::default());
+    runner.holds.store(1, Ordering::SeqCst);
+    let calls = scheduler(&runner);
+    calls.route("room01", Request::default());
+    runner.entered.notified().await;
+    let run = runner.runs.lock().unwrap()[0].clone();
+    calls.stop_ticket("room01");
+    let (mut call, settled) = relay("bench", "late");
+    let count = Arc::new(AtomicUsize::new(0));
+    let seen = count.clone();
+    call.on_settled = Some(Arc::new(move |_| {
+        seen.fetch_add(1, Ordering::SeqCst);
+    }));
+    calls.route("room01", Request { calls: vec![call], ..Request::default() });
+    assert_eq!(status(settled).await, "cancelled");
+    assert!(run.pending().is_none());
+    runner.release.notify_one();
+    calls.settled("room01").await;
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert_eq!(runner.cut_offs.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn an_idle_relay_is_already_owned_when_stop_observes_its_route() {
+    let runner = Arc::new(Fake::default());
+    let calls = scheduler(&runner);
+    let weak = Arc::downgrade(&calls);
+    calls.observe_routes(Arc::new(move |room, _| {
+        assert!(weak.upgrade().unwrap().stop_ticket(room).found);
+    }));
+    let (call, settled) = relay("bench", "awake_1");
+    calls.relay_when_idle("room01", call);
+    assert_eq!(status(settled).await, "cancelled");
+    calls.settled("room01").await;
+    assert_eq!(runner.cut_offs.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn stop_at_the_route_boundary_cancels_both_intakes_and_release_wakes_settled() {
+    use crate::rooms::room_ask::AskScheduler;
+
+    let runner = Arc::new(Fake::default());
+    let calls = scheduler(&runner);
+    let weak = Arc::downgrade(&calls);
+    calls.observe_routes(Arc::new(move |room, _| {
+        assert!(weak.upgrade().unwrap().stop_ticket(room).found);
+    }));
+    let send = RoomCalls::intake(&calls, "room01");
+    calls.route_checked("room01", Request::default(), || send.stopped());
+    assert!(send.stopped());
+    drop(send);
+    let ask = AskScheduler::intake(&calls, "room01");
+    let (call, settled) = relay("bench", "ask_1");
+    calls.route_intake("room01", Request { calls: vec![call], ..Request::default() }, ask.as_ref());
+    assert_eq!(status(settled).await, "cancelled");
+    assert!(!calls.is_running("room01"));
+    let waiting = calls.settled("room01");
+    tokio::pin!(waiting);
+    assert!(std::future::poll_fn(|cx| std::task::Poll::Ready(waiting.as_mut().poll(cx).is_pending())).await);
+    drop(ask);
+    mixdog_rt::time::timeout(std::time::Duration::from_secs(60), waiting).await.expect("release wakes the waiter");
+    assert!(runner.seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn a_relay_in_an_idle_room_is_one_exchange_for_that_member_alone() {
     let runner = Arc::new(Fake::default());
     let calls = scheduler(&runner);

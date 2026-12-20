@@ -1100,7 +1100,7 @@ async fn purge_does_not_reconcile_unrelated_recovery_intents_or_gc_recovery_blob
     restarted.purge_session_checkpoints("s1").await.unwrap();
 
     assert!(shadow_dirs(&data).is_empty());
-    assert!(!restarted.inner.recovery_startup_reconciled.load(Ordering::SeqCst), "purge must not run startup recovery reconciliation");
+    assert!(restarted.inner.recovery_startup_reconciled.get().is_none(), "purge must not run startup recovery reconciliation");
     assert_eq!(std::fs::read(&intent_path).unwrap(), intent_bytes, "unrelated recovery intent must stay untouched");
     assert!(recovery_blobs_dir(&store_root).join(&blob_sha).is_file(), "purge must not run global recovery blob GC");
     assert!(orphan_blob.is_file(), "purge must not delete unreferenced raw recovery blobs");

@@ -505,10 +505,8 @@ impl LiveRooms {
         // in the live records even when its save fails, so a retry posts nothing.
         let held = if message.submission_id.is_empty() { Ok(()) } else { rooms.accept_submission(&room_id, &message.submission_id).await };
         // Taken up as soon as the row is in the log, before the save yields: a member's older answer cannot land meanwhile.
-        if !intake.stopped() {
-            let everyone = parsed.to.is_empty();
-            calls.route(&room_id, Request { to: parsed.to, waiting: true, everyone, only: false, calls: Vec::new() });
-        }
+        let everyone = parsed.to.is_empty();
+        calls.route_checked(&room_id, Request { to: parsed.to, waiting: true, everyone, only: false, calls: Vec::new() }, || intake.stopped());
         drop(intake);
         let saved = view.persist().await.map_err(RoomError::Port);
         held?;

@@ -83,6 +83,11 @@ pub struct Lifecycle {
     hold_timer: Mutex<Option<Box<dyn Send>>>,
     /// The pending handoff deadline of a released core; dropping it cancels the timer.
     handoff_timer: Mutex<Option<Box<dyn Send>>>,
+    /// The watch on the current owner's exit, by its generation: a newer owner's watch cancels it, so handoffs leave no waiting threads.
+    owner_watch: Mutex<Option<(u64, Arc<ArmedExit>)>>,
+    /// Owner-watch threads running.
+    #[cfg(test)]
+    pub(super) owner_watches: Arc<AtomicU64>,
 }
 
 /// The backstop's wait taken over by a test: `armed` is told the deadline the release armed, and the backstop fires when `expire` is sent to.
@@ -117,6 +122,25 @@ const STALLED_EXIT_CODE: i32 = 1;
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// One running owner-watch thread in [`Lifecycle::owner_watches`], until dropped.
+#[cfg(test)]
+struct OwnerWatchCount(Arc<AtomicU64>);
+
+#[cfg(test)]
+impl OwnerWatchCount {
+    fn start(count: &Arc<AtomicU64>) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(count))
+    }
+}
+
+#[cfg(test)]
+impl Drop for OwnerWatchCount {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 fn drain_exit(drain: &ManagedDrain, cause: ReleaseCause) -> (&'static str, i32) {
@@ -163,6 +187,9 @@ impl Lifecycle {
             grace_timer: Mutex::new(None),
             hold_timer: Mutex::new(None),
             handoff_timer: Mutex::new(None),
+            owner_watch: Mutex::new(None),
+            #[cfg(test)]
+            owner_watches: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -284,9 +311,10 @@ impl Lifecycle {
         });
         let watched = armed.and_then(|armed| armed.map(|(identity, exit)| Ok((identity, self.watch_owner(exit)?))).transpose());
         match watched {
-            Ok(Some((identity, watching))) => {
+            Ok(Some((identity, (watching, exit)))) => {
                 let generation = self.apply(|m| m.owned(identity));
                 let _ = watching.send(generation);
+                self.supersede_owner_watch(generation, exit);
             }
             Ok(None) => self.apply(Machine::launcher_gone),
             Err(error) => tracing::error!(%error, "the launcher cannot be watched: the core does not end with it"),
@@ -302,8 +330,8 @@ impl Lifecycle {
     /// core answers; a caller that cannot be watched is refused, and the core stays with the handoff's deadline.
     pub fn adopt(self: &Arc<Self>, caller: ProcessIdentity) -> Result<(), CommandError> {
         let armed = ArmedExit::arm(caller).and_then(|exit| exit.map(|exit| self.watch_owner(exit)).transpose());
-        let watching = match armed {
-            Ok(Some(watching)) => watching,
+        let (watching, exit) = match armed {
+            Ok(Some(watch)) => watch,
             Ok(None) => return Err(CommandError::Unwatchable),
             Err(error) => {
                 tracing::warn!(%error, pid = caller.pid, "the adopting process cannot be watched");
@@ -312,26 +340,50 @@ impl Lifecycle {
         };
         let generation = self.apply(|m| m.adopt(caller))?;
         let _ = watching.send(generation);
+        self.supersede_owner_watch(generation, exit);
         Ok(())
     }
 
+    /// Keeps the watch of owner `generation` as the current one and cancels the watch it replaces; a watch older than the one kept is
+    /// itself cancelled.
+    fn supersede_owner_watch(&self, generation: u64, exit: Arc<ArmedExit>) {
+        let mut current = locked(&self.owner_watch);
+        let stale = match current.as_ref() {
+            Some((kept, _)) if *kept > generation => Some(exit),
+            _ => current.replace((generation, exit)).map(|(_, old)| old),
+        };
+        drop(current);
+        if let Some(stale) = stale
+            && let Err(error) = stale.cancel()
+        {
+            tracing::warn!(%error, "a superseded owner watch could not be cancelled: its thread waits for that process's exit");
+        }
+    }
+
     /// Starts the thread that waits for `exit` and reports it as the end of the owner whose watch generation is sent on the returned
-    /// channel; dropped unsent, the thread ends without reporting.
-    fn watch_owner(self: &Arc<Self>, exit: ArmedExit) -> std::io::Result<std::sync::mpsc::Sender<u64>> {
+    /// channel; dropped unsent, the thread ends without reporting, and so does a watch cancelled ([`ArmedExit::cancel`]).
+    fn watch_owner(self: &Arc<Self>, exit: ArmedExit) -> std::io::Result<(std::sync::mpsc::Sender<u64>, Arc<ArmedExit>)> {
         let (generation_tx, generation_rx) = std::sync::mpsc::channel::<u64>();
         let lifecycle = Arc::downgrade(self);
+        let exit = Arc::new(exit);
+        let waited = Arc::clone(&exit);
+        #[cfg(test)]
+        let running = OwnerWatchCount::start(&self.owner_watches);
         std::thread::Builder::new().name("mixdog-owner-watch".into()).spawn(move || {
+            #[cfg(test)]
+            let _running = running;
             let Ok(generation) = generation_rx.recv() else { return };
-            match exit.wait() {
-                Ok(()) => {
+            match waited.wait_unless_cancelled() {
+                Ok(true) => {
                     if let Some(lifecycle) = lifecycle.upgrade() {
                         lifecycle.apply(|m| m.owner_ended(generation));
                     }
                 }
+                Ok(false) => {}
                 Err(error) => tracing::error!(%error, "the wait on the owning app failed: the core does not end with it"),
             }
         })?;
-        Ok(generation_tx)
+        Ok((generation_tx, exit))
     }
 
     pub fn hold(self: &Arc<Self>, on: bool, ttl: Option<std::time::Duration>) -> Result<(), CommandError> {

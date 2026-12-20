@@ -2,12 +2,15 @@
 //! asks of the process (reconnects, toggles, announcements), the refusals in the words users read, how a plugin's server is left alone, and what
 //! signing out or starting a sign-in announces to the session that asked. (Node `session-runtime/mcp-api.mjs`, whose answers these keep.)
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
+use futures::FutureExt;
 use mixdog_core_api::CoreError;
 use mixdog_core_api::CoreRequest;
 use mixdog_core_api::DomainService;
@@ -36,6 +39,12 @@ type Log = Arc<Mutex<Vec<String>>>;
 
 struct Config {
     agent: Mutex<Map<String, Value>>,
+    next_save: Mutex<Option<SaveStep>>,
+}
+
+enum SaveStep {
+    Pause(Arc<Park>),
+    Fail,
 }
 
 #[async_trait]
@@ -45,6 +54,12 @@ impl ExtensionConfig for Config {
     }
 
     async fn save_agent(&self, _: &Map<String, Value>, after: &Map<String, Value>) -> Result<(), String> {
+        let step = self.next_save.lock().unwrap().take();
+        match step {
+            Some(SaveStep::Pause(park)) => park.wait().await,
+            Some(SaveStep::Fail) => return Err("disk full".to_owned()),
+            None => {}
+        }
         *self.agent.lock().unwrap() = after.clone();
         Ok(())
     }
@@ -123,6 +138,21 @@ struct Runtime {
     login_state: &'static str,
     signed_in: bool,
     tools: Vec<Value>,
+    /// The next status read is held here: it tells `entered`, then waits for `go`.
+    park: Mutex<Option<Arc<Park>>>,
+}
+
+#[derive(Default)]
+struct Park {
+    entered: tokio::sync::Notify,
+    go: tokio::sync::Notify,
+}
+
+impl Park {
+    async fn wait(&self) {
+        self.entered.notify_one();
+        self.go.notified().await;
+    }
 }
 
 #[async_trait]
@@ -136,6 +166,10 @@ impl McpRuntime for Runtime {
     }
 
     async fn status(&self) -> Value {
+        let park = self.park.lock().unwrap().take();
+        if let Some(park) = park {
+            park.wait().await;
+        }
         let catalog = self.catalog().await;
         json!({"servers": catalog.servers.keys().map(|name| json!({"name": name})).collect::<Vec<_>>()})
     }
@@ -199,17 +233,30 @@ impl McpRuntime for Runtime {
     }
 }
 
-struct NoSecrets;
+#[derive(Default)]
+struct TestSecrets {
+    client_urls: Mutex<HashSet<String>>,
+    deleting: Mutex<Option<Arc<Park>>>,
+}
 
 #[async_trait]
-impl SecretOps for NoSecrets {
+impl SecretOps for TestSecrets {
     async fn save_gmail_app_password(&self, _: &str, _: &str) -> Result<(), mixdog_mcp::mcp_error_codes::McpFailure> {
         Ok(())
     }
     async fn forget_gmail_app_password(&self, _: &str) -> Result<(), String> {
         Ok(())
     }
-    async fn save_oauth_client_secret(&self, _: &str, _: &str) -> Result<(), String> {
+    async fn save_oauth_client_secret(&self, url: &str, secret: &str) -> Result<(), String> {
+        if secret.is_empty() {
+            let park = self.deleting.lock().unwrap().take();
+            if let Some(park) = park {
+                park.wait().await;
+            }
+            self.client_urls.lock().unwrap().remove(url);
+        } else {
+            self.client_urls.lock().unwrap().insert(url.to_owned());
+        }
         Ok(())
     }
     async fn clear_oauth(&self, _: &Value) -> Result<bool, String> {
@@ -261,6 +308,7 @@ impl SessionToasts for Toasts {
 struct Fixture {
     service: McpService,
     config: Arc<Config>,
+    secrets: Arc<TestSecrets>,
     runtime: Arc<Runtime>,
     log: Log,
 }
@@ -268,24 +316,25 @@ struct Fixture {
 fn fixture(servers: Value, declared: Vec<Declared>, signed_in: bool, login_state: &'static str, closed: bool) -> Fixture {
     let log: Log = Arc::default();
     let agent = json!({"mcpServers": servers}).as_object().cloned().unwrap();
-    let config = Arc::new(Config { agent: Mutex::new(agent) });
+    let config = Arc::new(Config { agent: Mutex::new(agent), next_save: Mutex::new(None) });
+    let secrets = Arc::new(TestSecrets::default());
     let tools = vec![
         json!({"name": "mcp__gmail__send", "description": "Send mail", "annotations": {"readOnlyHint": false}, "mcpServerName": "gmail", "mcpToolName": "send"}),
         json!({"name": "mcp__gmail__read", "annotations": {"readOnlyHint": true}, "mcpServerName": "gmail", "mcpToolName": "read"}),
         json!({"name": "mcp__other__ping", "description": "x", "mcpServerName": "other", "mcpToolName": "ping"}),
         json!({"name": "mcp__gmail__bare", "mcpServerName": "gmail", "mcpToolName": "bare"}),
     ];
-    let runtime = Arc::new(Runtime { config: config.clone(), declared, log: log.clone(), login_state, signed_in, tools });
+    let runtime = Arc::new(Runtime { config: config.clone(), declared, log: log.clone(), login_state, signed_in, tools, park: Mutex::new(None) });
     let env: Env = Env::default();
     let service = McpService::new(
         config.clone(),
         Arc::new(Host { log: log.clone() }),
         runtime.clone(),
-        Arc::new(McpServerSecrets::new(Arc::new(NoSecrets), env)),
+        Arc::new(McpServerSecrets::new(secrets.clone(), env)),
         Path::new("/home/user").to_path_buf(),
         Arc::new(Toasts { session: Arc::new(Session { log: log.clone() }), closed }),
     );
-    Fixture { service, config, runtime, log }
+    Fixture { service, config, secrets, runtime, log }
 }
 
 async fn call(f: &Fixture, method: &'static str, params: Value) -> Result<Value, String> {
@@ -339,6 +388,49 @@ async fn an_added_server_is_stored_under_its_slug_and_connected_and_a_taken_name
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_connector_allocates_its_name_after_a_concurrent_custom_server_save() {
+    let f = plain();
+    let park = Arc::new(Park::default());
+    *f.config.next_save.lock().unwrap() = Some(SaveStep::Pause(park.clone()));
+    let mut custom = pin!(call(&f, "mcp/addMcpServer", json!({"input": {"name": "notion", "command": "node"}})));
+    assert!(custom.as_mut().now_or_never().is_none());
+    assert!(park.entered.notified().now_or_never().is_some());
+    let mut adding = pin!(call(&f, "connector/addConnectorAccount", json!({"input": {"connector": "notion"}})));
+    assert!(adding.as_mut().now_or_never().is_none());
+    park.go.notify_one();
+    custom.await.unwrap();
+    let added = adding.await.unwrap();
+    assert_eq!(added["name"], "notion-2");
+    assert_eq!(added["account"], "notion-2");
+    let servers = stored(&f);
+    assert_eq!(servers["notion"]["command"], "node");
+    assert_eq!(servers["notion-2"]["accounts"][0]["name"], "notion-2");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_connector_add_finishes_rollback_before_a_save_replaces_the_same_secret() {
+    let f = plain();
+    let park = Arc::new(Park::default());
+    *f.config.next_save.lock().unwrap() = Some(SaveStep::Fail);
+    *f.secrets.deleting.lock().unwrap() = Some(park.clone());
+    let input = json!({"connector": "notion", "oauthClientId": "first", "oauthClientSecret": "test-placeholder"});
+    let mut adding = pin!(call(&f, "connector/addConnectorAccount", json!({"input": input})));
+    assert!(adding.as_mut().now_or_never().is_none());
+    assert!(park.entered.notified().now_or_never().is_some());
+    let url = "https://mcp.notion.com/mcp";
+    assert!(f.secrets.client_urls.lock().unwrap().contains(url));
+    let replacement = json!({"name": "replacement", "url": url, "oauthClientId": "second", "oauthClientSecret": "test-replacement"});
+    let mut saving = pin!(call(&f, "mcp/saveMcpServer", json!({"input": replacement})));
+    assert!(saving.as_mut().now_or_never().is_none(), "the replacement must wait for rollback");
+    park.go.notify_one();
+    assert_eq!(adding.await.unwrap_err(), "disk full");
+    assert!(!f.secrets.client_urls.lock().unwrap().contains(url));
+    saving.await.unwrap();
+    assert_eq!(stored(&f)["replacement"]["oauthClientId"], "second");
+    assert!(f.secrets.client_urls.lock().unwrap().contains(url));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_saved_server_keeps_what_the_edit_leaves_alone_and_a_rename_drops_the_old_name() {
     let f = plain();
     let saved = call(&f, "mcp/saveMcpServer", json!({"input": {"originalName": "demo", "name": "renamed", "timeoutMs": 2000}})).await.unwrap();
@@ -381,6 +473,31 @@ async fn switching_a_server_off_and_on_writes_its_flag_and_schedules_the_toggle(
     assert_eq!(*f.log.lock().unwrap(), ["toggle:demo:false", "publish:demo=false", "toggle:demo:true", "publish:demo=true"]);
     assert_eq!(call(&f, "mcp/setMcpServerEnabled", json!({"name": "ghost", "enabled": true})).await.unwrap_err(), "MCP server not configured: ghost");
     assert_eq!(call(&f, "mcp/setMcpServerEnabled", json!({"name": "", "enabled": true})).await.unwrap_err(), "MCP server name is required");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_and_an_addition_at_once_both_stay_saved() {
+    let f = Arc::new(plain());
+    let park = Arc::new(Park::default());
+    *f.runtime.park.lock().unwrap() = Some(park.clone());
+    let switching = {
+        let f = f.clone();
+        tokio::spawn(async move { call(&f, "mcp/setMcpServerEnabled", json!({"name": "demo", "enabled": false})).await })
+    };
+    // The switch has read the servers and waits.
+    park.entered.notified().await;
+    let adding = {
+        let f = f.clone();
+        tokio::spawn(async move { call(&f, "mcp/addMcpServer", json!({"input": {"name": "extra", "command": "node"}})).await })
+    };
+    mixdog_rt::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(stored(&f).get("extra").is_none(), "the addition waits for the switch");
+    park.go.notify_one();
+    switching.await.unwrap().unwrap();
+    adding.await.unwrap().unwrap();
+    let servers = stored(&f);
+    assert_eq!(servers["demo"]["enabled"], false);
+    assert_eq!(servers["extra"]["command"], "node");
 }
 
 #[tokio::test(flavor = "multi_thread")]

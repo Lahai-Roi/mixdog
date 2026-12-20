@@ -543,15 +543,20 @@ pub(crate) fn fold_salvaging(
     if let Record::Checkpoint(checkpoint) = record
         && !losses.header.is_empty()
     {
-        if let Ok(state) = resolve_slot(&checkpoint.state, resolve).and_then(|state| crate::encode::checkpoint_in_line(state, resolve))
-            && state.covers_ordinal == at.ordinal
-        {
-            f.header = state.header.into();
-            f.queue = state.queue;
-            losses.header.clear();
-            losses.session_header = None;
+        match resolve_slot(&checkpoint.state, resolve).and_then(|state| crate::encode::checkpoint_in_line(state, resolve)) {
+            Ok(state) => {
+                if state.covers_ordinal == at.ordinal {
+                    f.header = state.header.into();
+                    f.queue = state.queue;
+                    losses.header.clear();
+                    losses.session_header = None;
+                }
+                take_lost(gone);
+            }
+            Err(e) => {
+                take_lost(gone).ok_or(e)?;
+            }
         }
-        take_lost(gone);
     }
     let effect = match f.prepare([record], &NoIndex, resolve) {
         Ok(mut effects) => effects.pop().expect("one effect per record"),
@@ -568,4 +573,60 @@ pub(crate) fn fold_salvaging(
     };
     f.apply(effect, at);
     Ok(false)
+}
+
+#[cfg(test)]
+mod salvage_tests {
+    use super::*;
+    use crate::blobs::body_blob;
+    use crate::schema::record::CheckpointRecord;
+    use crate::schema::record::MetaRecord;
+
+    const LOG_ID: &str = "4f1c2a9e0b7d3c5a6e8f9012";
+
+    fn at(ordinal: u64) -> FramePos {
+        FramePos { ordinal, file_no: 0, offset: 0 }
+    }
+
+    /// A lost `meta` body followed by a checkpoint whose state read fails: noted as missing when `checkpoint_missing`,
+    /// else with a passing I/O error.
+    fn salvage_through_checkpoint(checkpoint_missing: bool) -> (Result<bool, String>, Losses) {
+        let session: Record = serde_json::from_value(serde_json::json!({"k":"session","v":2,"id":"s1","log_id":LOG_ID,"header":{"inline":{"title":"t"}}})).unwrap();
+        let meta_blob = body_blob(b"lost meta body");
+        let meta_digest = meta_blob.descriptor().digest.clone();
+        let meta = Record::Meta(MetaRecord { op: None, change: Slot::Blob(meta_blob) });
+        let cp_blob = body_blob(b"checkpoint state body");
+        let cp_digest = cp_blob.descriptor().digest.clone();
+        let checkpoint = Record::Checkpoint(CheckpointRecord { state: Slot::Blob(cp_blob) });
+        let gone = RefCell::new(Vec::new());
+        let mut resolve = |blob: &BodyBlob| -> Result<Vec<u8>, String> {
+            let digest = &blob.descriptor().digest;
+            if *digest == meta_digest || (checkpoint_missing && *digest == cp_digest) {
+                gone.borrow_mut().push(digest.clone());
+                return Err("missing".to_owned());
+            }
+            Err("transient I/O error".to_owned())
+        };
+        let mut fold = None;
+        let mut losses = Losses::default();
+        assert!(fold_salvaging(&mut fold, &session, at(0), &mut resolve, &gone, &mut losses).unwrap());
+        assert!(!fold_salvaging(&mut fold, &meta, at(1), &mut resolve, &gone, &mut losses).unwrap());
+        assert!(!losses.is_empty(), "the lost meta change is noted");
+        let result = fold_salvaging(&mut fold, &checkpoint, at(2), &mut resolve, &gone, &mut losses);
+        (result, losses)
+    }
+
+    #[test]
+    fn a_checkpoint_read_failing_with_a_passing_error_is_returned() {
+        let (result, losses) = salvage_through_checkpoint(false);
+        assert_eq!(result, Err("transient I/O error".to_owned()));
+        assert_eq!(losses.header.len(), 1, "the earlier loss stays noted");
+    }
+
+    #[test]
+    fn a_missing_checkpoint_body_keeps_salvaging_and_its_losses() {
+        let (result, losses) = salvage_through_checkpoint(true);
+        assert_eq!(result, Ok(false));
+        assert_eq!(losses.header.len(), 1, "an unread checkpoint restores nothing");
+    }
 }

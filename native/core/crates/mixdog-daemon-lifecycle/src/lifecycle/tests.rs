@@ -718,6 +718,41 @@ fn a_handoff_keeps_the_work_until_one_next_app_adopts_the_core() {
     assert_eq!(release_reason(&fx.recorder.events()), [OWNER_ENDED_TEXT]);
 }
 
+/// Owners handing the core back and forth while both run leave one owner watch, the current one's; that owner's end still ends the core.
+#[test]
+fn handoffs_between_live_apps_leave_only_the_current_owners_watch() {
+    let timer = super::testing::ManualTimer::new();
+    let fx = super::testing::fixture_with_grace(ClientGrace::node(), timer.clone());
+    let (mut first, a) = app();
+    let (mut second, b) = app();
+    fx.lifecycle.watch_launcher(Ok(Some(a)));
+    fx.lifecycle.set_serving().unwrap();
+    let watches = || fx.lifecycle.owner_watches.load(std::sync::atomic::Ordering::SeqCst);
+    let settled = |want: u64| {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while watches() != want && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        watches()
+    };
+    let mut owner = a;
+    for _ in 0..4 {
+        let next = if owner == a { b } else { a };
+        fx.lifecycle.hand_off(owner).unwrap();
+        fx.lifecycle.adopt(next).unwrap();
+        owner = next;
+        assert_eq!(settled(1), 1, "the superseded watch ended");
+    }
+    assert!(release_reason(&fx.recorder.events()).is_empty(), "no stale watch ended the core");
+    // Four handoffs end with `a` owning the core again.
+    end_app(&mut second);
+    assert_eq!(settled(1), 1);
+    end_app(&mut first);
+    fx.recorder.wait_exit();
+    assert_eq!(release_reason(&fx.recorder.events()), [OWNER_ENDED_TEXT]);
+    assert_eq!(settled(0), 0);
+}
+
 /// An adopter the core cannot watch (the OS denies the watch, or the process has ended) is refused, and the handoff's window still ends
 /// the core and its work.
 #[test]

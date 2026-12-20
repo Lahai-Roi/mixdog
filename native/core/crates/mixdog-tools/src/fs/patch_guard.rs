@@ -126,7 +126,7 @@ pub(super) fn decode_patch_target(bytes: &[u8]) -> Result<(String, Codec), Strin
                 .iter()
                 .map(|p| if encoding == Encoding::Utf16Le { u16::from_le_bytes([p[0], p[1]]) } else { u16::from_be_bytes([p[0], p[1]]) })
                 .collect();
-            String::from_utf16_lossy(&units)
+            String::from_utf16(&units).map_err(|_| "utf16 body has an unpaired surrogate".to_owned())?
         }
     };
     Ok((text, codec))
@@ -451,11 +451,12 @@ async fn take_back(ctx: &ToolContext, s: &Snapshot, wrote: &[u8]) -> Result<(), 
             Err(e) => Err(write_message(&e, s.path.as_path())),
         };
     }
-    let held = ctx.files.read(ctx.io.interactive, s.path.clone(), mixdog_core_api::domain::fs::ReadRange::default()).await;
-    if !held.is_ok_and(|read| read.bytes == wrote) {
-        return Ok(());
+    match ctx.files.read(ctx.io.interactive, s.path.clone(), mixdog_core_api::domain::fs::ReadRange::default()).await {
+        Ok(read) if read.bytes == wrote => remove_created(ctx, &s.path).await,
+        Ok(_) => Ok(()),
+        Err(e) if e.kind == FsErrorKind::NotFound => Ok(()),
+        Err(e) => Err(fs_message(&e, "read", s.path.as_path())),
     }
-    remove_created(ctx, &s.path).await
 }
 
 /// Removes a file the batch created; one already gone counts as removed.
@@ -624,5 +625,109 @@ impl Quarantine {
             }
         }
         Ok(leftovers)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use mixdog_core_api::domain::common::AbsPath;
+    use mixdog_core_api::domain::common::EventSource;
+    use mixdog_core_api::domain::fs::DirEntry;
+    use mixdog_core_api::domain::fs::FileBytes;
+    use mixdog_core_api::domain::fs::FileService;
+    use mixdog_core_api::domain::fs::FileStat;
+    use mixdog_core_api::domain::fs::FsError;
+    use mixdog_core_api::domain::fs::FsErrorKind;
+    use mixdog_core_api::domain::fs::ReadRange;
+    use mixdog_core_api::domain::fs::SearchMatch;
+    use mixdog_core_api::domain::fs::SearchRequest;
+    use mixdog_core_api::domain::fs::WalkRequest;
+    use mixdog_core_api::domain::fs::WriteRequest;
+    use mixdog_rt::DurabilityIo;
+    use mixdog_rt::InteractiveIo;
+    use mixdog_rt::MaintenanceIo;
+
+    fn utf16(units: &[u16], le: bool) -> Vec<u8> {
+        let mut bytes = if le { vec![0xFF, 0xFE] } else { vec![0xFE, 0xFF] };
+        for u in units {
+            bytes.extend(if le { u.to_le_bytes() } else { u.to_be_bytes() });
+        }
+        bytes
+    }
+
+    #[test]
+    fn utf16_with_an_unpaired_surrogate_is_refused() {
+        for le in [true, false] {
+            for lone in [0xD800u16, 0xDC00] {
+                let units = [u16::from(b'a'), u16::from(b'\n'), lone, u16::from(b'\n')];
+                assert!(super::decode_patch_target(&utf16(&units, le)).is_err());
+            }
+            let (text, _) = super::decode_patch_target(&utf16(&[0xD83D, 0xDE00, u16::from(b'\n')], le)).unwrap();
+            assert_eq!(text, "\u{1F600}\n");
+        }
+    }
+
+    /// The real disk, except that every read is refused.
+    struct Unreadable(Arc<dyn FileService>);
+
+    #[async_trait::async_trait]
+    impl FileService for Unreadable {
+        async fn stat(&self, lane: InteractiveIo, path: AbsPath) -> Result<FileStat, FsError> {
+            self.0.stat(lane, path).await
+        }
+        async fn read(&self, _: InteractiveIo, path: AbsPath, _: ReadRange) -> Result<FileBytes, FsError> {
+            Err(FsError::new(FsErrorKind::PermissionDenied, Some(path)))
+        }
+        async fn list_dir(&self, lane: InteractiveIo, path: AbsPath) -> Result<Vec<DirEntry>, FsError> {
+            self.0.list_dir(lane, path).await
+        }
+        async fn write(&self, lane: DurabilityIo, request: WriteRequest) -> Result<FileStat, FsError> {
+            self.0.write(lane, request).await
+        }
+        async fn write_batch(&self, lane: DurabilityIo, requests: Vec<WriteRequest>) -> Result<Vec<FileStat>, FsError> {
+            self.0.write_batch(lane, requests).await
+        }
+        async fn create_dir(&self, lane: DurabilityIo, path: AbsPath, recursive: bool) -> Result<(), FsError> {
+            self.0.create_dir(lane, path, recursive).await
+        }
+        async fn rename(&self, lane: DurabilityIo, from: AbsPath, to: AbsPath, overwrite: bool) -> Result<(), FsError> {
+            self.0.rename(lane, from, to, overwrite).await
+        }
+        async fn copy(&self, lane: DurabilityIo, from: AbsPath, to: AbsPath, overwrite: bool) -> Result<(), FsError> {
+            self.0.copy(lane, from, to, overwrite).await
+        }
+        async fn remove(&self, lane: DurabilityIo, path: AbsPath, recursive: bool) -> Result<(), FsError> {
+            self.0.remove(lane, path, recursive).await
+        }
+        fn walk(&self, lane: MaintenanceIo, request: WalkRequest) -> Box<dyn EventSource<Result<DirEntry, FsError>>> {
+            self.0.walk(lane, request)
+        }
+        fn search_text(&self, lane: MaintenanceIo, request: SearchRequest) -> Box<dyn EventSource<Result<SearchMatch, FsError>>> {
+            self.0.search_text(lane, request)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_created_file_that_cannot_be_read_back_is_a_rollback_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("new.txt");
+        std::fs::write(&file, "made").unwrap();
+        let service = Unreadable(Arc::new(mixdog_workspace::localfs::LocalFileService::new()));
+        let ctx = crate::fs::tests::context_seeded(&AbsPath::new(dir.path()).unwrap(), Arc::new(service), Vec::new()).await;
+        let snapshot = super::Snapshot {
+            path: AbsPath::new(&file).unwrap(),
+            existed: false,
+            deleted: false,
+            content: None,
+            omitted: None,
+            perms: None,
+            missing_parents: Vec::new(),
+            version: None,
+        };
+        let (errors, _) = super::restore(&ctx, vec![(snapshot, super::Change::Wrote(b"made".to_vec()))]).await.unwrap();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(file.exists());
     }
 }

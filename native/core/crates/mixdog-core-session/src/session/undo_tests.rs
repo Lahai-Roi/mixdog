@@ -2895,6 +2895,93 @@ fn find_first_op_dir(review_dir: &std::path::Path) -> std::path::PathBuf {
     std::fs::read_dir(&ops).expect("read undo-ops dir").filter_map(Result::ok).map(|e| e.path()).find(|p| p.is_dir()).expect("at least one op dir")
 }
 
+fn set_aside_undo_manifest(env: &UndoTestEnv) -> PathBuf {
+    let dir = find_first_op_dir(&env.review_dir);
+    std::fs::rename(dir.join("manifest.json"), env.review_dir.join("saved-manifest.json")).unwrap();
+    dir
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_manifest_abandon_after_retry_and_restart_requires_proof_install_never_began() {
+    for (op, point, prepared_only) in [
+        ("op-lost-prepared", UndoCrashPoint::AfterPreparedPersisted, true),
+        ("op-lost-installing", UndoCrashPoint::AfterInstallingPersistedBeforeFiles, false),
+    ] {
+        let mut env = UndoTestEnv::new();
+        let handle = env.start_thread().await;
+        let id = handle.id.clone();
+        env.plan_edits("t1", vec![("a.txt", Some("v1\n"))]);
+        env.run_turn(&handle, "t1", "sub-1").await;
+        env.plan_edits("t2", vec![("a.txt", Some("v2\n"))]);
+        let sub = env.run_turn(&handle, "t2", "sub-2").await;
+        let preview = env.preview(&handle, &sub).await;
+        arm_undo_crash(id.as_str(), op, point);
+        env.execute(&handle, &preview.position, &preview.preview_token, UndoMode::ConversationAndFiles, op).await.expect_err("injected crash");
+        clear_undo_crash(id.as_str(), op);
+        drop(handle);
+        set_aside_undo_manifest(&env);
+        let reopened = env.restart_and_reopen(&id).await;
+        wait_for_undo_retry(&reopened).await;
+        let retry = reopened.request(request("thread/undo", json!({ "threadId": id, "opId": op }), op)).await.unwrap();
+        let Reply::Value(value) = retry else { panic!("expected undo receipt") };
+        let response: ThreadUndoResponse = serde_json::from_value(value).unwrap();
+        assert!(matches!(response.outcome, UndoOutcome::NeedsAttention { reason: UndoAttentionReason::ManifestMissing, .. }));
+        wait_for_undo_retry(&reopened).await;
+        drop(reopened);
+        let reopened = env.restart_and_reopen(&id).await;
+        let abandoned = env.abandon(&reopened, op).await.unwrap();
+        assert_eq!(rows(&reopened).len(), 4);
+        assert_eq!(env.read_ws("a.txt").as_deref(), Some("v2\n"));
+        if prepared_only {
+            assert!(matches!(abandoned.outcome, UndoOutcome::Abandoned { reason: UndoAbandonReason::UserAbandoned, .. }));
+            wait_for_undo_unlock(&reopened).await;
+            env.run_turn(&reopened, "t3", "sub-3").await;
+        } else {
+            assert!(matches!(abandoned.outcome, UndoOutcome::NeedsAttention { reason: UndoAttentionReason::ManifestMissing, .. }));
+            assert!(reopened.cell.undo_blocking.load(Ordering::SeqCst));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupted_abandon_without_manifest_unlocks_only_before_installation() {
+    for (op, point, prepared_only) in [
+        ("op-abandon-prepared", UndoCrashPoint::AfterPreparedPersisted, true),
+        ("op-abandon-installing", UndoCrashPoint::AfterInstallingPersistedBeforeFiles, false),
+    ] {
+        let mut env = UndoTestEnv::new();
+        let handle = env.start_thread().await;
+        let id = handle.id.clone();
+        env.plan_edits("t1", vec![("a.txt", Some("turn\n"))]);
+        let sub = env.run_turn(&handle, "t1", "sub-1").await;
+        let preview = env.preview(&handle, &sub).await;
+        arm_undo_crash(id.as_str(), op, point);
+        env.execute(&handle, &preview.position, &preview.preview_token, UndoMode::ConversationAndFiles, op).await.expect_err("injected crash");
+        clear_undo_crash(id.as_str(), op);
+        drop(handle);
+        set_aside_undo_manifest(&env);
+        let reopened = env.restart_and_reopen(&id).await;
+        wait_for_undo_retry(&reopened).await;
+        arm_undo_crash(id.as_str(), op, UndoCrashPoint::AfterAbandoningPersisted);
+        env.abandon(&reopened, op).await.expect_err("injected crash before rollback");
+        clear_undo_crash(id.as_str(), op);
+        drop(reopened);
+
+        let recovered = env.restart_and_reopen(&id).await;
+        wait_until(|| recovered.cell.view.load_full().state.pending_undo.as_ref().is_some_and(|p| p.receipt.is_some())).await;
+        let pending = recovered.cell.view.load_full().state.pending_undo.clone().unwrap();
+        assert_eq!(rows(&recovered).len(), 2);
+        assert_eq!(env.read_ws("a.txt").as_deref(), Some("turn\n"));
+        if prepared_only {
+            assert!(matches!(pending.receipt.unwrap().outcome, UndoOutcome::Abandoned { reason: UndoAbandonReason::InterruptedRolledBack, .. }));
+            wait_for_undo_unlock(&recovered).await;
+        } else {
+            assert!(matches!(pending.receipt.unwrap().outcome, UndoOutcome::NeedsAttention { reason: UndoAttentionReason::ManifestMissing, .. }));
+            assert!(recovered.cell.undo_blocking.load(Ordering::SeqCst));
+        }
+    }
+}
+
 /// Round-3 item 1 regression: retry after `ManifestMissing` must never reset `files_prepared` or
 /// downgrade to "never prepared", and a subsequent explicit abandon must still stay in
 /// `NeedsAttention(ManifestMissing)` rather than clearing an unverified workspace.
@@ -2993,7 +3080,7 @@ struct ReclaimGate {
     op_id: String,
     entered: tokio::sync::oneshot::Sender<()>,
     release: tokio::sync::oneshot::Receiver<()>,
-    outcome: mixdog_core_api::turn_review::UndoReclaimOutcome,
+    outcome: Option<mixdog_core_api::turn_review::UndoReclaimOutcome>,
 }
 
 struct DelegatingTurnReview {
@@ -3002,6 +3089,7 @@ struct DelegatingTurnReview {
     before_prepare: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     before_reclaim: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     reclaim_gate: Mutex<Option<ReclaimGate>>,
+    retention_done: Mutex<Option<oneshot::Sender<bool>>>,
     override_install: Mutex<Option<mixdog_core_api::turn_review::UndoToPointError>>,
     override_rollback: Mutex<Option<mixdog_core_api::turn_review::UndoToPointError>>,
 }
@@ -3014,6 +3102,7 @@ impl DelegatingTurnReview {
             before_prepare: Mutex::new(None),
             before_reclaim: Mutex::new(None),
             reclaim_gate: Mutex::new(None),
+            retention_done: Mutex::new(None),
             override_install: Mutex::new(None),
             override_rollback: Mutex::new(None),
         }
@@ -3204,12 +3293,21 @@ impl mixdog_core_api::turn_review::TurnReviewApi for DelegatingTurnReview {
         if let Some(gate) = gate {
             let _ = gate.entered.send(());
             let _ = gate.release.await;
-            return Ok(gate.outcome);
+            if let Some(outcome) = gate.outcome {
+                return Ok(outcome);
+            }
         }
         if let Some(cb) = self.before_reclaim.lock().unwrap().take() {
             cb();
         }
         self.inner.reclaim_undo_to_point(session_id, operation_id, target).await
+    }
+    async fn retain_settled_undo(&self, session_id: &str, operation_id: &str) -> Result<(), mixdog_core_api::turn_review::UndoToPointError> {
+        let result = self.inner.retain_settled_undo(session_id, operation_id).await;
+        if let Some(done) = self.retention_done.lock().unwrap().take() {
+            let _ = done.send(result.is_ok());
+        }
+        result
     }
 }
 
@@ -6272,6 +6370,154 @@ async fn an_undo_reaching_further_back_puts_its_older_checkpoints_ahead_of_the_c
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_reclaim_cannot_relock_a_receipt_kept_for_another_device() {
+    let mut env = UndoTestEnv::new_with_named_devices();
+    let handle = env.start_thread().await;
+    let id = handle.id.clone();
+    let op = "op-late-reclaim";
+    env.plan_edits("t1", vec![("a.txt", Some("turn\n"))]);
+    let sub = env.run_turn(&handle, "t1", "sub-1").await;
+    let preview = env.preview(&handle, &sub).await;
+    arm_undo_crash(id.as_str(), op, UndoCrashPoint::AfterCutBeforeReclaim);
+    env.execute_from(&handle, ConnectionId(1), &preview.position, &preview.preview_token, UndoMode::ConversationAndFiles, op)
+        .await
+        .expect_err("injected crash before reclaim");
+    clear_undo_crash(id.as_str(), op);
+    drop(handle);
+    env.directory.shutdown().await;
+    let proof = find_first_op_dir(&env.review_dir).join("settled.sha256");
+    std::fs::create_dir(&proof).unwrap();
+    let (entered, started) = oneshot::channel();
+    let (resume, release) = oneshot::channel();
+    let wrapper = Arc::new(DelegatingTurnReview::new(Arc::new(test_review(&env.review_dir))));
+    let (done, retained) = oneshot::channel();
+    *wrapper.retention_done.lock().unwrap() = Some(done);
+    *wrapper.reclaim_gate.lock().unwrap() = Some(ReclaimGate { op_id: op.to_owned(), entered, release, outcome: None });
+    let mut parts = env.rig.deps_parts(env.rig.store.clone());
+    parts.devices = Arc::new(super::testing::NamedDevices);
+    parts.turn_review = wrapper;
+    env.directory = Arc::new(SessionDirectory::new(Arc::new(parts)));
+    let handle = env.directory.open_handle(&id, &CallContext::internal("restart")).await.unwrap();
+    let req = request("thread/resume", json!({ "threadId": id, "window": { "lastItems": 50 } }), "op-resume-late");
+    assert!(matches!(handle.request(req).await.unwrap(), Reply::Subscribe(_)));
+    mixdog_rt::time::timeout(Duration::from_secs(10), started).await.expect("restart reclaim started").unwrap();
+    handle
+        .request(UndoTestEnv::request_from(
+            ConnectionId(2),
+            "turn/start",
+            json!({ "threadId": handle.id, "opId": "op-dev2", "input": { "prompt": "next", "options": { "clientSubmissionId": "sub-dev2" } } }),
+            "op-dev2",
+        ))
+        .await
+        .unwrap();
+    wait_until(|| settled_idle(&handle)).await;
+    caught_up(&handle).await;
+    env.write_ws("a.txt", "post-cut edit\n");
+    resume.send(()).unwrap();
+    let saved = mixdog_rt::time::timeout(Duration::from_secs(10), retained).await.expect("attempted settlement").unwrap();
+    assert!(!saved, "the blocked settlement file must force a durable retry");
+    caught_up(&handle).await;
+    let pending = handle.cell.view.load_full().state.pending_undo.clone().unwrap();
+    assert!(!super::undo::is_blocking(&pending));
+    let receipt = pending.receipt.unwrap();
+    assert_eq!(receipt.outcome, UndoOutcome::Committed);
+    assert!(receipt.cut_position.is_none());
+    assert!(receipt.restored_prompt.is_some());
+    handle
+        .request(UndoTestEnv::request_from(
+            ConnectionId(1),
+            "turn/start",
+            json!({ "threadId": id, "opId": "op-owner", "input": { "prompt": "owner", "options": { "clientSubmissionId": "sub-owner" } } }),
+            "op-owner",
+        ))
+        .await
+        .unwrap();
+    wait_until(|| settled_idle(&handle)).await;
+    caught_up(&handle).await;
+    assert!(handle.cell.view.load_full().state.pending_undo.is_none());
+    drop(handle);
+    std::fs::rename(&proof, proof.with_extension("blocked")).unwrap();
+    let reopened = env.restart_and_reopen_with_named_devices(&id).await;
+    wait_until(|| proof.is_file()).await;
+    assert!(reopened.cell.view.load_full().state.pending_undo.is_none());
+    reopened.deps.turn_review.purge_session_checkpoints(id.as_str()).await.expect("settlement retry unblocked purge");
+    assert_eq!(env.read_ws("a.txt").as_deref(), Some("post-cut edit\n"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_reclaim_preserves_forced_reapply_after_a_post_cut_edit() {
+    let mut env = UndoTestEnv::new();
+    let handle = env.start_thread().await;
+    let id = handle.id.clone();
+    env.write_ws("hand.txt", "before\n");
+    env.plan_edits("t1", vec![("hand.txt", Some("turn\n"))]);
+    let sub = env.run_turn(&handle, "t1", "sub-1").await;
+    env.write_ws("hand.txt", "hand-edited\n");
+    let preview = env.preview(&handle, &sub).await;
+    let op = "op-forced-reclaim";
+    arm_undo_crash(id.as_str(), op, UndoCrashPoint::AfterCutBeforeReclaim);
+    env.execute_with_force(&handle, &preview.position, &preview.preview_token, UndoMode::ConversationAndFiles, op, false, &["hand.txt"])
+        .await
+        .expect_err("injected crash");
+    clear_undo_crash(id.as_str(), op);
+    assert_eq!(env.read_ws("hand.txt").as_deref(), Some("before\n"));
+    let proof = find_first_op_dir(&env.review_dir).join("settled.sha256");
+    drop(handle);
+    env.write_ws("hand.txt", "post-cut edit\n");
+    let reopened = env.restart_and_reopen(&id).await;
+    wait_until(|| proof.is_file()).await;
+    caught_up(&reopened).await;
+    let pending = reopened.cell.view.load_full().state.pending_undo.clone().unwrap();
+    assert!(!super::undo::is_blocking(&pending));
+    let receipt = pending.receipt.unwrap();
+    assert_eq!(receipt.outcome, UndoOutcome::Committed);
+    assert_eq!(receipt.forced_files, vec![mixdog_app_protocol::v2::thread::UndoForcedFile { path: "hand.txt".into(), checkpoints: vec![sub] }]);
+    assert_eq!(env.read_ws("hand.txt").as_deref(), Some("post-cut edit\n"));
+    env.run_turn(&reopened, "next", "sub-next").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unverifiable_protected_reclaim_allows_thread_delete_but_not_checkpoint_purge() {
+    for (op, corrupt) in [("op-retain-missing", false), ("op-retain-corrupt", true)] {
+        let mut env = UndoTestEnv::new();
+        let handle = env.start_thread().await;
+        let id = handle.id.clone();
+        env.write_ws("hand.txt", "before\n");
+        env.plan_edits("t1", vec![("hand.txt", Some("turn\n"))]);
+        let sub = env.run_turn(&handle, "t1", "sub-1").await;
+        env.write_ws("hand.txt", "hand-edited\n");
+        let preview = env.preview(&handle, &sub).await;
+        arm_undo_crash(id.as_str(), op, UndoCrashPoint::AfterCutBeforeReclaim);
+        env.execute_with_force(&handle, &preview.position, &preview.preview_token, UndoMode::ConversationAndFiles, op, false, &["hand.txt"])
+            .await
+            .expect_err("injected crash before reclaim");
+        clear_undo_crash(id.as_str(), op);
+        drop(handle);
+        let dir = set_aside_undo_manifest(&env);
+        if corrupt {
+            mixdog_testkit::write(dir.join("manifest.json"), b"{invalid");
+        }
+        let recovery_files = mixdog_testkit::tree(&dir);
+        env.write_ws("hand.txt", "post-cut edit\n");
+        let reopened = env.restart_and_reopen(&id).await;
+        wait_until(|| {
+            let header = reopened.cell.header.load();
+            super::undo::pending_undo_from_header(&header).is_some_and(|d| d.preserve_op_dir) && !header.contains_key(super::undo::RETAINED_UNDO_KEY)
+        })
+        .await;
+        let pending = reopened.cell.view.load_full().state.pending_undo.clone().unwrap();
+        assert!(!super::undo::is_blocking(&pending));
+        assert_eq!(pending.receipt.unwrap().outcome, UndoOutcome::Committed);
+        env.rig.store.listed.store(true, Ordering::SeqCst);
+        let reply = reopened.request(request("thread/delete", json!({ "threadId": id, "opId": "op-del" }), "op-del")).await.unwrap();
+        assert!(matches!(reply, Reply::Value(serde_json::Value::Bool(true))), "{reply:?}");
+        assert!(reopened.deps.turn_review.purge_session_checkpoints(id.as_str()).await.is_err());
+        assert_eq!(mixdog_testkit::tree(&dir), recovery_files);
+        assert_eq!(env.read_ws("hand.txt").as_deref(), Some("post-cut edit\n"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restart_cleanup_of_older_undo_does_not_overwrite_newer_undo_marker() {
     let mut env = UndoTestEnv::new();
     let handle = env.start_thread().await;
@@ -6301,13 +6547,13 @@ async fn restart_cleanup_of_older_undo_does_not_overwrite_newer_undo_marker() {
         op_id: "op-f4-a".to_owned(),
         entered: entered_tx,
         release: release_rx,
-        outcome: mixdog_core_api::turn_review::UndoReclaimOutcome {
+        outcome: Some(mixdog_core_api::turn_review::UndoReclaimOutcome {
             operation_id: "op-f4-a".to_owned(),
             removed_operation_dir: false,
             removed_workspace_artifacts: 0,
             workspace_verified: false,
             preserved_artifacts: vec!["b.txt".to_owned()],
-        },
+        }),
     });
     env.directory.shutdown().await;
     let mut parts = env.rig.deps_parts(env.rig.store.clone());

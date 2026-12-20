@@ -194,6 +194,8 @@ fn decode_message(reason: &str, display: &str) -> String {
         format!(
             "apply_patch: {display} has NUL bytes without a decidable text encoding — refusing to rewrite it, because any codec choice would corrupt the file."
         )
+    } else if reason == "utf16 body has an unpaired surrogate" {
+        format!("apply_patch: {display} is malformed UTF-16 (unpaired surrogate) — refusing to rewrite it, because the unpaired code unit cannot be preserved.")
     } else if reason.starts_with("utf16 body") {
         format!("apply_patch: {display} is malformed UTF-16 (odd payload length) — refusing to rewrite it, because the dangling byte cannot be preserved.")
     } else {
@@ -837,8 +839,10 @@ async fn run_sequence(
     }
     let before = snapshot_units(ctx, opts, &unit_paths, &targets).await?;
     let mut mutated: Vec<AbsPath> = Vec::new();
+    let mut stopped_at = 0usize;
     let outcome: R<()> = async {
         for (i, unit) in units.iter().enumerate() {
+            stopped_at = i;
             let display = unit.path.replace('\\', "/");
             if !mode.continue_after_failure && !failures.is_empty() {
                 skipped.push(display);
@@ -899,7 +903,13 @@ async fn run_sequence(
             syntax_checks.extend(checks);
         }
     }
-    outcome?;
+    match outcome {
+        Err(Stop::Tool(e)) => {
+            let names: Vec<String> = units.iter().map(|u| u.path.replace('\\', "/")).collect();
+            return Err(Stop::Tool(stopped_after(e, dry || mutated.is_empty(), &applied, &names, stopped_at)));
+        }
+        other => other?,
+    }
     let report = sequence_report(units.len(), &applied, &failures, &skipped, mode.continue_after_failure, dry);
     let tail = notices.rejected_tail();
     Ok((wrap(&format!("{report}{tail}"), &mut notices), units))
@@ -918,6 +928,26 @@ fn aborted_unit(stop: Stop) -> R<String> {
     }
 }
 
+/// The tool error that ended a sequence run: unchanged when nothing reached disk (a dry run, or no section committed),
+/// else naming the committed, failed and unattempted sections.
+fn stopped_after(mut e: ToolError, nothing_written: bool, applied: &[String], names: &[String], at: usize) -> ToolError {
+    if !nothing_written {
+        e.message_for_model = committed_context(&e.message_for_model, applied, &names[at], &names[at + 1..]);
+    }
+    e
+}
+
+/// A run stopped by a tool error after earlier sections committed: the error keeps its text and names what is on disk.
+fn committed_context(message: &str, applied: &[String], failed: &str, unattempted: &[String]) -> String {
+    let mut lines = vec![message.to_owned(), "--- applied (committed to disk) ---".to_owned()];
+    lines.extend(applied.iter().filter(|t| !t.is_empty()).cloned());
+    lines.push(format!("--- failed ---\n{failed}"));
+    if !unattempted.is_empty() {
+        lines.push("--- not attempted ---".to_owned());
+        lines.extend(unattempted.iter().cloned());
+    }
+    lines.join("\n")
+}
 /// The report of a multi-section run: all applied, stopped at the first failure, or file-level partial.
 fn sequence_report(
     count: usize,
@@ -1293,6 +1323,31 @@ async fn answer(ctx: &ToolContext, mut text: String, dry: bool, syntax_checks: V
     Ok(with_card_diff(ctx, text_output(text)))
 }
 
+#[cfg(test)]
+mod committed_context_tests {
+    #[test]
+    fn a_tool_error_after_a_commit_names_the_committed_sections() {
+        let text = super::committed_context("Error: disk full", &["A a.txt".to_owned()], "b.txt", &["c.txt".to_owned()]);
+        assert_eq!(text, "Error: disk full\n--- applied (committed to disk) ---\nA a.txt\n--- failed ---\nb.txt\n--- not attempted ---\nc.txt");
+    }
+
+    #[test]
+    fn a_dry_run_stopped_by_a_tool_error_claims_nothing_committed() {
+        let names = ["a.txt".to_owned(), "b.txt".to_owned()];
+        let applied = ["A a.txt".to_owned()];
+        let original = super::cancelled().message_for_model;
+        let dry = super::stopped_after(super::cancelled(), true, &applied, &names, 1);
+        assert_eq!(dry.message_for_model, original);
+        let wet = super::stopped_after(super::cancelled(), false, &applied, &names, 1);
+        assert!(wet.message_for_model.contains("--- applied (committed to disk) ---\nA a.txt\n--- failed ---\nb.txt"));
+    }
+
+    #[test]
+    fn an_unpaired_surrogate_is_worded_as_such() {
+        let text = super::decode_message("utf16 body has an unpaired surrogate", "f.txt");
+        assert!(text.contains("unpaired surrogate") && !text.contains("odd payload"), "{text}");
+    }
+}
 /// What a write tool answers when its call is cancelled around a publish, against what the disk then holds.
 #[cfg(test)]
 mod cancel_tests {

@@ -80,6 +80,15 @@ impl ArmedExit {
     pub fn wait(&self) -> io::Result<()> {
         wait::wait(&self.interrupt, None, Some(&self.exit)).map(drop)
     }
+
+    /// As [`ArmedExit::wait`], cut short by [`ArmedExit::cancel`] (even one made before the wait began): `true` when the process exited.
+    pub fn wait_unless_cancelled(&self) -> io::Result<bool> {
+        Ok(wait::wait(&self.interrupt, None, Some(&self.exit))? == Wake::Exited)
+    }
+
+    pub fn cancel(&self) -> io::Result<()> {
+        self.interrupt.signal()
+    }
 }
 
 /// How long Node's `terminateProcess` waits after its SIGKILL.

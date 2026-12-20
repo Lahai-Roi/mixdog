@@ -37,6 +37,23 @@ function harness({ teardown } = {}) {
   return { events, sequence, finish: () => finishTeardown() };
 }
 
+test('a failed editor-backup flush is reported and teardown still runs before exit', async () => {
+  const events = [];
+  const sequence = createDesktopQuitSequence({
+    windows: () => [],
+    flushEditorBackups: async () => {
+      throw new Error('flush failed');
+    },
+    teardown: async () => void events.push('teardown'),
+    exit: () => events.push('exit'),
+    relaunch: () => {},
+    onError: (error) => events.push(`error:${error?.message}`),
+    teardownTimeoutMs: 10_000,
+  });
+  await sequence.begin();
+  assert.deepEqual(events, ['error:flush failed', 'teardown', 'exit']);
+});
+
 test('a quit hides every window before any teardown starts, then exits once teardown settles', async () => {
   const { events, sequence, finish } = harness();
   const quit = sequence.begin();

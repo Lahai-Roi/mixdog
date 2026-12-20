@@ -205,6 +205,8 @@ struct Feed {
     /// `documentId|generation` the count below belongs to.
     current_key: String,
     frames_since_current: u64,
+    /// A connection came up while a picture was in flight: the delivered one is sent again once it settles.
+    replay: bool,
 }
 
 struct Entry {
@@ -564,6 +566,7 @@ impl LiveHost {
             serial: 0,
             current_key: String::new(),
             frames_since_current: 0,
+            replay: false,
         });
         entry
     }
@@ -771,6 +774,9 @@ impl LiveHost {
                         }
                         feed.delivered = Some(picture);
                     }
+                    if std::mem::take(&mut feed.replay) && feed.latest.is_none() {
+                        feed.latest = feed.delivered.clone();
+                    }
                 }
                 other => {
                     feed.in_flight = other;
@@ -786,11 +792,15 @@ impl LiveHost {
     fn resend(&self, source_key: &str) {
         {
             let mut state = lock(&self.shared.state);
-            if let Some(feed) = state.feeds.get_mut(source_key)
-                && feed.latest.is_none()
-                && let Some(delivered) = feed.delivered.clone()
-            {
-                feed.latest = Some(delivered);
+            if let Some(feed) = state.feeds.get_mut(source_key) {
+                if feed.in_flight.is_some() {
+                    // The delivered picture may be older than the one in flight: the replay waits for its outcome.
+                    feed.replay = true;
+                } else if feed.latest.is_none()
+                    && let Some(delivered) = feed.delivered.clone()
+                {
+                    feed.latest = Some(delivered);
+                }
             }
         }
         self.pump(source_key);

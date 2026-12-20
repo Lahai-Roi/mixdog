@@ -231,10 +231,7 @@ pub async fn sweep_expired(lane: impl LaneToken, cancel: &CancellationToken, dir
             }
             let finished = parse_record(&owner).is_some_and(|record| record.get("state").and_then(serde_json::Value::as_str) == Some("finished"));
             if finished {
-                for log in &logs {
-                    let _ = std::fs::remove_file(log);
-                }
-                let _ = std::fs::remove_file(&owner);
+                remove_job(&owner, &logs);
             }
         }
         if unowned > 0 {
@@ -247,6 +244,16 @@ pub async fn sweep_expired(lane: impl LaneToken, cancel: &CancellationToken, dir
     handle.await.ok().and_then(Result::ok).unwrap_or(0)
 }
 
+/// Removes a finished job's logs, then its ownership record only once no log is left: sweeps find logs through records.
+fn remove_job(owner: &Path, logs: &[std::path::PathBuf]) {
+    let gone = |path: &Path| match std::fs::remove_file(path) {
+        Ok(()) => true,
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    };
+    if logs.iter().fold(true, |all, log| gone(log) && all) {
+        let _ = std::fs::remove_file(owner);
+    }
+}
 /// How many of a directory's `names` are named like a job's log but have no ownership record beside them, the records
 /// indexed once.
 fn unowned_logs(names: &[String]) -> usize {
@@ -256,6 +263,22 @@ fn unowned_logs(names: &[String]) -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_owner_record_stays_while_a_log_cannot_be_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = dir.path().join("job.owner.json");
+        let (out, err) = (dir.path().join("job.stdout.log"), dir.path().join("job.stderr.log"));
+        std::fs::write(&owner, "{}").unwrap();
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(out.join("held"), "x").unwrap();
+        std::fs::write(&err, "e").unwrap();
+        super::remove_job(&owner, &[out.clone(), err.clone()]);
+        assert!(owner.exists() && out.exists() && !err.exists());
+        std::fs::remove_file(out.join("held")).unwrap();
+        std::fs::remove_dir(&out).unwrap();
+        super::remove_job(&owner, &[out, err]);
+        assert!(!owner.exists());
+    }
     /// Two writers are both inside the window between writing the temp file and renaming it:
     /// with one shared temp name the second rename finds nothing to move.
     #[test]

@@ -515,38 +515,42 @@ impl<R: CallRunner + 'static> RoomCalls<R> {
                 state.intakes.remove(room_id);
             }
         }
+        drop(state);
+        self.ended.notify_waiters();
     }
 
     /// Routes a new request into room `room_id`: it starts an exchange or, while one runs, merges
     /// into the one that runs next (every member any of them called keeps its turn, in the order
     /// named; `only` holds when every merged request is `only`), and the member speaking is cut
     /// off. A stopping exchange hands nothing on: calls that arrive now end cancelled.
-    pub fn route(self: &Arc<Self>, room_id: &str, mut request: Request) {
+    pub fn route(self: &Arc<Self>, room_id: &str, request: Request) {
+        self.route_checked(room_id, request, || false);
+    }
+
+    pub(super) fn route_checked(self: &Arc<Self>, room_id: &str, request: Request, stopped: impl FnOnce() -> bool) {
         #[cfg(any(test, feature = "test-support"))]
         if let Some(observer) = self.routed.get() {
             observer(room_id, &request);
         }
-        let active = {
-            let mut state = self.state();
-            match state.running.get(room_id).cloned() {
-                Some(active) => active,
-                None => {
-                    let run = Arc::new(Run::default());
-                    state.running.insert(room_id.to_owned(), run.clone());
-                    drop(state);
-                    self.start(room_id, request, run);
-                    return;
-                }
-            }
-        };
-        if active.stopped() {
+        let mut state = self.state();
+        let active = state.running.get(room_id);
+        if stopped() || active.is_some_and(|run| run.stopped()) {
+            drop(state);
             cancel_all(&request.calls);
-            request.calls.clear();
+            return;
         }
+        let Some(active) = active else {
+            let run = Arc::new(Run::default());
+            state.running.insert(room_id.to_owned(), run.clone());
+            drop(state);
+            self.start(room_id, request, run);
+            return;
+        };
         {
             let mut pending = active.pending();
             *pending = Some(merged(pending.take(), request));
         }
+        drop(state);
         let (this, room_id) = (Arc::clone(self), room_id.to_owned());
         mixdog_rt::spawn("room-cut-off", TaskClass::Work, async move { this.runner.cut_off(&room_id).await });
     }
@@ -598,18 +602,20 @@ impl<R: CallRunner + 'static> RoomCalls<R> {
     /// A member's relay `call` in `room_id`: a relay never cuts a member off. While the room talks
     /// it waits in the room's queue, which the exchange's end drains.
     pub fn relay_when_idle(self: &Arc<Self>, room_id: &str, call: RoomCall) {
-        let (stopping, running) = {
-            let state = self.state();
-            (state.running.get(room_id).is_some_and(|run| run.stopped()), state.running.contains_key(room_id))
-        };
-        if stopping {
-            call.settle("cancelled");
-        } else if running {
-            self.state().relays.entry(room_id.to_owned()).or_default().push(call);
-        } else {
-            let to = vec![call.agent_id.clone()];
-            self.route(room_id, Request { to, everyone: false, waiting: false, only: true, calls: vec![call] });
+        let mut state = self.state();
+        if let Some(active) = state.running.get(room_id) {
+            if active.stopped() {
+                drop(state);
+                call.settle("cancelled");
+            } else {
+                state.relays.entry(room_id.to_owned()).or_default().push(call);
+            }
+            return;
         }
+        let run = Arc::new(Run::default());
+        state.running.insert(room_id.to_owned(), run.clone());
+        drop(state);
+        self.start_relays(room_id, vec![call], run);
     }
 
     /// An exchange in `room_id` ended: the relays it held back run as one exchange, each member
@@ -630,6 +636,10 @@ impl<R: CallRunner + 'static> RoomCalls<R> {
                 _ => return,
             }
         };
+        self.start_relays(room_id, queued, run);
+    }
+
+    fn start_relays(self: &Arc<Self>, room_id: &str, queued: Vec<RoomCall>, run: Arc<Run>) {
         let mut to: Vec<String> = Vec::new();
         for call in &queued {
             if !to.contains(&call.agent_id) {
@@ -652,35 +662,32 @@ impl<R: CallRunner + 'static> RoomCalls<R> {
     /// The one Stop path: every caller answers success only once [`StopTicket::saved`] completes.
     pub fn stop_ticket(self: &Arc<Self>, room_id: &str) -> StopTicket {
         let runner: Arc<dyn CallRunner> = self.runner.clone();
-        let (queued, active, requests) = {
-            let mut state = self.state();
-            let requests = state.intakes.get(room_id).map_or(0, |pending| {
-                for request in pending {
-                    request.store(true, Ordering::SeqCst);
-                }
-                pending.len()
-            });
-            (state.relays.remove(room_id).unwrap_or_default(), state.running.get(room_id).cloned(), requests)
-        };
-        cancel_all(&queued);
-        let incoming = {
-            let intakes = self.intakes.lock().unwrap_or_else(|e| e.into_inner());
-            let pending = intakes.get(room_id).map(Vec::as_slice).unwrap_or_default();
-            for flag in pending {
-                flag.store(true, Ordering::SeqCst);
-            }
-            !pending.is_empty()
-        };
-        let Some(active) = active else {
-            return StopTicket { found: incoming || requests > 0, room_id: room_id.to_owned(), targets: Vec::new(), runner: None };
+        let intakes = self.intakes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state();
+        let mut incoming = false;
+        for flag in intakes.get(room_id).into_iter().chain(state.intakes.get(room_id)).flatten() {
+            flag.store(true, Ordering::SeqCst);
+            incoming = true;
+        }
+        let queued = state.relays.remove(room_id).unwrap_or_default();
+        let Some(active) = state.running.get(room_id).cloned() else {
+            drop(state);
+            drop(intakes);
+            cancel_all(&queued);
+            return StopTicket { found: incoming || !queued.is_empty(), room_id: room_id.to_owned(), targets: Vec::new(), runner: None };
         };
         // Frozen and at once ineligible in every member session, inside the seal, before any storage wait.
+        let mut pending = None;
         let targets = active.seal(|owned| {
+            pending = active.pending().take();
+            drop(state);
+            drop(intakes);
             for (session, ids) in by_session(owned) {
                 runner.latch_work(room_id, &session, &ids);
             }
         });
-        if let Some(pending) = active.pending().take() {
+        cancel_all(&queued);
+        if let Some(pending) = pending {
             cancel_all(&pending.calls);
         }
         StopTicket { found: true, room_id: room_id.to_owned(), targets, runner: Some(runner) }

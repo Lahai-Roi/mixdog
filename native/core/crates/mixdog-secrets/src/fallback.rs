@@ -285,11 +285,10 @@ impl SecretStore for FallbackStore {
     async fn set(&self, account: &str, value: &str) -> Result<(), SecretError> {
         match self.keychain.set(account, value).await {
             Ok(()) => {
-                // The file value is now stale; best effort, the keychain write succeeded.
-                if let Err(error) = self.file_remove(account).await {
-                    tracing::debug!(%error, "could not remove superseded fallback secret");
-                }
-                Ok(())
+                // A stale file value would resurface whenever the keychain cannot be read, so a failed removal is no clean save.
+                self.file_remove(account).await.map_err(|error| {
+                    SecretError::new(format!("saved to the keychain, but the superseded private secrets file could not be removed: {}", error.message))
+                })
             }
             Err(error) if error.no_provider && cfg!(target_os = "linux") => {
                 let (files, account, value) = (self.files.clone(), account.to_owned(), value.to_owned());
@@ -384,5 +383,27 @@ mod tests {
         assert!(store.is_fallback("a/b").await.unwrap());
         assert_eq!(store.get("absent").await.unwrap(), None);
         assert!(!store.is_fallback("absent").await.unwrap());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_save_whose_stale_file_cannot_be_removed_is_not_acknowledged() {
+        use std::os::unix::fs::PermissionsExt;
+        let data = tempfile::tempdir().unwrap();
+        let files = SecretsFiles::new(data.path());
+        fs_unix::set(&files, "acct", "old").unwrap();
+        std::fs::set_permissions(&files.dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let store = FallbackStore::new(Arc::new(crate::MemoryStore::default()), data.path(), mixdog_rt::testing::tokens().durability_io);
+        let saved = store.set("acct", "new").await;
+        let stale = files.file("acct").exists();
+        std::fs::set_permissions(&files.dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // A privileged runner ignores the directory mode: the removal succeeds and so does the save.
+        if stale {
+            let error = saved.expect_err("a stale fallback must fail the save");
+            assert!(!error.message.contains("new") && !error.message.contains("old"), "{}", error.message);
+        } else {
+            saved.unwrap();
+        }
+        assert_eq!(store.get("acct").await.unwrap().as_deref(), Some("new"), "the keychain value wins");
     }
 }

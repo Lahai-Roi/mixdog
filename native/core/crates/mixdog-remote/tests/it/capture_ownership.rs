@@ -147,3 +147,22 @@ async fn stopping_releases_the_running_source_and_one_that_arrives_afterwards_at
     shared.set_source(Box::new(late));
     assert!(late_handle.released.load(Ordering::SeqCst), "a source that arrives after stop is released before set_source returns");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_every_handle_without_stop_releases_a_pending_ended_or_failed_source() {
+    mixdog_rt::testing::tokens();
+    for end in [None, Some(Ok(None)), Some(Err(MediaError::Unavailable { reason: "gone".into() }))] {
+        let (source, handle) = scripted();
+        let shared = SharedSource::start(Box::new(source));
+        let mut shots = shared.subscribe();
+        let ended = end.is_some();
+        if let Some(end) = end {
+            handle.feed.send(end).unwrap();
+            until("the end is seen", || shared.state() != SourceState::Live).await;
+        }
+        drop(shared);
+        until("the source is released", || handle.released.load(Ordering::SeqCst)).await;
+        let closed = mixdog_rt::time::timeout(BOUND, shots.changed()).await.expect("the loop exits within the bound");
+        assert!(closed.is_err(), "the read loop let the shared state go (ended: {ended})");
+    }
+}

@@ -8,8 +8,8 @@
 //! (`bin/mixdog-runtime.mjs prefetch` of the staged package; the package carries no program), and only once that runtime
 //! is ready the completion marker `.staged-complete.json` is written. The live package directory is never touched: the swap
 //! into place happens at the next clean launch, in the npm package's launcher (`bin/mixdog.mjs`, `bin/staged-swap.mjs`),
-//! which reads the same marker. A staging lock (`.staging.lock`, `<pid> <ms>`) keeps two installers of one version
-//! apart; it is stolen only from a dead owner or after ten minutes.
+//! which reads the same marker. A staging lock (the OS's exclusive lock on `.staging.lock`) keeps two installers of one version
+//! apart; it ends with its holder, so a crashed installer leaves nothing to steal.
 //!
 //! The file work is jobs of the maintenance lane; the npm child, which takes minutes, runs
 //! through the one process manager (`mixdog_scm::exec::Exec`) between them, so no lane is held
@@ -197,9 +197,9 @@ impl UpdateInstaller for StagedInstaller {
         let claimed = mixdog_core_base::support::on_lane(self.lane, &cancel, move |lane| blocking::claim(lane, &config, &claim_version))
             .await
             .map_err(|error| error.to_string())??;
-        let verdir = match claimed {
+        let held = match claimed {
             blocking::Claim::AlreadyStaged => return Ok(None),
-            blocking::Claim::Held(dir) => dir,
+            blocking::Claim::Held(held) => held,
         };
         // Shell-less only. Without an npm to run, staging is skipped.
         let npm_env = self.npm_env.clone();
@@ -208,12 +208,11 @@ impl UpdateInstaller for StagedInstaller {
             .map_err(|error| error.to_string())?
             .ok_or_else(|| no_npm_message(&version));
         let outcome = match npm {
-            Ok(npm) => self.install(&npm, &version, &verdir, &cancel).await,
+            Ok(npm) => self.install(&npm, &version, &held.dir, &cancel).await,
             Err(error) => Err(error),
         };
         // The lock is released whatever happened above.
-        let lock_dir = verdir;
-        mixdog_core_base::support::on_lane(self.lane, &cancel, move |lane| blocking::release(lane, &lock_dir)).await.map_err(|error| error.to_string())?;
+        mixdog_core_base::support::on_lane(self.lane, &cancel, move |lane| blocking::release(lane, held)).await.map_err(|error| error.to_string())?;
         outcome?;
         Ok(None)
     }
@@ -468,12 +467,12 @@ mod tests {
         let cancel = CancellationToken::new();
         let (claim_config, claim_version) = (config.clone(), version.to_owned());
         let claimed = on_lane(installer.lane, &cancel, move |lane| blocking::claim(lane, &claim_config, &claim_version)).await.unwrap()?;
-        let dir = match claimed {
+        let held = match claimed {
             blocking::Claim::AlreadyStaged => return Ok(()),
-            blocking::Claim::Held(dir) => dir,
+            blocking::Claim::Held(held) => held,
         };
-        let result = installer.install(npm, version, &dir, &cancel).await;
-        on_lane(installer.lane, &cancel, move |lane| blocking::release(lane, &dir)).await.unwrap();
+        let result = installer.install(npm, version, &held.dir, &cancel).await;
+        on_lane(installer.lane, &cancel, move |lane| blocking::release(lane, held)).await.unwrap();
         result
     }
 
@@ -488,7 +487,7 @@ mod tests {
         // The hoisted dependencies travel with the package, and the install prefix is gone.
         assert!(present(&pkg.join("node_modules").join("dep")).await);
         assert!(!present(&ver_dir.join("install")).await);
-        assert!(!present(&ver_dir.join(".staging.lock")).await);
+        assert!(os_lock_free(&ver_dir.join(".staging.lock")).await);
         let bytes = mixdog_statefile::read_content(&ver_dir.join(".staged-complete.json")).unwrap().unwrap();
         let marker: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(marker["version"], "9.9.9");
@@ -516,7 +515,7 @@ mod tests {
         assert_eq!(error, "staged version 1.0.0 != 9.9.9");
         let ver_dir = config.data_dir.join("staging").join("9.9.9");
         assert!(!present(&ver_dir.join(".staged-complete.json")).await);
-        assert!(!present(&ver_dir.join(".staging.lock")).await);
+        assert!(os_lock_free(&ver_dir.join(".staging.lock")).await);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -532,7 +531,7 @@ mod tests {
             assert!(error.starts_with(expected), "{error}");
             let ver_dir = config.data_dir.join("staging").join("9.9.9");
             assert!(!present(&ver_dir.join(".staged-complete.json")).await, "no marker: the swap would replace a working install");
-            assert!(!present(&ver_dir.join(".staging.lock")).await);
+            assert!(os_lock_free(&ver_dir.join(".staging.lock")).await);
             assert!(!installer(config.clone()).is_staged("9.9.9").await);
         }
     }
@@ -582,18 +581,75 @@ mod tests {
         assert_eq!(staged(&config, &npm, "9.9.9").await.unwrap_err(), "npm install exited with code 3");
     }
 
+    async fn claim(config: &StagedConfig) -> Result<blocking::Claim, String> {
+        let config = config.clone();
+        on_lane(mixdog_rt::testing::tokens().maintenance_io, &CancellationToken::new(), move |lane| blocking::claim(lane, &config, "9.9.9")).await.unwrap()
+    }
+
+    /// Whether another handle can take the OS lock on `lock` now (it is let go again at once).
+    async fn os_lock_free(lock: &Path) -> bool {
+        let lock = lock.to_owned();
+        on_lane(mixdog_rt::testing::tokens().maintenance_io, &CancellationToken::new(), move |lane| {
+            let file = mixdog_fsio::OpenOptions::new().create(true).write(true).truncate(false).open(lane, &lock).unwrap();
+            file.try_lock(lane).is_ok()
+        })
+        .await
+        .unwrap()
+    }
+
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_live_lock_refuses_a_second_installer_and_a_dead_one_is_stolen() {
+    async fn a_held_lock_has_one_holder_and_a_left_lock_file_is_free() {
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path());
-        let ver_dir = config.data_dir.join("staging").join("9.9.9");
-        let lock = ver_dir.join(".staging.lock");
+        let lock = config.data_dir.join("staging").join("9.9.9").join(".staging.lock");
+        // A lock file a crashed or older installer left, whatever it says, holds no lock.
         put(&lock, &format!("{} 0", std::process::id())).await;
+        let Ok(blocking::Claim::Held(first)) = claim(&config).await else { panic!("a left lock file is taken") };
+        assert_eq!(claim(&config).await.err().as_deref(), Some("staging in progress"), "a second claim of this process waits");
+        assert!(!os_lock_free(&lock).await, "the OS lock keeps every other handle out");
         let npm = fake_npm(dir.path()).await;
         assert_eq!(staged(&config, &npm, "9.9.9").await.unwrap_err(), "staging in progress");
-        // pid 0 names no process.
-        put(&lock, "0 0").await;
+        on_lane(mixdog_rt::testing::tokens().maintenance_io, &CancellationToken::new(), move |lane| blocking::release(lane, first)).await.unwrap();
+        assert!(present(&lock).await, "the lock file stays: a new one could be locked beside a held one");
+        assert!(os_lock_free(&lock).await);
         staged(&config, &npm, "9.9.9").await.unwrap();
+        assert!(os_lock_free(&lock).await, "a finished install lets the lock go");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lock_held_by_another_handle_refuses_the_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let lock = config.data_dir.join("staging").join("9.9.9").join(".staging.lock");
+        put(&lock, "").await;
+        let other = lock.clone();
+        let holder = on_lane(mixdog_rt::testing::tokens().maintenance_io, &CancellationToken::new(), move |lane| {
+            let file = mixdog_fsio::OpenOptions::new().write(true).open(lane, &other).unwrap();
+            file.try_lock(lane).unwrap();
+            file
+        })
+        .await
+        .unwrap();
+        assert_eq!(claim(&config).await.err().as_deref(), Some("staging in progress"));
+        drop(holder);
+        let Ok(blocking::Claim::Held(_held)) = claim(&config).await else { panic!("a lock its holder let go is free") };
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_restaging_cut_short_leaves_the_version_unstaged() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        staged(&config, &fake_npm(dir.path()).await, "9.9.9").await.unwrap();
+        let ver_dir = config.data_dir.join("staging").join("9.9.9");
+        let launcher = ver_dir.join("mixdog").join("bin").join("mixdog.mjs");
+        on_lane(mixdog_rt::testing::tokens().maintenance_io, &CancellationToken::new(), move |lane| mixdog_statefile::remove_file(lane, &launcher))
+            .await
+            .unwrap()
+            .unwrap();
+        let npm = shim(dir.path(), if cfg!(windows) { "@echo off\r\nexit /b 3\r\n" } else { "#!/bin/sh\nexit 3\n" }).await;
+        assert_eq!(staged(&config, &npm, "9.9.9").await.unwrap_err(), "npm install exited with code 3");
+        assert!(!present(&ver_dir.join(".staged-complete.json")).await, "the old marker went before the package did");
+        assert!(!installer(config.clone()).is_staged("9.9.9").await);
     }
 
     /// An install with no npm on PATH says so plainly, with what to do, and leaves no lock behind.
@@ -607,7 +663,7 @@ mod tests {
         assert!(error.starts_with("npm was not found on PATH"), "{error}");
         assert!(error.contains("npm install -g mixdog@9.9.9"), "{error}");
         assert!(!error.contains("npm-cli.js"), "{error}");
-        assert!(!present(&config.data_dir.join("staging").join("9.9.9").join(".staging.lock")).await);
+        assert!(os_lock_free(&config.data_dir.join("staging").join("9.9.9").join(".staging.lock")).await);
         assert!(!installer.is_staged("9.9.9").await);
     }
 
@@ -682,33 +738,44 @@ mod tests {
 }
 
 pub(crate) mod blocking {
-    use std::io::Write;
     use std::path::Path;
     use std::path::PathBuf;
-    use std::time::Duration;
     use std::time::SystemTime;
     use std::time::UNIX_EPOCH;
 
     use mixdog_rt::InLane;
     use mixdog_rt::MaintenanceIo;
-    use mixdog_statefile::Access;
     use serde_json::json;
 
     use super::StagedConfig;
-    use crate::verdict::OsProcessTable;
-    use crate::verdict::ProcessTable;
 
     pub const PACKAGE_NAME: &str = "mixdog";
     const MARKER_NAME: &str = ".staged-complete.json";
     /// The self-contained package directory inside a staging version folder.
     pub const PKG_SUBDIR: &str = "mixdog";
-    const STALE_INPROGRESS: Duration = Duration::from_secs(10 * 60);
     pub const DEFAULT_NPM_REGISTRY: &str = "https://registry.npmjs.org/";
 
     pub enum Claim {
         AlreadyStaged,
         /// The staging lock of this version directory is held by this install.
-        Held(PathBuf),
+        Held(StagingLock),
+    }
+
+    const LOCK_NAME: &str = ".staging.lock";
+
+    /// A held staging lock of a version directory: the OS's exclusive lock on its `.staging.lock`, held until this is dropped.
+    pub struct StagingLock {
+        pub dir: PathBuf,
+        lock: PathBuf,
+        file: Option<mixdog_fsio::File>,
+    }
+
+    impl Drop for StagingLock {
+        fn drop(&mut self) {
+            // The OS lock ends before this process lets another claim of its own try.
+            drop(self.file.take());
+            held_locks().remove(&self.lock);
+        }
     }
 
     fn staging_root(config: &StagedConfig) -> PathBuf {
@@ -837,35 +904,29 @@ pub(crate) mod blocking {
         SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis())
     }
 
-    /// `claimPidLockFile`: exclusive `<pid> <ms>`; an existing lock is stolen only when its owner
-    /// is dead or it is older than ten minutes.
-    fn claim_pid_lock(lane: &InLane<MaintenanceIo>, lock: &Path) -> bool {
-        let write = || -> std::io::Result<()> {
-            let mut file = mixdog_statefile::create_new(lane, lock, Access::Inherit, 0o644)?;
-            file.write_all(format!("{} {}", std::process::id(), now_ms()).as_bytes())
-        };
-        match write() {
-            Ok(()) => return true,
-            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => return false,
-            Err(_) => {}
+    /// The staging locks this process holds, so two claims of one process never both hold one whatever the OS lock does
+    /// between handles of one process.
+    static HELD: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+    fn held_locks() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<PathBuf>> {
+        HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The OS's exclusive lock on `lock`, which stays in place: unlinking a locked file would let another open a new one and
+    /// lock it too. A lock whose holder ended is free again, so nothing is ever judged stale. `None` while another holds it.
+    fn claim_lock(lane: &InLane<MaintenanceIo>, lock: &Path) -> Result<Option<mixdog_fsio::File>, String> {
+        let mut held = held_locks();
+        if held.contains(lock) {
+            return Ok(None);
         }
-        let owner = mixdog_statefile::read_content(lock)
-            .ok()
-            .flatten()
-            .and_then(|bytes| String::from_utf8(bytes).ok())
-            .and_then(|text| text.split_whitespace().next().and_then(|pid| pid.parse::<u64>().ok()))
-            .unwrap_or(0);
-        let age = mixdog_statefile::metadata(lane, lock)
-            .ok()
-            .and_then(|meta| meta.modified().ok())
-            .and_then(|modified| SystemTime::now().duration_since(modified).ok())
-            .unwrap_or(Duration::MAX);
-        let alive = owner > 0 && OsProcessTable.query(owner).is_ok_and(|info| info.is_some());
-        if alive && age < STALE_INPROGRESS {
-            return false;
+        let file = mixdog_fsio::OpenOptions::new().create(true).write(true).truncate(false).open(lane, lock).map_err(|error| error.to_string())?;
+        match file.try_lock(lane) {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.to_string()),
         }
-        let _ = mixdog_statefile::remove_file(lane, lock);
-        write().is_ok()
+        held.insert(lock.to_owned());
+        Ok(Some(file))
     }
 
     pub fn claim(lane: &InLane<MaintenanceIo>, config: &StagedConfig, version: &str) -> Result<Claim, String> {
@@ -874,14 +935,16 @@ pub(crate) mod blocking {
         }
         let ver_dir = staging_root(config).join(version);
         mixdog_statefile::create_private_dir_all(lane, &ver_dir).map_err(|error| error.to_string())?;
-        if !claim_pid_lock(lane, &ver_dir.join(".staging.lock")) {
+        let lock = ver_dir.join(LOCK_NAME);
+        let Some(file) = claim_lock(lane, &lock)? else {
             return Err("staging in progress".into());
-        }
-        Ok(Claim::Held(ver_dir))
+        };
+        Ok(Claim::Held(StagingLock { dir: ver_dir, lock, file: Some(file) }))
     }
 
-    pub fn release(lane: &InLane<MaintenanceIo>, ver_dir: &Path) {
-        let _ = mixdog_statefile::remove_file(lane, &ver_dir.join(".staging.lock"));
+    /// Frees the lock: the handle closes, which ends the OS lock, and the file stays.
+    pub fn release(_lane: &InLane<MaintenanceIo>, held: StagingLock) {
+        drop(held);
     }
 
     /// What the updater runs as npm: a program and the arguments that come before npm's own.
@@ -985,10 +1048,17 @@ pub(crate) mod blocking {
         reqwest::Url::parse(text).ok().map(|url| url.to_string())
     }
 
-    /// Clears a failed earlier attempt and makes the private install prefix.
+    /// Clears a failed earlier attempt and makes the private install prefix. The completion marker goes first: a
+    /// restaging cut short must not leave the old marker vouching for a half-moved package.
     pub fn prepare(lane: &InLane<MaintenanceIo>, prefix: &Path, pkg_dir: &Path) -> Result<(), String> {
-        let _ = mixdog_statefile::remove_dir_all(lane, prefix);
-        let _ = mixdog_statefile::remove_dir_all(lane, pkg_dir);
+        let ver_dir = prefix.parent().ok_or_else(|| "the install prefix has no staging folder".to_owned())?;
+        let gone = |result: std::io::Result<()>, what: &str| match result {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(format!("could not clear {what}: {error}")),
+            _ => Ok(()),
+        };
+        gone(mixdog_statefile::remove_file(lane, &ver_dir.join(MARKER_NAME)), "the completion marker")?;
+        gone(mixdog_statefile::remove_dir_all(lane, prefix), "the install prefix")?;
+        gone(mixdog_statefile::remove_dir_all(lane, pkg_dir), "the staged package")?;
         mixdog_statefile::create_private_dir_all(lane, prefix).map_err(|error| error.to_string())
     }
 

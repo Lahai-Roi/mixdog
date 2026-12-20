@@ -203,6 +203,9 @@ pub(crate) struct DurablePendingUndo {
     /// True once `prepare_undo_to_point` flushed the manifest to `<store>/undo-ops/<op_hash>`.
     #[serde(default)]
     pub files_prepared: bool,
+    /// Positive proof of Prepared before Installing; older attention records carry no such proof.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prepared_only: bool,
     /// True once `Record::Rewind` has been persisted for this undo.
     #[serde(default)]
     pub conversation_cut: bool,
@@ -216,6 +219,13 @@ pub(crate) struct DurablePendingUndo {
 }
 
 impl DurablePendingUndo {
+    pub(super) fn protected_from_reclaim(&self) -> bool {
+        self.public
+            .receipt
+            .as_ref()
+            .is_some_and(|receipt| receipt.outcome == UndoOutcome::Committed && (!receipt.forced_files.is_empty() || receipt.cut_position.is_none()))
+    }
+
     /// The history ordinal below which a turn already existed when the forced entry of `key` on this receipt was made:
     /// a carried entry keeps its own, lowered to this undo's cut once the undo cut the conversation.
     fn forced_cut(&self, key: &str) -> u64 {
@@ -355,6 +365,11 @@ pub(super) async fn record_retained_undos(thread: &ThreadId, deps: &SessionDeps,
     for id in ids {
         match deps.turn_review.retain_settled_undo(thread.as_str(), &id).await {
             Ok(()) => done.push(id),
+            Err(err @ (UndoToPointError::NotFound { .. } | UndoToPointError::CorruptManifest { .. })) => {
+                // Only retire the session retry: checkpoint purge still requires a verified manifest and settlement proof.
+                tracing::warn!(thread = %thread, "retained undo has no verifiable manifest; leaving recovery data untouched: {err:?}");
+                done.push(id);
+            }
             Err(err) => tracing::warn!(thread = %thread, "checkpoint cleanup remains blocked on retained undo: {err:?}"),
         }
     }
@@ -1444,6 +1459,7 @@ impl SessionHandle {
             prior_forced_cuts,
             prior_older_checkpoints,
             files_prepared: false,
+            prepared_only: false,
             conversation_cut: false,
             preserve_op_dir: false,
             restored_prompt: Some(restored_prompt),
@@ -1789,7 +1805,10 @@ async fn set_needs_attention_with_guard(
     detail: Option<String>,
     expected_op_id: Option<OpId>,
 ) -> Result<ThreadUndoResponse, CoreError> {
-    let resp = needs_attention_response(reason, paths, refusals, jobs, detail);
+    let mut resp = needs_attention_response(reason, paths, refusals, jobs, detail);
+    if let Some(previous) = &durable.public.receipt {
+        resp.forced_files.clone_from(&previous.forced_files);
+    }
     durable.public.phase = PendingUndoPhase::NeedsAttention;
     durable.public.receipt = Some(resp.clone());
     persist_state_with_guard(inbox, Some(durable.clone()), None, expected_op_id).await?;
@@ -1965,9 +1984,12 @@ async fn abandon_explicit(
     let op_id = durable.public.op_id.as_str().to_owned();
     let manifest_known = manifest_was_known(durable);
     if durable.public.phase != PendingUndoPhase::Abandoning {
+        durable.prepared_only |= durable.public.phase == PendingUndoPhase::Prepared && durable.files_prepared;
         durable.public.phase = PendingUndoPhase::Abandoning;
         durable.public.receipt = None;
         persist_state(inbox, Some(durable.clone()), None).await?;
+        #[cfg(test)]
+        check_crash(thread_id.as_str(), &op_id, UndoCrashPoint::AfterAbandoningPersisted)?;
     }
     // Seal any stopped turn whose background seal was deferred to undo's stopping phase.
     let _ = deps.turn_review.complete_turn(thread_id.as_str(), None).await;
@@ -2004,7 +2026,7 @@ async fn abandon_explicit(
                 return persist_abandoned_receipt(inbox, durable, UndoAbandonReason::UserAbandoned, detail, stuck, Vec::new()).await;
             }
             Err(UndoToPointError::NotFound { .. }) => {
-                if !manifest_known {
+                if !manifest_known || durable.prepared_only {
                     let resp = persist_abandoned_receipt(inbox, durable, UndoAbandonReason::UserAbandoned, None, Vec::new(), Vec::new()).await?;
                     let _ = deps.turn_review.reclaim_undo_to_point(thread_id.as_str(), &op_id, UndoReclaimTarget::Restored).await;
                     return Ok(resp);
@@ -2082,7 +2104,7 @@ async fn abandon_with_rollback(
                 return Ok(set_needs_attention(inbox, durable, UndoAttentionReason::RollbackConflict, stuck, Vec::new(), Vec::new(), detail).await?);
             }
             Err(UndoToPointError::NotFound { .. }) => {
-                if !manifest_known {
+                if !manifest_known || durable.prepared_only {
                     let resp = persist_abandoned_receipt(inbox, durable, reason, detail, paths, refusals).await?;
                     let _ = deps.turn_review.reclaim_undo_to_point(thread_id.as_str(), &op_id, UndoReclaimTarget::Restored).await;
                     return Ok(resp);
@@ -2355,6 +2377,7 @@ async fn drive_undo_inner(
         return Err(DriveFailure::CancelledByAbandon);
     }
     durable.public.phase = PendingUndoPhase::Prepared;
+    durable.prepared_only = durable.files_prepared;
     durable.public.receipt = None;
     persist_state(inbox, Some(durable.clone()), None).await?;
     maybe_crash_drive!(thread_id.as_str(), &op_id, AfterPreparedPersisted);
@@ -2546,6 +2569,7 @@ async fn run_install_and_commit(
     }
     let op_id = durable.public.op_id.as_str().to_owned();
     if durable.public.phase != PendingUndoPhase::Installing {
+        durable.prepared_only = false;
         durable.public.phase = PendingUndoPhase::Installing;
         durable.public.receipt = None;
         persist_state(inbox, Some(durable.clone()), None).await?;
@@ -2693,6 +2717,7 @@ async fn recover_from_phase(
         }
         PendingUndoPhase::Prepared => {
             if durable.public.mode == UndoMode::ConversationAndFiles && durable.files_prepared {
+                durable.prepared_only = true;
                 match deps.turn_review.classify_undo_to_point(thread_id.as_str(), &op_id).await {
                     Ok(class) => recover_from_classification(thread_id, deps, inbox, durable, class, false, cancel).await,
                     Err(UndoToPointError::NotFound { .. }) => Ok(set_needs_attention(

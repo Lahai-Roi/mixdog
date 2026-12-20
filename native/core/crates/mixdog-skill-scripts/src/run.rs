@@ -36,13 +36,16 @@ fn without_verbatim_prefix(path: &Path) -> PathBuf {
 /// script writes all of its stderr lines before its stdout line (validate-skill's warnings and errors before
 /// "Valid skill", inventory prints one stream per run), so this is the order of the calls.
 fn emit(outcome: &Outcome) -> i32 {
-    let (mut stdout, mut stderr) = (std::io::stdout().lock(), std::io::stderr().lock());
-    // A closed pipe ends the output, as it does a Node script's console.
-    let _ = stderr.write_all(outcome.stderr.as_bytes());
-    let _ = stderr.flush();
-    let _ = stdout.write_all(outcome.stdout.as_bytes());
-    let _ = stdout.flush();
-    outcome.code
+    emit_to(outcome, &mut std::io::stdout().lock(), &mut std::io::stderr().lock())
+}
+
+fn emit_to(outcome: &Outcome, stdout: &mut impl Write, stderr: &mut impl Write) -> i32 {
+    let write = |stream: &mut dyn Write, text: &str| stream.write_all(text.as_bytes()).and_then(|()| stream.flush());
+    // A closed pipe ends the output, as it does a Node script's console; any other loss fails the run.
+    let lost = |result: std::io::Result<()>| result.is_err_and(|error| error.kind() != std::io::ErrorKind::BrokenPipe);
+    let stderr_lost = lost(write(stderr, &outcome.stderr));
+    let stdout_lost = lost(write(stdout, &outcome.stdout));
+    if (stderr_lost || stdout_lost) && outcome.code == 0 { 1 } else { outcome.code }
 }
 
 /// The process exit code: its low byte, never 0 for a failure.
@@ -57,6 +60,36 @@ fn exit_code(code: i32) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Failing(std::io::ErrorKind, bool);
+
+    impl Write for Failing {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.1 { Ok(buf.len()) } else { Err(self.0.into()) }
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(self.0.into())
+        }
+    }
+
+    fn outcome(code: i32) -> Outcome {
+        Outcome { code, stdout: "out\n".into(), stderr: "err\n".into() }
+    }
+
+    #[test]
+    fn lost_output_fails_a_successful_run_but_a_closed_pipe_does_not() {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(emit_to(&outcome(0), &mut out, &mut err), 0);
+        assert_eq!((out.as_slice(), err.as_slice()), (b"out\n".as_slice(), b"err\n".as_slice()));
+        for writes in [false, true] {
+            let full = || Failing(std::io::ErrorKind::WriteZero, writes);
+            assert_eq!(emit_to(&outcome(0), &mut full(), &mut Vec::new()), 1, "stdout write ok: {writes}");
+            assert_eq!(emit_to(&outcome(0), &mut Vec::new(), &mut full()), 1, "stderr write ok: {writes}");
+            assert_eq!(emit_to(&outcome(3), &mut full(), &mut full()), 3, "a script failure keeps its code");
+            let closed = || Failing(std::io::ErrorKind::BrokenPipe, writes);
+            assert_eq!(emit_to(&outcome(0), &mut closed(), &mut closed()), 0, "a closed pipe is no failure");
+        }
+    }
 
     #[test]
     fn the_exit_code_keeps_its_low_byte_and_a_failure_is_never_zero() {

@@ -346,6 +346,36 @@ impl SessionActor {
         let _ = tx.send(Ok(UndoRunStop::Waiting { turn, settled: wait_rx, in_flight_tools }));
     }
 
+    fn track_retained_undo(&self, change: &mut HeaderChange, id: &str) {
+        let mut ids = super::super::undo::retained_undo_ids(&self.projected.header);
+        if !ids.iter().any(|prior| prior == id) {
+            ids.push(id.to_owned());
+        }
+        change.set.insert(super::super::undo::RETAINED_UNDO_KEY.into(), json!(ids));
+    }
+
+    fn retain_superseded_undo(&mut self, id: &str, current: Option<DurablePendingUndo>, tx: oneshot::Sender<Result<(), CoreError>>) {
+        let mut change = if let Some(mut kept) = current.filter(|d| d.public.op_id.as_str() == id) {
+            kept.preserve_op_dir = true;
+            pending_undo_change(Some(&kept))
+        } else {
+            HeaderChange::default()
+        };
+        self.track_retained_undo(&mut change, id);
+        let meta = Record::Meta(MetaRecord { op: None, change: Slot::Inline(change) });
+        let (saved, published) = oneshot::channel();
+        self.accept_record(meta, Class::Control, Display::None, Vec::new(), vec![Effect::AfterPublish(saved)]);
+        let (thread, deps, inbox, op) = (self.id.clone(), self.deps.clone(), self.ch.inbox.upgrade(), id.to_owned());
+        drop(mixdog_rt::spawn("session-undo-retained", TaskClass::Work, async move {
+            if let Ok(result) = published.await {
+                if result.is_ok() {
+                    super::super::undo::record_retained_undos(&thread, &deps, vec![op], inbox.as_ref()).await;
+                }
+                let _ = tx.send(result);
+            }
+        }));
+    }
+
     pub(super) fn undo_persist_state(
         &mut self,
         durable: Option<DurablePendingUndo>,
@@ -354,21 +384,29 @@ impl SessionActor {
         tx: oneshot::Sender<Result<(), CoreError>>,
     ) {
         if let Some(expected) = expected_op_id {
-            let current_op_id = pending_undo_from_header(&self.projected.header).map(|d| d.public.op_id);
-            if current_op_id.as_ref() != Some(&expected) {
+            let current = pending_undo_from_header(&self.projected.header);
+            if current.as_ref().is_some_and(|d| d.public.op_id == expected && is_blocking(&d.public)) {
                 let _ = tx.send(Ok(()));
+                return;
+            }
+            if self.starting
+                || self.run.is_some()
+                || self.settling
+                || self.undo_in_flight
+                || current.as_ref().is_none_or(|d| d.public.op_id != expected || d.protected_from_reclaim())
+            {
+                if durable.as_ref().is_some_and(|d| d.public.op_id == expected && d.files_prepared && d.conversation_cut) {
+                    self.retain_superseded_undo(expected.as_str(), current, tx);
+                } else {
+                    let _ = tx.send(Ok(()));
+                }
                 return;
             }
         }
         let mut change = pending_undo_change(durable.as_ref());
         if let Some(kept) = durable.as_ref().filter(|d| super::super::undo::retained_undo(d)) {
             // The next turn can clear the receipt before the separate recovery store acknowledges it.
-            let mut ids = super::super::undo::retained_undo_ids(&self.projected.header);
-            let id = kept.public.op_id.as_str();
-            if !ids.iter().any(|prior| prior == id) {
-                ids.push(id.to_owned());
-            }
-            change.set.insert(super::super::undo::RETAINED_UNDO_KEY.into(), json!(ids));
+            self.track_retained_undo(&mut change, kept.public.op_id.as_str());
         }
         let op = op_result.and_then(|(op_id, val)| undo_op_ref(&op_id, val));
         let note = self.pending_undo_note(durable.map(|d| d.public));

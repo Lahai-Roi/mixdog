@@ -109,6 +109,7 @@ export function createDesktopQuitSequence(options: DesktopQuitSequenceOptions): 
       }
       const teardown = Promise.resolve()
         .then(() => (options.flushEditorBackups ?? flushEditorBackups)())
+        .catch((error: unknown) => options.onError?.(error))
         .then(() => options.teardown())
         .catch((error: unknown) => options.onError?.(error));
       const bound = options.teardownTimeoutMs;

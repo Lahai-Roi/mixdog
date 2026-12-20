@@ -3,6 +3,7 @@ import type {
   DesktopRemoteBrowserStreamOptions,
   DesktopRemoteBrowserViewport,
 } from '../shared/contract';
+import { isEgoRemoteTabId } from '../shared/ego-remote';
 import { REMOTE_BROWSER_FRAME_EVENT } from '../shared/remote-browser';
 
 /** A frame is sent again after this long even if its ack never arrived. */
@@ -18,6 +19,8 @@ interface Subscription {
   inflightSeq: number | null;
   sentAt: number;
   retry: ReturnType<typeof setTimeout> | null;
+  /** The newest frame sent and not yet acknowledged's source, resent if its ack never arrives. */
+  lastSent: DesktopRemoteBrowserStreamFrame | null;
   /** False while WebRTC owns this client's view: frames carry facts only. */
   images: boolean;
   /** A take-over subscriber that has not yet been sent a picture of the
@@ -36,10 +39,11 @@ const withoutPicture = (frame: DesktopRemoteBrowserStreamFrame): DesktopRemoteBr
 };
 
 /** A metadata-only frame carrying an earlier frame's image: settled only if both are. */
-const withImageOf = (
+const superseding = (
   frame: DesktopRemoteBrowserStreamFrame,
-  source: DesktopRemoteBrowserStreamFrame
+  source: DesktopRemoteBrowserStreamFrame | null | undefined
 ): DesktopRemoteBrowserStreamFrame => {
+  if (frame.image || !source?.image) return frame;
   const { fitSettled: _settled, ...rest } = frame;
   const merged = { ...rest, image: source.image };
   return frame.fitSettled && source.fitSettled ? { ...merged, fitSettled: true } : merged;
@@ -83,26 +87,41 @@ export function createBrowserRemoteStreams(deps: BrowserRemoteStreamsDeps) {
     void deps.request(sessionId, options).catch(() => undefined);
   };
 
+  function armRecovery(clientId: string, subscription: Subscription): void {
+    if (subscription.retry) return;
+    const waiting = Math.max(0, subscription.sentAt + ackTimeoutMs - Date.now());
+    subscription.retry = setTimeout(() => {
+      subscription.retry = null;
+      if (subscription.inflightSeq === null) return;
+      flush(clientId, subscription);
+    }, waiting);
+    subscription.retry.unref?.();
+  }
+
   function flush(clientId: string, subscription: Subscription): void {
-    const frame = subscription.slot;
-    if (!frame) return;
-    const waiting = subscription.inflightSeq !== null ? subscription.sentAt + ackTimeoutMs - Date.now() : 0;
-    if (waiting > 0) {
-      if (!subscription.retry) {
-        subscription.retry = setTimeout(() => {
-          subscription.retry = null;
-          flush(clientId, subscription);
-        }, waiting);
-        subscription.retry.unref?.();
-      }
+    const now = Date.now();
+    if (subscription.inflightSeq !== null && now < subscription.sentAt + ackTimeoutMs) {
+      armRecovery(clientId, subscription);
       return;
     }
+    let frame = subscription.slot;
+    if (!frame && subscription.inflightSeq !== null && deps.isLive(clientId)) frame = subscription.lastSent;
+    if (!frame) return;
+    if (subscription.retry) {
+      clearTimeout(subscription.retry);
+      subscription.retry = null;
+    }
     subscription.slot = null;
+    if (subscription.images && !subscription.awaitingFit && subscription.inflightSeq !== null) {
+      frame = superseding(frame, subscription.lastSent);
+    }
+    subscription.lastSent = frame;
     subscription.inflightSeq = frame.seq;
-    subscription.sentAt = Date.now();
+    subscription.sentAt = now;
     void deps
       .send(clientId, { event: REMOTE_BROWSER_FRAME_EVENT, payload: shaped(subscription, frame) })
       .catch(() => undefined);
+    armRecovery(clientId, subscription);
   }
 
   function drop(sessionId: string, clientId: string): void {
@@ -160,6 +179,7 @@ export function createBrowserRemoteStreams(deps: BrowserRemoteStreamsDeps) {
           inflightSeq: null,
           sentAt: 0,
           retry: null,
+          lastSent: null,
           images: true,
           awaitingFit: false,
           fitAsked: false,
@@ -171,7 +191,18 @@ export function createBrowserRemoteStreams(deps: BrowserRemoteStreamsDeps) {
       // omits `fit` keeps it (no restore/re-fit flapping); only `fit: null`
       // (an explicit release) or the subscription's end ends it.
       const { fit, ...bound } = options;
+      // A picture sent under another fit must never be replayed by ack recovery.
+      const forgetSent = (): void => {
+        subscription.slot = null;
+        subscription.lastSent = null;
+        subscription.inflightSeq = null;
+        if (subscription.retry) {
+          clearTimeout(subscription.retry);
+          subscription.retry = null;
+        }
+      };
       if (fit === null) {
+        if (subscription.takeover) forgetSent();
         subscription.takeover = null;
         subscription.fitAsked = false;
         subscription.awaitingFit = false;
@@ -181,6 +212,7 @@ export function createBrowserRemoteStreams(deps: BrowserRemoteStreamsDeps) {
       // A take-over (first request with a fit) sees no picture until the
       // settled layout's first one, never the unfitted page before it.
       if (subscription.takeover && !subscription.fitAsked) {
+        forgetSent();
         subscription.fitAsked = true;
         subscription.awaitingFit = true;
       }
@@ -210,7 +242,7 @@ export function createBrowserRemoteStreams(deps: BrowserRemoteStreamsDeps) {
       if (!subscription || subscription.images === enabled) return;
       subscription.images = enabled;
       const cached = latest.get(sessionId);
-      if (enabled && cached?.image) {
+      if (enabled && !subscription.awaitingFit && cached?.image) {
         subscription.slot = cached;
         flush(clientId, subscription);
       }
@@ -224,6 +256,7 @@ export function createBrowserRemoteStreams(deps: BrowserRemoteStreamsDeps) {
       const subscription = sessions.get(sessionId)?.get(clientId);
       if (!subscription || subscription.inflightSeq !== seq) return;
       subscription.inflightSeq = null;
+      subscription.lastSent = null;
       if (subscription.retry) {
         clearTimeout(subscription.retry);
         subscription.retry = null;
@@ -234,17 +267,23 @@ export function createBrowserRemoteStreams(deps: BrowserRemoteStreamsDeps) {
     publish(frame: DesktopRemoteBrowserStreamFrame): void {
       const subscriptions = sessions.get(frame.sessionId);
       if (!subscriptions) return;
+      // A refusal invalidates every picture source even if later facts replace it before delivery.
+      if (frame.url === '' && isEgoRemoteTabId(frame.sessionId)) {
+        latest.delete(frame.sessionId);
+        for (const subscription of subscriptions.values()) {
+          subscription.slot = null;
+          subscription.lastSent = null;
+        }
+      }
       // A metadata-only frame inherits the newest image for anyone who has
       // not received it yet (a late joiner, or a slot still waiting).
-      const previous = latest.get(frame.sessionId);
-      latest.set(frame.sessionId, frame.image || !previous?.image ? frame : withImageOf(frame, previous));
+      latest.set(frame.sessionId, superseding(frame, latest.get(frame.sessionId)));
       for (const [clientId, subscription] of [...subscriptions]) {
         if (!deps.isLive(clientId)) {
           drop(frame.sessionId, clientId);
           continue;
         }
-        const waiting = subscription.slot;
-        subscription.slot = frame.image || !waiting?.image ? frame : withImageOf(frame, waiting);
+        subscription.slot = superseding(frame, subscription.slot);
         flush(clientId, subscription);
       }
     },

@@ -115,14 +115,22 @@ jobs:
             -p mixdog-app-protocol \
             -p mixdog-app-protocol-params \
             -p mixdog-app-server-daemon \
+            -p mixdog-browser-engine \
             -p mixdog-core \
             -p mixdog-core-agents \
             -p mixdog-core-api \
             -p mixdog-core-config \
             -p mixdog-core-domains \
+            -p mixdog-core-goal \
+            -p mixdog-core-review \
+            -p mixdog-core-rooms \
             -p mixdog-core-run \
             -p mixdog-core-session \
+            -p mixdog-daemon-lifecycle \
             -p mixdog-mcp \
+            -p mixdog-remote \
+            -p mixdog-secrets \
+            -p mixdog-skill-scripts \
             -p mixdog-store
 
       # The shell delivery cap, the shell file-read note and grep's inline limit take the Freedog knobs (Phase 2b).

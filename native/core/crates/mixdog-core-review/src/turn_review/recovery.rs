@@ -3275,10 +3275,21 @@ impl Inner {
 
     /// Reconcile any leftover intent journals and orphan recovery blobs once at start-up /
     /// first storage lifecycle event (never by polling).
-    pub(super) async fn reconcile_startup_recovery(&self) {
-        if self.recovery_startup_reconciled.swap(true, Ordering::SeqCst) {
-            return;
-        }
+    pub(super) async fn reconcile_startup_recovery(self: &Arc<Self>) {
+        let done = self.recovery_startup_reconciled.get_or_init(|| {
+            let (tx, done) = tokio::sync::watch::channel(false);
+            let inner = self.clone();
+            // A cancelled first caller must not leave lane writes running outside the barrier.
+            mixdog_rt::spawn("turn_review.startup_recovery", mixdog_rt::TaskClass::Work, async move {
+                inner.run_startup_recovery().await;
+                let _ = tx.send(true);
+            });
+            done
+        });
+        super::service::wait_done(done.clone()).await;
+    }
+
+    async fn run_startup_recovery(&self) {
         let intents_dir = recovery_intents_dir(self.store.root());
         let intents: Vec<RecoveryIntentRecord> = self
             .run_recovery_read(move || {
@@ -3299,6 +3310,9 @@ impl Inner {
             .await
             .unwrap_or_default();
         for intent in intents {
+            let _session = self.mutations.acquire(&intent.session_id).await;
+            let paths: Vec<String> = intent.paths.iter().map(|ip| nodepath::resolve_host(&[&intent.root_identity.canonical_path, &ip.rel_path])).collect();
+            let _paths = self.acquire_abs_path_locks(&paths).await;
             self.reconcile_parsed_intent(intent).await;
         }
         self.gc_unreferenced_recovery_blobs().await;

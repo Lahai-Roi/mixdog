@@ -479,13 +479,14 @@ struct Sink {
     stalled: std::sync::atomic::AtomicBool,
     /// A store that cannot classify a message: every commit is refused.
     refused: std::sync::atomic::AtomicBool,
+    refuse_source: Option<Source>,
     /// The save of every rewrite fails.
     unstored: std::sync::atomic::AtomicBool,
 }
 #[async_trait]
 impl TranscriptSink for Sink {
     async fn commit(&self, message: &AgentMessage) -> Result<Ticket, mixdog_agent::env::CommitError> {
-        if self.refused.load(Ordering::Relaxed) {
+        if self.refused.load(Ordering::Relaxed) || (self.refuse_source.is_some() && message.source == self.refuse_source) {
             return Err(mixdog_agent::env::CommitError::StoreUnavailable(mixdog_agent::compact::blob_reads::StoreUnavailable(
                 mixdog_agent::compact::blob_reads::LaneFault::ShutDown,
             )));
@@ -5462,6 +5463,43 @@ async fn a_skill_body_already_in_the_messages_is_not_added_again() {
     assert_eq!(injected, ["BODY".to_owned()]);
 }
 
+#[tokio::test]
+async fn post_batch_sees_committed_results_and_follow_ups_and_skips_failed_commits() {
+    struct PostBatch(Arc<Sink>, Arc<Observer>);
+    #[async_trait]
+    impl ToolHooks for PostBatch {
+        async fn after_batch(&self, count: usize) -> Option<String> {
+            assert_eq!(count, 1);
+            assert!(self.1.events().iter().any(|event| matches!(event, RunEvent::ToolResult { call_id, .. } if call_id == "c1")));
+            let committed = self.0.committed.lock().unwrap();
+            let [.., result, follow_up] = committed.as_slice() else { panic!("batch not committed") };
+            assert_eq!(result.tool_call_id(), Some("c1"));
+            assert_eq!(follow_up.source, Some(Source::Skill));
+            assert_eq!(follow_up.text(), "BODY");
+            Some("  review  ".into())
+        }
+    }
+    for (provider, refuse_source) in [("scripted", None), ("acp-antigravity", None), ("scripted", Some(Source::Skill))] {
+        let mut h = Harness::new(vec![
+            turn(vec![call("c1", "skill", json!({})), done(StopReason::ToolUse)]),
+            turn(vec![text("ok"), done(StopReason::EndTurn)]),
+        ]);
+        Arc::get_mut(&mut h.provider).unwrap().id = ProviderId::from(provider);
+        Arc::get_mut(&mut h.sink).unwrap().refuse_source = refuse_source;
+        h.hooks = Some(Arc::new(PostBatch(h.sink.clone(), h.observer.clone())));
+        let run = h.run(config(), vec![Arc::new(SkillBody(Echo::named("skill").spec().clone()))], vec![AgentMessage::user("go")]);
+        if refuse_source.is_some() {
+            let failure = run.run().await.expect_err("the skill follow-up commit was refused");
+            assert!(matches!(failure.error, AgentError::Commit(_)));
+            assert_eq!(failure.transcript.last().unwrap().tool_call_id(), Some("c1"));
+        } else {
+            let output = finish(run).await;
+            let notes: Vec<_> = output.transcript.iter().filter(|m| m.source == Some(Source::Hook)).map(AgentMessage::text).collect();
+            assert_eq!(notes, ["<system-reminder>\nreview\n</system-reminder>"]);
+        }
+    }
+}
+
 /// Answers `Error: ` and 100,000 more characters as a normal return.
 struct LongErrorText(ToolSpec);
 #[async_trait]
@@ -7908,6 +7946,70 @@ impl mixdog_agent::offload::ArtifactStore for AcpMemoryArchive {
     async fn preview(&self, content: &str) -> Option<mixdog_agent::offload::Artifact> {
         let path = format!("/archive/run-{}.txt", self.0.lock().unwrap().len() + 1);
         Some(mixdog_agent::offload::Artifact { display_path: path.clone(), path, lines: content.lines().count(), sha256: "ef".repeat(32) })
+    }
+}
+
+struct KoreanResult(ToolSpec, usize);
+
+#[async_trait]
+impl Tool for KoreanResult {
+    fn spec(&self) -> &ToolSpec {
+        &self.0
+    }
+
+    async fn call(&self, _ctx: &ToolContext, _args: JsonValue) -> ToolOutcome {
+        Ok(ToolOutput { parts: vec![ToolPart::Text("한".repeat(self.1))], ..ToolOutput::default() })
+    }
+}
+
+#[tokio::test]
+async fn only_antigravity_offloads_the_largest_parallel_result_before_commit_and_send() {
+    use mixdog_ai::providers::antigravity_cli::host::PROMPT_TEXT_LIMIT;
+    struct Reminder;
+    impl TailReminder for Reminder {
+        fn text(&self, _: &str) -> Option<String> {
+            Some("알림".repeat(1_000))
+        }
+    }
+    for (provider, smaller, reminder, cut) in [
+        ("acp-antigravity", 23_000, false, true),
+        ("acp-antigravity-cli", 19_999, false, true),
+        ("acp-antigravity", 19_000, true, true),
+        ("acp-antigravity", 19_000, false, false),
+        ("scripted", 23_000, false, false),
+    ] {
+        let mut h = Harness::new(vec![
+            turn(vec![call("c1", "read", json!({"path":"sample"})), call("c2", "list", json!({})), done(StopReason::ToolUse)]),
+            turn(vec![text("ok"), done(StopReason::EndTurn)]),
+        ]);
+        Arc::get_mut(&mut h.provider).unwrap().id = ProviderId::from(provider);
+        if reminder {
+            h.tail = Some(Arc::new(Reminder));
+        }
+        let archive = Arc::new(AcpMemoryArchive::new());
+        h.artifacts = Some(archive.clone());
+        let cuts = Arc::new(Cuts::default());
+        h.reuse = Some(cuts.clone());
+        let tools: Vec<Arc<dyn Tool>> = vec![
+            Arc::new(KoreanResult(Echo::named("read").spec().clone(), 30_000)),
+            Arc::new(KoreanResult(Echo::named("list").spec().clone(), smaller)),
+        ];
+        let output = finish(h.run(config(), tools, vec![AgentMessage::user("go")])).await;
+        let requests = h.provider.requests();
+        assert_eq!(requests.len(), 2);
+        let sent = &requests[1].messages;
+        assert_eq!(sent[2].content, output.transcript[2].message.content);
+        assert_eq!(sent[3].content, output.transcript[3].message.content);
+        assert_eq!(output.transcript[3].text(), "한".repeat(smaller));
+        assert_eq!(cuts.0.lock().unwrap().len(), usize::from(cut));
+        if cut {
+            assert_eq!(archive.written(), ["한".repeat(30_000)]);
+            assert!(output.transcript[2].text().starts_with("[tool output offloaded: read → /archive/run-1.txt"));
+            assert!(acp_wire_replay_bytes(sent) <= PROMPT_TEXT_LIMIT);
+        } else {
+            assert!(archive.written().is_empty());
+            assert_eq!(output.transcript[2].text(), "한".repeat(30_000));
+        }
     }
 }
 

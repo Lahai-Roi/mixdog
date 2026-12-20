@@ -1156,3 +1156,13 @@ fn a_vanished_temp_file_during_sessions_scan_does_not_fail_collection() {
     assert!(blobs.path(&live_d).is_file());
     assert!(!blobs.path(&dead_d).exists());
 }
+
+#[test]
+fn backup_dir_name_check_does_not_panic_on_multibyte_names() {
+    assert!(is_sessions_backup_dir_name("sessions-backup"));
+    assert!(is_sessions_backup_dir_name("Sessions-Backup-2025"));
+    assert!(is_sessions_backup_dir_name("sessions-backup-백업"));
+    for name in ["sessions-2025-백업", "sessions-backu😀", "백업백업백업백업", "sessions", ""] {
+        assert!(!is_sessions_backup_dir_name(name), "{name}");
+    }
+}

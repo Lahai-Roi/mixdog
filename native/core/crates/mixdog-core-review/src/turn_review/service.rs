@@ -293,7 +293,7 @@ pub struct Inner {
     write_seq: AtomicU64,
     agent_seq: AtomicU64,
     freeze_seq: AtomicU64,
-    pub(super) recovery_startup_reconciled: AtomicBool,
+    pub(super) recovery_startup_reconciled: std::sync::OnceLock<Done>,
     /// Refcounts of recovery blob SHA-256 hashes currently being written or read by in-flight
     /// operations, protecting them from concurrent recovery-blob garbage collection.
     pub(super) in_flight_recovery_blobs: Mutex<HashMap<String, usize>>,
@@ -356,7 +356,7 @@ impl TurnReview {
                 write_seq: AtomicU64::new(0),
                 agent_seq: AtomicU64::new(0),
                 freeze_seq: AtomicU64::new(0),
-                recovery_startup_reconciled: AtomicBool::new(false),
+                recovery_startup_reconciled: std::sync::OnceLock::new(),
                 in_flight_recovery_blobs: Mutex::new(HashMap::new()),
                 recovery_blob_pin_epoch: Arc::new(AtomicU64::new(0)),
                 recovery_blob_unlink_lock: Arc::new(Mutex::new(())),

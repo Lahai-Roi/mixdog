@@ -2099,39 +2099,139 @@ pub enum AcpSessionError {
 /// Classification runs on the full internal text before sanitizing the surfaced diagnostic message.
 pub fn classify_acp_error(message: &str, rpc_code: Option<i64>) -> AcpSessionError {
     let lower = message.to_ascii_lowercase();
-    let safe_message = sanitize_diagnostic(message);
-
     if rpc_code == Some(-32002) || lower.contains("session not found") || lower.contains("failed to rebuild agent") || lower.contains("session is unknown") {
-        return AcpSessionError::LostSession(safe_message);
+        return AcpSessionError::LostSession(sanitize_diagnostic(message));
     }
+    AcpSessionError::Provider(classify_provider_error(message, &lower, None))
+}
 
-    if is_disabled_reply(&lower) {
+/// An explicit missing-session RPC message outranks echoed prose, but not structured provider errors nested alongside it.
+fn extract_load_error_meta(value: &Value, allow_prose: bool, out: &mut Vec<String>) {
+    match value {
+        Value::String(s) if allow_prose && !s.is_empty() => out.push(s.clone()),
+        Value::Number(n) if allow_prose => out.push(n.to_string()),
+        Value::Array(items) => {
+            for item in items {
+                extract_load_error_meta(item, allow_prose, out);
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                let structured = match k.to_ascii_lowercase().as_str() {
+                    "status" | "statuscode" | "status_code" | "code" | "http" | "httpstatus" | "http_status" | "reason" | "error" | "type" => true,
+                    "detail" | "details" | "message" | "error_description" => false,
+                    _ => continue,
+                };
+                match v {
+                    Value::Number(n) => out.push(format!("{k}:{n}")),
+                    Value::String(s) if structured && s.trim().parse::<u16>().is_ok() => out.push(format!("{k}:{}", s.trim())),
+                    Value::String(s) if structured && !s.is_empty() => out.push(s.clone()),
+                    _ => extract_load_error_meta(v, allow_prose, out),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A failed load, unlike a broken live turn, needs explicit evidence that the native session is gone.
+pub(super) fn classify_load_error(code: i64, message: &str, data: &Value) -> AcpSessionError {
+    static STATUS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?m)(?:^[ \t]*|\b(?:http|httpstatus|http_status|code|status|statuscode|status_code)["\s:=]+)(401|403|429)\b"#)
+            .expect("valid status regex")
+    });
+    let missing = |text: &str| text.contains("session not found") || text.contains("session is unknown");
+    let message_lower = message.to_ascii_lowercase();
+    let mut meta_parts = Vec::new();
+    let mut confirmed_missing = missing(&message_lower);
+    if !confirmed_missing {
+        let mut probe_parts = Vec::new();
+        extract_load_error_meta(data, true, &mut probe_parts);
+        if probe_parts.iter().any(|part| missing(&part.to_ascii_lowercase())) {
+            confirmed_missing = true;
+            extract_load_error_meta(data, false, &mut meta_parts);
+        } else {
+            meta_parts = probe_parts;
+        }
+    } else {
+        extract_load_error_meta(data, false, &mut meta_parts);
+    }
+    let detail = meta_parts.join("\n");
+    let detail_lower = detail.to_ascii_lowercase();
+    let lower = format!("{message_lower}\n{detail_lower}");
+    let status = if matches!(code, 401 | 403 | 429) {
+        Some(code)
+    } else if let Some(captures) = STATUS.captures(&lower) {
+        captures[1].parse().ok()
+    } else if lower.contains("unauthorized") || lower.contains("auth_required") || lower.contains("authentication") || lower.contains("auth required") {
+        Some(401)
+    } else if lower.contains("rate limit") || lower.contains("rate_limit") || lower.contains("quota_exhausted") || lower.contains("quota exhausted") {
+        Some(429)
+    } else if lower.contains("permission_denied") || lower.contains("permission denied") || lower.contains("forbidden") {
+        Some(403)
+    } else {
+        None
+    };
+    let mut primary = classify_provider_error(message, &message_lower, status);
+    if primary.kind != ErrorKind::Unknown {
+        if primary.message.is_empty() {
+            primary.message = "Antigravity load_session failed".to_owned();
+        }
+        return AcpSessionError::Provider(primary);
+    }
+    if !detail.is_empty() {
+        let mut secondary = classify_provider_error(&detail, &detail_lower, None);
+        if secondary.kind != ErrorKind::Unknown {
+            secondary.message = if primary.message.is_empty() {
+                "Antigravity load_session failed".to_owned()
+            } else {
+                primary.message
+            };
+            return AcpSessionError::Provider(secondary);
+        }
+    }
+    if confirmed_missing {
+        return AcpSessionError::LostSession(sanitize_diagnostic(message));
+    }
+    AcpSessionError::Provider(primary)
+}
+
+fn classify_provider_error(message: &str, lower: &str, status: Option<i64>) -> ProviderError {
+    let safe_message = sanitize_diagnostic(message);
+    if is_disabled_reply(lower) {
         let mut err = ProviderError::new(ErrorKind::Permission, DeliveryState::Accepted);
         err.status = Some(403);
         err.code = Some("account_disabled".into());
         err.account_blocked = true;
         err.should_retry = Some(false);
         err.message = safe_message;
-        return AcpSessionError::Provider(err);
+        return err;
     }
 
-    if is_rate_limit_text(message) {
+    if status == Some(403) {
+        let mut err = ProviderError::new(ErrorKind::Permission, DeliveryState::Accepted);
+        err.status = Some(403);
+        err.message = safe_message;
+        return err;
+    }
+
+    if status == Some(429) || is_rate_limit_text(message) {
         let mut err = ProviderError::new(ErrorKind::RateLimited, DeliveryState::Accepted);
         err.status = Some(429);
         err.code = Some("RESOURCE_EXHAUSTED".to_owned());
         err.should_retry = Some(true);
         err.message = safe_message;
-        return AcpSessionError::Provider(err);
+        return err;
     }
 
-    if is_auth_error_text(message) {
+    if status == Some(401) || is_auth_error_text(message) {
         let mut err = ProviderError::new(ErrorKind::Auth, DeliveryState::Accepted);
         err.status = Some(401);
         err.code = Some("UNAUTHENTICATED".to_owned());
         err.reauth_required = true;
         err.should_retry = Some(false);
         err.message = safe_message;
-        return AcpSessionError::Provider(err);
+        return err;
     }
 
     if is_context_overflow_text(message) {
@@ -2140,7 +2240,7 @@ pub fn classify_acp_error(message: &str, rpc_code: Option<i64>) -> AcpSessionErr
         err.code = Some("context_length_exceeded".to_owned());
         err.should_retry = Some(false);
         err.message = safe_message;
-        return AcpSessionError::Provider(err);
+        return err;
     }
 
     if lower.contains("overloaded") || lower.contains("code 503") || lower.contains("code 529") || lower.contains("unavailable") {
@@ -2148,12 +2248,12 @@ pub fn classify_acp_error(message: &str, rpc_code: Option<i64>) -> AcpSessionErr
         err.status = Some(503);
         err.should_retry = Some(true);
         err.message = safe_message;
-        return AcpSessionError::Provider(err);
+        return err;
     }
 
     let mut err = ProviderError::new(ErrorKind::Unknown, DeliveryState::Accepted);
     err.message = safe_message;
-    AcpSessionError::Provider(err)
+    err
 }
 
 fn is_context_overflow_text(text: &str) -> bool {
@@ -2816,6 +2916,91 @@ mod tests {
             hold_normal.finish(true, false),
             TrailingNoticeEnd::Text("Usage Limit Reached\n\nYou have reached your current quota for this period.".to_owned())
         );
+    }
+
+    #[test]
+    fn load_status_metadata_overrides_missing_session_even_for_string_codes() {
+        for (data, expected, status) in [
+            (json!({"status": "429"}), ErrorKind::RateLimited, 429),
+            (json!({"code": "401"}), ErrorKind::Auth, 401),
+            (json!({"httpStatus": 403}), ErrorKind::Permission, 403),
+            (json!({"http_status": "401"}), ErrorKind::Auth, 401),
+            (json!({"details": [{"error": {"statusCode": "429"}}]}), ErrorKind::RateLimited, 429),
+        ] {
+            assert!(matches!(
+                classify_load_error(-32002, "Session not found", &data),
+                AcpSessionError::Provider(err) if err.kind == expected && err.status == Some(status)
+            ));
+        }
+        assert!(matches!(
+            classify_load_error(-32001, "rpc failure\r\n  403", &Value::Null),
+            AcpSessionError::Provider(err) if err.kind == ErrorKind::Permission
+        ));
+    }
+
+    #[test]
+    fn echoed_load_details_cannot_override_an_explicit_missing_session() {
+        for data in [
+            json!({"detail": "Explain authentication and rate limit 429"}),
+            json!({"details": ["Prompt:\nHTTP 429 Too Many Requests"]}),
+            json!({"message": "Discuss permission denied and forbidden errors"}),
+            json!(["invalid_grant", "resource_exhausted"]),
+        ] {
+            for message in ["Session not found", "Session is unknown"] {
+                assert!(matches!(classify_load_error(-32001, message, &data), AcpSessionError::LostSession(_)));
+            }
+        }
+        assert!(matches!(
+            classify_load_error(-32001, "rpc failure", &json!({"detail": "Authentication required"})),
+            AcpSessionError::Provider(err) if err.kind == ErrorKind::Auth
+        ));
+        assert!(matches!(
+            classify_load_error(
+                -32001,
+                "rpc failure",
+                &json!({"detail": "Session not found", "message": "Explain authentication and rate limits"})
+            ),
+            AcpSessionError::LostSession(_)
+        ));
+        assert!(matches!(
+            classify_load_error(-32001, "", &json!({"status": 429})),
+            AcpSessionError::Provider(err) if err.kind == ErrorKind::RateLimited && err.message == "Antigravity load_session failed"
+        ));
+    }
+
+    #[test]
+    fn loading_requires_a_confirmed_missing_session_even_for_lost_turn_codes() {
+        let detail = json!({"detail": "Session not found: previous"});
+        assert!(matches!(classify_load_error(-32001, "rpc failure", &detail), AcpSessionError::LostSession(_)));
+        for (code, message, data, expected) in [
+            (-32002, "rpc failure", Value::Null, ErrorKind::Unknown),
+            (-32001, "Failed to rebuild agent state", Value::Null, ErrorKind::Unknown),
+            (401, "rpc failure", detail, ErrorKind::Auth),
+            (-32002, "Session not found", json!({"status": 429}), ErrorKind::RateLimited),
+            (-32001, "Session is unknown", json!({"reason": "invalid_grant"}), ErrorKind::Auth),
+        ] {
+            assert!(matches!(classify_load_error(code, message, &data), AcpSessionError::Provider(err) if err.kind == expected));
+        }
+        match classify_load_error(-32001, "rpc failure", &json!({"reason": "invalid_grant", "prompt": "SECRET_PROMPT_TEXT"})) {
+            AcpSessionError::Provider(err) => {
+                assert_eq!(err.kind, ErrorKind::Auth);
+                assert_eq!(err.message, "rpc failure");
+                assert!(!err.message.contains("SECRET_PROMPT_TEXT"));
+            }
+            other => panic!("expected Auth provider error, got {other:?}"),
+        }
+        match classify_load_error(-32001, "", &json!({"reason": "invalid_grant", "prompt": "SECRET_PROMPT_TEXT"})) {
+            AcpSessionError::Provider(err) => {
+                assert_eq!(err.kind, ErrorKind::Auth);
+                assert_eq!(err.message, "Antigravity load_session failed");
+                assert!(!err.message.contains("SECRET_PROMPT_TEXT"));
+            }
+            other => panic!("expected Auth provider error with fixed fallback message, got {other:?}"),
+        }
+        assert!(matches!(
+            classify_load_error(-32001, "Session not found", &json!({"prompt": "Explain authentication and rate limit 429"})),
+            AcpSessionError::LostSession(_)
+        ));
     }
 
     #[test]

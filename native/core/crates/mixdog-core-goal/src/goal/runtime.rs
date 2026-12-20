@@ -225,12 +225,18 @@ impl SlotMem {
 pub(crate) struct Slot {
     /// One mutation at a time, in the order asked (Node's `withMutation` chain).
     pub chain: Arc<mixdog_rt::SerialChain>,
+    /// Guards publication of a whole timer set across the individual `mem` accesses.
+    timer_generation: Mutex<u64>,
     pub mem: Mutex<SlotMem>,
     /// Whether this slot lives in `Inner::sessions` (as opposed to a per-read transient slot).
     pub tracked: bool,
 }
 
 impl Slot {
+    pub fn timer_generation(&self) -> std::sync::MutexGuard<'_, u64> {
+        self.timer_generation.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub fn mem(&self) -> std::sync::MutexGuard<'_, SlotMem> {
         self.mem.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -310,7 +316,12 @@ impl Inner {
     }
 
     fn new_slot(tracked: bool, ephemeral: bool) -> Arc<Slot> {
-        Arc::new(Slot { chain: mixdog_rt::SerialChain::new(), mem: Mutex::new(SlotMem { ephemeral, ..SlotMem::default() }), tracked })
+        Arc::new(Slot {
+            chain: mixdog_rt::SerialChain::new(),
+            timer_generation: Mutex::new(0),
+            mem: Mutex::new(SlotMem { ephemeral, ..SlotMem::default() }),
+            tracked,
+        })
     }
 
     pub fn slot(&self, id: &str) -> Arc<Slot> {
@@ -570,11 +581,12 @@ impl Inner {
         let slot = self.slot_for_read(&id);
         // `limitIfExpired` reads the stored record and settles the suspend itself, so that a
         // drop shows as a change to commit and publish.
+        let generation = *slot.timer_generation();
         let (record, observed) = match self.cached_observed(&slot, &id).await {
             Ok((goal, stamp)) => (Ok(goal), stamp),
             Err(error) => (Err(error), None),
         };
-        let (goal, expired) = self.snapshot_from(&slot, &id, record);
+        let (goal, expired) = self.snapshot_from(&slot, &id, record, generation);
         if expired {
             let (inner, id) = (self.clone(), id.clone());
             let job = move |lane: &InLane<DurabilityIo>| inner.delete_expired(lane, &id, &observed);
@@ -587,7 +599,7 @@ impl Inner {
 
     /// `storedSnapshot` from a record already read: the public Goal, and whether it is an expired
     /// completed one whose file the caller deletes.
-    pub fn snapshot_from(self: &Arc<Self>, slot: &Arc<Slot>, id: &str, record: GoalResult<Option<Goal>>) -> (Option<Goal>, bool) {
+    pub fn snapshot_from(self: &Arc<Self>, slot: &Arc<Slot>, id: &str, record: GoalResult<Option<Goal>>, generation: u64) -> (Option<Goal>, bool) {
         let at = self.now();
         let goal = match record {
             Ok(goal) => self.limit_if_expired_with(slot, id, goal),
@@ -601,8 +613,13 @@ impl Inner {
         if !completed_goal_expired(goal.as_ref(), at, ttl) {
             return (goal, false);
         }
-        self.clear_deadline(slot);
+        let mut current = slot.timer_generation();
+        if *current != generation {
+            return (None, false);
+        }
+        *current += 1;
         let mut mem = slot.mem();
+        self.close_deadlines(&mut mem);
         mem.cache = Some(None);
         mem.stamp = None;
         (None, true)
@@ -648,7 +665,8 @@ impl<'a> Tx<'a> {
 
     /// `storedSnapshot` inside a mutation.
     pub fn stored_snapshot(&self) -> Option<Goal> {
-        let (goal, expired) = self.inner.snapshot_from(self.slot, self.id, self.read_stored());
+        let generation = *self.slot.timer_generation();
+        let (goal, expired) = self.inner.snapshot_from(self.slot, self.id, self.read_stored(), generation);
         if expired {
             delete_stored_goal_file(&self.inner.root, self.id);
         }
@@ -756,6 +774,8 @@ impl<'a> Tx<'a> {
     /// `armDeadline(id)` right after a write of the record.
     fn arm_after_write(&self) {
         let goal = self.read_stored().ok().flatten();
+        let mut generation = self.slot.timer_generation();
+        *generation += 1;
         self.inner.arm_deadline(self.slot, self.id, goal);
     }
 
@@ -842,11 +862,12 @@ impl GoalRuntime {
     pub async fn stored_snapshot(&self, session_id: &str) -> GoalResult<Option<Goal>> {
         let id = assert_session_id(session_id)?;
         let slot = self.inner.slot_for_read(&id);
+        let generation = *slot.timer_generation();
         let (record, observed) = match self.inner.cached_observed(&slot, &id).await {
             Ok((goal, stamp)) => (Ok(goal), stamp),
             Err(error) => (Err(error), None),
         };
-        let (goal, expired) = self.inner.snapshot_from(&slot, &id, record);
+        let (goal, expired) = self.inner.snapshot_from(&slot, &id, record, generation);
         if expired {
             let inner = self.inner.clone();
             let job = move |lane: &InLane<DurabilityIo>| inner.delete_expired(lane, &id, &observed);

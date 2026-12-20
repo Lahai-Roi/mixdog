@@ -236,7 +236,7 @@ export class ServerFileGrants {
     const row: DesktopLocalPathEntry = { absolutePath, name, dir: info.dir, size: info.size };
     if (info.dir) return row;
     const owner = owningServerProject(projects, absolutePath);
-    if (owner) return { ...row, projectPath: owner, relPath: absolutePath.slice(owner.length + 1) };
+    if (owner) return { ...row, projectPath: owner, relPath: posix.relative(owner, absolutePath) };
     return {
       ...row,
       projectPath: posix.dirname(absolutePath),
@@ -260,15 +260,18 @@ export class ServerFileGrants {
   }
 }
 
-/** Server bytes [start, end] as a stream of daemon reads. */
+/** Server bytes [start, end] as a stream of daemon reads, all from one file revision: every read must match the first
+ *  read's size and mtime (its own clock, since a stat rounds mtime differently) and `expectedSize` when given. */
 export function serverByteStream(
   invoke: ServerInvoke,
   root: string,
   rel: string,
   start: number,
-  end: number
+  end: number,
+  expectedSize?: number
 ): ReadableStream<Uint8Array> {
   let position = start;
+  let revision: { size: number; mtimeMs: number } | null = null;
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
       if (position > end) {
@@ -276,12 +279,18 @@ export function serverByteStream(
         return;
       }
       const length = Math.min(SERVER_READ_CHUNK_BYTES, end - position + 1);
-      const { bytes } = serverReadRange(
+      const { bytes, size, mtimeMs } = serverReadRange(
         await invoke<unknown>('serverFileReadRange', [root, rel, position, length]),
         position,
         length
       );
-      if (!bytes.length) {
+      revision ??= { size, mtimeMs };
+      if (
+        !bytes.length ||
+        (expectedSize !== undefined && size !== expectedSize) ||
+        size !== revision.size ||
+        mtimeMs !== revision.mtimeMs
+      ) {
         controller.error(new Error('The server file changed while it was read.'));
         return;
       }
@@ -368,6 +377,7 @@ export function createServerFilePreviews({ session, invoke }: { session: Protoco
   const tokensByKey = new Map<string, string>();
   const owner = {};
   let installed = false;
+  let disposed = false;
 
   const handler = async (request: Request): Promise<Response> => {
     let url: URL;
@@ -406,14 +416,14 @@ export function createServerFilePreviews({ session, invoke }: { session: Protoco
     if (plan.status >= 300 || request.method === 'HEAD' || size === 0) {
       return new Response(null, { status: plan.status, headers });
     }
-    return new Response(serverByteStream(invoke, preview.root, preview.rel, plan.start, plan.end), {
+    return new Response(serverByteStream(invoke, preview.root, preview.rel, plan.start, plan.end, size), {
       status: plan.status,
       headers,
     });
   };
 
   const ensureInstalled = (): void => {
-    if (installed) return;
+    if (installed || disposed) return;
     if (session.protocol.isProtocolHandled(FILE_PREVIEW_SCHEME)) session.protocol.unhandle(FILE_PREVIEW_SCHEME);
     session.protocol.handle(FILE_PREVIEW_SCHEME, handler);
     protocolOwners.set(session, owner);
@@ -428,6 +438,7 @@ export function createServerFilePreviews({ session, invoke }: { session: Protoco
       version: string,
       options: { regenerate?: () => Promise<{ path: string; mtimeMs: number; size: number }> } = {}
     ): { url: string; kind: DesktopFilePreviewKind; mime: string } | null {
+      if (disposed) throw new Error('The window is closed.');
       const type = filePreviewTypeForPath(rel);
       if (!type) return null;
       const key = `${root}\0${rel}\0${version}`;
@@ -461,6 +472,7 @@ export function createServerFilePreviews({ session, invoke }: { session: Protoco
     },
     handle: handler,
     dispose(): void {
+      disposed = true;
       if (!installed) return;
       installed = false;
       if (protocolOwners.get(session) !== owner) return;
@@ -547,6 +559,7 @@ export function createServerDownloads({
   downloadsDir: () => string;
 }) {
   const unfinished = new Set<string>();
+  let disposed = false;
   const answer = (value: unknown, what: string): Record<string, unknown> => {
     if (!value || typeof value !== 'object' || Array.isArray(value)) throw new TypeError(`The core sent no ${what}.`);
     return value as Record<string, unknown>;
@@ -558,12 +571,17 @@ export function createServerDownloads({
 
   return {
     async begin(root: string, rel: string): Promise<{ downloadId: string; name: string; size: number }> {
+      if (disposed) throw new Error('The window is closed.');
       const { downloadId, name, size } = answer(
         await core('serverDownloadBegin', [serverId, downloadsDir(), root, rel]),
         'download'
       );
       if (typeof downloadId !== 'string' || typeof name !== 'string' || typeof size !== 'number') {
         throw new TypeError('The core sent an invalid download.');
+      }
+      if (disposed) {
+        await core('serverDownloadAbort', [downloadId]).catch(() => {});
+        throw new Error('The window is closed.');
       }
       unfinished.add(downloadId);
       return { downloadId, name, size };
@@ -598,6 +616,7 @@ export function createServerDownloads({
       return file;
     },
     async dispose(): Promise<void> {
+      disposed = true;
       const pending = [...unfinished];
       unfinished.clear();
       await Promise.all(pending.map((id) => core('serverDownloadAbort', [id]).catch(() => {})));
@@ -631,13 +650,18 @@ export function createServerFiles({
   downloadsDir: () => string;
 }): ServerFiles & { dispose(): Promise<void> } {
   let previews: ReturnType<typeof createServerFilePreviews> | null = null;
+  let previewsDisposed = false;
   const lazyPreviews: ReturnType<typeof createServerFilePreviews> = {
     register: (...args) => {
+      if (previewsDisposed) throw new Error('The window is closed.');
       previews ??= createServerFilePreviews({ session: session(), invoke });
       return previews.register(...args);
     },
     handle: (request) => (previews ? previews.handle(request) : Promise.resolve(textResponse(404, 'Not found.'))),
-    dispose: () => previews?.dispose(),
+    dispose: () => {
+      previewsDisposed = true;
+      previews?.dispose();
+    },
   };
   const downloads = createServerDownloads({ core, serverId, downloadsDir });
   return {

@@ -223,10 +223,16 @@ pub struct McpService {
     /// saved: two at once never take the same name, nor does one's save drop the other's account.
     /// A waiting addition leaves on its request's cancel, and so does a stuck one.
     adds: mixdog_rt::KeyedGate,
+    /// Held from a mutation's read of the config's MCP part through its save, and released before the reconnects, toggles and
+    /// sign-in releases that follow (taken once per request, never nested): one change never saves a server map read before
+    /// another's save, and a slow reconnect never holds up the next change.
+    #[allow(clippy::disallowed_types, reason = "one MCP config change at a time, across the reads and the saves it awaits")]
+    edits: tokio::sync::Mutex<()>,
     toasts: Arc<dyn SessionToasts>,
 }
 
 impl McpService {
+    #[allow(clippy::disallowed_types, reason = "see `edits`")]
     pub fn new(
         config: Arc<dyn ExtensionConfig>,
         host: Arc<dyn ExtensionHost>,
@@ -235,7 +241,7 @@ impl McpService {
         home: PathBuf,
         toasts: Arc<dyn SessionToasts>,
     ) -> Self {
-        Self { config, host, runtime, secrets, home, adds: mixdog_rt::KeyedGate::new(), toasts }
+        Self { config, host, runtime, secrets, home, adds: mixdog_rt::KeyedGate::new(), edits: tokio::sync::Mutex::new(()), toasts }
     }
 
     /// One session-addressed call that announces its result: the service must be open before anything runs; the addressed
@@ -379,9 +385,9 @@ impl McpService {
         // A catalog connector's account (as its own server config) joins that connector's one server.
         let connector = clean(field(input, "connector"));
         if !connector.is_empty() && !field(input, "accounts").is_array() {
-            return self.adds.run(&connector, cancel, self.add_server_now(input)).await;
+            return self.adds.run(&connector, cancel, self.add_server_now(input, false)).await;
         }
-        Ok(self.add_server_now(input).await)
+        Ok(self.add_server_now(input, false).await)
     }
 
     /// One more account of catalog connector `input.connector`, connected as its catalog entry
@@ -396,19 +402,17 @@ impl McpService {
         };
         self.adds
             .run(entry.id, cancel, async {
-                // Its name is picked from the servers the additions before it saved.
-                let name = self.free_name(&self.user_servers().await, entry.id).await;
                 let mut account = if entry.app_password_only {
-                    gmail_app_password_server_input(&name, field(input, "email"), field(input, "appPassword"))?
+                    gmail_app_password_server_input(entry.id, field(input, "email"), field(input, "appPassword"))?
                 } else {
-                    connector_server_input(entry, &name, field(input, "key"))?
+                    connector_server_input(entry, entry.id, field(input, "key"))?
                 };
                 let own_client = clean(field(input, "oauthClientId"));
                 if !own_client.is_empty() {
                     account["oauthClientId"] = json!(own_client);
                     account["oauthClientSecret"] = field(input, "oauthClientSecret").clone();
                 }
-                self.add_server_now(&account).await
+                self.add_server_now(&account, true).await
             })
             .await
     }
@@ -439,7 +443,7 @@ impl McpService {
         Value::Array(rows)
     }
 
-    async fn add_server_now(&self, input: &Value) -> Result<Value, Failure> {
+    async fn add_server_now(&self, input: &Value, allocate_name: bool) -> Result<Value, Failure> {
         let cwd = self.host.current_cwd(None).await?;
         let (name, mut server_config) = normalize_mcp_server_input(input, &cwd, &self.home)?;
         // A catalog connector's server keeps its catalog id.
@@ -450,9 +454,11 @@ impl McpService {
             }
             server_config["connector"] = json!(connector_id);
         }
+        let edits = self.edits.lock().await;
         let mut servers = self.user_servers().await;
         if !connector_id.is_empty() && !field(input, "accounts").is_array() {
-            return self.join_connector_account(servers, &connector_id, &name, server_config, input).await;
+            let name = if allocate_name { self.free_name(&servers, &name).await } else { name };
+            return self.join_connector_account(edits, servers, &connector_id, &name, server_config, input).await;
         }
         if servers.contains_key(&name) || account_target(&servers, &name).is_some() {
             return Err(McpFailure::coded(McpErrorCode::NameTaken, name_taken_message(&servers, &name)));
@@ -468,6 +474,7 @@ impl McpService {
         let enabled = enabled_flag(&server_config);
         servers.insert(name.clone(), server_config);
         self.save_servers(servers).await?;
+        drop(edits);
         let status = self.host.reconnect_mcp_and_announce(Some(&name), enabled, &[]).await;
         Ok(json!({"name": name, "status": status}))
     }
@@ -477,6 +484,7 @@ impl McpService {
     /// address again takes the new app password.
     async fn join_connector_account(
         &self,
+        edits: tokio::sync::MutexGuard<'_, ()>,
         mut servers: Map<String, Value>,
         connector_id: &str,
         name: &str,
@@ -496,6 +504,7 @@ impl McpService {
         };
         if let (Some(same), Some(cfg)) = (&same, &cfg) {
             self.secrets.store_gmail_app_password(input, &account_cfg, true).await?;
+            drop(edits);
             let status = self.host.reconnect_mcp_and_announce(Some(&server_name), enabled_flag(cfg), &[]).await;
             return Ok(json!({"name": server_name, "account": field(same, "name"), "status": status}));
         }
@@ -551,6 +560,7 @@ impl McpService {
             }
             return Err(error);
         }
+        drop(edits);
         self.runtime.forget_account_health(&account_name);
         let status = self.host.reconnect_mcp_and_announce(Some(&target), enabled_flag(&servers[&target]), &[]).await;
         Ok(json!({"name": target, "account": account_name, "status": status}))
@@ -605,6 +615,7 @@ impl McpService {
     }
 
     async fn save_mcp_server(&self, input: &Value) -> Result<Value, Failure> {
+        let edits = self.edits.lock().await;
         let mut servers = self.user_servers().await;
         // A name of a multi-account connector's account edits that account.
         let wanted = {
@@ -614,7 +625,7 @@ impl McpService {
         if let Some(account_of) = account_target(&servers, &wanted)
             && !Self::edits_server_itself(&account_of, input)
         {
-            return self.save_connector_account(servers, account_of, input).await;
+            return self.save_connector_account(edits, servers, account_of, input).await;
         }
         // An explicit originalName must exist; a bare name edits a matching server and otherwise
         // creates a new one. Plugin servers are never edited, renamed or shadowed here.
@@ -649,6 +660,7 @@ impl McpService {
         let merged = merge_mcp_server_config(&existing, &normalized_config);
         servers.insert(name.clone(), merged.clone());
         self.save_with_secrets(input, &merged, &existing, servers).await?;
+        drop(edits);
         let enabled = enabled_flag(&merged);
         self.release_replaced_credentials(&existing, &merged).await?;
         let drop: Vec<String> = if !original.is_empty() && original != name { vec![original.clone()] } else { Vec::new() };
@@ -658,7 +670,13 @@ impl McpService {
 
     /// An edit of one account: its transport, app password or own client, as an edit of its
     /// one-account server was.
-    async fn save_connector_account(&self, mut servers: Map<String, Value>, target: AccountTarget, input: &Value) -> Result<Value, Failure> {
+    async fn save_connector_account(
+        &self,
+        edits: tokio::sync::MutexGuard<'_, ()>,
+        mut servers: Map<String, Value>,
+        target: AccountTarget,
+        input: &Value,
+    ) -> Result<Value, Failure> {
         let AccountTarget { server_name, cfg, account, account_cfg } = target;
         let account_name = clean(field(&account, "name"));
         let cwd = self.host.current_cwd(None).await?;
@@ -698,6 +716,7 @@ impl McpService {
         server.insert("accounts".to_owned(), Value::Array(accounts));
         servers.insert(server_name.clone(), Value::Object(server));
         self.save_with_secrets(input, &next, &account_cfg, servers).await?;
+        drop(edits);
         self.runtime.forget_account_health(&account_name);
         self.release_replaced_credentials(&account_cfg, &next).await?;
         let status = self.host.reconnect_mcp_and_announce(Some(&server_name), enabled_flag(&cfg), &[]).await;
@@ -709,9 +728,10 @@ impl McpService {
         if server_name.is_empty() {
             return Err(McpFailure::coded(McpErrorCode::NameRequired, "MCP server name is required"));
         }
+        let edits = self.edits.lock().await;
         let mut servers = self.user_servers().await;
         if let Some(target) = account_target(&servers, &server_name) {
-            return self.remove_connector_account(servers, target, &server_name).await;
+            return self.remove_connector_account(edits, servers, target, &server_name).await;
         }
         if !servers.contains_key(&server_name) {
             self.refuse_plugin_server(&server_name).await?;
@@ -719,12 +739,19 @@ impl McpService {
         }
         let removed = servers.shift_remove(&server_name).unwrap_or(Value::Null);
         self.save_servers(servers).await?;
+        drop(edits);
         let status = self.host.reconnect_mcp_and_announce(None, true, std::slice::from_ref(&server_name)).await;
         self.release_removed_server(&removed, status).await
     }
 
     /// Removes the account `account_name` of a multi-account connector; the server goes with its last one.
-    async fn remove_connector_account(&self, mut servers: Map<String, Value>, target: AccountTarget, account_name: &str) -> Result<Value, Failure> {
+    async fn remove_connector_account(
+        &self,
+        edits: tokio::sync::MutexGuard<'_, ()>,
+        mut servers: Map<String, Value>,
+        target: AccountTarget,
+        account_name: &str,
+    ) -> Result<Value, Failure> {
         let rest: Vec<Value> = accounts_of(&target.cfg).into_iter().filter(|e| clean(field(e, "name")) != account_name).collect();
         if rest.is_empty() {
             servers.shift_remove(&target.server_name);
@@ -734,6 +761,7 @@ impl McpService {
             servers.insert(target.server_name.clone(), Value::Object(next));
         }
         self.save_servers(servers).await?;
+        drop(edits);
         let status = if rest.is_empty() {
             self.host.reconnect_mcp_and_announce(None, true, std::slice::from_ref(&target.server_name)).await
         } else {
@@ -775,7 +803,13 @@ impl McpService {
 
     /// Stores the user's choice for a plugin's server. It is server intent only: the effective state still requires the
     /// plugin, and only a choice that differs from the declared default is stored.
-    async fn toggle_plugin_server(&self, owned: &PluginServer, server_name: String, want: bool) -> Result<Value, Failure> {
+    async fn toggle_plugin_server(
+        &self,
+        edits: tokio::sync::MutexGuard<'_, ()>,
+        owned: &PluginServer,
+        server_name: String,
+        want: bool,
+    ) -> Result<Value, Failure> {
         let stored = want == owned.declared_enabled.unwrap_or(true);
         let next = with_plugin_server_intent(&self.adopted_config().await, &owned.owner_id, &owned.owner_key, |mut intent| {
             if stored {
@@ -787,6 +821,7 @@ impl McpService {
         });
         let before = self.agent();
         self.save_config(&before, next).await?;
+        drop(edits);
         self.host.flush_skills_save().await;
         let effective = want && owned.plugin_enabled;
         let status = self.host.schedule_mcp_toggle(&server_name, effective).await;
@@ -798,6 +833,7 @@ impl McpService {
         // A name a multi-account connector holds as an account switches that account (and, on, its
         // server) rather than the whole server.
         let requested = clean(&json!(name));
+        let edits = self.edits.lock().await;
         let mut servers = self.user_servers().await;
         let held = account_target(&servers, &requested);
         let server_name = held.as_ref().map_or(requested.clone(), |h| h.server_name.clone());
@@ -807,7 +843,7 @@ impl McpService {
         let want = enabled != &Value::Bool(false);
         let catalog = self.runtime.catalog().await;
         if let Some(owned) = plugin_server(&catalog, &server_name) {
-            return self.toggle_plugin_server(&owned, server_name, want).await;
+            return self.toggle_plugin_server(edits, &owned, server_name, want).await;
         }
         let known = self
             .runtime
@@ -831,6 +867,7 @@ impl McpService {
             let server_on = enabled_flag(&next);
             servers.insert(held.server_name.clone(), next);
             self.save_servers(servers).await?;
+            drop(edits);
             self.runtime.forget_account_health(&account_name);
             let status = self.host.schedule_mcp_toggle(&held.server_name, server_on).await;
             self.host.publish_mcp_changes(&[(held.server_name.clone(), server_on)]).await;
@@ -840,6 +877,7 @@ impl McpService {
         next.insert("enabled".to_owned(), json!(want));
         servers.insert(server_name.clone(), Value::Object(next));
         self.save_servers(servers).await?;
+        drop(edits);
         let status = self.host.schedule_mcp_toggle(&server_name, want).await;
         self.host.publish_mcp_changes(&[(server_name, want)]).await;
         Ok(status)
@@ -852,6 +890,7 @@ impl McpService {
         let status = self.runtime.plugins_status().await;
         let registered = find_registered_plugin(&status, plugin)?.cloned().unwrap_or_else(|| plugin.clone());
         let id = clean(if truthy(field(&registered, "id")) { field(&registered, "id") } else { field(&registered, "name") });
+        let edits = self.edits.lock().await;
         let catalog = self.runtime.catalog().await;
         let Some(row) = catalog.plugins.get(&id) else {
             let shown = clean(if truthy(field(plugin, "id")) {
@@ -888,6 +927,7 @@ impl McpService {
         }
         let before = self.agent();
         self.save_config(&before, next).await?;
+        drop(edits);
         self.host.flush_skills_save().await;
         let row_enabled = truthy(field(row, "enabled"));
         let changes: Vec<(String, bool)> = servers.iter().map(|n| (n.clone(), row_enabled)).collect();

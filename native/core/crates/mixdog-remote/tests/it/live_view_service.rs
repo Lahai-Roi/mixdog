@@ -872,6 +872,24 @@ async fn one_picture_is_in_flight_per_source_and_the_newest_waiting_one_replaces
 }
 
 #[tokio::test]
+async fn a_connection_that_comes_up_while_a_newer_picture_is_in_flight_never_replays_the_older_one() {
+    let (host, env) = host();
+    host.signal("c1", &ready(&browser()), &[]).await.unwrap();
+    host.frame(KEY, picture("a"));
+    host.sender_event(SenderEvent::FrameDone { source_key: KEY.to_owned(), frame_id: 1, ok: true });
+    host.frame(KEY, picture("b"));
+    host.sender_event(SenderEvent::Connected { connection_id: CONN.to_owned(), certificate: None });
+    host.sender_event(SenderEvent::FrameDone { source_key: KEY.to_owned(), frame_id: 2, ok: true });
+    let sent: Vec<Vec<u8>> = env.pictures.lock().unwrap().iter().map(|(_, data)| data.clone()).collect();
+    assert_eq!(sent[..2], [b"a".to_vec(), b"b".to_vec()]);
+    assert!(!sent[2..].contains(&b"a".to_vec()), "the older picture never follows the newer one: {sent:?}");
+    let frames = env.pictures.lock().unwrap().len() as u64;
+    host.sender_event(SenderEvent::FrameDone { source_key: KEY.to_owned(), frame_id: frames, ok: true });
+    let sent: Vec<Vec<u8>> = env.pictures.lock().unwrap().iter().map(|(_, data)| data.clone()).collect();
+    assert!(!sent[2..].contains(&b"a".to_vec()), "nothing older follows: {sent:?}");
+}
+
+#[tokio::test]
 async fn a_viewer_that_leaves_closes_its_connection_stops_an_unwanted_source_and_tells_its_phone() {
     let (host, env) = host();
     host.signal("c1", &ready(&browser()), &[]).await.unwrap();

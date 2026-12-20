@@ -465,7 +465,8 @@ async fn after_action(
     options: &AfterAction,
 ) -> Result<(), SettleError> {
     let state = page.probe.state();
-    let route_changed = options.previous_url.as_deref().is_some_and(|previous| !state.loading && state.url != previous);
+    let route_moved = |url: &str, loading: bool| options.previous_url.as_deref().is_some_and(|previous| !loading && url != previous);
+    let route_changed = route_moved(&state.url, state.loading);
     let stop = Stop { cancel, until: if route_changed { None } else { until } };
     if state.dialog.is_some() {
         return Ok(());
@@ -487,9 +488,12 @@ async fn after_action(
     }
     // An unconfirmed frame may still be rendering: run the bounded quiet observation instead of returning on an idle network alone.
     let now = page.probe.state();
+    // The rendering flush can itself push the client-side route.
+    let route_changed = route_changed || route_moved(&now.url, now.loading);
     if !options.require_quiet && !step.unconfirmed && !route_changed && !now.loading && now.recent_inflight == 0 {
         return Ok(());
     }
+    let stop = Stop { cancel, until: if route_changed { None } else { until } };
     observe_quiet(page, policy, stop).await?;
     Ok(())
 }
@@ -551,6 +555,8 @@ pub(super) mod support {
         /// The page navigates while its text is read.
         pub url_after_read: Mutex<Option<String>>,
         pub read_fails: Mutex<bool>,
+        /// The page pushes a client-side route while the checkpoint flushes its rendering.
+        pub url_at_checkpoint: Mutex<Option<String>>,
         /// The read keeps answering a part of a text that never ends.
         pub read_endless: Mutex<bool>,
     }
@@ -566,6 +572,7 @@ pub(super) mod support {
                 loading_at_checkpoint: Mutex::new(None),
                 url_after_read: Mutex::new(None),
                 read_fails: Mutex::new(false),
+                url_at_checkpoint: Mutex::new(None),
                 read_endless: Mutex::new(false),
             }
         }
@@ -588,6 +595,9 @@ pub(super) mod support {
             match name.as_str() {
                 "renderCheckpoint" => {
                     *self.loading_at_checkpoint.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(self.probe.state().loading);
+                    if let Some(url) = self.url_at_checkpoint.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone() {
+                        self.probe.set(|state| state.url = url);
+                    }
                     match self.checkpoint.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone() {
                         Ok(reached) => Ok(json!({"reached": reached, "facts": facts})),
                         Err(message) if message == DIALOG_BLOCKING => Err(HostCallError::DialogBlocking {
@@ -727,6 +737,17 @@ mod tests {
         let (probe, host) = rig(true);
         settle_after_action(&page(&host, &probe), &fast_policy(), &live(), Some(&satisfied), &options).await.expect("settled");
         assert_eq!(host.called(), ["renderCheckpoint"]);
+    }
+
+    #[tokio::test]
+    async fn a_route_pushed_during_the_render_checkpoint_still_waits_for_the_new_view() {
+        let (probe, host) = rig(true);
+        *host.url_at_checkpoint.lock().expect("lock") = Some("https://example.test/app/learn".into());
+        let satisfied = CancellationToken::new();
+        satisfied.cancel();
+        let options = AfterAction { require_quiet: false, previous_url: Some(URL.into()) };
+        settle_after_action(&page(&host, &probe), &fast_policy(), &live(), Some(&satisfied), &options).await.expect("settled");
+        assert_eq!(host.called(), ["renderCheckpoint", "domQuiet"], "the quiet window ran although the condition already held");
     }
 
     #[tokio::test]

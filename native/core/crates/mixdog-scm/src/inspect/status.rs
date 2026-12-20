@@ -276,11 +276,19 @@ fn parse_remotes(text: &str) -> (Vec<String>, String) {
 /// Lines of an untracked file; 0 for what cannot be counted (binary, empty, oversized, gone).
 pub(crate) fn untracked_lines(root: &Path, path: &str) -> u64 {
     use std::io::Read;
-    let Ok(mut file) = std::fs::File::open(root.join(path)) else {
+    let full = root.join(path);
+    if !std::fs::symlink_metadata(&full).is_ok_and(|m| m.file_type().is_file()) {
+        return 0;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let Ok(mut file) = options.open(&full) else {
         return 0;
     };
     let Ok(meta) = file.metadata() else { return 0 };
-    if meta.len() == 0 || meta.len() > UNTRACKED_MAX_BYTES {
+    if !meta.is_file() || meta.len() == 0 || meta.len() > UNTRACKED_MAX_BYTES {
         return 0;
     }
     let mut data = Vec::with_capacity(meta.len() as usize);
@@ -674,6 +682,20 @@ pub(crate) fn short_status_lines(records: &str, changed: Option<&HashSet<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn an_untracked_link_to_a_fifo_is_not_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("pipe");
+        let name = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        std::os::unix::fs::symlink(&fifo, dir.path().join("link")).unwrap();
+        std::fs::write(dir.path().join("f.txt"), "a\nb\n").unwrap();
+        assert_eq!(untracked_lines(dir.path(), "link"), 0);
+        assert_eq!(untracked_lines(dir.path(), "pipe"), 0);
+        assert_eq!(untracked_lines(dir.path(), "f.txt"), 2);
+    }
     #[test]
     fn porcelain_v2_rows_become_file_entries() {
         let text = "# branch.oid 0123456789abcdef\0# branch.head main\0# branch.upstream origin/main\0# branch.ab +2 -1\0\

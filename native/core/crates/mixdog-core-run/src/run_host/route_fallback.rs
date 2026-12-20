@@ -1072,10 +1072,6 @@ impl RouteHop {
         Ok(standing)
     }
 
-    async fn standing_failures(&self, session: &Value) -> Vec<Value> {
-        self.standing_failures_cancellable(session).await.unwrap_or_default()
-    }
-
     /// `nextContextGrows`: a context overflow moves only to a model whose window is larger. `next` is a present candidate
     /// ([`Self::next_present`]).
     fn next_context_grows(&self, session: &Value, next: &Value) -> bool {
@@ -1251,7 +1247,9 @@ impl RouteHop {
         }
         // A route is excluded only for a reason that still holds: one left because its provider was not available is a
         // candidate again once it is. Every other recorded failure counts as tried until a deliberate route write clears it.
-        let standing = self.standing_failures(&session).await;
+        let Ok(standing) = self.standing_failures_cancellable(&session).await else {
+            return RouteDecision::Fail("cancelled".to_owned());
+        };
         let mut tried = session.clone();
         tried["routeFallbackFailures"] = Value::Array(standing.clone());
         let verdict = route_fallback_verdict(&error);
@@ -1278,6 +1276,9 @@ impl RouteHop {
             }
             Err(message) => return RouteDecision::Fail(message),
         };
+        if self.is_cancelled() {
+            return RouteDecision::Fail("cancelled".to_owned());
+        }
         let next = &chain[index];
         let failed = self.recorded_failure(&session, &error).await;
         // The route a reset returns to, kept from the first hop.
@@ -3486,6 +3487,23 @@ mod reconsider_tests {
             .expect("cancellation must abort cold ACP fallback probe promptly")
             .unwrap();
         assert!(matches!(decision, PreflightDecision::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_hop_writes_no_route_and_keeps_the_failure_history() {
+        let overloaded = || {
+            let mut error = ProviderError::new(ErrorKind::Transient, mixdog_core_api::domain::provider::DeliveryState::NotSent);
+            error.status = Some(503);
+            error.message = "overloaded".into();
+            error
+        };
+        let host = Arc::new(stub(fresh(), &[], &[]));
+        let cancel = TestCancel::new();
+        cancel.cancel();
+        let route = RouteHop::new(host.clone()).with_cancel(cancel);
+        let RouteDecision::Fail(message) = route.decide(overloaded(), None).await else { panic!("a cancelled hop fails") };
+        assert_eq!(message, "cancelled");
+        assert!(locked(&host.writes).is_empty(), "no hop is persisted once cancelled");
     }
 
     #[tokio::test]

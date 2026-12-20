@@ -7,6 +7,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::MutexGuard;
 use std::sync::OnceLock;
 use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
@@ -425,9 +426,7 @@ impl GitWatchSink {
         let Some(service) = self.0.get().and_then(Weak::upgrade) else {
             return;
         };
-        // A batch of a folder watch still being ended is not the current watch's; one of a watch still being made (its snapshot
-        // is not read yet) is kept, for the watch to read again once it is made.
-        let current = service.watches.lock().expect("watches").get(key).filter(|watch| watch.folder == watch_id).cloned();
+        let (current, repo) = route_batch(|| service.opening.lock().expect("opening"), &service.watches, key, watch_id, paths, kind);
         let repo = match current {
             Some(watch) => {
                 if !is_relevant_git_watch_batch(Some(&watch.root), watch.repo.common_dir.as_path(), &watch.watch_filter, paths, kind) {
@@ -435,17 +434,7 @@ impl GitWatchSink {
                 }
                 Some(watch.repo.clone())
             }
-            None => {
-                let mut opening = service.opening.lock().expect("opening");
-                opening.get_mut(watch_id).and_then(|(repo, seen)| {
-                    let temp_cache = Mutex::new(None);
-                    if !is_relevant_git_watch_batch(repo.work_tree.as_ref().map(|tree| tree.as_path()), repo.common_dir.as_path(), &temp_cache, paths, kind) {
-                        return None;
-                    }
-                    *seen = true;
-                    Some(repo.clone())
-                })
-            }
+            None => repo,
         };
         let evidence = match kind {
             FolderChange::Git => RepoEvidence::GitDir,
@@ -456,6 +445,36 @@ impl GitWatchSink {
             service.evidence(&repo, evidence);
         }
     }
+}
+
+type OpeningMap = HashMap<String, (RepoRef, bool)>;
+
+/// The active watch a batch of `watch_id` belongs to, else the repository of the watch still being made (its batch noted).
+/// A batch of a folder watch still being ended is neither; one of a watch still being made (its snapshot is not read yet) is
+/// kept, for the watch to read again once it is made. Both maps are read under `opening` then `watches`, the order
+/// registration moves a watch from one to the other in, so a batch never falls between them.
+fn route_batch<'a>(
+    lock_opening: impl FnOnce() -> MutexGuard<'a, OpeningMap>,
+    watches: &Mutex<HashMap<String, Arc<GitWatch>>>,
+    key: &str,
+    watch_id: &str,
+    paths: &[String],
+    kind: FolderChange,
+) -> (Option<Arc<GitWatch>>, Option<RepoRef>) {
+    let mut opening = lock_opening();
+    let current = watches.lock().expect("watches").get(key).filter(|watch| watch.folder == watch_id).cloned();
+    if current.is_some() {
+        return (current, None);
+    }
+    let repo = opening.get_mut(watch_id).and_then(|(repo, seen)| {
+        let temp_cache = Mutex::new(None);
+        if !is_relevant_git_watch_batch(repo.work_tree.as_ref().map(|tree| tree.as_path()), repo.common_dir.as_path(), &temp_cache, paths, kind) {
+            return None;
+        }
+        *seen = true;
+        Some(repo.clone())
+    });
+    (None, repo)
 }
 
 impl ChangeSink for GitWatchSink {
@@ -504,7 +523,7 @@ pub struct ScmService {
     watch_seq: AtomicU64,
     /// The folder watches of the `git/watch` calls that are making their watch (the OS watch is registered before the snapshot is
     /// read): the repository each follows and whether a batch of it has come since.
-    opening: Mutex<HashMap<String, (RepoRef, bool)>>,
+    opening: Mutex<OpeningMap>,
     /// Where each `git/watch` follows its work tree; unbound, a watch publishes its snapshot only.
     folders: OnceLock<Arc<FolderWatcher>>,
     /// Told when `git/cli/install` leaves Git installed: where Git is on PATH has no change signal of its own.
@@ -700,6 +719,35 @@ mod watch_tests {
             "scm.git:1:test".into(),
             root,
         ))
+    }
+
+    /// A batch that arrives while its watch moves from `opening` to `watches` waits for the move and lands on the watch: the
+    /// registrar holds `opening` across inserting the watch and dropping its opening entry.
+    #[test]
+    fn a_batch_during_the_opening_handoff_finds_the_new_watch() {
+        let created = watch();
+        let (opening, watches) = (Arc::new(Mutex::new(HashMap::new())), Arc::new(Mutex::new(HashMap::<String, Arc<GitWatch>>::new())));
+        let mut guard = opening.lock().unwrap();
+        guard.insert(created.folder.clone(), (created.repo.clone(), false));
+        let (contended, waiting) = std::sync::mpsc::channel();
+        let handler = {
+            let (opening, watches, id) = (Arc::clone(&opening), Arc::clone(&watches), created.folder.clone());
+            std::thread::spawn(move || {
+                let lock_opening = || {
+                    assert!(matches!(opening.try_lock(), Err(std::sync::TryLockError::WouldBlock)));
+                    contended.send(()).unwrap();
+                    opening.lock().unwrap()
+                };
+                route_batch(lock_opening, &watches, "test", &id, &[], FolderChange::Overflow)
+            })
+        };
+        waiting.recv().unwrap();
+        watches.try_lock().expect("the batch must wait for opening before locking watches").insert("test".into(), Arc::clone(&created));
+        guard.remove(&created.folder);
+        drop(guard);
+        let (current, repo) = handler.join().unwrap();
+        assert!(current.is_some_and(|w| Arc::ptr_eq(&w, &created)), "the batch fell between the two maps");
+        assert!(repo.is_none());
     }
 
     #[test]

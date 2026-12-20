@@ -3,8 +3,8 @@
 //! of one batch share a per-message budget; inline images are re-encoded and
 //! imported into the attachment store before they reach the transcript.
 //!
-//! Lengths are UTF-16 code units, as the budgets were defined: thresholds and
-//! previews match the earlier runtime character for character.
+//! Thresholds and previews use UTF-16 code units. The final Antigravity
+//! transport check uses UTF-8 bytes, including ACP result records.
 
 use async_trait::async_trait;
 use mixdog_core_api::domain::harness_knobs::HarnessKnobs;
@@ -12,7 +12,9 @@ use mixdog_core_api::domain::provider::BinarySource;
 use mixdog_core_api::domain::provider::Content;
 use mixdog_core_api::domain::provider::ContentPart;
 use mixdog_core_api::domain::provider::ImageSource;
+use mixdog_core_api::domain::provider::ToolCall;
 
+use crate::message::AgentMessage;
 use crate::result_kind::ResultKind;
 use crate::result_kind::classify_result_kind;
 
@@ -498,6 +500,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn antigravity_failure_keeps_complete_multibyte_results_and_native_parts() {
+        use crate::message::ToolKind;
+
+        struct Unavailable(Mutex<Vec<String>>);
+        #[async_trait]
+        impl ArtifactStore for Unavailable {
+            async fn persist(&self, content: &str) -> Option<Artifact> {
+                self.0.lock().unwrap().push(content.into());
+                None
+            }
+            async fn preview(&self, _: &str) -> Option<Artifact> {
+                None
+            }
+        }
+
+        let store = Unavailable(Mutex::new(Vec::new()));
+        let calls = ["read", "shell"].map(|name| ToolCall { id: name.into(), name: name.into(), arguments: serde_json::json!({}), native_type: None });
+        let first = "한".repeat(24_000);
+        let second = "글".repeat(28_000);
+        let parts = Content::Parts(vec![
+            ContentPart::Text(second.clone(), None),
+            ContentPart::Image(ImageSource::Base64 { data: "AAAA".into(), mime_type: "image/png".into(), width: None, height: None }),
+        ]);
+        let mut staged = [
+            Some(AgentMessage::tool_text("read", first.clone(), ToolKind::CacheHit)),
+            Some(AgentMessage::tool_result("shell", parts, ToolKind::Normal)),
+        ];
+        let original = staged.clone();
+        let limit = mixdog_ai::providers::antigravity_cli::host::PROMPT_TEXT_LIMIT;
+        assert!(fit_antigravity_results(&store, &calls, &calls, &mut staged, limit).await.is_empty());
+        assert_eq!(staged, original);
+        assert_eq!(*store.0.lock().unwrap(), [second, first]);
+    }
+
+    #[tokio::test]
     async fn the_batch_budget_offloads_the_largest_eligible_results_first() {
         let store = Store(Mutex::new(Vec::new()));
         let part = |n: usize| Content::Text("y".repeat(n).into());
@@ -957,4 +994,57 @@ pub async fn offload_batch(store: &dyn ArtifactStore, entries: &mut [BatchEntry]
         let after = inline_len(&entries[index].content);
         total = (total as i64 + after as i64 - before as i64).max(0) as usize;
     }
+}
+
+/// The ACP limit includes self-bounded tools and cache hits. Measure wire names, but choose previews
+/// by executed tool so a bridged file view retains the same head and tail guarantees.
+pub(crate) async fn fit_antigravity_results(
+    store: &dyn ArtifactStore,
+    calls: &[ToolCall],
+    wire_calls: &[ToolCall],
+    staged: &mut [Option<AgentMessage>],
+    budget: usize,
+) -> Vec<String> {
+    use mixdog_ai::providers::antigravity_cli::host::tool_result_prompt_bytes;
+
+    let mut total = 0;
+    let mut ranked = Vec::new();
+    for (i, row) in staged.iter().enumerate() {
+        let Some(row) = row else { continue };
+        let content = &row.message.content;
+        let bytes = tool_result_prompt_bytes(&wire_calls[i], content, row.message.is_error);
+        total += bytes;
+        let text_bytes = match content {
+            Content::Text(text) => text.as_str().len(),
+            Content::Parts(parts) => parts.iter().map(|part| if let ContentPart::Text(text, _) = part { text.len() } else { 0 }).sum(),
+        };
+        if text_bytes > 0 {
+            ranked.push((text_bytes, i, bytes));
+        }
+    }
+    if total <= budget {
+        return Vec::new();
+    }
+    ranked.sort_unstable();
+    let mut cut = Vec::new();
+    let compact = OffloadLimits::default();
+    for (_, i, before) in ranked.into_iter().rev() {
+        let Some(row) = staged[i].as_mut() else { continue };
+        if inline_len(&row.message.content) <= PREVIEW {
+            continue;
+        }
+        let tool = crate::barriers::bare(&calls[i].name);
+        let mut reduced = offload_result(store, tool, &row.message.content, true, &compact).await;
+        narrow_entry_in_place(tool, &mut reduced, &mut CompactFallback::None);
+        let after = tool_result_prompt_bytes(&wire_calls[i], &reduced, row.message.is_error);
+        if after < before {
+            row.message.content = reduced;
+            cut.push(calls[i].id.clone());
+            total -= before - after;
+            if total <= budget {
+                break;
+            }
+        }
+    }
+    cut
 }

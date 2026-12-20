@@ -815,9 +815,10 @@ pub(super) fn reconcile_intent_path_on_disk(
     };
     let (parents, leaf) = (&comps[..comps.len() - 1], &comps[comps.len() - 1]);
     let mut created = Vec::new();
-    let Ok(Some(parent_dir)) = walk_parents_checked(root, parents, false, &mut created) else {
-        // Parent missing -> only RemovePresent could be already absent.
-        return expected_before.is_some() && expected_after.is_none();
+    let parent_dir = match walk_parents_checked(root, parents, false, &mut created) {
+        Ok(Some(parent)) => parent,
+        Ok(None) => return expected_before.is_some() && expected_after.is_none(),
+        Err(_) => return false,
     };
 
     let live_before = inspect_live_meta(root, rel_path, max_file_bytes);

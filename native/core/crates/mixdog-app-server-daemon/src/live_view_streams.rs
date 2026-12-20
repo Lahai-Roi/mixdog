@@ -277,19 +277,18 @@ impl SendFrame {
     }
 }
 
-/// A metadata-only frame carrying an earlier frame's image: settled only if both are (`withImageOf`).
+/// A metadata-only frame carrying an earlier frame's image: settled only if both are.
 fn with_image_of(frame: &SharedFrame, source: &SharedFrame) -> SharedFrame {
     let meta = frame.meta_object().map_or_else(Map::new, |obj| without_map(obj, &["fitSettled"]));
     let fit_settled = frame.fit_settled() && source.fit_settled();
     SharedFrame::Merged { meta: Arc::new(meta), image_source: source.image_source(), fit_settled }
 }
 
-/// The frame a slot takes when `frame` arrives while it holds `waiting`.
-fn superseding(frame: &SharedFrame, waiting: Option<&SharedFrame>) -> SharedFrame {
-    match waiting {
-        Some(waiting) if !frame.has_image() && waiting.has_image() => with_image_of(frame, waiting),
-        _ => frame.clone(),
-    }
+fn superseding(frame: &SharedFrame, source: Option<&SharedFrame>) -> SharedFrame {
+    let Some(source) = source.filter(|source| !frame.has_image() && source.has_image()) else {
+        return frame.clone();
+    };
+    with_image_of(frame, source)
 }
 
 struct Subscription {
@@ -301,6 +300,7 @@ struct Subscription {
     slot: Option<SharedFrame>,
     /// The `seq` of the frame in flight (`Some(Null)` for a frame without one, which no ack matches).
     inflight: Option<Value>,
+    last_sent: Option<SharedFrame>,
     sent_at: f64,
     retry: Option<(u64, u64)>,
     /// False while WebRTC owns this phone's view: frames carry facts only.
@@ -318,6 +318,7 @@ impl Subscription {
             expiry: (0, 0),
             slot: None,
             inflight: None,
+            last_sent: None,
             sent_at: 0.0,
             retry: None,
             images: true,
@@ -327,8 +328,17 @@ impl Subscription {
         }
     }
 
+    fn clear_inflight(&mut self, clock: &dyn Clock) {
+        self.inflight = None;
+        self.last_sent = None;
+        if let Some((_, handle)) = self.retry.take() {
+            clock.clear_timer(handle);
+        }
+    }
+
     /// Take-over intent lasts as long as the subscription: a renewal that omits `fit` keeps it.
-    fn renew(&mut self, options: StreamOptions) {
+    fn renew(&mut self, options: StreamOptions, clock: &dyn Clock) {
+        let had_fit = self.takeover.is_some();
         match options.fit {
             Fit::Release => {
                 self.takeover = None;
@@ -341,6 +351,10 @@ impl Subscription {
                 }
             }
             Fit::Absent => {}
+        }
+        if had_fit != self.takeover.is_some() {
+            self.slot = None;
+            self.clear_inflight(clock);
         }
         if self.takeover.is_some() && !self.fit_asked {
             self.fit_asked = true;
@@ -519,33 +533,33 @@ impl BrowserStreams {
         SendFrame::NoImage(frame)
     }
 
-    /// Sends the slot's frame unless one is in flight and its ack window is open; then a retry fires when the window closes.
+    /// Keep a retry armed even on a static page, where no new frame will arrive to fill the slot.
     fn flush(&self, state: &mut State, session: &str, client: &str, effects: &mut Vec<Effect>) {
-        let (waiting, retrying) = {
-            let Some(subscription) = state.subscription(session, client) else { return };
-            if subscription.slot.is_none() {
-                return;
+        let Some(subscription) = state.subscription(session, client) else { return };
+        let now = self.clock.now();
+        if subscription.inflight.is_none() || now >= subscription.sent_at + ACK_TIMEOUT_MS {
+            if subscription.slot.is_none() && subscription.inflight.is_some() && self.deps.is_live(client) {
+                subscription.slot = subscription.last_sent.take();
             }
-            let waiting = if subscription.inflight.is_some() { subscription.sent_at + ACK_TIMEOUT_MS - self.clock.now() } else { 0.0 };
-            (waiting, subscription.retry.is_some())
-        };
-        if waiting > 0.0 {
-            if !retrying {
-                let (owner, viewer) = (session.to_owned(), client.to_owned());
-                let retry = self.arm(state, waiting, move |streams, token| streams.retried(&owner, &viewer, token));
-                if let Some(subscription) = state.subscription(session, client) {
-                    subscription.retry = Some(retry);
-                }
+            let Some(mut frame) = subscription.slot.take() else { return };
+            if subscription.images && !subscription.awaiting_fit && subscription.inflight.is_some() {
+                frame = superseding(&frame, subscription.last_sent.as_ref());
             }
+            subscription.clear_inflight(self.clock.as_ref());
+            subscription.inflight = frame.inflight_seq();
+            subscription.last_sent = Some(frame.clone());
+            subscription.sent_at = now;
+            effects.push(Effect::Send(client.to_owned(), Self::shaped(subscription, frame)));
+        }
+        if subscription.retry.is_some() || subscription.inflight.is_none() {
             return;
         }
-        let now = self.clock.now();
-        let Some(subscription) = state.subscription(session, client) else { return };
-        let Some(frame) = subscription.slot.take() else { return };
-        subscription.inflight = frame.inflight_seq();
-        subscription.sent_at = now;
-        let shaped = Self::shaped(subscription, frame);
-        effects.push(Effect::Send(client.to_owned(), shaped));
+        let waiting = (subscription.sent_at + ACK_TIMEOUT_MS - self.clock.now()).max(0.0);
+        let (owner, viewer) = (session.to_owned(), client.to_owned());
+        let retry = self.arm(state, waiting, move |streams, token| streams.retried(&owner, &viewer, token));
+        if let Some(subscription) = state.subscription(session, client) {
+            subscription.retry = Some(retry);
+        }
     }
 
     fn retried(&self, session: &str, client: &str, token: u64) {
@@ -556,6 +570,9 @@ impl BrowserStreams {
             return;
         }
         subscription.retry = None;
+        if subscription.inflight.is_none() {
+            return;
+        }
         self.flush(&mut state, session, client, &mut effects);
         self.commit(state, effects);
     }
@@ -625,7 +642,7 @@ impl BrowserStreams {
             subscriptions.push((client.to_owned(), Subscription::new(&options)));
         }
         if let Some(subscription) = state.subscription(session, client) {
-            subscription.renew(options);
+            subscription.renew(options, self.clock.as_ref());
         }
         self.arm_expiry(&mut state, session, client);
         let told = state.subscriptions(session).map(|subscriptions| largest(subscriptions));
@@ -702,7 +719,7 @@ impl BrowserStreams {
             return;
         }
         subscription.images = enabled;
-        if enabled && let Some(cached) = cached.filter(SharedFrame::has_image) {
+        if enabled && !subscription.awaiting_fit && let Some(cached) = cached.filter(SharedFrame::has_image) {
             subscription.slot = Some(cached);
             self.flush(&mut state, session, client, &mut effects);
         }
@@ -717,10 +734,7 @@ impl BrowserStreams {
         if subscription.inflight.as_ref().and_then(Value::as_f64) != Some(seq) {
             return;
         }
-        subscription.inflight = None;
-        if let Some((_, handle)) = subscription.retry.take() {
-            self.clock.clear_timer(handle);
-        }
+        subscription.clear_inflight(self.clock.as_ref());
         self.flush(&mut state, session, client, &mut effects);
         self.commit(state, effects);
     }
@@ -728,13 +742,22 @@ impl BrowserStreams {
     /// A new frame from the desktop: every live subscriber's slot takes it.
     pub fn publish(&self, frame: Value) {
         let Some(session) = frame.get("sessionId").and_then(Value::as_str).map(str::to_owned) else { return };
+        let clears_picture = session.starts_with("main-browser-ego-") && frame.get("url").and_then(Value::as_str) == Some("");
         let frame = SharedFrame::from_value(frame);
         let mut effects = Vec::new();
         let mut state = self.lock();
-        let Some(clients) = state.subscriptions(&session).map(|subscriptions| subscriptions.iter().map(|(client, _)| client.clone()).collect::<Vec<_>>())
-        else {
-            return;
-        };
+        let Some(subscriptions) = state.subscriptions(&session) else { return };
+        // A refusal invalidates every picture source even if later facts replace it before delivery.
+        if clears_picture {
+            for (_, subscription) in subscriptions.iter_mut() {
+                subscription.slot = None;
+                subscription.last_sent = None;
+            }
+        }
+        let clients: Vec<_> = subscriptions.iter().map(|(client, _)| client.clone()).collect();
+        if clears_picture {
+            state.latest.remove(&session);
+        }
         // A metadata-only frame inherits the newest image for anyone who has not received it yet.
         let latest = superseding(&frame, state.latest.get(&session));
         state.latest.insert(session.clone(), latest);
@@ -796,25 +819,50 @@ impl Clock for SystemClock {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::collections::BTreeMap;
 
     #[derive(Default)]
-    struct TestClock {
-        now: Mutex<f64>,
-        next_handle: Mutex<u64>,
+    struct Timers {
+        now: u64,
+        next_handle: u64,
+        pending: BTreeMap<(u64, u64), Box<dyn FnOnce() + Send>>,
+    }
+
+    #[derive(Default)]
+    struct TestClock(Mutex<Timers>);
+
+    impl TestClock {
+        fn tick(&self, ms: u64) {
+            let mut timers = self.0.lock().unwrap();
+            let end = timers.now + ms;
+            while timers.pending.first_key_value().is_some_and(|(&(at, _), _)| at <= end) {
+                let ((at, _), run) = timers.pending.pop_first().unwrap();
+                timers.now = at;
+                drop(timers);
+                run();
+                timers = self.0.lock().unwrap();
+            }
+            timers.now = end;
+        }
     }
 
     impl Clock for TestClock {
         fn now(&self) -> f64 {
-            *self.now.lock().unwrap()
+            self.0.lock().unwrap().now as f64
         }
 
-        fn set_timer(&self, _ms: f64, _run: Box<dyn FnOnce() + Send>) -> u64 {
-            let mut next = self.next_handle.lock().unwrap();
-            *next += 1;
-            *next
+        fn set_timer(&self, ms: f64, run: Box<dyn FnOnce() + Send>) -> u64 {
+            let mut timers = self.0.lock().unwrap();
+            timers.next_handle += 1;
+            let handle = timers.next_handle;
+            let at = timers.now + ms.ceil() as u64;
+            timers.pending.insert((at, handle), run);
+            handle
         }
 
-        fn clear_timer(&self, _handle: u64) {}
+        fn clear_timer(&self, handle: u64) {
+            self.0.lock().unwrap().pending.retain(|&(_, id), _| id != handle);
+        }
     }
 
     #[derive(Default)]
@@ -842,6 +890,168 @@ mod tests {
 
     fn opts(fit: Fit) -> StreamOptions {
         StreamOptions { max_width: 1280, max_height: 720, fit }
+    }
+
+    #[test]
+    fn static_and_cached_frames_retry_across_renewal_until_ack_or_removal() {
+        let deps = Arc::new(TestDeps::default());
+        let clock = Arc::new(TestClock::default());
+        let streams = BrowserStreams::new(deps.clone(), clock.clone());
+        let frame = json!({"sessionId": "s", "seq": 1, "image": {"mimeType": "image/jpeg", "data": "img1"}});
+        streams.subscribe("phone", "s", opts(Fit::Absent)).unwrap();
+        streams.publish(frame.clone());
+        clock.tick(1_000);
+        streams.subscribe("phone", "s", opts(Fit::Absent)).unwrap();
+        streams.acknowledge("phone", "s", 99.0);
+        clock.tick(499);
+        assert_eq!(deps.sent.lock().unwrap().len(), 1);
+        clock.tick(1);
+        assert_eq!(deps.sent.lock().unwrap().len(), 2);
+        clock.tick(1_500);
+        assert_eq!(*deps.sent.lock().unwrap(), vec![("phone".to_owned(), frame.clone()); 3]);
+        streams.acknowledge("phone", "s", 1.0);
+        streams.subscribe("phone", "s", opts(Fit::Absent)).unwrap();
+        streams.subscribe("late", "s", opts(Fit::Absent)).unwrap();
+        clock.tick(1_500);
+        assert_eq!(&deps.sent.lock().unwrap()[3..], &[("late".to_owned(), frame.clone()), ("late".to_owned(), frame)]);
+        streams.unsubscribe("late", "s");
+        clock.tick(1_500);
+        assert_eq!(deps.sent.lock().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn retry_prefers_the_newest_slot_and_shapes_it_for_the_current_view() {
+        let deps = Arc::new(TestDeps::default());
+        let clock = Arc::new(TestClock::default());
+        let streams = BrowserStreams::new(deps.clone(), clock.clone());
+        streams.subscribe("phone", "s", opts(Fit::Absent)).unwrap();
+        streams.publish(json!({"sessionId": "s", "seq": 1, "image": "first"}));
+        streams.publish(json!({"sessionId": "s", "seq": 2, "image": "next"}));
+        clock.tick(1_500);
+        assert_eq!(deps.sent.lock().unwrap()[1].1["image"], "next");
+        streams.set_images("phone", "s", false);
+        clock.tick(1_500);
+        assert_eq!(deps.sent.lock().unwrap()[2].1, json!({"sessionId": "s", "seq": 2}));
+        clock.tick(1_500);
+        assert!(!streams.subscribed("phone", "s"));
+        assert_eq!(deps.sent.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn an_early_retry_wakeup_leaves_an_ack_free_to_cancel_the_resend() {
+        let deps = Arc::new(TestDeps::default());
+        let clock = Arc::new(TestClock::default());
+        let streams = BrowserStreams::new(deps.clone(), clock.clone());
+        streams.subscribe("phone", "s", opts(Fit::Absent)).unwrap();
+        streams.subscribe("other", "s", opts(Fit::Absent)).unwrap();
+        let frame = json!({"sessionId": "s", "seq": 1, "image": "first"});
+        streams.publish(frame.clone());
+        clock.tick(1_499);
+        for _ in 0..2 {
+            let (_, run) = clock.0.lock().unwrap().pending.pop_first().unwrap();
+            run();
+        }
+        streams.acknowledge("phone", "s", 1.0);
+        assert_eq!(deps.sent.lock().unwrap().len(), 2);
+        clock.tick(1);
+        assert_eq!(&deps.sent.lock().unwrap()[2..], &[("other".to_owned(), frame)]);
+    }
+
+    #[test]
+    fn metadata_retries_a_lost_picture_but_not_one_acknowledged_before_timeout() {
+        let deps = Arc::new(TestDeps::default());
+        let clock = Arc::new(TestClock::default());
+        let streams = BrowserStreams::new(deps.clone(), clock.clone());
+        streams.subscribe("phone", "s", opts(Fit::Absent)).unwrap();
+        streams.publish(json!({"sessionId": "s", "seq": 1, "image": "first"}));
+        streams.publish(json!({"sessionId": "s", "seq": 2, "title": "renamed"}));
+        assert_eq!(deps.sent.lock().unwrap().len(), 1);
+        clock.tick(1_500);
+        assert_eq!(deps.sent.lock().unwrap()[1].1, json!({"sessionId": "s", "seq": 2, "title": "renamed", "image": "first"}));
+
+        streams.acknowledge("phone", "s", 1.0);
+        let facts = json!({"sessionId": "s", "seq": 3});
+        streams.publish(facts.clone());
+        assert_eq!(deps.sent.lock().unwrap().len(), 2, "a stale ack does not release the retry");
+        streams.acknowledge("phone", "s", 2.0);
+        assert_eq!(deps.sent.lock().unwrap()[2].1, facts);
+        clock.tick(1_500);
+        assert_eq!(deps.sent.lock().unwrap()[3].1, facts);
+    }
+
+    #[test]
+    fn a_refused_ego_page_clears_even_an_unacknowledged_picture() {
+        let deps = Arc::new(TestDeps::default());
+        let clock = Arc::new(TestClock::default());
+        let streams = BrowserStreams::new(deps.clone(), clock.clone());
+        let session = "main-browser-ego-page";
+        streams.subscribe("phone", session, opts(Fit::Absent)).unwrap();
+        streams.publish(json!({"sessionId": session, "seq": 1, "image": "first"}));
+        let blocked = json!({"sessionId": session, "seq": 2, "url": ""});
+        streams.publish(blocked.clone());
+        clock.tick(1_500);
+        assert_eq!(deps.sent.lock().unwrap()[1].1, blocked);
+        streams.subscribe("late", session, opts(Fit::Absent)).unwrap();
+        assert_eq!(deps.sent.lock().unwrap()[2].1, blocked);
+    }
+
+    #[test]
+    fn metadata_after_an_ego_refusal_cannot_recover_a_pre_refusal_picture_on_timeout() {
+        let deps = Arc::new(TestDeps::default());
+        let clock = Arc::new(TestClock::default());
+        let streams = BrowserStreams::new(deps.clone(), clock.clone());
+        let session = "main-browser-ego-page";
+        streams.subscribe("phone", session, opts(Fit::Absent)).unwrap();
+        streams.subscribe("other", session, opts(Fit::Absent)).unwrap();
+        streams.publish(json!({"sessionId": session, "seq": 1, "url": "https://a.test/", "image": "first"}));
+        streams.publish(json!({"sessionId": session, "seq": 2, "url": ""}));
+        let facts = json!({"sessionId": session, "seq": 3, "url": "https://b.test/"});
+        streams.publish(facts.clone());
+        assert_eq!(deps.sent.lock().unwrap().len(), 2);
+        clock.tick(1_500);
+        assert_eq!(&deps.sent.lock().unwrap()[2..], &[("phone".to_owned(), facts.clone()), ("other".to_owned(), facts)]);
+    }
+
+    #[test]
+    fn webrtc_fallback_waits_for_a_new_fit_instead_of_replaying_the_previous_settled_picture() {
+        let deps = Arc::new(TestDeps::default());
+        let streams = BrowserStreams::new(deps.clone(), Arc::new(TestClock::default()));
+        let fit = |width: u64| opts(Fit::Viewport(json!({"width": width, "height": 782, "deviceScaleFactor": 2})));
+        streams.subscribe("phone", "s", fit(411)).unwrap();
+        streams.publish(json!({"sessionId": "s", "seq": 1, "image": "first", "fitSettled": true}));
+        streams.set_images("phone", "s", false);
+        streams.subscribe("phone", "s", opts(Fit::Release)).unwrap();
+        streams.subscribe("phone", "s", fit(500)).unwrap();
+        streams.set_images("phone", "s", true);
+        streams.deliver_queued();
+        assert_eq!(deps.sent.lock().unwrap().len(), 1);
+        assert!(streams.awaiting_fit("phone", "s"));
+        streams.publish(json!({"sessionId": "s", "seq": 2, "image": "second", "fitSettled": true}));
+        assert_eq!(deps.sent.lock().unwrap()[1].1["image"], "second");
+        assert!(!streams.awaiting_fit("phone", "s"));
+    }
+
+    #[test]
+    fn releasing_and_acquiring_fit_each_discard_queued_and_unacknowledged_pictures() {
+        let deps = Arc::new(TestDeps::default());
+        let clock = Arc::new(TestClock::default());
+        let streams = BrowserStreams::new(deps.clone(), clock.clone());
+        let fit = |width: u64| opts(Fit::Viewport(json!({"width": width, "height": 782, "deviceScaleFactor": 2})));
+        streams.subscribe("phone", "s", fit(411)).unwrap();
+        streams.publish(json!({"sessionId": "s", "seq": 1, "image": "fitted", "fitSettled": true}));
+        streams.publish(json!({"sessionId": "s", "seq": 2, "image": "queued", "fitSettled": true}));
+        streams.subscribe("phone", "s", opts(Fit::Release)).unwrap();
+        clock.tick(1_500);
+        assert_eq!(deps.sent.lock().unwrap().len(), 1);
+        streams.publish(json!({"sessionId": "s", "seq": 3, "fitSettled": true}));
+        assert!(deps.sent.lock().unwrap()[1].1.get("image").is_none());
+        streams.publish(json!({"sessionId": "s", "seq": 4, "image": "watching", "fitSettled": true}));
+        streams.subscribe("phone", "s", fit(500)).unwrap();
+        clock.tick(1_500);
+        assert_eq!(deps.sent.lock().unwrap().len(), 2);
+        streams.publish(json!({"sessionId": "s", "seq": 5, "fitSettled": true}));
+        assert!(deps.sent.lock().unwrap()[2].1.get("image").is_none());
+        assert!(streams.awaiting_fit("phone", "s"));
     }
 
     #[test]

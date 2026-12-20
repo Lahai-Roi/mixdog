@@ -1374,17 +1374,33 @@ impl Run {
 
         self.warn_edit_syntax(trail, calls, &mut staged, &streamed).await;
 
-        self.finalize_results((calls, &was_executed), &mut staged, &tool_ms, &mut intervals, (&mut writes, &outputs, &hits), response).await;
+        let mut committed_follow_ups = Vec::with_capacity(follow_ups.len());
+        for message in follow_ups {
+            if message.source == Some(Source::Skill)
+                && (self.messages.iter().any(|m| m.source == Some(Source::Skill) && m.text() == message.text())
+                    || committed_follow_ups.iter().any(|m: &AgentMessage| m.source == Some(Source::Skill) && m.text() == message.text()))
+            {
+                continue;
+            }
+            committed_follow_ups.push(message);
+        }
+
+        self.finalize_results(
+            (calls, &was_executed),
+            (wire_calls, &committed_follow_ups),
+            &mut staged,
+            (&tool_ms, &mut intervals),
+            (&mut writes, &outputs, &hits),
+            response,
+        )
+        .await;
         for message in staged.into_iter().flatten() {
             if let (Some(id), Some(kind)) = (message.tool_call_id(), message.tool_kind) {
                 self.emit(RunEvent::ToolResult { call_id: id.to_owned(), kind });
             }
             self.push(message).await?;
         }
-        for message in follow_ups {
-            if message.source == Some(Source::Skill) && self.messages.iter().any(|m| m.source == Some(Source::Skill) && m.text() == message.text()) {
-                continue;
-            }
+        for message in committed_follow_ups {
             self.push(message).await?;
         }
         if let Some(hooks) = self.env.hooks.clone()
@@ -1405,9 +1421,9 @@ impl Run {
     async fn finalize_results(
         &mut self,
         (calls, executed): (&[ToolCall], &[bool]),
+        wire: (&[ToolCall], &[AgentMessage]),
         staged: &mut [Option<AgentMessage>],
-        tool_ms: &[i64],
-        intervals: &mut [Vec<(i64, i64)>],
+        (tool_ms, intervals): (&[i64], &mut [Vec<(i64, i64)>]),
         cache: CacheRefs<'_>,
         response: u64,
     ) {
@@ -1415,7 +1431,7 @@ impl Run {
         let indices: Vec<usize> = (0..calls.len()).filter(|i| executed[*i] && staged[*i].is_some()).collect();
         classify_error_results(calls, staged, outputs, &indices);
         self.adopt_native_tool_search(calls, staged, &indices);
-        self.offload_results(calls, staged, hits, &indices, response).await;
+        self.offload_results(calls, wire, staged, hits, &indices, response).await;
         self.trace_and_cache(calls, staged, tool_ms, intervals, (writes, outputs, hits), indices).await;
     }
 
@@ -1443,7 +1459,15 @@ impl Run {
 
     /// The per-tool and per-message offload of the executed bodies, then inline-image compaction. `response` is the
     /// model response the calls were of: the batch has moved on to the next by now.
-    async fn offload_results(&self, calls: &[ToolCall], staged: &mut [Option<AgentMessage>], hits: &[Option<ReuseKind>], indices: &[usize], response: u64) {
+    async fn offload_results(
+        &self,
+        calls: &[ToolCall],
+        (wire_calls, follow_ups): (&[ToolCall], &[AgentMessage]),
+        staged: &mut [Option<AgentMessage>],
+        hits: &[Option<ReuseKind>],
+        indices: &[usize],
+        response: u64,
+    ) {
         if let Some(store) = self.env.artifacts.clone() {
             let mut slots = Vec::new();
             let mut entries = Vec::new();
@@ -1485,6 +1509,19 @@ impl Run {
                     let body = std::mem::replace(&mut m.message.content, Content::Text(String::new().into()));
                     m.message.content = crate::offload::compact_owned_images(images.as_ref(), body).await;
                 }
+            }
+        }
+        if let Some(store) = &self.env.artifacts
+            && let Some(limit) = crate::compact::fresh::antigravity_fresh_replay_limit(self.provider.id().as_str())
+        {
+            let tail = self.env.tail.as_deref().and_then(|tail| tail.text(&self.model));
+            let steering = crate::compact::fresh::projected_fresh_replay_bytes(follow_ups, tail.as_deref());
+            let cut = crate::offload::fit_antigravity_results(store.as_ref(), calls, wire_calls, staged, limit.saturating_sub(steering)).await;
+            if !self.outside
+                && !cut.is_empty()
+                && let Some(reuse) = &self.env.reuse
+            {
+                reuse.results_cut(response, &cut);
             }
         }
     }

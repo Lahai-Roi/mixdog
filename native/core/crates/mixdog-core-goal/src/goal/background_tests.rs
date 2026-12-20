@@ -3,6 +3,52 @@
 use super::runtime::{GoalConfig, GoalEnv, GoalRuntime};
 
 #[tokio::test]
+async fn an_observation_from_before_pause_or_resume_cannot_replace_the_new_timers() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = GoalConfig::new(dir.path().to_string_lossy().into_owned());
+    config.deadline_warning_ms.clear();
+    let runtime = GoalRuntime::new(config, GoalEnv::system(mixdog_rt::testing::tokens().durability_io));
+    let id = "s-observed";
+    runtime.tool_create(id, "Finish".into(), Some(600_000.0)).await.unwrap();
+    let slot = runtime.inner.slot(id);
+    let active_gen = *slot.timer_generation();
+    let active = runtime.inner.cached(&slot, id).await.unwrap();
+    runtime.control(id, serde_json::json!({ "action": "pause" })).await.unwrap();
+    runtime.inner.arm_if_current(&slot, id, active, active_gen);
+    assert!(slot.mem().heartbeat.is_none());
+    assert!(slot.mem().deadline_timer.is_none());
+    let paused_gen = *slot.timer_generation();
+    let paused = runtime.inner.cached(&slot, id).await.unwrap();
+    runtime.control(id, serde_json::json!({ "action": "resume" })).await.unwrap();
+    runtime.inner.arm_if_current(&slot, id, paused, paused_gen);
+    assert!(slot.mem().heartbeat.is_some());
+    assert!(slot.mem().deadline_timer.is_some());
+    runtime.close().await;
+}
+
+#[tokio::test]
+async fn a_beat_stops_repeating_after_the_record_is_paused_or_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = GoalConfig::new(dir.path().to_string_lossy().into_owned());
+    config.deadline_warning_ms.clear();
+    let runtime = GoalRuntime::new(config, GoalEnv::system(mixdog_rt::testing::tokens().durability_io));
+    let id = "s-beat";
+    runtime.tool_create(id, "Finish".into(), Some(600_000.0)).await.unwrap();
+    let slot = runtime.inner.slot(id);
+    let active = runtime.inner.cached(&slot, id).await.unwrap();
+    for action in ["pause", "clear"] {
+        runtime.control(id, serde_json::json!({ "action": action })).await.unwrap();
+        runtime.inner.arm_deadline(&slot, id, active.clone());
+        assert!(slot.mem().heartbeat.is_some());
+        runtime.inner.with_mutation(id, |tx| tx.beat()).await.unwrap();
+        assert!(slot.mem().heartbeat.is_none());
+        assert!(slot.mem().deadline_timer.is_none());
+        assert!(slot.mem().anchor.is_none());
+    }
+    runtime.close().await;
+}
+
+#[tokio::test]
 async fn snapshot_probes_allocate_no_slots_and_unloaded_or_deleted_sessions_release_theirs() {
     let dir = tempfile::tempdir().expect("tempdir");
     let runtime = GoalRuntime::new(GoalConfig::new(dir.path().to_string_lossy().into_owned()), GoalEnv::system(mixdog_rt::testing::tokens().durability_io));

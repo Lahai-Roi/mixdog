@@ -438,7 +438,6 @@ impl Inner {
     /// the user picked. A sealed turn undoes its change record (state included); a running one its
     /// tracker's own segments.
     async fn revert_latest_turn_unlocked(self: &Arc<Self>, worktree: &str, owner: &str, file: Option<&str>, expected: &str) -> Result<Restored, ReviewError> {
-        self.reconcile_startup_recovery().await;
         let tracker = self.tracker_of(owner);
         if let Some(t) = &tracker {
             assert_checkpoint_matches(expected, &t.meta.checkpoint_id)?;
@@ -504,6 +503,7 @@ impl Inner {
         let inner = self.clone();
         let (worktree_owned, file_owned, expected_owned) = (worktree.to_owned(), file.map(str::to_owned), expected.to_owned());
         let owner_for_task = owner.clone();
+        self.reconcile_startup_recovery().await;
         self.serialize_mutation(&owner, async move {
             let _root_guard = inner.enter_root_op_async(&worktree_owned).await;
             // A seal still freezing would record the pre-restore state after this.
@@ -548,8 +548,8 @@ impl Inner {
         let file = file.map(str::to_owned);
         let inner = self.clone();
         let owner2 = owner.clone();
+        self.reconcile_startup_recovery().await;
         self.serialize_mutation(&owner, async move {
-            inner.reconcile_startup_recovery().await;
             if inner.session_turn_busy(&owner2) {
                 return Err(ReviewError::coded(TurnReviewErrorCode::TurnRunning, "turn changes cannot change while this session is running a turn"));
             }
@@ -634,8 +634,8 @@ impl Inner {
         }
         let inner = self.clone();
         let owner2 = owner.clone();
+        self.reconcile_startup_recovery().await;
         self.serialize_mutation(&owner, async move {
-            inner.reconcile_startup_recovery().await;
             if inner.session_turn_busy(&owner2) {
                 return Err(ReviewError::coded(TurnReviewErrorCode::TurnRunning, "change history cannot be deleted while this session is running a turn"));
             }

@@ -37,10 +37,15 @@ function isWithinRoot(root: string, path: string): boolean {
   return path === root || path.startsWith(root.endsWith(sep) ? root : root + sep);
 }
 
+/** A project-relative path with `/` separators. Only Windows reads `\` as a separator: on POSIX it is a literal filename
+ *  character, so rewriting it would address another entry. */
+export const projectRelSeparators = (relPath: string, platform: NodeJS.Platform = process.platform): string =>
+  platform === 'win32' ? relPath.replace(/\\/g, '/') : relPath;
+
 /** Traversal- and symlink-guarded absolute path for a project-relative entry. */
 export function projectEntryPathIn(root: string, relPath: string): string {
   const absoluteRoot = resolve(root);
-  const rel = String(relPath || '').replace(/\\/g, '/');
+  const rel = projectRelSeparators(String(relPath || ''));
   const target = resolve(absoluteRoot, rel);
   if (!isWithinRoot(absoluteRoot, target)) {
     throw new Error('Path is outside the project.');

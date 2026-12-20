@@ -1291,6 +1291,48 @@ async fn acceptance_5_whole_subtree_deletion_and_multi_turn_undo() {
     }
 }
 
+#[test]
+fn removal_reconciliation_requires_a_missing_parent_not_a_failed_walk() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = super::recovery_fs::capture_root(&plain(&dir.path().canonicalize().unwrap()), "tracked").unwrap();
+    let removed = || {
+        super::recovery_fs::reconcile_intent_path_on_disk(&root, "parent/created.txt", Some(("before", 6, 0)), None, None, None, None, false, 1024)
+    };
+    assert!(removed());
+    std::fs::write(dir.path().join("parent"), b"not a directory").unwrap();
+    assert!(!removed());
+}
+
+#[tokio::test]
+async fn a_cancelled_first_read_still_gates_mutations_until_startup_intents_settle() {
+    use super::recovery::{RecoveryIntentRecord, recovery_intent_path};
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let intent_path = recovery_intent_path(&data.join("turn-snapshots"), "s1", "cp1");
+    std::fs::create_dir_all(intent_path.parent().unwrap()).unwrap();
+    let intent = RecoveryIntentRecord {
+        session_id: "s1".into(),
+        checkpoint_id: "cp1".into(),
+        direction: "undo".into(),
+        root_identity: super::recovery_fs::capture_root(&plain(&dir.path().canonicalize().unwrap()), "tracked").unwrap(),
+        paths: Vec::new(),
+    };
+    std::fs::write(&intent_path, serde_json::to_vec(&intent).unwrap()).unwrap();
+    let review = review_at(&data);
+    let held = review.inner.mutations.acquire("s1").await;
+    {
+        let mut first = review.turn_changes("s1", ChangesRead { checkpoint_id: "cp1".into(), patch: false, file: None });
+        assert!(std::future::poll_fn(|cx| std::task::Poll::Ready(first.as_mut().poll(cx).is_pending())).await);
+    }
+    let mut other = review.revert_turn_changes("s2", "cp2", None, 1.0);
+    assert!(std::future::poll_fn(|cx| std::task::Poll::Ready(other.as_mut().poll(cx).is_pending())).await);
+    assert!(!review.inner.mutations.is_busy("s2"), "startup must precede even another session's mutation lock");
+    drop(held);
+    assert!(mixdog_rt::time::timeout(Duration::from_secs(60), other).await.unwrap().is_err());
+    assert!(!intent_path.exists(), "the abandoned reader did not cancel reconciliation");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn acceptance_5_crash_at_each_publication_boundary_and_second_undo_idempotent() {
     let boundaries = [

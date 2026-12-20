@@ -441,11 +441,11 @@ impl GeminiDecoder {
 
     /// `filterNativeToolCalls` + the release of the deferred calls after a clean finish.
     fn release_calls(&mut self, out: &mut Vec<StreamEvent>) {
-        // The guard filters the natives against what it recovered (`filterNativeToolCalls`); `emitGeminiToolCalls` emits
-        // each id once.
+        // The guard filters the natives against what it recovered (`filterNativeToolCalls`) without adding them to that set,
+        // so distinct native calls with equal arguments all pass; `emitGeminiToolCalls` emits each id once.
         let mut emitted = HashSet::new();
         for call in std::mem::take(&mut self.native_done) {
-            let passed = !self.leak.enabled() || self.dispatched.insert(leak::fingerprint(&call.name, &call.arguments));
+            let passed = !self.leak.enabled() || !self.dispatched.contains(&leak::fingerprint(&call.name, &call.arguments));
             if passed && emitted.insert(call.id.clone()) {
                 out.push(StreamEvent::ToolCallDone(call));
             }
@@ -718,7 +718,7 @@ impl GeminiDecoder {
         Ok(match kind {
             // A stream that ends without a finish but carried whole calls of its own, none unfinished, is a delivered turn,
             // whichever hop it is; a hop with no calls of its own is truncated, whatever calls an earlier hop gathered.
-            FinishKind::Unfinished if self.hop_whole_calls > 0 && !self.hop_incomplete_call => None,
+            FinishKind::Unfinished if self.hop_whole_calls > 0 && !self.hop_incomplete_call && !self.incomplete_call => None,
             FinishKind::Unfinished => {
                 return Err(self.retired_model().unwrap_or_else(|| truncated(&format!("{label} truncated: no finishReason"), self.exposure)));
             }
@@ -1208,6 +1208,51 @@ mod tests {
         events.extend(decoder.finish().expect("a delivered tool-use hop"));
         assert!(events.iter().any(|e| matches!(e, StreamEvent::ToolCallDone(call) if call.name == "f")));
         assert_eq!(events.last(), Some(&StreamEvent::Completed { stop: None, pricing_model: None, request_ms: None }));
+    }
+
+    #[test]
+    fn an_unfinished_call_of_an_earlier_hop_fails_a_later_whole_call_hop() {
+        let first = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"g\",\"partialArgs\":[]}}]},\"finishReason\":\"CONTINUATION\",\"continuationToken\":\"t\"}]}\n\n";
+        for finish in ["", ",\"finishReason\":\"STOP\""] {
+            let second = format!("data: {{\"candidates\":[{{\"content\":{{\"parts\":[{{\"functionCall\":{{\"name\":\"f\",\"args\":{{\"a\":1}}}}}}]}}{finish}}}]}}\n\n");
+            let mut decoder = decoder(false);
+            decoder.feed(first.as_bytes()).unwrap();
+            assert_eq!(decoder.end_hop().unwrap().1.as_deref(), Some("t"));
+            let events = decoder.feed(second.as_bytes()).unwrap();
+            assert!(!events.iter().any(|e| matches!(e, StreamEvent::ToolCallDone(_) | StreamEvent::Completed { .. })), "{finish}");
+            let err = decoder.finish().unwrap_err();
+            assert_eq!(err.transport, Some(TransportFault::TruncatedStream), "{finish}");
+        }
+    }
+
+    #[test]
+    fn the_guard_keeps_distinct_native_calls_with_equal_arguments() {
+        let wire = "data: {\"candidates\":[{\"content\":{\"parts\":[\
+            {\"functionCall\":{\"name\":\"f\",\"args\":{\"a\":1},\"id\":\"c1\"}},\
+            {\"functionCall\":{\"name\":\"f\",\"args\":{\"a\":1},\"id\":\"c2\"}},\
+            {\"functionCall\":{\"name\":\"f\",\"args\":{\"a\":1},\"id\":\"c2\"}}]},\"finishReason\":\"STOP\"}]}\n\n";
+        let events = run(&mut decoder(false).with_known_tools(["f".to_owned()].into()), wire).unwrap();
+        let ids: Vec<&str> = events.iter().filter_map(|e| if let StreamEvent::ToolCallDone(c) = e { Some(c.id.as_str()) } else { None }).collect();
+        assert_eq!(ids, ["c1", "c2"], "distinct ids pass, a repeated id is emitted once");
+        let Some(StreamEvent::ReasoningReplay(replay)) = events.iter().find(|e| matches!(e, StreamEvent::ReasoningReplay(_))) else {
+            panic!("no replay");
+        };
+        assert_eq!(replay.items["parts"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn the_guard_still_drops_a_native_call_it_recovered_from_text() {
+        let wire = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"<invoke name=\\\"f\\\"><parameter name=\\\"a\\\">1</parameter></invoke>\"},",
+            "{\"functionCall\":{\"name\":\"f\",\"args\":{\"a\":1},\"id\":\"c1\"}}]},\"finishReason\":\"STOP\"}]}\n\n"
+        );
+        let mut d = decoder(false).with_known_tools(["f".to_owned()].into());
+        let recovered = d.recovered_calls();
+        let events = run(&mut d, wire).unwrap();
+        let calls = events.iter().filter(|e| matches!(e, StreamEvent::ToolCallDone(_))).count();
+        let found = recovered.lock().unwrap().len();
+        assert_eq!(found, 1, "the text call is recovered");
+        assert_eq!(calls, 1, "the native duplicate of a recovered call is dropped");
     }
 
     /// Hops are billed in sum while the first hop's prompt and cache counts stay as the context figures.
