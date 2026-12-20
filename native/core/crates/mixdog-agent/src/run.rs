@@ -354,6 +354,25 @@ pub enum AgentError {
     PrefixMutation(String),
 }
 
+/// Normalized steering entries paired with their optional host reservation handle until injected.
+pub(crate) struct TakenSteering {
+    merged: Vec<steer::Merged>,
+    batch: Option<Box<dyn crate::env::SteerBatch>>,
+}
+
+impl TakenSteering {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.merged.is_empty()
+    }
+}
+
+fn steer_commit_error(error: crate::env::SteerCommitError) -> AgentError {
+    match error {
+        crate::env::SteerCommitError::Aborted => AgentError::Aborted,
+        crate::env::SteerCommitError::Commit(error) => AgentError::Commit(error),
+    }
+}
+
 #[derive(Debug)]
 pub struct ContextOverflow {
     pub stage: &'static str,
@@ -478,6 +497,8 @@ pub struct Run {
     pub(crate) step: crate::execution::Step,
     pub(crate) config: RunConfig,
     pub(crate) model: String,
+    /// The provider of the route a switch seated the run on; `None` while it stands on the session's own route.
+    pub(crate) route_provider: Option<String>,
     pub(crate) messages: Vec<AgentMessage>,
     pub(crate) iterations: u32,
     pub(crate) tool_calls_total: u64,
@@ -490,6 +511,8 @@ pub struct Run {
     pub(crate) first_turn_usage: Option<Usage>,
     pub(crate) response: Option<ModelResponse>,
     pub(crate) last_streamed_chars: usize,
+    /// What a failed attempt's recovery committed of its text (UTF-16 units): the rest of what it streamed is not kept.
+    pub(crate) attempt_kept_units: u64,
     pub(crate) context_overflow_retry_used: bool,
     pub(crate) reactive_overflow_error: Option<ProviderError>,
     pub(crate) retry: RetryStates,
@@ -698,6 +721,7 @@ impl Run {
             tools,
             tool_env,
             model,
+            route_provider: None,
             messages,
             config,
             iterations: 0,
@@ -710,6 +734,7 @@ impl Run {
             first_turn_usage: None,
             response: None,
             last_streamed_chars: 0,
+            attempt_kept_units: 0,
             context_overflow_retry_used: false,
             reactive_overflow_error: None,
             retry,
@@ -853,31 +878,70 @@ impl Run {
     }
 
     /// The normalized entries a drain yields; nothing is appended yet, so the
-    /// terminal boundary can commit the ended answer first.
-    pub(crate) async fn take_steering(&self, stage: DrainStage, max_priority: Priority) -> Result<Vec<steer::Merged>, AgentError> {
-        let drained = or_cancelled(&self.cancel, self.env.steer.drain(DrainRequest { stage, max_priority })).await.ok_or(AgentError::Aborted)?;
-        Ok(drained.iter().filter_map(steer::normalize).collect())
+    /// terminal boundary can commit the ended answer first. Dropping the handle
+    /// without injecting releases any underlying host reservation.
+    pub(crate) async fn take_steering(&self, stage: DrainStage, max_priority: Priority) -> Result<TakenSteering, AgentError> {
+        let drained = or_cancelled(&self.cancel, self.env.steer.take(DrainRequest { stage, max_priority })).await.ok_or(AgentError::Aborted)?;
+        let merged: Vec<steer::Merged> = drained.entries.iter().filter_map(steer::normalize).collect();
+        if merged.is_empty() {
+            if let Some(batch) = drained.batch {
+                batch.commit(Vec::new()).await.map_err(steer_commit_error)?;
+            }
+            return Ok(TakenSteering { merged, batch: None });
+        }
+        Ok(TakenSteering { merged, batch: drained.batch })
     }
 
-    pub(crate) async fn inject_steering(&mut self, merged: Vec<steer::Merged>, stage: DrainStage) -> Result<(), AgentError> {
-        for entry in merged {
-            let now = self.env.clock.now_ms();
-            let sink = Arc::clone(&self.env.sink);
-            let prompt = (!entry.task_notification).then(|| entry.content.clone());
-            let (message, event) = steer::inject(entry, stage, now, move || sink.message_id());
-            let queued = message.clone();
-            let ticket = self.push(message).await?;
-            if let Some(content) = prompt {
-                if queued.typed {
-                    self.env.guards.note_user_input();
-                }
-                self.pending_skill_prompts.push((content, false, queued, Some(ticket)));
+    pub(crate) async fn inject_steering(&mut self, taken: TakenSteering, stage: DrainStage) -> Result<(), AgentError> {
+        if let Some(batch) = taken.batch {
+            let mut prepared = Vec::with_capacity(taken.merged.len());
+            let mut messages = Vec::with_capacity(taken.merged.len());
+            for entry in taken.merged {
+                let now = self.env.clock.now_ms();
+                let sink = Arc::clone(&self.env.sink);
+                let prompt = (!entry.task_notification).then(|| entry.content.clone());
+                let (message, event) = steer::inject(entry, stage, now, move || sink.message_id());
+                messages.push(message.clone());
+                prepared.push((message, prompt, event));
             }
-            self.emit(RunEvent::SteerInjected(event));
+            let ticket = batch.commit(messages).await.map_err(steer_commit_error)?;
+            if let Some(ticket) = ticket {
+                self.unsaved = Some(ticket);
+            }
+            for (message, prompt, event) in prepared {
+                let queued = prompt.as_ref().map(|_| message.clone());
+                self.messages.push(message);
+                self.note_injected_steering(prompt.zip(queued), ticket, event);
+            }
+        } else {
+            for entry in taken.merged {
+                let now = self.env.clock.now_ms();
+                let sink = Arc::clone(&self.env.sink);
+                let prompt = (!entry.task_notification).then(|| entry.content.clone());
+                let (message, event) = steer::inject(entry, stage, now, move || sink.message_id());
+                let queued = prompt.as_ref().map(|_| message.clone());
+                let ticket = self.push(message).await?;
+                self.note_injected_steering(prompt.zip(queued), Some(ticket), event);
+            }
         }
         // Input taken into the turn at any boundary is new work to answer.
         self.no_tool.note_new_input();
         Ok(())
+    }
+
+    fn note_injected_steering(
+        &mut self,
+        prompt: Option<(mixdog_core_api::domain::provider::Content, AgentMessage)>,
+        ticket: Option<Ticket>,
+        event: crate::env::SteerInjected,
+    ) {
+        if let Some((content, queued)) = prompt {
+            if queued.typed {
+                self.env.guards.note_user_input();
+            }
+            self.pending_skill_prompts.push((content, false, queued, ticket));
+        }
+        self.emit(RunEvent::SteerInjected(event));
     }
 
     /// The loop. Completion, cancellation and terminal failures end it.
@@ -924,6 +988,7 @@ impl Run {
                 crate::send::SendResult::Proceed(response) => *response,
             };
             self.settle_send(&response)?;
+            self.consider_summary_prep();
             if crate::no_tool::deadline_reached(response.stop.as_ref()) {
                 return self.end_at_deadline(response).await;
             }

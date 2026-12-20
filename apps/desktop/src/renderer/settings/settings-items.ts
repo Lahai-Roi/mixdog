@@ -15,7 +15,7 @@ export const SETTINGS_ITEMS = [
   // SettingsSection type; App.openSettings reroutes it to the page.
   { value: 'workflow', label: 'Workflow', description: 'Active agent routing profile.', kind: 'open' },
   { value: 'output-style', label: 'Output style', description: 'Response tone and format.', kind: 'open' },
-  { value: 'profile', label: 'Profile', description: 'Your title and response language.', kind: 'open' },
+  { value: 'profile', label: 'Profile', description: 'Your title and experience level.', kind: 'open' },
   { value: 'theme', label: 'Theme', description: 'App color theme.', kind: 'open' },
   {
     value: 'web-search-enabled',
@@ -98,6 +98,10 @@ export type SettingsCategory =
   | 'notifications'
   | 'context'
   | 'output-style'
+  | 'harness-system'
+  | 'harness-model'
+  | 'harness-tools'
+  | 'harness-roles'
   | 'providers'
   | 'models'
   | 'git'
@@ -116,11 +120,31 @@ export type SettingsCategory =
   | 'delegation'
   | 'harness';
 
+export type HarnessSettingsCategory =
+  | 'harness-system'
+  | 'harness-model'
+  | 'harness-tools'
+  | 'output-style'
+  | 'delegation'
+  | 'harness-roles'
+  | 'harness';
+
+export type SettingsCategoryGroup = 'Basics' | 'AI behavior' | 'Integrations' | 'Harness configuration' | 'Support';
+
+// `label` entries let `scripts/i18n/source-keys.mjs` extract rail group headings without indexing arbitrary `group` fields.
+export const SETTINGS_GROUP_LABELS = {
+  Basics: { label: 'Basics' },
+  'AI behavior': { label: 'AI behavior' },
+  Integrations: { label: 'Integrations' },
+  'Harness configuration': { label: 'Harness configuration' },
+  Support: { label: 'Support' },
+} as const satisfies Record<SettingsCategoryGroup, { label: SettingsCategoryGroup }>;
+
 interface SettingsCategoryItem {
   value: SettingsCategory;
   label: string;
   /** The rail section heading; categories of one group stay adjacent. */
-  group: 'Basics' | 'AI behavior' | 'Integrations' | 'Support';
+  group: SettingsCategoryGroup;
   items: readonly SettingsItemValue[];
 }
 
@@ -161,12 +185,6 @@ export const SETTINGS_CATEGORIES = [
     group: 'Basics',
     items: ['link-preview'],
   },
-  {
-    value: 'output-style',
-    label: 'Output style',
-    group: 'AI behavior',
-    items: ['output-style'],
-  },
   // Context owns session lifecycle. The Memory master itself lives once in
   // General; curated memories are managed with their project.
   {
@@ -175,26 +193,12 @@ export const SETTINGS_CATEGORIES = [
     group: 'AI behavior',
     items: ['autocompact', 'autoclear'],
   },
-  // How sessions work: web search, instruction files, Auto reasoning.
+  // How sessions work: web search and session-level behavior.
   {
     value: 'work',
     label: 'Work style',
     group: 'AI behavior',
     items: ['web-search-enabled'],
-  },
-  // The full text of each orchestration mode (the mode itself is chosen in the composer).
-  {
-    value: 'delegation',
-    label: 'Delegation mode',
-    group: 'AI behavior',
-    items: [],
-  },
-  // Which instruction blocks the Lead gets, saved as presets (the core's harness overlay).
-  {
-    value: 'harness',
-    label: 'Core instructions & harness presets',
-    group: 'AI behavior',
-    items: [],
   },
   // Git worktrees: creation, automatic cleanup and the managed worktree list.
   {
@@ -277,6 +281,51 @@ export const SETTINGS_CATEGORIES = [
     group: 'Support',
     items: [],
   },
+  {
+    value: 'harness-system',
+    label: 'System prompt',
+    group: 'Harness configuration',
+    items: [],
+  },
+  {
+    value: 'harness-roles',
+    label: 'Role instructions',
+    group: 'Harness configuration',
+    items: [],
+  },
+  {
+    value: 'harness-tools',
+    label: 'Tool use',
+    group: 'Harness configuration',
+    items: [],
+  },
+  {
+    value: 'output-style',
+    label: 'Output style',
+    group: 'Harness configuration',
+    items: ['output-style'],
+  },
+  // The full text of each orchestration mode (the mode itself is chosen in the composer).
+  {
+    value: 'delegation',
+    label: 'Delegation mode',
+    group: 'Harness configuration',
+    items: [],
+  },
+  {
+    value: 'harness-model',
+    label: 'Model instructions',
+    group: 'Harness configuration',
+    items: [],
+  },
+  // Freedog's preset layer over the editors above: which preset each role runs on, and the request a
+  // conversation's next turn sends (the core's harness overlay). The id stays 'harness' (stored deep links).
+  {
+    value: 'harness',
+    label: 'Freedog presets',
+    group: 'Harness configuration',
+    items: [],
+  },
 ] as const satisfies ReadonlyArray<SettingsCategoryItem>;
 
 /** Device-local pages a remote surface lists under "This device" (Theme, Display)
@@ -315,7 +364,10 @@ export function settingsCategoryForSurface(
 ): SettingsCategory {
   // The retired "Themes and fonts" page now lives on the Theme page; the retired
   // "Instruction control" page split into Delegation and Output style.
-  const category = requested === 'appearance' ? 'skin' : requested === 'instructions' ? 'delegation' : requested;
+  let category: SettingsCategory;
+  if (requested === 'appearance') category = 'skin';
+  else if (requested === 'instructions') category = 'delegation';
+  else category = requested;
   if (MOVED_EXTENSION_CATEGORIES.has(category)) return 'general';
   return remote && !hostOpenAccess && LEGACY_REMOTE_HIDDEN_SETTINGS_CATEGORIES.has(category) ? 'general' : category;
 }
@@ -324,9 +376,20 @@ export function settingsCategoriesForSurface(
   remote: boolean,
   hostOpenAccess = false
 ): ReadonlyArray<SettingsCategoryItem> {
-  return remote
-    ? hostOpenAccess
-      ? REMOTE_OPEN_SETTINGS_CATEGORIES
-      : REMOTE_LEGACY_SETTINGS_CATEGORIES
-    : LOCAL_SETTINGS_CATEGORIES;
+  if (!remote) return LOCAL_SETTINGS_CATEGORIES;
+  return hostOpenAccess ? REMOTE_OPEN_SETTINGS_CATEGORIES : REMOTE_LEGACY_SETTINGS_CATEGORIES;
+}
+
+const HARNESS_CATEGORIES: ReadonlySet<string> = new Set<HarnessSettingsCategory>([
+  'harness-system',
+  'harness-model',
+  'harness-tools',
+  'output-style',
+  'delegation',
+  'harness-roles',
+  'harness',
+]);
+
+export function isHarnessCategory(category: string): category is HarnessSettingsCategory {
+  return HARNESS_CATEGORIES.has(category);
 }

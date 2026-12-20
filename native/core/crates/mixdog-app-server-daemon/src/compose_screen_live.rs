@@ -74,8 +74,9 @@ struct Feed {
 }
 
 impl Drop for Feed {
+    /// The source's read task holds it too: only a stop ends the capture.
     fn drop(&mut self) {
-        if let Some(shared) = self.shared.take() {
+        if let Some(shared) = &self.shared {
             shared.stop();
         }
     }

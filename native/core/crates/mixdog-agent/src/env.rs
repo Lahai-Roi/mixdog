@@ -99,6 +99,32 @@ pub struct SteerEntry {
     pub execution: Option<JsonValue>,
 }
 
+/// Failure while atomically dequeuing a reserved steering batch and committing its rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SteerCommitError {
+    /// The run was cancelled or the reservation was revoked before committing; queued entries stay queued.
+    Aborted,
+    /// The commit failed before reaching or landing in the store; queued entries stay queued.
+    Commit(CommitError),
+}
+
+/// One-shot host reservation for a drained steering batch. Dropping without calling [`Self::commit`]
+/// releases the reservation so queued entries stay queued for later delivery.
+#[async_trait]
+pub trait SteerBatch: Send + Sync {
+    /// Atomically dequeues this batch's reserved entries and commits `messages` in order.
+    /// Implementations handle cancellation internally so a batch that already crossed the actor's
+    /// commit point is never dropped and misreported as aborted.
+    async fn commit(self: Box<Self>, messages: Vec<AgentMessage>) -> Result<Option<Ticket>, SteerCommitError>;
+}
+
+/// Entries returned by [`SteerSource::take`], paired with an optional reservation handle that commits
+/// their dequeue and transcript rows together.
+pub struct DrainedSteer {
+    pub entries: Vec<SteerEntry>,
+    pub batch: Option<Box<dyn SteerBatch>>,
+}
+
 #[async_trait]
 pub trait SteerSource: Send + Sync {
     async fn wait_for_send_now(&self) {
@@ -108,6 +134,12 @@ pub trait SteerSource: Send + Sync {
     /// Takes the queued input for this boundary from the session actor, which
     /// owns the queue; the loop races the call against the run token.
     async fn drain(&self, request: DrainRequest) -> Vec<SteerEntry>;
+
+    /// Takes the queued input for this boundary, optionally keeping entries reserved until
+    /// [`SteerBatch::commit`] dequeues them and commits their transcript rows together.
+    async fn take(&self, request: DrainRequest) -> DrainedSteer {
+        DrainedSteer { entries: self.drain(request).await, batch: None }
+    }
 }
 
 /// Explicit skill selection (`prepareExplicitSkills`) for the turn's own prompt (`initial`) and for typed
@@ -425,13 +457,15 @@ pub enum RunEvent {
         id: u64,
     },
     /// The summary model's usage of a compaction pass (`accumulateCompactUsage`): one usage report of the turn,
-    /// at the loop's next iteration index, with the reasoning figure `reasoningUsage(usage)` reads of it.
+    /// at the loop's next iteration index, with the reasoning figure `reasoningUsage(usage)` reads of it. `request_ms`: the
+    /// summary request's time, the `requestMs` of a model call.
     CompactUsage {
         iteration: u32,
         usage: Usage,
         reasoning_tokens: Option<u64>,
         reasoning_tokens_complete: bool,
         input_excludes_cache: bool,
+        request_ms: u64,
     },
     /// A call that ran settled (Node's early notice, `notifyEarlyResult`: `onToolResult` with `__earlyNotify`), the
     /// instant it does and in completion order, before its result commits in call order: the UI's live row and the
@@ -469,6 +503,14 @@ pub enum RunEvent {
     ToolCallArgsPreview {
         id: String,
         preview: serde_json::Value,
+    },
+    /// A fragment of a tool call's arguments streamed ([`StreamEvent::ToolCallArgsDelta`]), its length in UTF-16 units: output
+    /// the turn's live count estimates. Display only.
+    ToolArgsStreamed(u64),
+    /// A failed attempt of a model call is not kept: what it streamed is streamed again or not at all, save `kept_units`
+    /// (UTF-16 units) of text its recovery committed. Raised once its recovery is decided, before the next attempt.
+    AttemptDiscarded {
+        kept_units: u64,
     },
     /// `onToolPhaseStarted` / `onToolPhaseCompleted` (`tool-phase.mjs:54`, `:95`): the batch's calls run once the
     /// assistant message that carries them is committed, and are all settled.
@@ -586,12 +628,15 @@ pub enum CommitError {
     /// The attachment read the message's classification needs never ran, for the lane's reason: nothing
     /// was queued.
     StoreUnavailable(crate::compact::blob_reads::StoreUnavailable),
+    /// The host could not persist the commit atomically; queued input was left untouched.
+    NotApplied,
 }
 
 impl std::fmt::Display for CommitError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::StoreUnavailable(unavailable) => write!(f, "{unavailable}; the message was not committed"),
+            Self::NotApplied => write!(f, "the message could not be saved, so it was not committed"),
         }
     }
 }
@@ -659,6 +704,9 @@ pub trait TranscriptSink: Send + Sync {
         true
     }
 }
+
+/// Why a held summary was not swapped in: the compactor, or the route's replay, cannot lay one out.
+pub const SWAP_UNSUPPORTED: &str = "swap_unsupported";
 
 pub struct CompactRequest<'a> {
     pub messages: &'a [AgentMessage],
@@ -871,6 +919,41 @@ pub trait Compactor: Send + Sync {
         let _ = seated;
         None
     }
+
+    /// The session's background summary, when its summaries can be written ahead of the trigger.
+    fn summary_prep(&self) -> Option<Arc<crate::compact::prep::SummaryPrep>> {
+        None
+    }
+
+    /// `Ok` when a summary written now would fork the session's warm cached request; else the skip reason.
+    fn can_prepare_summary(&self) -> Result<(), &'static str> {
+        Err(SWAP_UNSUPPORTED)
+    }
+
+    /// A compactor whose summary forks the request settled now, for a background summary written later; `None` when it
+    /// writes none.
+    fn pin_summary(&self) -> Option<Arc<dyn Compactor>> {
+        None
+    }
+
+    /// The summary of `messages` written by a fork of the session's warm cached request only; `None` when no fork can
+    /// write it. Cancel-safe.
+    async fn prepare_summary(
+        &self,
+        messages: &[AgentMessage],
+        budget_tokens: u64,
+        spent: Option<&SummarySpendLog>,
+    ) -> Option<Result<crate::compact::compactor::Handoff, CompactError>> {
+        let _ = (messages, budget_tokens, spent);
+        None
+    }
+
+    /// [`Self::compact`] with a held summary of the conversation before `prepared.anchor`, the messages from there kept
+    /// verbatim. A compactor that cannot swap one in fails with [`SWAP_UNSUPPORTED`], and the pass writes its own.
+    async fn compact_prepared(&self, request: CompactRequest<'_>, prepared: &crate::compact::prep::PreparedSummary) -> Result<CompactOutput, CompactError> {
+        let _ = (request, prepared);
+        Err(CompactError::Failed(SWAP_UNSUPPORTED.to_owned()))
+    }
 }
 
 /// The route a run moved to (`advanceAgentRoute`): the session header as the hop wrote it, and the compaction settings
@@ -1008,6 +1091,11 @@ pub trait RouteFallback: Send + Sync {
         let _ = last_usage;
         Ok(None)
     }
+
+    /// The run's transcript was just rewritten (a compaction), so the request about to be built writes the prompt cache
+    /// anew on whatever route takes it: a move the host held back to keep the old cache may be taken at the next
+    /// [`Self::reconsider`].
+    fn cache_broke(&self) {}
 
     /// `routeUsageSegments` at the end of the turn: the turn's usage split per model when the
     /// route switched mid-turn (empty when it did not). `current` is the model the turn ended on.
@@ -1219,7 +1307,13 @@ pub trait Reactions: Send + Sync {
 /// The per-request tail reminder text for the session's route, if any rule
 /// matches. It is appended to the request only and never stored as a message.
 pub trait TailReminder: Send + Sync {
-    fn text(&self, model: &str) -> Option<String>;
+    /// `provider` is the route's when the run was seated on another route than the session's own (a fallback hop);
+    /// `None` is the session's provider.
+    fn route_text(&self, provider: Option<&str>, model: &str) -> Option<String>;
+
+    fn text(&self, model: &str) -> Option<String> {
+        self.route_text(None, model)
+    }
 }
 
 /// The run's session MCP catalog (Node `refreshDeferredMcpToolCatalog(session)`): the connected names,
@@ -1345,6 +1439,10 @@ pub trait GateSession: Send + Sync {
     fn live_setting_denied(&self) -> Vec<String> {
         Vec::new()
     }
+    /// Arbitrary tools switched off by `harness.json` `disabledTools` right now.
+    fn live_harness_disabled(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// `ApprovalGate` seen from the loop: while the person decides the run is waiting on them
@@ -1432,6 +1530,7 @@ impl PolicyGate {
     fn live_surface(&self) -> mixdog_tools::policy::SessionSurface {
         let mut surface = self.session.surface();
         surface.live_feature_denied = Some(self.session.live_setting_denied());
+        surface.live_harness_disabled = Some(self.session.live_harness_disabled());
         surface
     }
 
@@ -1441,6 +1540,7 @@ impl PolicyGate {
         surface.connector_disabled = self.connectors.disabled(&self.session.connector_agent_id(), name);
         surface.project_disabled = self.connectors.project_disabled(&self.thread_id, name);
         surface.live_feature_denied = Some(self.session.live_setting_denied());
+        surface.live_harness_disabled = Some(self.session.live_harness_disabled());
         surface
     }
     /// Whether the session runs `name` with `args` from `cwd` without asking anyone

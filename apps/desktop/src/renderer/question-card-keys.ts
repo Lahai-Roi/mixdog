@@ -1,5 +1,5 @@
-import { ownScrollWrites } from './own-scroll-writes';
 import { modalDialogPresented } from './surface-input-focus';
+import { transcriptDockInset } from './transcript-list-dock-inset';
 
 const cards = new Set<HTMLElement>();
 let lastPane: Element | null = null;
@@ -9,8 +9,27 @@ const rememberPane = (event: Event) => {
   lastPane = paneOf(event.target) ?? lastPane;
 };
 
+/** Whether `card` lies wholly inside `viewport`'s visible area, clear of the composer dock over its bottom.
+ *  A card laid out at no size is not seen. */
+function cardFullyVisible(card: Element, viewport: HTMLElement): boolean {
+  const box = card.getBoundingClientRect();
+  const view = viewport.getBoundingClientRect();
+  if (box.height === 0 || view.height === 0) return false;
+  return box.top >= view.top && box.bottom <= view.bottom - transcriptDockInset(viewport);
+}
+
+/** Whether `card` sits inside a transcript whose reader has scrolled away from the tail and out of the card's sight. */
+export const cardScrolledAway = (card: Element): boolean => {
+  const viewport = card.closest<HTMLElement>('.transcript[data-following="false"]');
+  return viewport !== null && !cardFullyVisible(card, viewport);
+};
+
+const cardReachable = (card: HTMLElement, active: Element | null): boolean =>
+  !cardScrolledAway(card) || Boolean(active && card.contains(active));
+
 /** Whether `card` is the one card that answers keys, with focus on `active`. */
 export function ownsKeyboard(card: HTMLElement, active: Element | null = document.activeElement): boolean {
+  if (!cardReachable(card, active)) return false;
   // Focus in a dialog or anywhere outside the card's conversation (and outside
   // every pane) belongs to that surface. A single-pane layout has no pane
   // element, so the conversation is the scope there.
@@ -20,9 +39,10 @@ export function ownsKeyboard(card: HTMLElement, active: Element | null = documen
   // while closed; only a presented dialog owns the keyboard.
   if (modalDialogPresented() || document.querySelector('dialog[open]')) return false;
   const cardPane = paneOf(card);
-  const peers = [...cards].filter((other) => paneOf(other) === cardPane);
+  const reachable = [...cards].filter((other) => cardReachable(other, active));
+  const peers = reachable.filter((other) => paneOf(other) === cardPane);
   const pane = lastPane ?? paneOf(active);
-  if (pane ? pane !== cardPane : peers.length !== cards.size) return false;
+  if (pane ? pane !== cardPane : peers.length !== reachable.length) return false;
   return peers.at(-1) === card;
 }
 
@@ -70,9 +90,8 @@ export function bindCardKeys(card: HTMLElement, onKeyDown: (event: globalThis.Ke
 /** Focus a new card when nothing else holds focus, so its shortcuts work at
  *  once; a user typing in the composer keeps the caret. */
 export function focusCardWhenIdle(card: HTMLElement): void {
+  if (cardScrolledAway(card)) return;
   const active = document.activeElement;
   if (active && active !== document.body) return;
   card.focus({ preventScroll: true });
-  // Long tool output above can leave the new card below the fold.
-  ownScrollWrites(card, () => card.scrollIntoView({ block: 'nearest' }));
 }

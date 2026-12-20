@@ -33,12 +33,43 @@ fn lexically_normalized(path: &Path) -> PathBuf {
     out
 }
 
+/// A marker as the file system holds it: one whose existence cannot be told counts as missing.
 #[allow(clippy::disallowed_methods, reason = "runs inside the lane job of `resolve_project_id`")]
-fn find_marker_root(start: &Path) -> Option<PathBuf> {
-    let mut dir = start.to_path_buf();
+fn read_marker(path: &Path) -> MarkerRead {
+    if !path.try_exists().unwrap_or(false) {
+        return MarkerRead::Missing;
+    }
+    std::fs::read(path).map_or(MarkerRead::Unreadable, MarkerRead::Present)
+}
+
+fn parse_project_id(raw: &str) -> Option<String> {
+    let content = if holds_no_data(raw) { "" } else { js_trim(raw) };
+    (!content.is_empty() && content.to_lowercase() != "common").then(|| content.to_owned())
+}
+
+/// Result of probing a single `.mixdog/project.id` marker path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MarkerRead {
+    /// No marker exists at this path; continue walking ancestor directories.
+    Missing,
+    /// A marker exists and its bytes were read.
+    Present(Vec<u8>),
+    /// A marker exists at this path but could not be read; stop walking and return COMMON (`None`).
+    Unreadable,
+}
+
+/// Resolves the project id declared for `cwd` through `read` (for snapshot-backed prompt assembly),
+/// walking upward from lexically normalized `cwd` for `.mixdog/project.id`.
+/// Stops at the nearest existing marker, returning `None` (COMMON) when that marker is unreadable,
+/// matching [`resolve_project_id`].
+pub fn resolve_project_id_with(cwd: &Path, read: impl Fn(&Path) -> MarkerRead) -> Option<String> {
+    let absolute = if cwd.is_absolute() { cwd.to_path_buf() } else { std::env::current_dir().ok()?.join(cwd) };
+    let mut dir = lexically_normalized(&absolute);
     loop {
-        if dir.join(".mixdog").join("project.id").try_exists().unwrap_or(false) {
-            return Some(dir);
+        match read(&dir.join(".mixdog").join("project.id")) {
+            MarkerRead::Present(bytes) => return std::str::from_utf8(&bytes).ok().and_then(parse_project_id),
+            MarkerRead::Unreadable => return None,
+            MarkerRead::Missing => {}
         }
         if !dir.pop() {
             return None;
@@ -52,14 +83,7 @@ fn find_marker_root(start: &Path) -> Option<PathBuf> {
 pub async fn resolve_project_id(lane: DurabilityIo, cwd: &Path) -> std::io::Result<Option<String>> {
     // `path.resolve`: a relative path is taken from the current directory before its `..` are folded.
     let absolute = if cwd.is_absolute() { cwd.to_path_buf() } else { std::env::current_dir()?.join(cwd) };
-    let cwd = lexically_normalized(&absolute);
-    on_lane(lane, move || {
-        let root = find_marker_root(&cwd)?;
-        let raw = std::fs::read_to_string(root.join(".mixdog").join("project.id")).ok()?;
-        let content = if holds_no_data(&raw) { "" } else { js_trim(&raw) };
-        (!content.is_empty() && content.to_lowercase() != "common").then(|| content.to_owned())
-    })
-    .await
+    on_lane(lane, move || resolve_project_id_with(&absolute, read_marker)).await
 }
 
 /// Project classification for a call: the explicit `cwd` when given, else the
@@ -128,5 +152,30 @@ mod tests {
         let _refused = mixdog_rt::testing::refuse_jobs_on_this_thread();
         assert!(resolve_project_id(lane, dir.path()).await.is_err());
         assert!(resolve_project_scope(lane, dir.path().to_str(), None).await.is_err());
+    }
+
+    #[test]
+    fn resolve_project_id_with_stops_at_unreadable_child_marker_instead_of_climbing() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("parent");
+        let child = parent.join("child");
+        let nested = child.join("sub");
+        let parent_marker = parent.join(".mixdog").join("project.id");
+        let child_marker = child.join(".mixdog").join("project.id");
+
+        let found = resolve_project_id_with(&nested, |path| {
+            if path == child_marker {
+                MarkerRead::Unreadable
+            } else if path == parent_marker {
+                MarkerRead::Present(b"parent-proj\n".to_vec())
+            } else {
+                MarkerRead::Missing
+            }
+        });
+        assert_eq!(found, None, "unreadable nearest marker must return COMMON without reading parent");
+
+        let fallback =
+            resolve_project_id_with(&nested, |path| if path == parent_marker { MarkerRead::Present(b"parent-proj\n".to_vec()) } else { MarkerRead::Missing });
+        assert_eq!(fallback.as_deref(), Some("parent-proj"));
     }
 }

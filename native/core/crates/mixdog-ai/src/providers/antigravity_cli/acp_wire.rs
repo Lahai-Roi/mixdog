@@ -18,10 +18,12 @@ use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
 use std::time::Duration;
+use std::time::SystemTime;
 
 use mixdog_core_api::domain::provider::DeliveryState;
 use mixdog_core_api::domain::provider::ErrorKind;
 use mixdog_core_api::domain::provider::ProviderError;
+use mixdog_core_api::domain::provider::QuotaScope;
 use mixdog_core_api::domain::provider::Usage;
 use regex::Regex;
 use serde::Deserialize;
@@ -83,11 +85,17 @@ static RE_INBAND_QUOTA_DIAGNOSTIC: LazyLock<Regex> = LazyLock::new(|| {
         r"|(?:http|code|status)\s+429(?:\s+(?:too many requests|\(too many requests\)))?",
         r"|429\s+too many requests",
         r"|(?:(?:http|api|provider|upstream)\s+)?(?:error|request failed)\s*\((?:code|status)\s*429\)(?: from upstream)?",
-        r"|(?:(?:(?:individual|model)\s+)?quota\s+(?:reached|exhausted)|usage limit reached)(?:\.\s+resets (?:in|at) [^\n]+)?",
+        r"|(?:(?:(?:individual|model|third-party|weekly)\s+)?quota\s+(?:reached|exhausted)|(?:5-hour|weekly)\s+(?:third-party\s+)?(?:(?:usage|quota)\s+)?limit reached|(?:third-party\s+)?(?:usage|quota)\s+limit reached|you have exhausted your (?:quota|capacity) on this model)(?:\.\s+[^\n]+)?",
         r")(?:\.|\s*:\s*[^\n]+)?$",
     ))
     .expect("valid regex")
 });
+static RE_PLAN_QUOTA: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(?:(?:individual|model|third-party|weekly)\s+quota\s+(?:reached|exhausted)|(?:5-hour|weekly)\s+(?:third-party\s+)?(?:(?:usage|quota)\s+)?limit\s+reached|quota\s+limit\s+reached|you have exhausted your quota on this model)\b")
+        .expect("valid regex")
+});
+static RE_RESET_IN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bresets?\s+in\s+([^.\n]+)").expect("valid regex"));
+static RE_RESET_PART: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"([0-9]+)\s*(days?|hours?|minutes?|seconds?|d|h|m|s)").expect("valid regex"));
 static RE_INBAND_CONTEXT_OVERFLOW_DIAGNOSTIC: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)^(?:(?:(?:(?:http|api|provider|upstream)\s+)?error|invalid_argument|invalid_request_error|bad_request|failed_precondition|request failed)(?:\s*\([^)\n]*\))?\s*:\s*)*",
@@ -2020,11 +2028,14 @@ fn is_classified_provider_error(detail: &str) -> bool {
         || is_inband_context_overflow_diagnostic(detail)
         || is_disabled_reply(&lower)
         || is_auth_error_text(detail)
-        || lower.contains("session not found")
-        || lower.contains("failed to rebuild agent")
-        || lower.contains("session is unknown")
+        || is_lost_session_text(&lower)
         || lower.contains("code 503")
         || lower.contains("code 529")
+}
+
+/// `lower`: the lowercased message.
+fn is_lost_session_text(lower: &str) -> bool {
+    lower.contains("session not found") || lower.contains("failed to rebuild agent") || lower.contains("session is unknown")
 }
 
 fn is_disabled_reply(text: &str) -> bool {
@@ -2099,7 +2110,7 @@ pub enum AcpSessionError {
 /// Classification runs on the full internal text before sanitizing the surfaced diagnostic message.
 pub fn classify_acp_error(message: &str, rpc_code: Option<i64>) -> AcpSessionError {
     let lower = message.to_ascii_lowercase();
-    if rpc_code == Some(-32002) || lower.contains("session not found") || lower.contains("failed to rebuild agent") || lower.contains("session is unknown") {
+    if rpc_code == Some(-32002) || is_lost_session_text(&lower) {
         return AcpSessionError::LostSession(sanitize_diagnostic(message));
     }
     AcpSessionError::Provider(classify_provider_error(message, &lower, None))
@@ -2215,6 +2226,17 @@ fn classify_provider_error(message: &str, lower: &str, status: Option<i64>) -> P
         return err;
     }
 
+    if is_plan_quota_text(message) {
+        let mut err = ProviderError::new(ErrorKind::QuotaExhausted, DeliveryState::Accepted);
+        err.status = Some(429);
+        err.code = Some("QUOTA_EXHAUSTED".to_owned());
+        err.quota_scope = Some(QuotaScope::Plan);
+        err.reset_at = quota_reset_in(message).map(|wait| SystemTime::now() + wait);
+        err.should_retry = Some(false);
+        err.message = safe_message;
+        return err;
+    }
+
     if status == Some(429) || is_rate_limit_text(message) {
         let mut err = ProviderError::new(ErrorKind::RateLimited, DeliveryState::Accepted);
         err.status = Some(429);
@@ -2262,12 +2284,31 @@ fn is_context_overflow_text(text: &str) -> bool {
 
 fn is_rate_limit_text(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    is_inband_quota_diagnostic(text)
-        || lower.contains("resource_exhausted")
-        || lower.contains("code 429")
-        || lower.contains("too many requests")
-        || lower.contains("quota reached")
-        || lower.contains("usage limit reached")
+    is_inband_quota_diagnostic(text) || lower.contains("resource_exhausted") || lower.contains("code 429") || lower.contains("too many requests")
+}
+
+/// The plan's own allowance ran out (`Individual quota reached`, `Third-party quota reached`, `Usage Limit Reached`), as
+/// opposed to a per-minute throttle: retrying on the same sign-in cannot help before its reset.
+fn is_plan_quota_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    RE_PLAN_QUOTA.is_match(&lower) || lower.contains("usage limit reached")
+}
+
+/// The countdown a plan-quota notice names: `Resets in 4h10m37s`, `Your limit will reset in 3 days`.
+fn quota_reset_in(text: &str) -> Option<Duration> {
+    let lower = text.to_ascii_lowercase();
+    let span = RE_RESET_IN.captures(&lower)?.get(1)?.as_str();
+    let mut seconds = 0u64;
+    for part in RE_RESET_PART.captures_iter(span) {
+        let n: u64 = part[1].parse().ok()?;
+        seconds += n * match &part[2] {
+            unit if unit.starts_with('d') => 86_400,
+            unit if unit.starts_with('h') => 3_600,
+            unit if unit.starts_with('m') => 60,
+            _ => 1,
+        };
+    }
+    (seconds > 0).then(|| Duration::from_secs(seconds))
 }
 
 fn is_auth_error_text(text: &str) -> bool {
@@ -3005,13 +3046,7 @@ mod tests {
 
     #[test]
     fn classify_acp_error_maps_rate_limit_auth_and_lost_session() {
-        for msg in [
-            "RESOURCE_EXHAUSTED: rate limit exceeded",
-            "HTTP error (code 429) from upstream",
-            "429 Too Many Requests",
-            "Individual quota reached. Resets in 10m.",
-            "Usage Limit Reached\n\nYou have reached your current quota for this period.",
-        ] {
+        for msg in ["RESOURCE_EXHAUSTED: rate limit exceeded", "HTTP error (code 429) from upstream", "429 Too Many Requests"] {
             match classify_acp_error(msg, None) {
                 AcpSessionError::Provider(err) => {
                     assert_eq!(err.kind, ErrorKind::RateLimited, "msg={msg}");
@@ -3019,6 +3054,35 @@ mod tests {
                     assert_eq!(err.should_retry, Some(true), "msg={msg}");
                 }
                 other => panic!("expected RateLimited for {msg}, got {other:?}"),
+            }
+        }
+
+        let before = SystemTime::now();
+        for (msg, reset) in [
+            ("Individual quota reached. Resets in 4h10m37s.", Some(Duration::from_secs(4 * 3600 + 10 * 60 + 37))),
+            (
+                "Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 158h37m19s.",
+                Some(Duration::from_secs(158 * 3600 + 37 * 60 + 19)),
+            ),
+            ("Individual quota reached. Resets in 10m.", Some(Duration::from_secs(600))),
+            (
+                "Usage Limit Reached\n\nYou have reached your current quota for this period. Your limit will reset in 3 days.",
+                Some(Duration::from_secs(3 * 86_400)),
+            ),
+            ("Usage Limit Reached\n\nYou have reached your current quota for this period.", None),
+        ] {
+            match classify_acp_error(msg, None) {
+                AcpSessionError::Provider(err) => {
+                    assert_eq!((err.kind, err.quota_scope, err.should_retry), (ErrorKind::QuotaExhausted, Some(QuotaScope::Plan), Some(false)), "msg={msg}");
+                    let named = err.reset_at.map(|at| at.duration_since(before).unwrap());
+                    match reset {
+                        Some(reset) => {
+                            assert!(named.is_some_and(|named| named >= reset && named < reset + Duration::from_secs(5)), "msg={msg} named={named:?}")
+                        }
+                        None => assert_eq!(named, None, "msg={msg}"),
+                    }
+                }
+                other => panic!("expected QuotaExhausted for {msg}, got {other:?}"),
             }
         }
 
@@ -3414,11 +3478,27 @@ mod tests {
 
     #[test]
     fn trailing_notice_hold_surfaces_final_quota_warning_even_with_usage_while_keeping_ordinary_notices() {
-        for (chunks, expected_detail) in [
-            (vec!["\n⚠ Individual quota reached. Resets in 4h.\n"], "Individual quota reached. Resets in 4h."),
-            (vec!["⚠ ", "RESOURCE_EXHAUSTED (code 429): quota exceeded"], "RESOURCE_EXHAUSTED (code 429): quota exceeded"),
-            (vec!["⚠ HTTP 429 Too Many Requests: quota exhausted"], "HTTP 429 Too Many Requests: quota exhausted"),
-            (vec!["⚠ HTTP error (code 429) from upstream"], "HTTP error (code 429) from upstream"),
+        for (chunks, expected_detail, expected_kind) in [
+            (vec!["\n⚠ Individual quota reached. Resets in 4h.\n"], "Individual quota reached. Resets in 4h.", ErrorKind::QuotaExhausted),
+            (
+                vec![
+                    "\n⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 158h37m19s.\n",
+                ],
+                "Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 158h37m19s.",
+                ErrorKind::QuotaExhausted,
+            ),
+            (
+                vec!["\n⚠ 5-hour third-party usage limit reached. Resets in 2h.\n"],
+                "5-hour third-party usage limit reached. Resets in 2h.",
+                ErrorKind::QuotaExhausted,
+            ),
+            (vec!["\n⚠ 5-hour third-party limit reached. Resets in 2h.\n"], "5-hour third-party limit reached. Resets in 2h.", ErrorKind::QuotaExhausted),
+            (vec!["\n⚠ Weekly limit reached. Resets in 2d.\n"], "Weekly limit reached. Resets in 2d.", ErrorKind::QuotaExhausted),
+            (vec!["\n⚠ You have exhausted your quota on this model.\n"], "You have exhausted your quota on this model.", ErrorKind::QuotaExhausted),
+            (vec!["\n⚠ You have exhausted your capacity on this model.\n"], "You have exhausted your capacity on this model.", ErrorKind::RateLimited),
+            (vec!["⚠ ", "RESOURCE_EXHAUSTED (code 429): quota exceeded"], "RESOURCE_EXHAUSTED (code 429): quota exceeded", ErrorKind::RateLimited),
+            (vec!["⚠ HTTP 429 Too Many Requests: quota exhausted"], "HTTP 429 Too Many Requests: quota exhausted", ErrorKind::RateLimited),
+            (vec!["⚠ HTTP error (code 429) from upstream"], "HTTP error (code 429) from upstream", ErrorKind::RateLimited),
         ] {
             let mut hold = TrailingNoticeHold::new();
             for chunk in chunks {
@@ -3430,8 +3510,8 @@ mod tests {
                 "clear final quota warning must not leak as text when usage is present"
             );
             assert!(
-                matches!(classify_acp_error(expected_detail, None), AcpSessionError::Provider(err) if err.kind == ErrorKind::RateLimited),
-                "expected RateLimited for {expected_detail}"
+                matches!(classify_acp_error(expected_detail, None), AcpSessionError::Provider(err) if err.kind == expected_kind),
+                "expected {expected_kind:?} for {expected_detail}"
             );
         }
 
@@ -3445,6 +3525,8 @@ mod tests {
             "⚠ HTTP 429 (Too Many Requests) responses should be retried with backoff.",
             "⚠ This model's maximum context length is 8192 tokens, so split longer documents.",
             "⚠ Handle RESOURCE_EXHAUSTED by switching accounts.",
+            "\n⚠ Your third-party quota reached 80%; it resets in 2h.\n",
+            "⚠ agent executor error: open /tmp/x: disc quota exceeded, Status: INTERNAL",
         ] {
             for kind in [NoticeChunkKind::Text, NoticeChunkKind::Thought] {
                 for is_refusal in [false, true] {

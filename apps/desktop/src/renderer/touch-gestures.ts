@@ -201,6 +201,15 @@ export function installTouchGestures(
   };
 }
 
+/** A finished touch drag counts as a swipe once it is this long and mostly horizontal. */
+const SWIPE_DISTANCE_PX = 48;
+
+/** The direction of a finished touch drag by its travel: 1 right, -1 left, 0 not a swipe. */
+export function horizontalSwipe(dx: number, dy: number): -1 | 0 | 1 {
+  if (Math.abs(dx) < SWIPE_DISTANCE_PX || Math.abs(dx) < Math.abs(dy) * 1.5) return 0;
+  return dx > 0 ? 1 : -1;
+}
+
 /** Travel before a drag commits to horizontal (or is given up as vertical). */
 const LOCK_PX = 10;
 /** Release speed, in px/ms, that decides the snap on its own. */
@@ -259,6 +268,16 @@ function scrollsHorizontally(win: Window, element: Element): boolean {
 /** A strip a surface that owns every drag sets aside for the sheet's swipe:
  *  the phone's streamed browser page sends all its touches to the PC page. */
 const SWIPE_GRIP_SELECTOR = '[data-edge-swipe-grip]';
+/** Dispatched (cancelable, not bubbling) at a sheet that Back or its swipe
+ *  is about to close; content inside it listens on the document. Cancelled:
+ *  the content went back instead and the sheet stays open. */
+export const SHEET_BACK_EVENT = 'mixdog:sheet-back';
+
+/** Ask the content of `sheet` to go back instead of the sheet closing; true when it did. */
+export function sheetWentBack(sheet: Element | null): boolean {
+  const view = sheet?.ownerDocument.defaultView;
+  return Boolean(view && sheet && !sheet.dispatchEvent(new view.CustomEvent(SHEET_BACK_EVENT, { cancelable: true })));
+}
 
 /** True where a horizontal drag belongs to the content, not the drawers. */
 function ownsHorizontalDrag(win: Window, start: Element): boolean {
@@ -506,7 +525,8 @@ export function installEdgeSwipe(
     // The release is a sample too: a finger held still has no speed left.
     pushSample(current.samples, touch.clientX, now());
     const speed = velocityOf(current.samples) * sign(current.drawer);
-    settle(current, Math.abs(speed) >= FLING_PX_PER_MS ? speed > 0 : current.position > 0.5);
+    const open = Math.abs(speed) >= FLING_PX_PER_MS ? speed > 0 : current.position > 0.5;
+    settle(current, open || (current.base === 1 && sheetWentBack(current.element)));
   };
   // The platform took the gesture (its back swipe).
   const onCancel = (event: TouchEvent): void => {

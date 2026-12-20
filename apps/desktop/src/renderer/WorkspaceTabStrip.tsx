@@ -1,4 +1,4 @@
-import React, { type KeyboardEvent, useCallback, useEffect, useRef, useState } from 'react';
+import React, { type KeyboardEvent, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useStableEvent } from './use-stable-event';
 import { confirmSessionOpen } from './session-open-intent';
 import { Plus, X } from 'lucide-react';
@@ -236,6 +236,8 @@ export function WorkspaceTabStrip({
     activeKey,
     onSelectTab: selectTab,
     onCloseTab,
+    onReorderTab,
+    tabButton,
   });
 
   // Global Ctrl+W close shortcut (App owns the key handler). Keep this path
@@ -337,6 +339,7 @@ export function WorkspaceTabStrip({
           className={`workspace-tabs${dragScroll ? ' drag-scroll' : ''}`}
           data-slot="workspace-tabs-scroll"
           data-group-dragging={draggingGroup ? 'true' : undefined}
+          data-reordering={draggingGroup ? 'true' : undefined}
           draggable
           aria-label={t('Open tabs')}
           onKeyDown={onTabKeyDown}
@@ -412,7 +415,7 @@ export function WorkspaceTabStrip({
           {/* 15px: a ~8.8px cross on the strip's 1.5px line, on the dock toggles' own 28px plate (22-markdown.css),
               centred in this full-height hit slot. */}
           <span className="workspace-tab-new-mark">
-            <Plus size={15} aria-hidden="true" />
+            <Plus size={16} aria-hidden="true" />
           </span>
         </button>
       )}
@@ -439,12 +442,37 @@ function useWorkspaceTabCommands({
   activeKey,
   onSelectTab,
   onCloseTab,
-}: Pick<WorkspaceTabStripProps, 'tabs' | 'activeKey' | 'onSelectTab' | 'onCloseTab'>) {
+  onReorderTab,
+  tabButton,
+}: Pick<WorkspaceTabStripProps, 'tabs' | 'activeKey' | 'onSelectTab' | 'onCloseTab' | 'onReorderTab'> & {
+  tabButton(key: string): HTMLElement | null | undefined;
+}) {
+  // A tab moved by keyboard keeps the focus in its new place.
+  const focusMoved = useRef('');
+  useLayoutEffect(() => {
+    const key = focusMoved.current;
+    if (!key) return;
+    focusMoved.current = '';
+    tabButton(key)?.focus();
+  });
   return useCallback(
     (event: KeyboardEvent<HTMLElement>) => {
       // Strip-scoped commands only. Ctrl+←/→ is owned globally and traverses
       // tabs before crossing pane boundaries; Ctrl+T opens the terminal panel.
-      if ((!event.metaKey && !event.ctrlKey) || event.shiftKey || event.altKey) return;
+      if ((!event.metaKey && !event.ctrlKey) || event.altKey) return;
+      if (event.shiftKey) {
+        // Ctrl+Shift+PageUp/PageDown moves the focused tab (else the active one) one place.
+        if (event.key !== 'PageUp' && event.key !== 'PageDown') return;
+        event.preventDefault();
+        const focusedKey = (event.target as Element | null)?.closest?.<HTMLElement>('.workspace-tab')?.dataset.tabKey;
+        const key = focusedKey || activeKey;
+        const at = tabs.findIndex((tab) => tab.key === key);
+        const to = event.key === 'PageUp' ? at - 1 : at + 2;
+        if (at < 0 || to < 0 || to > tabs.length) return;
+        focusMoved.current = key;
+        onReorderTab(key, to);
+        return;
+      }
       const activeIndex = tabs.findIndex((tab) => tab.key === activeKey);
       const select = (index: number) => {
         const tab = tabs[index];
@@ -466,6 +494,6 @@ function useWorkspaceTabCommands({
 
       if (handled) event.preventDefault();
     },
-    [activeKey, onCloseTab, onSelectTab, tabs]
+    [activeKey, onCloseTab, onReorderTab, onSelectTab, tabs]
   );
 }

@@ -14,6 +14,7 @@ use mixdog_core_base::support::io_failure;
 use mixdog_core_base::support::is_js_space;
 use mixdog_core_base::support::js_trim;
 use mixdog_core_base::support::write_atomic;
+use mixdog_core_config::config::harness::normalize_rule_text as normalize_text;
 use mixdog_core_config::harness;
 use mixdog_core_config::harness::ACTIVE_ID;
 use mixdog_core_config::harness::Failure;
@@ -41,7 +42,6 @@ use super::bad_argument;
 use super::decode_file;
 use super::js_string;
 use super::locked;
-use super::normalize_text;
 
 /// A write to a shipped preset, which is read-only.
 pub(super) const READONLY: &str = "HARNESS_PRESET_READONLY";

@@ -57,6 +57,8 @@ pub fn isolated_summary_output_tokens(window: u64, compact_budget_tokens: u64) -
     ISOLATED_SUMMARY_MAX_OUTPUT_TOKENS.min(route_share).min(target_ceiling)
 }
 const COMPACTION_PROMPT_HEADROOM: f64 = 0.85;
+/// Appended after the history when an answer was cut off by the output limit.
+pub const SHORTER_SUMMARY_REQUEST: &str = "\n\n<shorter-summary>\nYour previous answer hit the output limit before it finished. Write the whole summary again from the start, at most about 2,000 words, with no reasoning or notes before it. Keep every section, above all the user's requests and who made them, the constraints and permissions quoted verbatim, the work in progress and the next step; shorten other details, code and quotations first.\n</shorter-summary>";
 /// `HANDOFF_TIMEOUT_MAX_MS` (`session/compact/constants.mjs`): the summary's deadline when the session states none.
 pub const HANDOFF_TIMEOUT_MAX_MS: u64 = 300_000;
 /// The reason `AbortSignal.timeout` aborts with: the failure of a summary past its deadline.
@@ -72,8 +74,8 @@ pub enum SummaryFailure {
     /// The call was cancelled: the abort propagates, no route is tried after it.
     Aborted,
     Failed(String),
-    /// The saved request could not be forked: nothing reached the provider, so the route is still unasked.
-    ForkUnavailable(String),
+    /// Refused locally before anything was sent: the route has not had its request.
+    NotSent,
 }
 
 /// Node `fallsToNextRoute`: a failure out of quota, unavailable to the account or naming a model
@@ -93,7 +95,8 @@ impl From<SummaryFailure> for CompactError {
         match failure {
             SummaryFailure::Overflow(text) => Self::Overflow(text),
             SummaryFailure::Aborted => Self::Aborted,
-            SummaryFailure::NextRoute(text) | SummaryFailure::Failed(text) | SummaryFailure::ForkUnavailable(text) => Self::Failed(text),
+            SummaryFailure::NextRoute(text) | SummaryFailure::Failed(text) => Self::Failed(text),
+            SummaryFailure::NotSent => Self::Failed("summary request was refused before it was sent".to_owned()),
         }
     }
 }
@@ -190,6 +193,9 @@ pub struct SummaryRoute {
     pub model: String,
     /// The window the summary request must fit.
     pub context_window: u64,
+    /// The model's whole window, which a fork of the session's own cached request must fit: the provider takes it whole
+    /// whatever share of it the session chose.
+    pub model_window: u64,
     /// Provider token-count calibration (see `providerTokenCalibration`).
     pub calibration: f64,
     pub fast: bool,
@@ -330,7 +336,7 @@ enum FailureReason {
     ProviderUnavailable,
     ProviderError,
     Aborted,
-    ForkUnavailable,
+    NotSent,
 }
 
 impl FailureReason {
@@ -340,7 +346,7 @@ impl FailureReason {
             SummaryFailure::NextRoute(_) => Self::ProviderUnavailable,
             SummaryFailure::Failed(_) => Self::ProviderError,
             SummaryFailure::Aborted => Self::Aborted,
-            SummaryFailure::ForkUnavailable(_) => Self::ForkUnavailable,
+            SummaryFailure::NotSent => Self::NotSent,
         }
     }
 
@@ -355,7 +361,7 @@ impl FailureReason {
             Self::ProviderUnavailable => "provider_unavailable",
             Self::ProviderError => "provider_error",
             Self::Aborted => "aborted",
-            Self::ForkUnavailable => "fork_unavailable",
+            Self::NotSent => "not_sent",
         }
     }
 }
@@ -1362,16 +1368,41 @@ async fn generate_fresh_handoff_summary_inner(
         max_output_tokens_at_most,
         omitted: Some((omitted, active_head.len())),
     };
-    let response = send_isolated_prompt(input, send, spent, &log).await?;
-    let accepted = accept_or_log_rejected(&response, previous.as_deref(), &active_head[omitted..], input, &log)?;
+    let first = send_isolated_prompt(input, send, spent, &log).await?;
+    let (response, accepted, usage, calls) = match accept_or_log_rejected(&first, previous.as_deref(), &active_head[omitted..], input, &log) {
+        Ok(accepted) => {
+            let usage = add_usage(None, first.usage.as_ref());
+            (first, accepted, usage, 1)
+        }
+        // An answer cut off by the output limit is asked for once more, shorter, with the same prompt ahead of the request.
+        Err(err) if err.reason == FailureReason::Rejected(RejectionKind::OutputLimit) => {
+            let shorter = format!("{prompt}{SHORTER_SUMMARY_REQUEST}");
+            let shorter_tokens = compaction_prompt_tokens(meter, &shorter);
+            let Ok(max_output_tokens_at_most) = isolated_output_cap(shorter_tokens, window_bound, false) else { return Err(err) };
+            let retry = IsolatedSend {
+                prompt: &shorter,
+                prompt_tokens: shorter_tokens,
+                call_budget: b.call_budget,
+                input_budget: b.input_budget,
+                window_bound,
+                max_output_tokens_at_most,
+                omitted: None,
+            };
+            let second = send_isolated_prompt(input, retry, spent, &log).await?;
+            let accepted = accept_or_log_rejected(&second, previous.as_deref(), &active_head[omitted..], input, &log)?;
+            let usage = add_usage(add_usage(None, first.usage.as_ref()), second.usage.as_ref());
+            (second, accepted, usage, 2)
+        }
+        Err(err) => return Err(err),
+    };
     let summary = finalize_isolated_summary(meter, rows, &head, &accepted, budget, input)?;
     Ok(Generated {
         summary,
         repaired: accepted.repaired,
         stop: response.stop,
-        usage: add_usage(None, response.usage.as_ref()),
+        usage,
         input_excludes_cache: response.input_excludes_cache,
-        calls: 1,
+        calls,
         mode: "isolated",
         duration_ms: elapsed_ms(started),
         ..Generated::default()
@@ -1470,7 +1501,7 @@ async fn summarize_on_shared_prefix_inner(
         return Ok(Forked::Fallback { reason: "different_route", spent: None, sent: false, message: None });
     }
     let started = tokio::time::Instant::now();
-    let window = (route.context_window as f64 / route.calibration).floor() as u64;
+    let window = (route.model_window as f64 / route.calibration).floor() as u64;
     if request.prompt_tokens + SUMMARY_OUTPUT_TOKENS > window {
         log_route_fallback(session, route.step.name(), Some(&route.provider_name), &route.model, RequestKind::Fork, "fork:window");
         return Ok(Forked::Fallback { reason: "window", spent: None, sent: false, message: None });
@@ -1485,7 +1516,7 @@ async fn summarize_on_shared_prefix_inner(
         prompt_tokens: request.prompt_tokens,
         call_budget: fork_budget,
         input_budget: fork_budget,
-        window: Some(route.context_window),
+        window: Some(route.model_window),
     });
     let response = match fork.send(route).await {
         Ok(response) => response,
@@ -1499,12 +1530,10 @@ async fn summarize_on_shared_prefix_inner(
                 RequestKind::Fork,
                 FailureReason::from_sender(&error).as_str(),
             );
-            let sent = !matches!(error, SummaryFailure::ForkUnavailable(_));
+            let sent = !matches!(error, SummaryFailure::NotSent);
             let message = match error {
-                SummaryFailure::NextRoute(text) | SummaryFailure::Failed(text) | SummaryFailure::Overflow(text) | SummaryFailure::ForkUnavailable(text) => {
-                    Some(text)
-                }
-                SummaryFailure::Aborted => None,
+                SummaryFailure::NextRoute(text) | SummaryFailure::Failed(text) | SummaryFailure::Overflow(text) => Some(text),
+                SummaryFailure::Aborted | SummaryFailure::NotSent => None,
             };
             return Ok(Forked::Fallback { reason: "error", spent: None, sent, message });
         }
@@ -1975,6 +2004,51 @@ mod tests {
         }
     }
 
+    /// A warm fork of `prompt_tokens` on `p`/`m` that answers with a summary; counts its sends.
+    struct WarmFork {
+        prompt_tokens: u64,
+        sends: std::sync::atomic::AtomicUsize,
+    }
+    #[async_trait]
+    impl ForkSource for WarmFork {
+        fn warm(&self) -> bool {
+            true
+        }
+        fn request(&self) -> Option<ForkRequest> {
+            Some(ForkRequest {
+                provider_name: "p".into(),
+                model: "m".into(),
+                prompt_tokens: self.prompt_tokens,
+                shared_prefix_messages: 1,
+                cache_strategy: None,
+            })
+        }
+        async fn send(&self, _: &SummaryRoute) -> Result<SummaryResponse, SummaryFailure> {
+            self.sends.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let StepReply::Ok(response) = ok_response(valid_summary("forked"), self.prompt_tokens, 500) else { unreachable!() };
+            Ok(response)
+        }
+    }
+
+    /// The fork of the session's own request fits the model's whole window, not the share the session chose: compaction
+    /// fires when the chosen window is full, and the provider still takes the fork while the model has room.
+    #[tokio::test]
+    async fn a_fork_runs_while_the_models_window_has_room_and_falls_back_once_it_is_full() {
+        let route = SummaryRoute {
+            model_window: 200_000,
+            ..RouteEntry { step: RouteStep::Session, provider: "p", model: "m", context_window: 100_000, sender: Arc::new(QueueSender::new(vec![])) }.route()
+        };
+        let input = [AgentMessage::user("go")];
+        let full_choice = WarmFork { prompt_tokens: 120_000, sends: Default::default() };
+        let forked = summarize_on_shared_prefix(&full_choice, &route, &input).await.expect("no abort");
+        assert!(!matches!(forked, Forked::Fallback { reason: "window", .. }), "the chosen window is full, the model's is not");
+        assert_eq!(full_choice.sends.load(std::sync::atomic::Ordering::SeqCst), 1, "the fork went out");
+        let full_model = WarmFork { prompt_tokens: 200_000 - SUMMARY_OUTPUT_TOKENS + 1, sends: Default::default() };
+        let forked = summarize_on_shared_prefix(&full_model, &route, &input).await.expect("no abort");
+        assert!(matches!(forked, Forked::Fallback { reason: "window", sent: false, .. }), "the model's window cannot take it");
+        assert_eq!(full_model.sends.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
     enum StepReply {
         Ok(SummaryResponse),
         Err(SummaryFailure),
@@ -2031,6 +2105,7 @@ mod tests {
                 provider_name: self.provider.into(),
                 model: self.model.into(),
                 context_window: self.context_window,
+                model_window: self.context_window,
                 calibration: 1.0,
                 fast: false,
                 effort: None,
@@ -2160,7 +2235,19 @@ mod tests {
 
         for (expected_reject, expected_stop, bad_response, expected_fallback) in cases {
             let (captured, _guard) = mixdog_rt::node_log::capture_trace();
-            let cheap = Arc::new(QueueSender::new(vec![StepReply::Ok(bad_response)]));
+            let mut replies = vec![StepReply::Ok(bad_response)];
+            if expected_reject == "output_limit" {
+                // A cut-off answer is asked for once more, shorter; cut off again, it fails the route.
+                replies.push(StepReply::Ok(SummaryResponse {
+                    text: "SECRET_TRUNCATED_SUMMARY".into(),
+                    tool_call: false,
+                    stop: Some(StopReason::MaxTokens),
+                    usage: None,
+                    input_excludes_cache: false,
+                    model: None,
+                }));
+            }
+            let cheap = Arc::new(QueueSender::new(replies));
             let session = Arc::new(QueueSender::new(vec![ok_response(valid_summary("RECOVERED_SUMMARY"), 20, 10)]));
             let resolver = StaticResolver {
                 session: Some("sess-reject-check"),
@@ -2255,6 +2342,7 @@ mod tests {
                     provider_name: "anthropic".into(),
                     model: "claude-opus-4-6".into(),
                     context_window: 1_000_000,
+                    model_window: 1_000_000,
                     calibration: 1.4,
                     fast: false,
                     effort: None,
@@ -2368,7 +2456,7 @@ mod tests {
         let resolver = StaticResolver {
             session: Some("sess-trim"),
             routes: vec![
-                RouteEntry { step: RouteStep::Maintainer, provider: "p-cheap", model: "cheap-m", context_window: 3_000, sender: cheap.clone() },
+                RouteEntry { step: RouteStep::Maintainer, provider: "p-cheap", model: "cheap-m", context_window: 4_000, sender: cheap.clone() },
                 RouteEntry { step: RouteStep::Session, provider: "p-main", model: "main-m", context_window: 4_000, sender: session.clone() },
             ],
         };
@@ -2385,6 +2473,17 @@ mod tests {
         assert!(!prompts[0].contains("MSG_ONE"), "the oldest record is what is left out");
     }
 
+    fn truncated_response(marker: &str) -> StepReply {
+        StepReply::Ok(SummaryResponse {
+            text: valid_summary(marker),
+            tool_call: false,
+            stop: Some(StopReason::MaxTokens),
+            usage: Some(Usage { input_tokens: 400, output_tokens: 99, ..Usage::default() }),
+            input_excludes_cache: false,
+            model: None,
+        })
+    }
+
     #[tokio::test]
     async fn a_route_that_answers_with_a_failure_is_not_sent_a_second_request() {
         let owner = ProviderId::from("test");
@@ -2394,26 +2493,48 @@ mod tests {
             attachments: &NoAttachments,
         };
         let messages = six_records();
-        let truncated = StepReply::Ok(SummaryResponse {
-            text: valid_summary("CUT_SHORT"),
-            tool_call: false,
-            stop: Some(StopReason::MaxTokens),
-            usage: Some(Usage { input_tokens: 400, output_tokens: 99, ..Usage::default() }),
-            input_excludes_cache: false,
-            model: None,
-        });
-        for reply in [truncated, StepReply::Err(SummaryFailure::Overflow("prompt is too long".into()))] {
-            let session = Arc::new(QueueSender::new(vec![reply]));
-            let resolver = StaticResolver {
-                session: Some("sess-once"),
-                routes: vec![RouteEntry { step: RouteStep::Session, provider: "p-main", model: "main-m", context_window: 20_000, sender: session.clone() }],
-            };
+        let session = Arc::new(QueueSender::new(vec![StepReply::Err(SummaryFailure::Overflow("prompt is too long".into()))]));
+        let resolver = StaticResolver {
+            session: Some("sess-once"),
+            routes: vec![RouteEntry { step: RouteStep::Session, provider: "p-main", model: "main-m", context_window: 20_000, sender: session.clone() }],
+        };
 
-            let outcome = summarize_on_plan(&plan_context(&fresh, &resolver, &messages), &plan(SummaryMode::Session, false)).await;
+        let outcome = summarize_on_plan(&plan_context(&fresh, &resolver, &messages), &plan(SummaryMode::Session, false)).await;
 
-            assert!(outcome.is_err());
-            assert_eq!(session.prompts().len(), 1);
-        }
+        assert!(outcome.is_err());
+        assert_eq!(session.prompts().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_summary_cut_off_by_the_output_limit_is_asked_for_once_more_shorter() {
+        let owner = ProviderId::from("test");
+        let meter = MessageMeter { media: &NoMedia, replay_owner: &owner };
+        let fresh = FreshContext {
+            tail: TailContext { meter: &meter, rows: &RawRows, archive: &NoArchive, redactor: &NoRedaction, preview: true },
+            attachments: &NoAttachments,
+        };
+        let messages = six_records();
+        let route = |sender: Arc<QueueSender>| StaticResolver {
+            session: Some("sess-shorter"),
+            routes: vec![RouteEntry { step: RouteStep::Session, provider: "p-main", model: "main-m", context_window: 20_000, sender }],
+        };
+
+        let recovered = Arc::new(QueueSender::new(vec![truncated_response("CUT_SHORT"), ok_response(valid_summary("SHORTER"), 400, 50)]));
+        let resolver = route(recovered.clone());
+        let (_, got) =
+            summarize_on_plan(&plan_context(&fresh, &resolver, &messages), &plan(SummaryMode::Session, false)).await.expect("the shorter answer is kept");
+        let prompts = recovered.prompts();
+        assert_eq!(prompts.len(), 2);
+        assert_eq!(prompts[1], format!("{}{SHORTER_SUMMARY_REQUEST}", prompts[0]), "the retry keeps the first prompt as its prefix");
+        assert!(SHORTER_SUMMARY_REQUEST.contains("2,000 words"));
+        assert!(got.summary.contains("SHORTER") && !got.summary.contains("CUT_SHORT"));
+        assert_eq!((got.calls, got.usage.as_ref().map(|u| u.output_tokens)), (2, Some(149)), "both requests are counted");
+
+        let still_cut = Arc::new(QueueSender::new(vec![truncated_response("CUT_SHORT"), truncated_response("CUT_AGAIN")]));
+        let resolver = route(still_cut.clone());
+        let outcome = summarize_on_plan(&plan_context(&fresh, &resolver, &messages), &plan(SummaryMode::Session, false)).await;
+        assert!(outcome.is_err(), "a second cut-off answer fails the route");
+        assert_eq!(still_cut.prompts().len(), 2, "the shorter request is sent once");
     }
 
     #[tokio::test]
@@ -2458,7 +2579,7 @@ mod tests {
             session: Some("sess-fallback-trimmed"),
             routes: vec![
                 RouteEntry { step: RouteStep::Maintainer, provider: "p-wide", model: "wide-m", context_window: 20_000, sender: maint.clone() },
-                RouteEntry { step: RouteStep::Session, provider: "p-main", model: "main-m", context_window: 3_000, sender: session.clone() },
+                RouteEntry { step: RouteStep::Session, provider: "p-main", model: "main-m", context_window: 4_000, sender: session.clone() },
             ],
         };
 
@@ -2488,7 +2609,7 @@ mod tests {
         let resolver = StaticResolver {
             session: Some("sess-trim-fallback"),
             routes: vec![
-                RouteEntry { step: RouteStep::Maintainer, provider: "p-cheap", model: "cheap-m", context_window: 3_000, sender: maint.clone() },
+                RouteEntry { step: RouteStep::Maintainer, provider: "p-cheap", model: "cheap-m", context_window: 4_000, sender: maint.clone() },
                 RouteEntry { step: RouteStep::Session, provider: "p-main", model: "main-m", context_window: 4_000, sender: session.clone() },
             ],
         };
@@ -2519,7 +2640,7 @@ mod tests {
         let resolver = StaticResolver {
             session: Some("sess-preserve-quota"),
             routes: vec![
-                RouteEntry { step: RouteStep::Maintainer, provider: "p-cheap", model: "cheap-m", context_window: 3_000, sender: maint.clone() },
+                RouteEntry { step: RouteStep::Maintainer, provider: "p-cheap", model: "cheap-m", context_window: 4_000, sender: maint.clone() },
                 RouteEntry { step: RouteStep::Session, provider: "p-tiny", model: "tiny-m", context_window: 100, sender: session.clone() },
             ],
         };
@@ -2533,6 +2654,46 @@ mod tests {
                 assert_eq!(route.model, "cheap-m");
             }
             other => panic!("expected maintainer RouteFailed, got {other:?}"),
+        }
+    }
+
+    struct HangingSender;
+
+    #[async_trait]
+    impl SummarySender for HangingSender {
+        async fn send(&self, _: &str, _: &str, _: &SummaryCall) -> Result<SummaryResponse, SummaryFailure> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_maintainer_timeout_is_reported_over_a_later_route_overflow() {
+        let owner = ProviderId::from("test");
+        let meter = MessageMeter { media: &NoMedia, replay_owner: &owner };
+        let fresh = FreshContext {
+            tail: TailContext { meter: &meter, rows: &RawRows, archive: &NoArchive, redactor: &NoRedaction, preview: true },
+            attachments: &NoAttachments,
+        };
+        let messages = six_records();
+        let session = Arc::new(QueueSender::new(vec![StepReply::Err(SummaryFailure::Overflow("prompt is too long".into()))]));
+        let resolver = StaticResolver {
+            session: Some("sess-timeout-first"),
+            routes: vec![
+                RouteEntry { step: RouteStep::Maintainer, provider: "p-maint", model: "maint-m", context_window: 20_000, sender: Arc::new(HangingSender) },
+                RouteEntry { step: RouteStep::Session, provider: "p-main", model: "main-m", context_window: 20_000, sender: session.clone() },
+            ],
+        };
+        let cx = SummarizeContext { timeout_ms: Some(20), ..plan_context(&fresh, &resolver, &messages) };
+
+        let err = summarize_on_plan(&cx, &plan(SummaryMode::Maintainer, false)).await.expect_err("both routes fail");
+
+        assert_eq!(session.prompts().len(), 1);
+        match err {
+            CompactError::RouteFailed(message, route) => {
+                assert_eq!(message, SUMMARY_TIMED_OUT, "the timeout alone is the cause; the later overflow is not joined to it");
+                assert_eq!(route.model, "maint-m");
+            }
+            other => panic!("expected maintainer timeout, got {other:?}"),
         }
     }
 
@@ -3095,8 +3256,8 @@ mod tests {
         let resolver = StaticResolver {
             session: Some("sess-timeout-then-unavailable"),
             routes: vec![
-                RouteEntry { step: RouteStep::Maintainer, provider: "p-cheap", model: "cheap-m", context_window: 3_000, sender: Arc::new(StalledSender) },
-                RouteEntry { step: RouteStep::Session, provider: "p-main", model: "main-m", context_window: 3_000, sender: session.clone() },
+                RouteEntry { step: RouteStep::Maintainer, provider: "p-cheap", model: "cheap-m", context_window: 20_000, sender: Arc::new(StalledSender) },
+                RouteEntry { step: RouteStep::Session, provider: "p-main", model: "main-m", context_window: 20_000, sender: session.clone() },
             ],
         };
         let cx = SummarizeContext { timeout_ms: Some(20), ..plan_context(&fresh, &resolver, &messages) };
@@ -3113,7 +3274,7 @@ mod tests {
         }
     }
 
-    /// A warm fork of the session's `p-main`/`main-m` request whose send fails with `failure`.
+    /// A warm fork of the session's `p-main`/`main-m` request whose send fails with `failure`; counts its sends.
     struct FailingFork {
         pin: Option<&'static str>,
         failure: fn() -> SummaryFailure,
@@ -3148,11 +3309,10 @@ mod tests {
         }
     }
 
-    const STALE_FORK: &str = "saved compaction request is no longer current";
     const PROVIDER_DENIED: &str = "Access denied by the provider.";
 
-    fn stale_fork() -> SummaryFailure {
-        SummaryFailure::ForkUnavailable(STALE_FORK.into())
+    fn not_sent() -> SummaryFailure {
+        SummaryFailure::NotSent
     }
 
     fn provider_denied() -> SummaryFailure {
@@ -3212,11 +3372,11 @@ mod tests {
     async fn only_a_fork_that_reached_the_provider_was_the_routes_request() {
         let messages = six_records();
         let route = main_route(Arc::new(QueueSender::new(vec![]))).route();
-        for (fork, reached, text) in [(FailingFork::new(stale_fork), false, STALE_FORK), (FailingFork::new(provider_denied), true, PROVIDER_DENIED)] {
+        for (fork, reached, text) in [(FailingFork::new(not_sent), false, None), (FailingFork::new(provider_denied), true, Some(PROVIDER_DENIED))] {
             match summarize_on_shared_prefix(&fork, &route, &messages).await {
                 Ok(Forked::Fallback { reason, spent, sent, message }) => {
                     assert_eq!((reason, sent, spent.is_none()), ("error", reached, true));
-                    assert_eq!(message.as_deref(), Some(text));
+                    assert_eq!(message.as_deref(), text);
                 }
                 _ => panic!("a failed fork falls back"),
             }
@@ -3224,8 +3384,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_session_fork_that_never_left_the_process_is_followed_by_the_isolated_request_on_that_route() {
+    async fn session_plan_with(fork: &FailingFork, session: Arc<QueueSender>) -> Result<(RouteStep, Generated), CompactError> {
         let owner = ProviderId::from("test");
         let meter = MessageMeter { media: &NoMedia, replay_owner: &owner };
         let fresh = FreshContext {
@@ -3233,12 +3392,17 @@ mod tests {
             attachments: &NoAttachments,
         };
         let messages = six_records();
-        let session = Arc::new(QueueSender::new(vec![ok_response(valid_summary("ISOLATED_AFTER_UNSENT_FORK"), 400, 50)]));
-        let resolver = StaticResolver { session: Some("sess-unsent-fork"), routes: vec![main_route(session.clone())] };
-        let fork = FailingFork::new(stale_fork);
-        let cx = SummarizeContext { fork: &fork, ..plan_context(&fresh, &resolver, &messages) };
+        let resolver = StaticResolver { session: Some("sess-fork"), routes: vec![main_route(session)] };
+        let cx = SummarizeContext { fork, ..plan_context(&fresh, &resolver, &messages) };
+        summarize_on_plan(&cx, &plan(SummaryMode::Session, true)).await
+    }
 
-        let (step, got) = summarize_on_plan(&cx, &plan(SummaryMode::Session, true)).await.expect("the isolated request summarizes");
+    #[tokio::test]
+    async fn a_session_fork_refused_before_it_was_sent_is_followed_by_the_isolated_request_on_that_route() {
+        let session = Arc::new(QueueSender::new(vec![ok_response(valid_summary("ISOLATED_AFTER_UNSENT_FORK"), 400, 50)]));
+        let fork = FailingFork::new(not_sent);
+
+        let (step, got) = session_plan_with(&fork, session.clone()).await.expect("the isolated request summarizes");
 
         assert_eq!(step, RouteStep::Session);
         assert_eq!(got.summary, valid_summary("ISOLATED_AFTER_UNSENT_FORK"));
@@ -3248,32 +3412,31 @@ mod tests {
 
     #[tokio::test]
     async fn a_session_fork_the_provider_failed_was_that_routes_request_and_no_isolated_one_follows_on_it() {
-        let owner = ProviderId::from("test");
-        let meter = MessageMeter { media: &NoMedia, replay_owner: &owner };
-        let fresh = FreshContext {
-            tail: TailContext { meter: &meter, rows: &RawRows, archive: &NoArchive, redactor: &NoRedaction, preview: true },
-            attachments: &NoAttachments,
-        };
-        let messages = six_records();
         let session = Arc::new(QueueSender::new(vec![]));
-        let resolver = StaticResolver { session: Some("sess-denied-fork"), routes: vec![main_route(session.clone())] };
         let fork = FailingFork::new(provider_denied);
-        let cx = SummarizeContext { fork: &fork, ..plan_context(&fresh, &resolver, &messages) };
 
-        let err = summarize_on_plan(&cx, &plan(SummaryMode::Session, true)).await.expect_err("the route had its request");
+        let err = session_plan_with(&fork, session.clone()).await.expect_err("the route had its request");
 
         assert_eq!((fork.sends(), session.prompts().len()), (1, 0));
         match err {
-            CompactError::RouteFailed(message, route) => {
-                assert_eq!(message, PROVIDER_DENIED);
-                assert_eq!(route.model, "main-m");
-            }
+            CompactError::RouteFailed(message, route) => assert_eq!((message.as_str(), route.model.as_str()), (PROVIDER_DENIED, "main-m")),
             other => panic!("expected the fork's route failure, got {other:?}"),
         }
     }
 
     #[tokio::test]
-    async fn a_smart_fork_first_that_never_left_the_process_leaves_the_session_route_to_the_isolated_fallback() {
+    async fn a_cancelled_session_fork_aborts_without_an_isolated_request() {
+        let session = Arc::new(QueueSender::new(vec![]));
+        let fork = FailingFork::new(|| SummaryFailure::Aborted);
+
+        let err = session_plan_with(&fork, session.clone()).await.expect_err("the cancellation propagates");
+
+        assert!(matches!(err, CompactError::Aborted), "expected CompactError::Aborted, got {err:?}");
+        assert_eq!((fork.sends(), session.prompts().len()), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn a_smart_fork_first_refused_before_it_was_sent_leaves_the_session_route_to_the_isolated_fallback() {
         let owner = ProviderId::from("test");
         let meter = MessageMeter { media: &NoMedia, replay_owner: &owner };
         let fresh = FreshContext {
@@ -3290,7 +3453,7 @@ mod tests {
                 main_route(session.clone()),
             ],
         };
-        let fork = FailingFork::new(stale_fork);
+        let fork = FailingFork::new(not_sent);
         let cx = SummarizeContext { fork: &fork, ..plan_context(&fresh, &resolver, &messages) };
         let smart = plan(SummaryMode::Smart, true);
         assert!(smart.fork_first);

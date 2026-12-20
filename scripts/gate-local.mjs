@@ -14,10 +14,11 @@
 // relay (apps/relay tests), graph (cargo test), patch (cargo test of the
 // checked-out engine), browser-import (windows-latest cargo test of the Chrome
 // importer against a fetched upstream checkout), mobile-scripts (Python
-// unittest). The gate's path
-// filtering is not applied: every check and leg always runs. Run `npm ci`
-// (root and apps/desktop) first.
-// Usage: npm run gate:local [-- --test-concurrency=<workers>]
+// unittest). Without --changed-since, every check and leg always runs. With
+// --changed-since <ref>, each test lane narrows via scripts/test.mjs (partial
+// preflight; never touches .git/mixdog-gate-passes.json). Run
+// `npm ci` (root and apps/desktop) first.
+// Usage: npm run gate:local [-- --test-concurrency=<workers>] [--changed-since <ref>]
 // (MIXDOG_TEST_CONCURRENCY also sets the pool size; default: half the cores, at most 8).
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -41,16 +42,41 @@ import { loadShardWeights, weightForFile } from './lib/weighted-shard.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const started = Date.now();
+const argv = process.argv.slice(2);
+const concurrencyArgs = [];
+const extraArgs = [];
+for (let i = 0; i < argv.length; i += 1) {
+  const arg = argv[i];
+  if (arg === '--test-concurrency' || arg.startsWith('--test-concurrency=')) {
+    if (concurrencyArgs.length) throw new Error('--test-concurrency may only be passed once');
+    concurrencyArgs.push(arg);
+    if (arg === '--test-concurrency' && i + 1 < argv.length) concurrencyArgs.push(argv[++i]);
+  } else {
+    extraArgs.push(arg);
+  }
+}
+const budget = gateTestBudget(concurrencyArgs);
+let changedSince = null;
+if (extraArgs.length) {
+  const { parseArgs } = await import('./test.mjs');
+  const parsed = parseArgs(extraArgs);
+  if (parsed.changedSince === undefined || extraArgs.length !== (extraArgs[0] === '--changed-since' ? 2 : 1)) {
+    throw new Error(`only --changed-since <ref> is supported (got: ${extraArgs.join(' ')})`);
+  }
+  changedSince = parsed.changedSince;
+}
+const isPreflight = changedSince !== null;
 function gitOutput(args) {
   const result = spawnSync('git', args, { cwd: root, encoding: 'utf8' });
   return result.status === 0 ? result.stdout.trim() : null;
 }
-// What this run tests: a pass is recorded only for a commit that was checked out clean from start to finish.
+// What this run tests: a pass is recorded only for a full run of a commit checked out clean from start to finish.
 const testedHead = gitOutput(['rev-parse', 'HEAD']);
 const testedClean = gitOutput(['status', '--porcelain']) === '';
 // From here on the commit's earlier pass stands only if this run passes: registering the run withdraws it
 // (beginGateRun), and only a passed run records it again (endGateRun), whatever ends this one.
-const runPassFile = testedHead && testedClean ? gatePassFilePath(resolveGitCommonDir(root)) : null;
+// A changed-scope preflight never touches the pass record, even on failure.
+const runPassFile = !isPreflight && testedHead && testedClean ? gatePassFilePath(resolveGitCommonDir(root)) : null;
 let runId = null;
 if (runPassFile) {
   try {
@@ -60,7 +86,6 @@ if (runPassFile) {
     process.exit(1);
   }
 }
-const budget = gateTestBudget(process.argv.slice(2));
 // Inherited by every process the gate starts (Windows and POSIX alike).
 os.setPriority(os.constants.priority.PRIORITY_BELOW_NORMAL);
 
@@ -105,24 +130,27 @@ const testLanes = [
   const [program, ...args] = command.split(/\s+/);
   if (program !== 'node')
     throw new Error(`${lane.pkg}/package.json "${lane.script}" must be a node command: ${command}`);
-  const list = spawnSync(process.execPath, [...args, '--list'], { cwd: dir, encoding: 'utf8' });
-  if (list.status !== 0) throw new Error(`${command} --list failed: ${list.stderr}`);
+  const listArgs = isPreflight ? [...args, '--changed-since', changedSince, '--list'] : [...args, '--list'];
+  const list = spawnSync(process.execPath, listArgs, { cwd: dir, encoding: 'utf8' });
+  if (list.status !== 0)
+    throw new Error(`${command} ${isPreflight ? `--changed-since ${changedSince} ` : ''}--list failed: ${list.stderr}`);
   const files = list.stdout
     .split(/\r?\n/)
     .filter(Boolean)
     .map((line) => line.replace(/^\S+\s+/, ''));
   const key = (file) => path.posix.join(lane.pkg, file);
-  const weights = lane.pkg === 'apps/desktop'
-    ? loadShardWeights('scripts/ci/desktop-shard-weights.json', lane.speed, root)
-    : null;
+  const weights =
+    lane.pkg === 'apps/desktop' ? loadShardWeights('scripts/ci/desktop-shard-weights.json', lane.speed, root) : null;
   return {
     ...lane,
     dir,
     args,
     files,
+    listStderr: isPreflight ? list.stderr : '',
     key,
     prerequisite: pre ? { dir, script: `pre${lane.script}`, command: pre } : null,
-    estimateOf: (file) => history[key(file)] ?? (weights ? weightForFile(file, weights) : DEFAULT_ESTIMATE_MS[lane.speed]),
+    estimateOf: (file) =>
+      history[key(file)] ?? (weights ? weightForFile(file, weights) : DEFAULT_ESTIMATE_MS[lane.speed]),
   };
 });
 const lanesByName = new Map(testLanes.map((lane) => [lane.name, lane]));
@@ -143,7 +171,10 @@ for (const lane of testLanes) {
   const declared = new Set(await exclusiveTestFiles(lane.files.map((file) => path.resolve(lane.dir, file))));
   lane.exclusive = lane.files.filter((file) => declared.has(path.resolve(lane.dir, file)));
 }
-const sharedLanes = testLanes.map((lane) => ({ ...lane, files: lane.files.filter((file) => !lane.exclusive.includes(file)) }));
+const sharedLanes = testLanes.map((lane) => ({
+  ...lane,
+  files: lane.files.filter((file) => !lane.exclusive.includes(file)),
+}));
 const exclusiveUnits = testLanes
   .filter((lane) => lane.exclusive.length)
   .map((lane) => ({
@@ -235,10 +266,15 @@ async function runShard(unit, fd) {
   const timings = path.join(logDir, `${unit.id}.timings.jsonl`);
   const args = [...lane.args, `--test-reporter=${TIMING_REPORTER}`, `--test-reporter-destination=${timings}`];
   fs.writeSync(fd, `\n$ (${lane.pkg}) node ${[...args, ...unit.files].join(' ')}\n`);
-  const exit = await run(process.execPath, [...args, ...unit.files], {
-    cwd: lane.dir,
-    env: { ...env, MIXDOG_GATE_BUNDLE_CACHE_DIR: path.join(resourceDir, 'bundle-cache') },
-  }, fd);
+  const exit = await run(
+    process.execPath,
+    [...args, ...unit.files],
+    {
+      cwd: lane.dir,
+      env: { ...env, MIXDOG_GATE_BUNDLE_CACHE_DIR: path.join(resourceDir, 'bundle-cache') },
+    },
+    fd
+  );
   const reported = Object.fromEntries(
     (fs.existsSync(timings) ? fs.readFileSync(timings, 'utf8') : '')
       .split('\n')
@@ -294,6 +330,12 @@ async function runUnit(unit) {
   return ok;
 }
 
+const selectedTests = testLanes.reduce((sum, lane) => sum + lane.files.length, 0);
+if (isPreflight) {
+  console.log(
+    `[gate:local] preflight (--changed-since ${changedSince}): partial run (${selectedTests} selected test file(s)); does not touch or record a full pass`
+  );
+}
 console.log(
   `[gate:local] ${units.length} units on ${budget} workers at below-normal priority; timings: ${historyPath}; logs: ${logDir}`
 );
@@ -314,11 +356,13 @@ try {
       .filter((key) => (measured[key] ?? history[key]) !== undefined)
       .map((key) => [key, measured[key] ?? history[key]])
   );
-  const saveError = historyPath && saveTimingHistory(historyPath, next);
+  const saveError = historyPath && saveTimingHistory(historyPath, isPreflight ? { ...history, ...measured } : next);
   if (saveError) console.warn(`[gate:local] warning: timings not saved (${saveError.message})`);
 }
 
-console.log('\n=== gate:local summary ===');
+console.log(
+  isPreflight ? '\n=== gate:local preflight summary (partial; NOT a full pass) ===' : '\n=== gate:local summary ==='
+);
 for (const name of laneNames) {
   const laneUnits = units.filter((unit) => unit.lane === name);
   const ran = laneUnits.filter((unit) => unit.end);
@@ -335,6 +379,24 @@ for (const name of laneNames) {
     .filter((l) => /\[failure-summary\] (?:RUN FAILED|HUNG|FAILED|FLAKY)/.test(l));
   for (const l of lines) console.log(`    ${l}`);
 }
+if (isPreflight) {
+  for (const lane of testLanes) {
+    if (!lane.files.length) console.log(`SKIP  ${lane.name}  0 selected test file(s)`);
+  }
+  if (!selectedTests) {
+    console.log(
+      `WARNING: 0 fast/slow test files selected for --changed-since ${changedSince} (only pre-checks and build/type checks ran)`
+    );
+  }
+  for (const lane of testLanes) {
+    if (!lane.listStderr) continue;
+    const text = `[gate:local] ${lane.name} (--changed-since ${changedSince}):\n${lane.listStderr}${lane.listStderr.endsWith('\n') ? '' : '\n'}`;
+    await new Promise((resolve) => process.stderr.write(text, () => resolve()));
+  }
+  console.log(
+    'Preflight scope limit: only fast/slow tests reachable via relative imports, literal file URLs, or // @test-input ran (import type is erased).'
+  );
+}
 if (notStarted.length)
   console.log(
     `Stopped after a failed ${units.find((u) => u.stopOnFail && u.ok === false).lane} check: ${notStarted.length} unit(s) not run`
@@ -345,6 +407,10 @@ console.log(
 const durationMs = Date.now() - started;
 console.log(`Total: ${(durationMs / 1000).toFixed(1)}s`);
 const allPassed = units.every((unit) => unit.ok);
+if (isPreflight) {
+  console.log(`Result: ${allPassed ? 'PREFLIGHT PASS (partial; NOT a full pass)' : 'PREFLIGHT FAIL'}`);
+  console.log('Pass record: untouched (changed-scope preflight; never writes or withdraws a full pass).');
+}
 if (runId) {
   let passed = allPassed;
   if (allPassed) {
@@ -368,4 +434,4 @@ if (runId) {
     console.warn(`[gate:local] warning: run not closed in ${runPassFile} (${error.message}); no pass recorded`);
   }
 }
-process.exit(allPassed ? 0 : 1);
+process.exitCode = allPassed ? 0 : 1;

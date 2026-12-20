@@ -44,6 +44,11 @@ pub const SUMMARY_MODES: [&str; 3] = ["smart", "maintainer", "self"];
 
 /// The longest summary deadline a user may set.
 pub const COMPACTION_TIMEOUT_MAX_MS: f64 = HOUR;
+/// Writes the summary near the trigger in the background, on the warm fork, and swaps it in at the trigger. Unset: on for
+/// Lead and chat sessions, off for delegated agents.
+pub const PRECOMPUTE_KEY: &str = "precompute";
+/// Writes the summary of an idle session shortly before its cache expires, for the auto-clear to swap in. Unset: off.
+pub const IDLE_PRECOMPUTE_KEY: &str = "idlePrecompute";
 
 /// Every spelling of the main-context buffer budget; a new representation replaces the old.
 pub const MAIN_BUFFER_KEYS: [&str; 6] = ["mainBufferTokens", "mainBuffer", "mainBufferPercent", "mainBufferPct", "mainBufferRatio", "mainBufferFraction"];
@@ -70,7 +75,7 @@ const RETIRED_FIELDS: [&str; 16] = [
 
 /// `COMPACTION_CONFIG_KEYS`: the fields of `session.compaction` the saved config owns.
 pub fn compaction_config_keys() -> Vec<&'static str> {
-    let mut keys = vec!["auto", "onModelChange", "summaryMode"];
+    let mut keys = vec!["auto", "onModelChange", "summaryMode", PRECOMPUTE_KEY, IDLE_PRECOMPUTE_KEY];
     keys.extend(RETIRED_FIELDS);
     keys.extend([
         "enabled",
@@ -130,7 +135,13 @@ fn object_of(value: Option<&Value>) -> Doc {
     value.and_then(Value::as_object).cloned().unwrap_or_default()
 }
 
-// ---- compaction ----------------------------------------------------------------------------
+/// The summary-ahead switches of a session's `compaction` section: (`precompute`, `idlePrecompute`). Unset, the summary
+/// near the trigger is on except for a delegated agent (nobody waits on it, and its compaction forks the warm cache
+/// anyway), and the idle summary before a cache expires is off.
+pub fn precompute_switches(compaction: &Doc, agent_owner: bool) -> (bool, bool) {
+    let switch = |key: &str| compaction.get(key).and_then(Value::as_bool);
+    (switch(PRECOMPUTE_KEY).unwrap_or(!agent_owner), switch(IDLE_PRECOMPUTE_KEY).unwrap_or(false))
+}
 
 /// `normalizeCompactionConfig`.
 pub fn normalize_compaction(value: Option<&Value>) -> Doc {
@@ -177,6 +188,12 @@ pub fn normalize_compaction(value: Option<&Value>) -> Doc {
         _ => "smart",
     };
     next.insert("summaryMode".into(), Value::String(mode.into()));
+    // Switches only: anything but a boolean is unset, which takes the default.
+    for key in [PRECOMPUTE_KEY, IDLE_PRECOMPUTE_KEY] {
+        if next.get(key).is_some_and(|value| !value.is_boolean()) {
+            next.shift_remove(key);
+        }
+    }
     next
 }
 
@@ -217,6 +234,19 @@ pub fn set_compaction_settings(agent: &Doc, input: &Doc) -> Result<Doc, Settings
             next.insert("timeoutMs".into(), num(ms));
         }
     }
+    // A switch is set or, with null, unset back to its default (`precompute_switches`).
+    for key in [PRECOMPUTE_KEY, IDLE_PRECOMPUTE_KEY] {
+        match input.get(key) {
+            None => {}
+            Some(Value::Bool(on)) => {
+                next.insert(key.into(), Value::Bool(*on));
+            }
+            Some(Value::Null) => {
+                next.shift_remove(key);
+            }
+            Some(_) => return Err(SettingsError(format!("usage: {key} true | false | null"))),
+        }
+    }
     if MAIN_BUFFER_KEYS.iter().any(|key| input.contains_key(*key)) {
         for old in MAIN_BUFFER_KEYS {
             next.shift_remove(old);
@@ -229,8 +259,6 @@ pub fn set_compaction_settings(agent: &Doc, input: &Doc) -> Result<Doc, Settings
     }
     Ok(normalize_compaction(Some(&Value::Object(next))))
 }
-
-// ---- auto-clear ----------------------------------------------------------------------------
 
 /// `normalizeAutoClearIdleValue`: 0 (unlimited), a window of at least a minute, or None.
 fn idle_value(value: &Value) -> Option<f64> {

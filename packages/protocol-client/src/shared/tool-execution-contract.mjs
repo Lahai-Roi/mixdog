@@ -180,6 +180,8 @@ const INTERNAL_TRANSCRIPT_CONTEXT_RE =
   /^<(?:system-reminder|skill|memory-context|mcp-instructions|available-deferred-tools|event)\b/i;
 const INTERNAL_TRANSCRIPT_SYNTHETIC_RE =
   /^(?:\[mixdog-runtime\]|A previous model worked on this task and produced the compacted handoff summary below\b|Re-attached after compaction\b|Reference files:\s)/i;
+// The quota retry's continuation (`RETRY_CONTINUE_INSTRUCTION`), which older stores keep as a plain unflagged row.
+const RETRY_CONTINUE_INSTRUCTION = 'Continue from where you left off.';
 const TRANSCRIPT_HIDDEN_CONTROL_TOOL_NAMES = new Set([
   'goal',
   'create_goal',
@@ -204,6 +206,19 @@ function normalizeTranscriptToolName(name) {
 
 export function isTranscriptHiddenControlToolName(name) {
   return TRANSCRIPT_HIDDEN_CONTROL_TOOL_NAMES.has(normalizeTranscriptToolName(name));
+}
+
+const QUESTION_TOOL_NAMES = new Set(['ask_user', 'handoff_user']);
+
+/** A question tool: the transcript draws its call as the question's own card, never as a tool row. */
+export function isQuestionToolName(name) {
+  return QUESTION_TOOL_NAMES.has(normalizeTranscriptToolName(name));
+}
+
+/** The tool a background tool call's report card ran (`task` with `args.type: 'result'` and `args.tool`), else ''. */
+export function reportedToolName(name, args) {
+  if (normalizeTranscriptToolName(name) !== 'task' || !args || typeof args !== 'object') return '';
+  return args.type === 'result' && typeof args.tool === 'string' ? args.tool : '';
 }
 
 export function isTranscriptSkillToolName(name) {
@@ -243,6 +258,7 @@ export function isInternalTranscriptDisplayText(text, { lenientWrapper = true } 
   if (
     INTERNAL_TRANSCRIPT_CONTEXT_RE.test(value) ||
     INTERNAL_TRANSCRIPT_SYNTHETIC_RE.test(value) ||
+    value === RETRY_CONTINUE_INSTRUCTION ||
     INTERNAL_TRANSCRIPT_INTERRUPT_RE.test(value) ||
     isInternalRuntimeNotificationText(value) ||
     isModelVisibleToolCompletionWrapper(value) ||

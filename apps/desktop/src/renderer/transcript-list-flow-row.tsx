@@ -92,7 +92,9 @@ export function renderFlowRow(
   parseMode: MarkdownParseOffscreenMode,
   pinnedOutside: boolean,
   waiting: ReadonlySet<string>,
-  initialHeight?: number
+  initialHeight?: number,
+  /** The row has left the rows: it eases shut, then this lets it go. */
+  onLeft?: () => void
 ) {
   const row = rows[index];
   if (!row) return null;
@@ -125,7 +127,11 @@ export function renderFlowRow(
       </MarkdownParseOffscreenContext.Provider>
     </div>
   );
-  const moves = row._tag !== 'UserMessage';
+  // A prompt sent, the gap above it and the working line under it land whole in the frame the send lands.
+  const leads =
+    row._tag === 'UserMessage' ||
+    (row._tag === 'TurnGap' && rows[index + 1]?._tag === 'UserMessage') ||
+    (row._tag === 'Thinking' && rows[index - 1]?._tag === 'UserMessage');
   const room = row._tag === 'AssistantPart' ? row.item.room?.kind : '';
   const shape =
     row._tag === 'TurnGap'
@@ -135,14 +141,21 @@ export function renderFlowRow(
     <div
       className="transcript-virtual-row"
       key={row.key}
-      data-height-seat={moves ? '' : undefined}
+      data-height-seat=""
       data-index={index}
       data-timeline-key={String(row.key)}
       data-offscreen={offscreen ? 'true' : undefined}
       data-pinned-outside={pinnedOutside ? 'true' : undefined}
       ref={bindRowElement(row.key)}
     >
-      {moves ? <HeightSeat motionKey={shape} initialHeight={initialHeight} rowContent={content} /> : content}
+      <HeightSeat
+        motionKey={shape}
+        initialHeight={initialHeight}
+        leads={leads}
+        collapsed={Boolean(onLeft)}
+        onLanded={onLeft}
+        rowContent={content}
+      />
     </div>
   );
 }

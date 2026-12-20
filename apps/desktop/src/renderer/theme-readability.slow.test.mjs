@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import ts from 'typescript';
+import { plateTones } from './skin-color';
+import { SKIN_MANIFEST } from './skin-manifest';
 import { freshPage } from './test-support/shared-chrome.mjs';
 
 // Execute the production palette functions without starting Monaco workers or
@@ -43,6 +45,28 @@ function contrast(foreground, background) {
   return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
 }
 
+/** A computed colour, `rgb(…)` or `color(srgb …)`, as #rrggbb. */
+function computedHex(color) {
+  const srgb = color.startsWith('color(srgb');
+  return `#${color
+    .match(/[\d.]+/g)
+    .slice(0, 3)
+    .map((value) =>
+      Math.round(srgb ? Number(value) * 255 : Number(value))
+        .toString(16)
+        .padStart(2, '0')
+    )
+    .join('')}`;
+}
+
+/** A figure's caption and its warning note stay readable on the card's raised plate. */
+function cardInkReadable(paper, label) {
+  for (const id of ['paper-card-label', 'paper-card-note']) {
+    const ratio = contrast(computedHex(paper[id].color), computedHex(paper['paper-card'].bg));
+    assert.ok(ratio >= 4.5, `${label}: ${id} ${paper[id].color} on ${paper['paper-card'].bg} = ${ratio.toFixed(2)}`);
+  }
+}
+
 test('theme palettes, panel surfaces and italic labels remain readable in dark and white', async (t) => {
   const page = await freshPage(t);
   await page.setContent(`
@@ -68,6 +92,7 @@ test('theme palettes, panel surfaces and italic labels remain readable in dark a
     './desktop/25-scm-dock.css',
     './desktop/28-usage-explorer.css',
     './desktop/30-dialogs.css',
+    './desktop/33-skin.css',
     './settings/settings.css',
   ]) {
     await page.addStyleTag({ content: await readFile(new URL(file, import.meta.url), 'utf8') });
@@ -444,17 +469,20 @@ test('theme palettes, panel surfaces and italic labels remain readable in dark a
       assert.notEqual(bubble.background, 'rgba(0, 0, 0, 0)', theme);
       assert.deepEqual([selected.shadow, bubble.shadow], ['none', 'none'], theme);
       if (theme === 'light') {
-        assert.deepEqual([selected.background, bubble.background], [
-          'rgb(230, 230, 230)',
-          // 5% of the #222 ink over the #fcfcfc sheet.
-          'color(srgb 0.94549 0.94549 0.94549)',
-        ]);
+        assert.deepEqual(
+          [selected.background, bubble.background],
+          [
+            'rgb(230, 230, 230)',
+            // 5% of the #222 ink over the #fcfcfc sheet.
+            'color(srgb 0.94549 0.94549 0.94549)',
+          ]
+        );
       }
       // Popups keep the base plate in both themes; border and shadow lift them.
       assert.equal(items.popup, items.base, 'popup plate');
     }
   });
-  await t.test('windows share one grammar in both themes: framed cards, unbanded tables, filled controls', async () => {
+  await t.test('windows share one grammar in both themes: framed cards, unbanded tables, bare controls', async () => {
     await page.evaluate(() => {
       document.body.insertAdjacentHTML(
         'beforeend',
@@ -469,10 +497,13 @@ test('theme palettes, panel surfaces and italic labels remain readable in dark a
             </table>
             <nav class="quota-history-pager" id="paper-pager"></nav>
           </div>
-          <section class="stats-trend" id="paper-chart"></section>
-          <button class="stats-range" id="paper-range" style="transition:none">7D</button>
-          <button class="stats-range is-active" id="paper-range-active" style="transition:none">30D</button>
-          <button class="stats-period-arrow" id="paper-arrow" style="transition:none">‹</button>
+          <section class="stats-surface">
+            <div class="stats-trend" id="paper-chart"></div>
+            <div class="stats-card" data-tone="warning" id="paper-card">
+              <small id="paper-card-label">Used</small><b>55%</b><em id="paper-card-note">35 pts over pace</em>
+            </div>
+          </section>
+          <button class="mx-icon-button stats-period-arrow" id="paper-arrow" style="transition:none">‹</button>
           <div class="tool-panel" id="paper-tool"><div class="tool-section-header" id="paper-tool-head"></div></div>
           <div class="notice" id="paper-notice"></div>
           <div class="markdown"><table><tr><th id="paper-md-th">C</th></tr></table></div>
@@ -497,8 +528,9 @@ test('theme palettes, panel surfaces and italic labels remain readable in dark a
             'paper-group-row',
             'paper-pager',
             'paper-chart',
-            'paper-range',
-            'paper-range-active',
+            'paper-card',
+            'paper-card-label',
+            'paper-card-note',
             'paper-arrow',
             'paper-tool',
             'paper-tool-head',
@@ -521,9 +553,10 @@ test('theme palettes, panel surfaces and italic labels remain readable in dark a
         return {
           elements,
           tones: Object.fromEntries(
-            ['bg-base', 'window-band', 'workspace-sheet', 'hover', 'text', 'border-muted', 'surface-plate'].map(
-              (name) => [name, tone(name)]
-            )
+            ['bg-base', 'bg-layer-1', 'window-band', 'workspace-sheet', 'border-muted', 'surface-plate'].map((name) => [
+              name,
+              tone(name),
+            ])
           ),
         };
       }, theme);
@@ -531,10 +564,15 @@ test('theme palettes, panel surfaces and italic labels remain readable in dark a
     for (const theme of ['light', 'dark']) {
       const { elements: paper, tones } = await read(theme);
       // Containers: no plate, one hairline frame.
-      for (const id of ['paper-group', 'paper-chart', 'paper-notice']) {
+      for (const id of ['paper-group', 'paper-notice']) {
         assert.equal(paper[id].bg, clear, `${theme}: ${id}`);
         assert.match(paper[id].shadow, /0px 0px 0px 1px/, `${theme}: ${id}`);
       }
+      // The usage dialog's figures and charts keep a raised plate inside their frame.
+      assert.equal(paper['paper-chart'].bg, tones['bg-layer-1'], theme);
+      assert.match(paper['paper-chart'].shadow, /0px 0px 0px 1px/, theme);
+      assert.equal(paper['paper-card'].bg, tones['bg-layer-1'], theme);
+      cardInkReadable(paper, theme);
       // Tool output sits bare inside its list card, which is the one frame.
       assert.equal(paper['paper-tool'].bg, clear, theme);
       assert.equal(paper['paper-tool'].shadow, 'none', theme);
@@ -555,14 +593,38 @@ test('theme palettes, panel surfaces and italic labels remain readable in dark a
       assert.equal(paper['paper-rail'].right, `1px ${tones['border-muted']}`, theme);
       // Sticky tool header takes the canvas tone, not a grey band.
       assert.equal(paper['paper-tool-head'].bg, tones['workspace-sheet'], theme);
-      // Controls: flat fills without an outline; the chosen chip inverts.
-      for (const id of ['paper-range', 'paper-arrow']) {
-        assert.equal(paper[id].bg, tones.hover, `${theme}: ${id}`);
-        assert.equal(paper[id].border, '1px rgba(0, 0, 0, 0)', `${theme}: ${id}`);
-      }
-      assert.equal(paper['paper-range-active'].bg, tones.text, theme);
-      assert.equal(paper['paper-range-active'].color, tones['bg-base'], theme);
+      // The period stepper's arrows are the app's bare icon button.
+      assert.equal(paper['paper-arrow'].bg, clear, theme);
+      assert.match(paper['paper-arrow'].border, /^0px /, theme);
     }
+    // Every skin's look, mode and plate tone: the card's ink on its raised plate.
+    for (const skin of SKIN_MANIFEST) {
+      for (const theme of ['light', 'dark']) {
+        for (const plate of ['tint', 'light', 'dark']) {
+          const plateTone = plateTones(plate, theme, skin.cast);
+          await page.evaluate(
+            ({ id, plate, plateTone }) => {
+              const root = document.documentElement;
+              root.dataset.mixdogSkin = id;
+              root.dataset.mixdogSkinPlate = plate;
+              root.style.setProperty('--mx-skin-tint', plateTone.tint);
+              root.style.setProperty('--mx-skin-ink', plateTone.ink);
+              root.style.setProperty('--mx-skin-chrome-ink', plateTone.ink);
+              root.style.setProperty('--mx-skin-chrome-muted', plateTone.muted);
+            },
+            { id: skin.id, plate, plateTone }
+          );
+          const { elements: paper } = await read(theme);
+          cardInkReadable(paper, `${skin.id} ${theme} ${plate}`);
+        }
+      }
+    }
+    await page.evaluate(() => {
+      const root = document.documentElement;
+      delete root.dataset.mixdogSkin;
+      delete root.dataset.mixdogSkinPlate;
+      for (const name of ['tint', 'ink', 'chrome-ink', 'chrome-muted']) root.style.removeProperty(`--mx-skin-${name}`);
+    });
     await page.evaluate(() => document.getElementById('paper-window').remove());
   });
   t.diagnostic(

@@ -8,6 +8,9 @@ use mixdog_js::js_trim;
 use super::sources::PromptSources;
 
 pub const PART_SEPARATOR: &str = "\n\n---\n\n";
+/// Heading marking user-authored harness project instructions inside BP3 `core` (after
+/// `# Instruction Files`, before `# Core Memory`), so workspace re-root preserves it.
+pub const PROJECT_INSTRUCTIONS_HEADING: &str = "# Project Instructions";
 
 /// `profile.skip`: buckets a profile leaves out.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -32,14 +35,13 @@ pub struct Slices<'a> {
     pub workflow_context: &'a str,
     pub role_rules: &'a str,
     pub orchestration_context: &'a str,
-    pub lead_mode_rules: &'a str,
-    pub agent_mode_rules: &'a str,
     pub agent_catalog_context: &'a str,
     pub mixy_rules: &'a str,
     pub contact_catalog_context: &'a str,
     pub identity_context: &'a str,
     pub user_prompt: &'a str,
     pub instruction_files_context: &'a str,
+    pub project_instructions_context: &'a str,
     pub core_memory_context: &'a str,
     pub session_start_context: &'a str,
     pub environment_context: &'a str,
@@ -69,18 +71,14 @@ fn join(parts: &[&str]) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RoleSource<'a> {
     None,
-    /// `mixy_role_section()`.
-    Mixy,
     /// `role_catalog(agent, provider)`.
     Catalog(Option<&'a str>, Option<&'a str>),
 }
 
-/// Which role text the slices ask for.
+/// Which role text the slices ask for; Mixy (`lead`) has none, her way of working is her role file.
 pub fn role_source<'a>(skip_role_catalog: bool, agent: Option<&'a str>, provider: Option<&'a str>) -> RoleSource<'a> {
-    if skip_role_catalog {
+    if skip_role_catalog || agent == Some("lead") {
         RoleSource::None
-    } else if agent == Some("lead") {
-        RoleSource::Mixy
     } else {
         RoleSource::Catalog(agent.filter(|a| !a.is_empty()), provider.filter(|p| !p.is_empty()))
     }
@@ -97,19 +95,24 @@ pub fn compose_system_prompt(slices: &Slices, sources: &dyn PromptSources) -> Co
 
     let role_instructions = match role_source(slices.skip_role_catalog, slices.agent, slices.provider) {
         RoleSource::None => String::new(),
-        RoleSource::Mixy => sources.mixy_role_section(),
         RoleSource::Catalog(agent, provider) => sources.role_catalog(agent, provider),
     };
     let persona = persona_agent(slices.skip_persona, slices.agent).map(|agent| sources.persona_section(agent)).unwrap_or_default();
     let memory = if slices.skip.memory { "" } else { trimmed(slices.core_memory_context) };
     let instruction_files = if slices.skip.claudemd { "" } else { trimmed(slices.instruction_files_context) };
+    let project_instructions = trimmed(slices.project_instructions_context);
+    let project_block = if project_instructions.is_empty() {
+        String::new()
+    } else if project_instructions.strip_prefix(PROJECT_INSTRUCTIONS_HEADING).is_some_and(|rest| rest.is_empty() || rest.starts_with('\n')) {
+        project_instructions.to_owned()
+    } else {
+        format!("{PROJECT_INSTRUCTIONS_HEADING}\n\n{project_instructions}")
+    };
     let memory_block = if memory.is_empty() { String::new() } else { format!("# Core Memory\n{memory}") };
     let core = join(&[
         trimmed(slices.workflow_context),
         slices.role_rules,
         trimmed(slices.orchestration_context),
-        slices.lead_mode_rules,
-        slices.agent_mode_rules,
         trimmed(slices.agent_catalog_context),
         slices.mixy_rules,
         trimmed(slices.contact_catalog_context),
@@ -118,6 +121,7 @@ pub fn compose_system_prompt(slices: &Slices, sources: &dyn PromptSources) -> Co
         &role_instructions,
         &persona,
         instruction_files,
+        &project_block,
         &memory_block,
     ]);
     let environment = join(&[trimmed(slices.session_start_context), trimmed(slices.environment_context), trimmed(slices.language_context)]);
@@ -132,9 +136,6 @@ mod tests {
     impl PromptSources for Files {
         fn role_catalog(&self, agent: Option<&str>, _: Option<&str>) -> String {
             format!("catalog:{}", agent.unwrap_or("-"))
-        }
-        fn mixy_role_section(&self) -> String {
-            "mixy".into()
         }
         fn persona_section(&self, agent: &str) -> String {
             format!("persona:{agent}")
@@ -194,8 +195,24 @@ mod tests {
     }
 
     #[test]
-    fn the_lead_reads_mixys_section_not_the_catalog() {
+    fn the_lead_reads_no_catalog_only_its_persona() {
         let slices = Slices { agent: Some("lead"), ..Slices::default() };
-        assert_eq!(compose_system_prompt(&slices, &Files).session_marker_core, "mixy\n\n---\n\npersona:lead");
+        assert_eq!(compose_system_prompt(&slices, &Files).session_marker_core, "persona:lead");
+    }
+
+    #[test]
+    fn project_instructions_sit_after_instruction_files_and_before_core_memory() {
+        let slices = Slices {
+            skip_role_catalog: true,
+            instruction_files_context: "# Instruction Files\nrepo rule",
+            project_instructions_context: "common rule\n\nproject rule",
+            core_memory_context: "remember me",
+            ..Slices::default()
+        };
+        let core = compose_system_prompt(&slices, &Files).session_marker_core;
+        assert_eq!(core, "# Instruction Files\nrepo rule\n\n---\n\n# Project Instructions\n\ncommon rule\n\nproject rule\n\n---\n\n# Core Memory\nremember me");
+        let already_headed = Slices { project_instructions_context: "# Project Instructions\n\nalready", ..slices };
+        assert!(compose_system_prompt(&already_headed, &Files).session_marker_core.contains("# Project Instructions\n\nalready"));
+        assert!(!compose_system_prompt(&already_headed, &Files).session_marker_core.contains("# Project Instructions\n\n# Project Instructions"));
     }
 }

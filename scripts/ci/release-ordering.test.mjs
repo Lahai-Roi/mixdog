@@ -1,9 +1,13 @@
 // The release's order is scheduler dependencies, not runners that poll: a job that reads another's artifacts `needs` it
 // (48357130516: two jobs held 81:19 hosted runner-minutes waiting), and the app's refs move only once the hidden draft
 // holds the whole release.
+// @test-input ../../.github/workflows/desktop-package.yml
+// @test-input ../../apps/desktop/scripts/notarize-mac.cjs
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -94,7 +98,10 @@ test('the branch and the tag move only once the hidden draft holds the whole rel
   const feed = at(/upload-release-assets\.sh latest-mac\.yml/);
   const archives = at(/publish-npm\.mjs upload-runtime /);
   const verify = at(/release-assets\.mjs verify-desktop/);
-  assert.ok(feed >= 0 && archives >= 0 && feed < verify && archives < verify, 'the feed and the archives are in the draft it verifies');
+  assert.ok(
+    feed >= 0 && archives >= 0 && feed < verify && archives < verify,
+    'the feed and the archives are in the draft it verifies'
+  );
   assert.ok(!ancestors(release.jobs, 'seal-release').has('push-release-refs'));
 });
 
@@ -119,18 +126,26 @@ test('the job that pushes the refs reads the complete draft itself, right before
   const push = at(/git push --atomic/);
   assert.ok(verify >= 0 && verify < push, 'the draft is verified before the push');
   assert.equal(job.steps[verify].if, undefined, 'a rehearsal verifies its draft too');
-  assert.ok(!job.steps.slice(verify + 1, push).some((step) => step.uses || /release-assets|upload/.test(step.run ?? '')));
+  assert.ok(
+    !job.steps.slice(verify + 1, push).some((step) => step.uses || /release-assets|upload/.test(step.run ?? ''))
+  );
   const env = job.steps[verify].env;
   // The verifier runs on a stub draft with only this step's variables: each one it reads must be one the step sets.
   const stub = Object.fromEntries(Object.keys(env).map((key) => [key, '[]']));
   Object.assign(stub, { RELEASE_ID: '1', RELEASE_TAG: 'v0.0.0', RELEASE_REF: 'a'.repeat(40) });
   if (process.env.SystemRoot) stub.SystemRoot = process.env.SystemRoot;
-  const child = spawnSync(process.execPath, ['--input-type=module', '-e', VERIFY_READS], { env: stub, encoding: 'utf8' });
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', VERIFY_READS], {
+    env: stub,
+    encoding: 'utf8',
+  });
   assert.equal(child.status, 0, child.stderr);
   const reads = JSON.parse(child.stdout);
   for (const key of reads.filter((key) => !key.startsWith('GITHUB_')))
     assert.ok(env[key], `the verification reads ${key}`);
-  assert.ok(['SERVER_BUNDLES_MANIFEST', 'RELEASE_VERSION'].every((key) => reads.includes(key)), 'the verifier reached its records');
+  assert.ok(
+    ['SERVER_BUNDLES_MANIFEST', 'RELEASE_VERSION'].every((key) => reads.includes(key)),
+    'the verifier reached its records'
+  );
   // a job's outputs reach only the jobs that need it directly
   for (const value of Object.values(env))
     for (const [, dep] of String(value).matchAll(/needs\.([\w-]+)\.outputs/g))
@@ -171,7 +186,9 @@ test('publish-npm downloads only the npm tarball artifact into staged-npm/npm-ta
   const upload = pack.steps.find((s) => s.id === 'tarball-only');
   assert.equal(upload.with.path, 'npm-tarballs/*.tgz');
   const download = pub.steps.find(
-    (s) => s.uses?.startsWith('actions/download-artifact@') && s.with?.['artifact-ids'] === '${{ needs.pack-npm.outputs.tarball_artifact_id }}'
+    (s) =>
+      s.uses?.startsWith('actions/download-artifact@') &&
+      s.with?.['artifact-ids'] === '${{ needs.pack-npm.outputs.tarball_artifact_id }}'
   );
   assert.ok(download, 'publish-npm downloads tarball_artifact_id');
   assert.equal(download.with['digest-mismatch'], 'error');
@@ -183,4 +200,186 @@ test('macOS packages use separate native runners for Apple Silicon and Intel', (
   assert.equal(release.jobs['desktop-darwin-x64-prepare'].with.runner, 'macos-15-intel');
   assert.equal(release.jobs['desktop-darwin-x64'].with.runner, 'macos-15-intel');
   assert.equal(load('desktop-package.yml').jobs.package['runs-on'], '${{ inputs.runner }}');
+});
+
+test('macOS packaging overlaps npm ci with runtime staging after artifact downloads and keeps cleanup before verify', async (t) => {
+  const steps = load('desktop-package.yml').jobs.package.steps;
+  const mustIdx = (fn, label) => {
+    const i = steps.findIndex(fn);
+    assert.ok(i >= 0, `missing step: ${label}`);
+    return i;
+  };
+  const reqId = mustIdx(
+    (s) => s.name === 'Require the prepared runtime artifact ID',
+    'Require the prepared runtime artifact ID'
+  );
+  const dlRt = mustIdx((s) => s.name === 'Download the prepared runtime', 'Download the prepared runtime');
+  const macIn = mustIdx((s) => s.id === 'mac-inputs', 'mac-inputs');
+  const selectOut = mustIdx((s) => s.id === 'package-output', 'package-output');
+  const unixPkg = mustIdx((s) => s.id === 'unix-package', 'unix-package');
+  const cleanup = mustIdx(
+    (s) => s.name === 'Clean up macOS signing material and keychain search list',
+    'Clean up macOS signing material and keychain search list'
+  );
+  const verifySig = mustIdx(
+    (s) => s.name === 'Verify macOS signature and notarization',
+    'Verify macOS signature and notarization'
+  );
+  const macAssets = mustIdx((s) => s.id === 'mac-assets', 'mac-assets');
+  assert.ok(reqId < dlRt && dlRt < macIn);
+  for (const name of ['Download common desktop output', 'Take the process-tree helper', 'Download the server manifest'])
+    assert.ok(mustIdx((s) => s.name === name, name) < macIn, name);
+  assert.ok(mustIdx((s) => s.uses === './.github/actions/stage-mixdogd', 'stage-mixdogd') < macIn);
+  assert.ok(
+    macIn < selectOut && selectOut < unixPkg && unixPkg < cleanup && cleanup < verifySig && cleanup < macAssets
+  );
+  assert.equal(steps[dlRt].with['artifact-ids'], '${{ inputs.prepared_runtime_id }}');
+  assert.equal(steps[dlRt].with['digest-mismatch'], 'error');
+  assert.equal(steps[macIn].if, "inputs.platform == 'darwin'");
+  assert.doesNotMatch(JSON.stringify(steps[macIn]), /secrets\./);
+  for (const name of [
+    'Install desktop dependencies',
+    'Unpack the prepared runtime',
+    "Put the desktop install's ws where the core smoke runner resolves it",
+    "Stage the cores (the app's own and the manifest of the server cores)",
+  ])
+    assert.match(String(steps[mustIdx((s) => s.name === name, name)].if ?? ''), /inputs\.platform != 'darwin'/, name);
+
+  const bash =
+    process.platform === 'win32' ? `${process.env.ProgramFiles || 'C:/Program Files'}/Git/bin/bash.exe` : 'bash';
+  const rendered = steps[macIn].run.replaceAll('${{ inputs.arch }}', 'x64');
+  assert.equal(spawnSync(bash, ['--noprofile', '--norc', '-n'], { input: rendered, encoding: 'utf8' }).status, 0);
+  const runCase = (mode) =>
+    new Promise((done, fail) => {
+      const root = mkdtempSync(join(tmpdir(), `mixdog-mac-in-${mode}-`));
+      t.after(() => rmSync(root, { recursive: true, force: true }));
+      mkdirSync(join(root, 'apps/desktop'), { recursive: true });
+      mkdirSync(join(root, 'runner-temp/prepared-runtime'), { recursive: true });
+      writeFileSync(join(root, 'runner-temp/prepared-runtime/prepared-runtime.tar'), 'x');
+      if (mode === 'hit') {
+        mkdirSync(join(root, 'apps/desktop/node_modules/ws'), { recursive: true });
+        writeFileSync(join(root, 'apps/desktop/node_modules/ws/index.js'), 'ok');
+      }
+      const child = spawn(bash, ['--noprofile', '--norc'], { cwd: root, stdio: ['pipe', 'pipe', 'pipe'] });
+      let out = '';
+      child.stdout.setEncoding('utf8').on('data', (d) => {
+        out += d;
+      });
+      child.stderr.setEncoding('utf8').on('data', (d) => {
+        out += d;
+      });
+      child.on('error', fail);
+      child.on('close', (status) => done({ root, status, out }));
+      child.stdin.end(`
+        export RUNNER_TEMP="$PWD/runner-temp" DESKTOP_NODE_MODULES_HIT="${mode === 'hit' ? 'true' : 'false'}"
+        FIX="$PWD/fix"; mkdir -p "$FIX"
+        sleep() { echo "$1" >> "$FIX/sleeps"; }
+        wait_for() { local i=0; while [ ! -f "$1" ] && [ "$i" -lt 250 ]; do command sleep 0.02; i=$((i + 1)); done; [ -f "$1" ]; }
+        npm() {
+          touch "$FIX/npm-ran"
+          [ "${mode}" != "miss" ] || { wait_for "$FIX/stage-started" || return 9; touch "$FIX/npm-saw-stage"; }
+          [ "${mode}" != "tar-fail" ] || wait_for "$FIX/joined" || return 9
+          if [ "${mode}" = "npm-fail" ]; then touch "$FIX/npm-done"; return 1; fi
+          mkdir -p node_modules/ws && : > node_modules/ws/index.js
+          touch "$FIX/npm-done"
+        }
+        wait() { touch "$FIX/joined"; builtin wait "$@"; }
+        tar() { [ "${mode}" != "tar-fail" ] || return 2; mkdir -p apps/desktop/.runtime; touch "$FIX/tar-done"; }
+        node() {
+          [ -f "$FIX/tar-done" ] || return 8
+          touch "$FIX/stage-started"
+          [ "${mode}" != "miss" ] || { wait_for "$FIX/npm-ran" || return 7; touch "$FIX/stage-saw-npm"; }
+        }
+        ${rendered}
+      `);
+    });
+  const [miss, hit, tarFail, npmFail] = await Promise.all(['miss', 'hit', 'tar-fail', 'npm-fail'].map(runCase));
+  assert.equal(miss.status, 0, miss.out);
+  assert.ok(existsSync(join(miss.root, 'fix/npm-saw-stage')) && existsSync(join(miss.root, 'fix/stage-saw-npm')));
+  assert.ok(existsSync(join(miss.root, 'node_modules/ws/index.js')));
+  assert.equal(hit.status, 0, hit.out);
+  assert.equal(existsSync(join(hit.root, 'fix/npm-ran')), false);
+  assert.ok(existsSync(join(hit.root, 'node_modules/ws/index.js')));
+  assert.equal(tarFail.status, 1, tarFail.out);
+  assert.equal(existsSync(join(tarFail.root, 'fix/stage-started')), false);
+  assert.ok(existsSync(join(tarFail.root, 'fix/npm-done')));
+  assert.equal(existsSync(join(tarFail.root, 'node_modules/ws')), false);
+  assert.equal(npmFail.status, 1, npmFail.out);
+  assert.deepEqual(readFileSync(join(npmFail.root, 'fix/sleeps'), 'utf8').trim().split(/\r?\n/), ['10', '20', '30']);
+  assert.equal(existsSync(join(npmFail.root, 'node_modules/ws')), false);
+});
+
+test('notarize-mac reports archive, notarize, and staple timings and keeps retry, rejection, skip, and secret hygiene', () => {
+  const script = JSON.stringify(fileURLToPath(new URL('../../apps/desktop/scripts/notarize-mac.cjs', import.meta.url)));
+  const secrets = {
+    APPLE_API_KEY: '/tmp/secret-key.p8',
+    APPLE_API_KEY_ID: 'SECRETKID',
+    APPLE_API_ISSUER: 'secret-issuer',
+  };
+  const probe = (mode, env = secrets) => {
+    const code = `
+      const cp = require('node:child_process');
+      let now = 0, staples = 0; const calls = [];
+      performance.now = () => now;
+      global.setTimeout = (fn, ms) => { now += ms; fn(); };
+      cp.spawnSync = (cmd, args) => {
+        calls.push(cmd + ' ' + args[0] + (cmd === 'xcrun' ? ' ' + args[1] : ''));
+        if (cmd === 'ditto') { now += 10; return { status: 0 }; }
+        if (cmd === 'rm') return { status: 0 };
+        if (args[1] === 'submit') {
+          now += 20;
+          if (${JSON.stringify(mode)} === 'submit-fail') return { status: 1, stderr: 'bad\\n' };
+          return { status: 0, stdout: JSON.stringify({ id: 'sub-1', status: ${JSON.stringify(mode)} === 'rejected' ? 'Invalid' : 'Accepted' }) };
+        }
+        if (args[1] === 'log') return { status: 0 };
+        if (args[0] === 'stapler') {
+          now += 5;
+          if (${JSON.stringify(mode)} === 'staple-65') return { status: 65 };
+          return { status: ++staples === 1 ? 68 : 0 };
+        }
+        throw new Error('unexpected ' + cmd);
+      };
+      const notarize = require(${script});
+      const ctx = { electronPlatformName: 'darwin', appOutDir: '/tmp/mac', packager: { appInfo: { productFilename: 'Mixdog' } } };
+      (async () => {
+        try {
+          if (${JSON.stringify(mode)} === 'skip') { await notarize({ ...ctx, electronPlatformName: 'linux' }); await notarize(ctx); }
+          else await notarize(ctx);
+          console.log('RESULT:' + JSON.stringify({ ok: true, calls }));
+        } catch (e) { console.log('RESULT:' + JSON.stringify({ ok: false, msg: e.message, calls })); }
+      })();
+    `;
+    const run = spawnSync(process.execPath, ['-e', code], {
+      env: { ...env, ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}) },
+      encoding: 'utf8',
+    });
+    assert.equal(run.status, 0, run.stderr);
+    const out = run.stdout + run.stderr;
+    for (const v of Object.values(secrets)) assert.equal(out.includes(v), false, 'secret leaked');
+    return { out, result: JSON.parse(run.stdout.match(/^RESULT:(.*)$/m)[1]) };
+  };
+  const ok = probe('ok');
+  assert.equal(ok.result.ok, true);
+  assert.match(ok.out, /\[notarize-mac\] archive: 10ms/);
+  assert.match(ok.out, /\[notarize-mac\] notarize: 20ms \(Accepted\)/);
+  assert.match(ok.out, /\[notarize-mac\] staple: 30010ms \(attempts=2\)/);
+  assert.deepEqual(ok.result.calls, [
+    'ditto -c',
+    'xcrun notarytool submit',
+    'rm -f',
+    'xcrun stapler staple',
+    'xcrun stapler staple',
+  ]);
+  const rej = probe('rejected');
+  assert.match(rej.result.msg, /notarization sub-1 ended as Invalid/);
+  assert.ok(rej.result.calls.includes('xcrun notarytool log') && rej.result.calls.includes('rm -f'));
+  assert.match(rej.out, /\[notarize-mac\] notarize: 20ms \(Invalid\)/);
+  const fail = probe('submit-fail');
+  assert.equal(fail.result.msg, 'xcrun notarytool failed with code 1');
+  assert.match(fail.out, /\[notarize-mac\] archive: 10ms/);
+  assert.match(fail.out, /\[notarize-mac\] notarize: 20ms$/m);
+  const s65 = probe('staple-65');
+  assert.equal(s65.result.msg, 'stapler staple failed with code 65 (attempt 1)');
+  assert.match(s65.out, /\[notarize-mac\] staple: 5ms \(attempts=1\)/);
+  assert.deepEqual(probe('skip', {}).result, { ok: true, calls: [] });
 });

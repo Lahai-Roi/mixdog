@@ -58,11 +58,11 @@ fn live_spinner_of(state: &Value) -> Option<LiveSpinner> {
     Some(LiveSpinner {
         verb: text_member(live, "verb"),
         started_at: number(live, "startedAt"),
-        output_tokens: live.get("outputTokens").and_then(Value::as_f64),
+        // The core's one live count of the turn's output; a core without it has the finished calls' usage alone.
+        output_tokens: live.get("liveOutputTokens").and_then(Value::as_f64).or_else(|| live.get("outputTokens").and_then(Value::as_f64)),
         tokens: live.get("tokens").and_then(Value::as_f64),
         thinking: live.get("thinking").is_some_and(|thinking| *thinking == Value::Bool(true)),
         thinking_segment_started_at: number(live, "thinkingSegmentStartedAt"),
-        thinking_accumulated_ms: number(live, "thinkingAccumulatedMs"),
         quiet: quiet_of(live.get("quiet")),
         mode: text_member(live, "mode").unwrap_or_default(),
     })
@@ -174,11 +174,9 @@ impl AppState {
         let now = epoch_ms();
         let progress = self.spinner_progress.get_or_insert_with(|| SpinnerProgress::new(now, live.started_at));
         let thinking = state.get("thinking") == Some(&Value::Bool(true));
-        let effort = state.get("effort").and_then(Value::as_str).unwrap_or("").to_owned();
         let props = spinner_props(&SpinnerContext {
             live: &live,
             thinking,
-            effort: &effort,
             web_search_active: web_search_active(state),
             approval_pending,
             busy: state.get("busy") == Some(&Value::Bool(true)),
@@ -378,6 +376,17 @@ mod tests {
     use crate::app::AppOptions;
     use crate::app::clock::Clock;
     use crate::mouse::MouseHost;
+
+    /// The row counts the core's live output figure, which a call's billed usage corrects down as well as up; a core that
+    /// publishes none leaves the finished calls' usage.
+    #[test]
+    fn the_spinner_counts_the_cores_live_output_figure() {
+        let state = |spinner: Value| json!({ "spinner": spinner });
+        let live = live_spinner_of(&state(json!({ "active": true, "outputTokens": 900, "liveOutputTokens": 640 }))).expect("a live turn");
+        assert_eq!(live.output_tokens, Some(640.0));
+        let older = live_spinner_of(&state(json!({ "active": true, "outputTokens": 900 }))).expect("a live turn");
+        assert_eq!(older.output_tokens, Some(900.0));
+    }
 
     struct StubStore(Arc<Value>);
 

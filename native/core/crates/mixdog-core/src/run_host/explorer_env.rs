@@ -61,6 +61,7 @@ impl ExplorerEnv {
             notify: None,
             review: None,
             harness: Default::default(),
+            background: None,
         }
     }
 

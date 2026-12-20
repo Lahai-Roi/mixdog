@@ -44,7 +44,7 @@ import {
   syncMarkdownParserLoad,
 } from './markdown-worker-client';
 import { CopyControl } from './transcript-primitives';
-import { REVEAL_JOIN_CHARS, useTranscriptTextReveal } from './use-transcript-text-reveal';
+import { useTranscriptTextReveal } from './use-transcript-text-reveal';
 import { type BackgroundWorkCounts, CompletionStatus, ModelSwitchDivider } from './transcript-status';
 import { loopWaitingOf, replyEndedAt, useTurnLoopEnd } from './turn-loop';
 import { ToolCard } from './transcript-tool-ui';
@@ -53,7 +53,7 @@ import { AppliedSkills, SkillMentionText, appliedSkillsOf } from './composer-ski
 // biome-ignore format: @ts-expect-error must precede the specifier
 // @ts-expect-error The shared runtime module is plain ESM and has no declaration file.
 import { isInternalTranscriptDisplayText, isProcessRestartStatusText, isTranscriptCancelledStatusText } from '../../../../packages/protocol-client/src/shared/tool-execution-contract.mjs';
-import { historyPositionOf, isTranscriptHiddenToolRow } from '../../../../packages/protocol-client/src/rows.ts';
+import { historyPositionOf, isTranscriptUndrawnToolRow } from '../../../../packages/protocol-client/src/rows.ts';
 import { stripInjectedDisplayText, stripSessionEnvelope } from '../shared/session-title.mjs';
 import { routineNoticeText } from './routine-notice';
 import { RoomAddressChip, RoomTranscriptRow } from './agent-room-transcript';
@@ -65,7 +65,6 @@ import { MessageReactions, messageReactionsOf } from './message-reactions';
 import { asRecord } from './text-format';
 import { draftWithReplyQuotes, splitLeadingQuotes } from './reply-quotes';
 import { isUndoTarget, useMessageUndo } from './message-undo';
-import { workerOpenOf } from './visualize-card-model';
 import { FoldedFindHint } from './conversation-find-hint';
 
 export { routineNoticeText };
@@ -90,6 +89,17 @@ export { MarkdownBody };
 
 export const SENT_PASTE_PREVIEW_LINES = 20;
 
+/** A paste's first `SENT_PASTE_PREVIEW_LINES` lines, and the lines after them (null when it has no more), each joined by
+ *  '\n' as split: only the line breaks up to the cut are looked for. */
+export function sentPastePreview(text: string): { head: string; rest: string | null } {
+  let cut = -1;
+  for (let line = 0; line < SENT_PASTE_PREVIEW_LINES; line += 1) {
+    cut = text.indexOf('\n', cut + 1);
+    if (cut < 0) return { head: text, rest: null };
+  }
+  return { head: text.slice(0, cut), rest: text.slice(cut + 1) };
+}
+
 /** A sent paste inline; past 20 lines only the first 20 are rendered until expanded. */
 export function SentPasteBlock({ text }: { text?: string }) {
   const id = useId();
@@ -97,14 +107,14 @@ export function SentPasteBlock({ text }: { text?: string }) {
   const keepReadingPoint = useKeepReadingPoint();
   const control = useRef<HTMLButtonElement>(null);
   const full = text ?? '';
-  const lines = full.split('\n');
-  const long = lines.length > SENT_PASTE_PREVIEW_LINES;
+  const { head, rest } = sentPastePreview(full);
+  const long = rest !== null;
   const collapsed = long && !expanded;
   const toggle = (point: Element) => keepReadingPoint(point, () => setExpanded((value) => !value));
   return (
     <>
       <p id={id} className={collapsed ? 'message-pasted-text message-pasted-text-collapsed' : 'message-pasted-text'}>
-        {collapsed ? lines.slice(0, SENT_PASTE_PREVIEW_LINES).join('\n') : full}
+        {collapsed ? head : full}
       </p>
       {long && (
         <button
@@ -122,7 +132,7 @@ export function SentPasteBlock({ text }: { text?: string }) {
       {/* The hint goes as the paste opens: the toggle, which stays, holds the reader's place. */}
       <FoldedFindHint
         folded={collapsed}
-        text={() => lines.slice(SENT_PASTE_PREVIEW_LINES).join('\n')}
+        text={() => rest ?? ''}
         onOpen={() => control.current && toggle(control.current)}
       />
     </>
@@ -134,12 +144,12 @@ function useStreamFade(
   text: string,
   streaming: boolean,
   revision: number,
-  resumed: boolean,
+  joined: boolean,
   row: RefObject<HTMLElement | null>
 ): { timeline: StreamFadeTimeline | null; live: boolean } {
-  // A first text past REVEAL_JOIN_CHARS showed at once, and a row mounting again shows what showed before: it opens
+  // What shows as the row mounts was not revealed here (it showed before, or arrived before the row was seen): it opens
   // unfaded.
-  const joinedText = text.length > REVEAL_JOIN_CHARS || resumed ? text : undefined;
+  const joinedText = joined ? text : undefined;
   const timeline = key ? streamFadeTimeline(key, streaming, joinedText) : null;
   const now = performance.now();
   const live =
@@ -235,11 +245,9 @@ const visibleItems = new WeakMap<TranscriptItem, boolean>();
 
 function readsVisible(item: TranscriptItem): boolean {
   if (item.kind === 'tool') {
-    // Another session's open shows as a card of the turn that launched its work (`withWorkerOpens`), not where it arrived.
-    const hiddenTool = (entry: TranscriptItem) => isTranscriptHiddenToolRow(entry) || workerOpenOf(entry) !== null;
     const members = Array.isArray(item.toolMembers) ? item.toolMembers : [];
-    const hiddenAggregate = item.aggregate === true && members.length > 0 && members.every(hiddenTool);
-    return !hiddenTool(item) && !hiddenAggregate;
+    const hiddenAggregate = item.aggregate === true && members.length > 0 && members.every(isTranscriptUndrawnToolRow);
+    return !isTranscriptUndrawnToolRow(item) && !hiddenAggregate;
   }
   if (item.kind === 'statusdone' || item.kind === 'turndone' || item.kind === 'notice') return true;
   // A reply of only whitespace has no row after a reload either.
@@ -368,7 +376,11 @@ export function TranscriptResponseFooter({
       role="group"
       aria-label={t('Response details')}
     >
-      <CompletionStatus item={completion} completionActivityKey={completionActivityKey} backgroundWork={backgroundWork} />
+      <CompletionStatus
+        item={completion}
+        completionActivityKey={completionActivityKey}
+        backgroundWork={backgroundWork}
+      />
       {trailingAction}
       {endedAt ? <MessageTime at={endedAt} className="response-time" /> : null}
       {text && <CopyControl value={text} label="Copy response" className="message-actions response-copy" />}
@@ -424,7 +436,13 @@ function noticeBody(item: TranscriptItem): ReactNode {
   );
 }
 
-function useRowStreaming(item: TranscriptItem, revealKey: string, paced: boolean, row: RefObject<HTMLElement | null>) {
+function useRowStreaming(
+  item: TranscriptItem,
+  revealKey: string,
+  paced: boolean,
+  followed: boolean,
+  row: RefObject<HTMLElement | null>
+) {
   const assistant = item.kind === 'assistant';
   const rawText = assistant ? String(item.text || '') : '';
   const streamedHere = useRef(false);
@@ -470,8 +488,9 @@ function useRowStreaming(item: TranscriptItem, revealKey: string, paced: boolean
   const revealed = useTranscriptTextReveal({
     key: assistant ? revealKey : '',
     text: rawText,
-    streaming: Boolean(item.streaming),
-    paced,
+    // Rows come after it: what it holds shows whole now, as if it had ended.
+    streaming: Boolean(item.streaming) && !followed,
+    paced: paced && !followed,
     // The live text's source tells a rewrite from growth (protocol-client's `textEpoch`).
     source: item.textEpoch,
   });
@@ -507,11 +526,11 @@ function useRowStreaming(item: TranscriptItem, revealKey: string, paced: boolean
   }, [visualStreaming, revealKey]);
   const finalRoot = !streaming && knownFinalRoot && revealed.text === rawText ? knownFinalRoot : null;
   const fade = useStreamFade(
-    assistant && paced ? revealKey : '',
+    assistant && paced && !followed ? revealKey : '',
     revealed.text,
     streaming,
     revealed.revision,
-    revealed.resumed,
+    revealed.joined,
     row
   );
   const live = assistant && fade.live;
@@ -594,6 +613,7 @@ export const TranscriptRow = memo(
     disclosureScope = '',
     revealKey = '',
     paced = false,
+    followed = false,
     footerAfterCards = false,
     responseCopyText,
     dayDividerAt,
@@ -616,6 +636,8 @@ export const TranscriptRow = memo(
     /** The coding transcript: a live part reveals in paced steps and its new
      *  words fade in; elsewhere received text shows whole, unfaded. */
     paced?: boolean;
+    /** Rows come after it: everything its text holds shows at once, as received (no reveal hold, pacing or coalescing). */
+    followed?: boolean;
     item: TranscriptItem;
     completion?: TranscriptItem;
     completionActivityKey?: string;
@@ -631,6 +653,7 @@ export const TranscriptRow = memo(
       item,
       revealKey,
       paced,
+      followed,
       rowRef
     );
     const { menuProps, menuElement } = useAttachmentContextMenu(useContext(MarkdownOpenFileContext));
@@ -661,7 +684,7 @@ export const TranscriptRow = memo(
           {dayDividerAt ? <TranscriptDayDivider at={dayDividerAt} /> : null}
           <article className={`message user ${item.pending ? 'pending' : ''}`}>
             <div className="message-body island-git-request">
-              <RequestIcon size={15} aria-hidden="true" />
+              <RequestIcon size={14} aria-hidden="true" />
               <b>{gitRequest.label}</b>
               {gitRequest.meta ? <span className="island-git-request-meta">{gitRequest.meta}</span> : null}
             </div>
@@ -804,5 +827,6 @@ export const TranscriptRow = memo(
     previous.showTime === next.showTime &&
     previous.revealKey === next.revealKey &&
     previous.paced === next.paced &&
+    previous.followed === next.followed &&
     previous.disclosureScope === next.disclosureScope
 );

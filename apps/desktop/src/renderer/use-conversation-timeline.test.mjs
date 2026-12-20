@@ -198,9 +198,10 @@ test('no rows while a read of older rows is out is not entered until the read en
   entry.tick(16);
   act(() => t.mock.timers.tick(TRANSCRIPT_ENTRY_REPORT_MS));
   assert.deepEqual(entry.calls.revealed, []);
-  assert.deepEqual(records.map(({ stage, itemCount, waits }) => [stage, itemCount, waits]), [
-    ['entry-waiting', 0, ['read-older']],
-  ]);
+  assert.deepEqual(
+    records.map(({ stage, itemCount, waits }) => [stage, itemCount, waits]),
+    [['entry-waiting', 0, ['read-older']]]
+  );
 });
 
 test('leaving during the handover cancels the old wait diagnostic even before the pane is parked', (t) => {
@@ -412,7 +413,12 @@ test('a bot room entered mid-turn pages past 32+ hidden tool rows until earlier 
           position: pos(id),
           items: [
             i % 2 === 0
-              ? { type: 'userMessage', id, content: [{ type: 'text', text: `prompt ${i}` }], meta: { ext: { historyPosition: pos(id) } } }
+              ? {
+                  type: 'userMessage',
+                  id,
+                  content: [{ type: 'text', text: `prompt ${i}` }],
+                  meta: { ext: { historyPosition: pos(id) } },
+                }
               : { type: 'agentMessage', id, text: `reply ${i}`, meta: { ext: { historyPosition: pos(id) } } },
           ],
         },
@@ -1149,7 +1155,12 @@ test('a bot room with an all-hidden turn longer than WINDOW_VIEW_MAX_ROWS stays 
         position: pos(id),
         items: [
           i % 2 === 0
-            ? { type: 'userMessage', id, content: [{ type: 'text', text: `prompt ${i}` }], meta: { ext: { historyPosition: pos(id) } } }
+            ? {
+                type: 'userMessage',
+                id,
+                content: [{ type: 'text', text: `prompt ${i}` }],
+                meta: { ext: { historyPosition: pos(id) } },
+              }
             : { type: 'agentMessage', id, text: `reply ${i}`, meta: { ext: { historyPosition: pos(id) } } },
         ],
       },
@@ -1313,9 +1324,7 @@ test('a bot room with an all-hidden turn longer than WINDOW_VIEW_MAX_ROWS stays 
             followTail: true,
           },
         });
-        const nonTailPositions = new Set(
-          fold.held.ranges.filter((r) => r.id !== 'tail').flatMap((r) => r.positions)
-        );
+        const nonTailPositions = new Set(fold.held.ranges.filter((r) => r.id !== 'tail').flatMap((r) => r.positions));
         maxNonTailRows = Math.max(maxNonTailRows, nonTailPositions.size);
         currentSnapshot = snapshotOf();
       }
@@ -1325,7 +1334,10 @@ test('a bot room with an all-hidden turn longer than WINDOW_VIEW_MAX_ROWS stays 
       });
     }
     assert.equal(pendingMoves.length, 0, 'paging settles cleanly without looping');
-    assert.ok(maxNonTailRows <= WINDOW_VIEW_MAX_ROWS, `held non-tail rows (${maxNonTailRows}) stay within WINDOW_VIEW_MAX_ROWS (${WINDOW_VIEW_MAX_ROWS})`);
+    assert.ok(
+      maxNonTailRows <= WINDOW_VIEW_MAX_ROWS,
+      `held non-tail rows (${maxNonTailRows}) stay within WINDOW_VIEW_MAX_ROWS (${WINDOW_VIEW_MAX_ROWS})`
+    );
     assert.equal(
       moves.every((m) => m.first === m.last),
       true,
@@ -1345,7 +1357,9 @@ test('reportReader in an unfilled bot pane always reports the real reader positi
   const end = { kind: 'end' };
   const makeMsg = (id, text) => ({
     position: pos(id),
-    items: [{ type: 'userMessage', id, content: [{ type: 'text', text }], meta: { ext: { historyPosition: pos(id) } } }],
+    items: [
+      { type: 'userMessage', id, content: [{ type: 'text', text }], meta: { ext: { historyPosition: pos(id) } } },
+    ],
   });
   // Short detached view (m10, m11 = 200px < 600px viewport) with newer history available, and tail apart at t99.
   const makeFold = (viewHasOlder) =>
@@ -1575,4 +1589,95 @@ test('a 5s entry-waiting diagnostic followed by a 6s settle fallback does not em
   assert.equal(records.length, 1, 'onFallback skips duplicate entry-waiting when 5s timer already reported');
   assert.equal(perfLines.length, 1);
   assert.match(perfLines[0], /^transcript-reveal-fallback session=session-a waits=relearn /);
+});
+
+test('useConversationTimeline passes liveSettledItems so history jumps past an older divider keep Thinking', async (t) => {
+  const { releaseTranscriptRowLifecycle } = await import('./use-conversation-rows.ts');
+  const { root, document, window } = installTestDom(t, {
+    html: '<!doctype html><div id="root"></div><section id="scope"><div id="viewport"><div id="content"></div></div></section>',
+    rootId: 'root',
+    globals: { requestAnimationFrame: () => 0, cancelAnimationFrame() {} },
+  });
+  window.requestAnimationFrame = globalThis.requestAnimationFrame;
+  window.cancelAnimationFrame = globalThis.cancelAnimationFrame;
+  const sessionKey = 'timeline-live-divider';
+  t.after(() => {
+    forgetTranscriptVirtualSnapshot(sessionKey);
+    releaseTranscriptRowLifecycle(sessionKey);
+  });
+  const oldTurn = [{ id: 'u0', kind: 'user', text: 'earlier' }];
+  const oldDiv = { id: 'old-div', kind: 'statusdone', status: 'compacted', label: 'Conversation compacted' };
+  const newDiv = { id: 'new-div', kind: 'statusdone', status: 'compacted', label: 'Conversation compacted' };
+  const liveWithOld = [
+    { id: 'u1', kind: 'user', text: 'recent', at: 100 },
+    { id: 'a1', kind: 'assistant', text: 'reply', at: 200 },
+    oldDiv,
+  ];
+  const view = {
+    viewport: { current: document.getElementById('viewport') },
+    content: { current: document.getElementById('content') },
+    conversation: { current: document.getElementById('scope') },
+    scrollToEndRef: { current: () => {} },
+    follow: { following: false, hasScrollGesture: () => false, resume() {}, arm() {}, pause() {}, setHasNewer() {} },
+  };
+  const identity = { current: sessionKey };
+  const snapshot = {
+    sessionId: sessionKey,
+    busy: false,
+    commandBusy: true,
+    commandStatus: { active: true, mode: 'compacting', startedAt: 1_000 },
+  };
+  let rows = [];
+  function Harness({ items, liveItems }) {
+    useSessionEntry(sessionKey);
+    const timeline = useConversationTimeline({
+      view,
+      source: {
+        transcriptIdentity: identity,
+        settledItems: items,
+        liveSettledItems: liveItems,
+        settledRowItems: items,
+        activeStreamingTail: null,
+        showTranscriptTimeline: true,
+        transcriptHistoryActive: items !== liveItems,
+        transcriptHasNewer: items !== liveItems,
+        requestEarlierTranscript() {},
+        resetTranscriptToLive() {},
+      },
+      sessionKey,
+      draftMode: false,
+      snapshot,
+      pendingItems: [],
+      optimisticActivityStartedAt: 0,
+    });
+    rows = timeline.transcriptRows;
+    return null;
+  }
+  const render = (items, liveItems) =>
+    act(async () =>
+      root.render(
+        React.createElement(
+          EntryOnScreenContext.Provider,
+          { value: true },
+          React.createElement(
+            PaneHandOverContext.Provider,
+            { value: null },
+            React.createElement(
+              PaneKeyContext.Provider,
+              { value: '' },
+              React.createElement(Harness, { items, liveItems })
+            )
+          )
+        )
+      )
+    );
+
+  await render(oldTurn, liveWithOld);
+  assert.equal(rows.at(-1)?._tag, 'Thinking');
+  await render(liveWithOld, liveWithOld);
+  assert.equal(rows.at(-1)?._tag, 'Thinking', 'liveSettledItems baseline prevents false settle on jump to live tail');
+  const liveWithNew = [...liveWithOld, newDiv];
+  await render(liveWithNew, liveWithNew);
+  assert.equal(rows.at(-1)?.item?.id, 'new-div');
+  assert.ok(!rows.some((row) => row._tag === 'Thinking'));
 });

@@ -3,7 +3,13 @@ import { EventEmitter } from 'node:events';
 import test from 'node:test';
 
 import { sweepLegs } from '../server.mjs';
-import { INGRESS_STALL_TIMEOUT_MS, noteIngressDelivery, relayIngressStats, releaseIngressLeg, trackLegIngress } from './relay-transport.mjs';
+import {
+  INGRESS_STALL_TIMEOUT_MS,
+  noteIngressDelivery,
+  relayIngressStats,
+  releaseIngressLeg,
+  trackLegIngress,
+} from './relay-transport.mjs';
 
 function leg(extra = {}) {
   const socket = {

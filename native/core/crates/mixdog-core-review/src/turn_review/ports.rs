@@ -57,6 +57,10 @@ pub trait WorktreeBase: Send + Sync {
     fn last_capture_error(&self) -> Option<String> {
         None
     }
+    /// Whether that failure was the snapshot being removed mid-capture rather than a scan failure.
+    fn last_capture_interrupted(&self) -> bool {
+        false
+    }
 }
 
 /// One path excluded during a snapshot `capture_tree`, with optional `lstat` stamp so seal can
@@ -440,6 +444,8 @@ pub trait ReviewDisk: Send + Sync {
     async fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()>;
     /// copyFile(from, to).
     async fn copy_file(&self, from: &Path, to: &Path) -> std::io::Result<()>;
+    /// link(from, to): `to` becomes a second name of the file `from`.
+    async fn hard_link(&self, from: &Path, to: &Path) -> std::io::Result<()>;
     /// rm(dir, { recursive: true, force: true }).
     async fn remove_tree(&self, dir: &Path) -> std::io::Result<()>;
     /// Measures logical regular-file bytes inside `dir` (a direct child of `store_dir`),

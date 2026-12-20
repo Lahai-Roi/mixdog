@@ -25,7 +25,9 @@ export async function readWholeToolOutput(
   coreItemId: string = itemId
 ): Promise<{ id: string; result?: unknown; rawResult?: unknown; uiDiff?: unknown } | null> {
   const reply = record(await reader.call('thread/items/read', { threadId, itemIds: [coreItemId] }));
-  const item = (Array.isArray(reply.items) ? reply.items : []).map(record).find((candidate) => candidate.id === coreItemId);
+  const item = (Array.isArray(reply.items) ? reply.items : [])
+    .map(record)
+    .find((candidate) => candidate.id === coreItemId);
   if (!item) return null;
   const run = record(item.run);
   // A run can repeat the same content-addressed text in several fields. Never reuse a read across requests.

@@ -1,3 +1,6 @@
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
@@ -10,6 +13,7 @@ use mixdog_agent::kept_messages;
 use mixdog_agent::one_shot::on_own_task;
 use mixdog_agent::response::ModelResponse;
 use mixdog_ai::service::model_proxy_inline::AttachmentReader;
+use mixdog_core_api::domain::cache_tail::{Admission, Claim, ColdRequest, Counters, Permit, Resolution, TailGate, TailGateHandle, Unreduced, Verdict};
 use mixdog_core_api::domain::ext::DocumentText;
 use mixdog_core_api::domain::provider::{DeliveryState, ErrorKind, ModelRequest, ProviderAdapter, Usage};
 use mixdog_core_api::ids::ThreadId;
@@ -39,7 +43,7 @@ pub struct RunSide {
     pub thread: ThreadId,
     pub provider_name: String,
     pub provider: Arc<dyn ProviderAdapter>,
-    /// `isAgentOwner(session)`: an agent session keeps nothing (`/btw` is a Lead command).
+    /// `isAgentOwner(session)`: an agent session's sends are kept for its compaction fork only (`/btw` is a Lead command).
     pub agent_owner: bool,
 }
 
@@ -114,10 +118,6 @@ struct Sent {
 
 impl SendTicket for Sent {
     fn settle(self: Box<Self>, response: &ModelResponse) {
-        if !self.capture.is_kept() {
-            self.side.store.settle_unkept(&self.capture, response);
-            return;
-        }
         *self.reply.lock().unwrap_or_else(PoisonError::into_inner) = Some(response.clone());
         // What a summary fork weighs against the window: the saved messages, the reply and the prompt.
         let owner = ProviderId::from(self.provider_name.as_str());
@@ -148,7 +148,7 @@ pub(crate) struct RequestFork {
 impl ForkSender for RequestFork {
     async fn send(&self, route: &SummaryRoute) -> Result<SummaryResponse, SummaryFailure> {
         if self.provider_name != route.provider_name || self.request.model != route.model {
-            return Err(SummaryFailure::ForkUnavailable("saved compaction request is on a different route".to_owned()));
+            return Err(SummaryFailure::NotSent);
         }
         self.send_fork().await
     }
@@ -162,11 +162,13 @@ impl RequestFork {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
-            .ok_or_else(|| SummaryFailure::ForkUnavailable("saved compaction request has no settled reply".to_owned()))?;
+            .ok_or(SummaryFailure::NotSent)?;
         let mut fork = forked_request(&self.request, Some(&reply), &forked_compaction_prompt());
         // The ledger source, and a transport scope of its own: no pooled socket or response chain of the
         // main session is touched (`forkTransportScope(sessionId, 'compact')`).
         fork.options.request_kind = Some("compaction".to_owned());
+        let admitted = fork.options.tail_gate.take().map(|gate| Arc::new(Admitted { gate: gate.0, any: AtomicBool::new(false) }));
+        fork.options.tail_gate = admitted.clone().map(|gate| TailGateHandle(gate as Arc<dyn TailGate>));
         // On a task of its own, off the stack of the run whose compaction asks for it; the caller's drop ends it. The scope is
         // the task's: released only once the send is gone, whether it ended, panicked or was aborted.
         let (thread, provider) = (self.thread.clone(), self.provider.clone());
@@ -192,17 +194,65 @@ impl RequestFork {
                 })
             }
             Ok(None) => Err(SummaryFailure::Aborted),
+            // Refused by the cache owner, or rejected as too long, before it was sent: the route is still unasked. A refusal of a
+            // resend after an admitted write is not: that write may have reached the provider.
             Err(error)
-                if error.tail_refusal.is_some()
-                    || (error.delivery == DeliveryState::NotSent && error.kind == ErrorKind::ContextOverflow) =>
+                if (error.tail_refusal.is_some() || (error.delivery == DeliveryState::NotSent && error.kind == ErrorKind::ContextOverflow))
+                    && !admitted.is_some_and(|gate| gate.any.load(Ordering::SeqCst)) =>
             {
-                Err(SummaryFailure::ForkUnavailable(error.into_message()))
+                Err(SummaryFailure::NotSent)
             }
             Err(error) => {
                 mixdog_ai::service::error_text::trace_compaction_error(self.thread.as_str(), &self.provider_name, &self.request.model, "fork", &error);
                 Err(SummaryFailure::Failed(mixdog_ai::service::error_text::provider_cause_text(&error)))
             }
         }
+    }
+}
+
+/// The fork's gate, noting whether the owner admitted any write of the fork.
+struct Admitted {
+    gate: Arc<dyn TailGate>,
+    any: AtomicBool,
+}
+
+impl TailGate for Admitted {
+    fn admit<'a>(&'a self, admission: Admission<'a>) -> Pin<Box<dyn Future<Output = Verdict> + Send + 'a>> {
+        Box::pin(async move {
+            let verdict = self.gate.admit(admission).await;
+            if matches!(verdict, Verdict::Send(_)) {
+                self.any.store(true, Ordering::SeqCst);
+            }
+            verdict
+        })
+    }
+
+    fn settle(&self, permit: &Permit, counters: Option<Counters>) {
+        self.gate.settle(permit, counters);
+    }
+
+    fn claim(&self, request: ColdRequest) -> Claim {
+        self.gate.claim(request)
+    }
+
+    fn resolve(&self, ticket: u64, resolution: Resolution) -> Option<Unreduced> {
+        self.gate.resolve(ticket, resolution)
+    }
+
+    fn rebuilt(&self) -> u64 {
+        self.gate.rebuilt()
+    }
+
+    fn snapshot(&self) -> Option<serde_json::Value> {
+        self.gate.snapshot()
+    }
+
+    fn generation(&self) -> u64 {
+        self.gate.generation()
+    }
+
+    fn wait_for(&self, ticket: u64) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        self.gate.wait_for(ticket)
     }
 }
 
@@ -293,6 +343,7 @@ mod tests {
             provider_name: "mock".into(),
             model: "mock-model".into(),
             context_window: 100_000,
+            model_window: 100_000,
             calibration: 1.0,
             fast: false,
             effort: None,
@@ -343,13 +394,14 @@ mod tests {
             provider_name: provider_name.into(),
             model: "mock-model".into(),
             context_window: 100_000,
+            model_window: 100_000,
             calibration: 1.0,
             fast: false,
             effort: None,
             sender: Arc::new(Quiet),
         };
-        assert!(matches!(fork.send(&route("mock-next")).await, Err(SummaryFailure::ForkUnavailable(_))), "a different route");
-        assert!(matches!(fork.send(&route("mock")).await, Err(SummaryFailure::ForkUnavailable(_))), "no settled reply");
+        assert!(matches!(fork.send(&route("mock-next")).await, Err(SummaryFailure::NotSent)), "a different route");
+        assert!(matches!(fork.send(&route("mock")).await, Err(SummaryFailure::NotSent)), "no settled reply");
     }
 
     /// A fork the session's cache owner refuses before transport reaches no provider: the summary route is still unasked.
@@ -391,7 +443,7 @@ mod tests {
                 request: Arc::new(request("hi")),
                 reply: Arc::new(Mutex::new(Some(reply("ok")))),
             };
-            assert!(matches!(fork.send_fork().await, Err(SummaryFailure::ForkUnavailable(_))), "{refusal:?}");
+            assert!(matches!(fork.send_fork().await, Err(SummaryFailure::NotSent)), "{refusal:?}");
         }
     }
 
@@ -436,7 +488,7 @@ mod tests {
         };
 
         assert!(
-            matches!(make(ErrorKind::ContextOverflow, DeliveryState::NotSent).send_fork().await, Err(SummaryFailure::ForkUnavailable(_))),
+            matches!(make(ErrorKind::ContextOverflow, DeliveryState::NotSent).send_fork().await, Err(SummaryFailure::NotSent)),
             "unsent pre-send overflow leaves the route unasked for isolated folding"
         );
         assert!(
@@ -447,6 +499,104 @@ mod tests {
             matches!(make(ErrorKind::Transient, DeliveryState::NotSent).send_fork().await, Err(SummaryFailure::Failed(_))),
             "other unsent transport errors still fail the fork"
         );
+    }
+
+    /// A gate answering the fork's writes in order (`true`: admitted).
+    struct Scripted(Mutex<std::collections::VecDeque<bool>>);
+
+    impl TailGate for Scripted {
+        fn admit<'a>(&'a self, admission: Admission<'a>) -> Pin<Box<dyn Future<Output = Verdict> + Send + 'a>> {
+            use mixdog_core_api::domain::cache_tail::{Cold, TailRefusal};
+            let send = self.0.lock().unwrap().pop_front().expect("a scripted verdict");
+            let verdict = if send {
+                Verdict::Send(Permit {
+                    id: 1,
+                    route: admission.route.clone(),
+                    purpose: admission.purpose,
+                    manifest: Arc::new(admission.manifest.clone()),
+                    dispatched_at: 0,
+                    generation: 0,
+                    holds_ms: None,
+                })
+            } else {
+                Verdict::Refuse(TailRefusal::Skip(Cold::Expired))
+            };
+            Box::pin(async move { verdict })
+        }
+        fn settle(&self, _: &Permit, _: Option<Counters>) {}
+        fn claim(&self, _: ColdRequest) -> Claim {
+            Claim::Stale
+        }
+        fn resolve(&self, _: u64, _: Resolution) -> Option<Unreduced> {
+            None
+        }
+        fn rebuilt(&self) -> u64 {
+            0
+        }
+        fn snapshot(&self) -> Option<serde_json::Value> {
+            None
+        }
+        fn generation(&self) -> u64 {
+            0
+        }
+        fn wait_for(&self, _: u64) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+            Box::pin(async {})
+        }
+    }
+
+    /// Asks the request's gate before each write (a compressed body, then its plain resend) and fails with the refusal.
+    struct Resending(MockProvider);
+
+    #[async_trait]
+    impl ProviderAdapter for Resending {
+        fn release_send(&self, _group: &str) {}
+        fn id(&self) -> &ProviderId {
+            self.0.id()
+        }
+        fn codec(&self) -> &dyn mixdog_core_api::domain::provider::WireCodec {
+            self.0.codec()
+        }
+        fn retry_policy(&self) -> &mixdog_core_api::domain::retry::RetryPolicy {
+            self.0.retry_policy()
+        }
+        fn keepalive(&self) -> &mixdog_core_api::domain::keepalive::KeepaliveSchedule {
+            self.0.keepalive()
+        }
+        async fn attempt(
+            &self,
+            request: Arc<ModelRequest>,
+        ) -> Result<Box<dyn mixdog_core_api::domain::provider::ModelStream>, mixdog_core_api::domain::provider::ProviderError> {
+            use mixdog_core_api::domain::cache_tail::{TailRoute, WireManifest};
+            let gate = request.options.tail_gate.clone().expect("the fork carries the session's gate");
+            let (route, manifest) = (TailRoute("r".into()), WireManifest::default());
+            loop {
+                let admission = Admission { purpose: request.options.tail_purpose, route: &route, manifest: &manifest, generation: None, unreduced: None };
+                if let Verdict::Refuse(refusal) = gate.0.admit(admission).await {
+                    return Err(mixdog_core_api::domain::provider::ProviderError::tail_refused(refusal));
+                }
+            }
+        }
+    }
+
+    /// A refused fork is unsent only when no write of it was admitted: a refused plain resend after an admitted compressed
+    /// write may have reached the provider, so the route had its request.
+    #[tokio::test]
+    async fn a_refused_fork_is_unsent_only_when_no_write_of_it_was_admitted() {
+        let _ = mixdog_rt::testing::tokens();
+        for (script, unsent) in [(vec![false], true), (vec![true, false], false)] {
+            let mut saved = request("hi");
+            saved.options.tail_gate = Some(TailGateHandle(Arc::new(Scripted(Mutex::new(script.clone().into())))));
+            let fork = RequestFork {
+                thread: ThreadId::from("t"),
+                provider_name: "mock".into(),
+                provider: Arc::new(Resending(MockProvider::new([]))),
+                request: Arc::new(saved),
+                reply: Arc::new(Mutex::new(Some(reply("ok")))),
+            };
+            let got = fork.send_fork().await;
+            assert_eq!(matches!(got, Err(SummaryFailure::NotSent)), unsent, "{script:?}");
+            assert_eq!(matches!(got, Err(SummaryFailure::Failed(_))), !unsent, "{script:?}");
+        }
     }
 
     /// After a model fallback the run's next send is captured on the destination: its saved request names the destination's
@@ -469,6 +619,7 @@ mod tests {
             provider_name: "mock-next".into(),
             model: "mock-model".into(),
             context_window: 100_000,
+            model_window: 100_000,
             calibration: 1.0,
             fast: false,
             effort: None,
@@ -479,27 +630,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_discarded_send_puts_the_previous_request_back_and_an_agent_session_keeps_nothing() {
+    async fn a_discarded_send_puts_the_previous_request_back() {
         let dir = tempfile::tempdir().unwrap();
         let side = side(dir.path()).await;
         let provider = Arc::new(MockProvider::new([]));
-        let tap = side.tap(run(provider.clone(), false));
+        let tap = side.tap(run(provider, false));
         tap.begin(&request("one")).settle(&reply("ok"));
         tap.begin(&request("two")).discard();
         let thread = ThreadId::from("t");
         let kept = side.store.saved_request(&thread).unwrap();
         assert!(kept.settled);
         assert_eq!(kept.shared_prefix_messages, 1);
-        let agent = side.tap(run(provider, true));
-        agent.begin(&request("three")).settle(&reply("ok"));
-        let again = side.store.saved_request(&thread).unwrap();
-        assert!(again.settled, "the agent session's send replaced nothing");
     }
 
-    /// Unkept (agent-owned, `kept = false`) captures must skip reply/fork work while still delivering `warm.settled` with exact usage,
-    /// account, material, and send time; displaced kept captures must still settle normally.
+    /// An agent-owned send is kept, measured and forkable for its own compaction like Lead's, and still delivers
+    /// `warm.settled` with exact usage, account, material, and send time; displaced captures still settle normally.
     #[tokio::test]
-    async fn agent_owned_send_skips_summary_fork_while_still_delivering_warm_settled() {
+    async fn an_agent_owned_send_is_kept_for_its_compaction_fork_and_still_arms_the_warm() {
         use mixdog_core_api::domain::provider::AccountRouting;
 
         use super::super::side_question_store::SendWarmth;
@@ -523,7 +670,7 @@ mod tests {
         let warmth = Arc::new(RecordedWarmth::default());
         side.store.bind_warm(warmth.clone());
 
-        let provider: Arc<dyn ProviderAdapter> = Arc::new(MockProvider::new([]));
+        let provider = Arc::new(MockProvider::new([MockAttempt::Body(b"t:the agent summary\ndone\n".to_vec())]));
         let shared = Arc::new(request("agent-turn"));
         let response = ModelResponse {
             content: "agent-reply".into(),
@@ -531,37 +678,27 @@ mod tests {
             account_routing: Some(AccountRouting { provider: "mock".into(), account_id: "acct-7".into(), session_account_id: None }),
             ..ModelResponse::default()
         };
+        side.tap(run(provider, true)).begin_shared(&shared).settle(&response);
 
-        // Construct a `Sent` directly with an unkept capture so we can observe `self.reply` directly.
-        let reply_slot = Arc::new(Mutex::new(None));
-        let fork = Arc::new(RequestFork {
-            thread: ThreadId::from("t"),
+        let thread = ThreadId::from("t");
+        let saved = side.store.saved_request(&thread).expect("the agent's send is kept for its compaction");
+        assert!(saved.settled && saved.prompt_tokens > 0, "settled and measured for the fork's window check");
+        let route = SummaryRoute {
+            step: RouteStep::Session,
             provider_name: "mock".into(),
-            provider: provider.clone(),
-            request: shared.clone(),
-            reply: reply_slot.clone(),
-        });
-        let saved = SavedRequest {
-            provider_name: "mock".into(),
-            model: shared.model.clone(),
-            cache_strategy: None,
-            catalog_supports_prompt_caching: true,
-            sent_at: 42,
-            settled: false,
-            compacted: false,
-            prompt_tokens: 0,
-            shared_prefix_messages: 1,
+            model: "mock-model".into(),
+            context_window: 100_000,
+            model_window: 100_000,
+            calibration: 1.0,
+            fast: false,
+            effort: None,
+            sender: Arc::new(Quiet),
         };
-        let capture = side.store.capture(&ThreadId::from("t"), saved, fork.clone(), SideMaterial { request: shared.clone(), provider }, true);
-        assert!(!capture.is_kept());
-        Box::new(Sent { side: side.clone(), run_thread: ThreadId::from("t"), provider_name: "mock".into(), capture, fork, reply: reply_slot.clone() })
-            .settle(&response);
-
-        assert!(reply_slot.lock().unwrap().is_none(), "unkept agent send must not clone response into RequestFork.reply");
-        assert!(side.store.saved_request(&ThreadId::from("t")).is_none(), "agent send keeps no store slot");
+        let (_, fork) = side.store.compaction_fork(&thread).expect("forkable");
+        assert_eq!(fork.send(&route).await.unwrap().text, "the agent summary");
         let settled = warmth.settled.lock().unwrap();
-        assert_eq!(settled.len(), 1, "warm.settled must still fire for agent-owned sends");
-        assert_eq!(settled[0].0, ThreadId::from("t"));
+        assert_eq!(settled.len(), 1, "warm.settled fires for agent-owned sends");
+        assert_eq!(settled[0].0, thread);
         assert_eq!(settled[0].1, "mock");
         assert!(Arc::ptr_eq(&settled[0].2, &shared));
         assert_eq!(settled[0].3, 42);
@@ -570,14 +707,14 @@ mod tests {
         assert_eq!(settled[0].4.account_routing, response.account_routing);
         drop(settled);
 
-        // Kept capture displaced by a second capture must still settle and measure tokens so a discard restores it settled.
+        // A capture displaced by a second capture still settles and measures tokens so a discard restores it settled.
         let mock = Arc::new(MockProvider::new([]));
         let tap = side.tap(run(mock, false));
         let first = tap.begin(&request("first"));
         let second = tap.begin(&request("second"));
         first.settle(&response);
         second.discard();
-        let restored = side.store.saved_request(&ThreadId::from("t")).expect("displaced predecessor restored");
+        let restored = side.store.saved_request(&thread).expect("displaced predecessor restored");
         assert!(restored.settled);
         assert!(restored.prompt_tokens > 0);
     }

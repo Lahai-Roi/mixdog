@@ -78,7 +78,7 @@ function StudioPriceState({ price, over }: { price: StudioPrice; over: boolean }
         data-tooltip={text}
         data-tone={over ? 'warning' : undefined}
       >
-        <Zap size={13} aria-hidden="true" />
+        <Zap size={14} aria-hidden="true" />
         {total}
         {price.cutout ? '+' : ''}
       </span>
@@ -139,7 +139,8 @@ export function StudioReferenceChips({
         data-clip={clip.kind}
         data-target={cue ? '' : undefined}
         title={clip.name}
-        data-dragging={drag.isDragging(target) ? 'true' : undefined}
+        data-reordering={drag.isDragging(target) ? 'true' : undefined}
+        data-drop-line="column"
         data-drop-position={drag.dropSide(target)}
         {...drag.drag(entry)}
         {...drag.drop(target, true)}
@@ -175,7 +176,8 @@ export function StudioReferenceChips({
             key={referenceKeys[index]}
             className="studio-ref"
             data-target={cue ? '' : undefined}
-            data-dragging={drag.isDragging(target) ? 'true' : undefined}
+            data-reordering={drag.isDragging(target) ? 'true' : undefined}
+            data-drop-line="column"
             data-drop-position={drag.dropSide(target)}
             {...drag.drag(entry)}
             {...drag.drop(target, true)}
@@ -545,8 +547,7 @@ export function StudioComposer({
       mountedRef.current = false;
     };
   }, []);
-  const reason: StudioNotice | null =
-    block ?? (prompt.trim() ? null : { tone: 'warning', text: t('Enter a prompt.') });
+  const reason: StudioNotice | null = block ?? (prompt.trim() ? null : { tone: 'warning', text: t('Enter a prompt.') });
   const canGenerate = Boolean(lane && !reason);
   // An error always shows first. A press that cannot run shows why on the card's edge, until the reason changes or
   // an error arrives; a reason that holds again later waits for the next press.

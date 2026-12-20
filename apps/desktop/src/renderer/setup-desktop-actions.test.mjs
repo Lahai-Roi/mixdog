@@ -805,7 +805,7 @@ test('appearance next message suggestion, start screen, session tabs and termina
     [{ nextMessageSuggestion: 'on' }, /nextMessageSuggestion must be true or false/],
     [{ startScreen: 'home' }, /startScreen must be last .* or new-projectless/],
     [{ sessionTabs: 'tabs' }, /sessionTabs must be multiple or single/],
-    [{ terminalScrollback: 2000 }, /terminalScrollback must be one of 1000, 5000, 10000, 50000, 100000 lines/],
+    [{ terminalScrollback: 3000 }, /terminalScrollback must be one of 1000, 2000, 5000, 10000, 50000, 100000 lines/],
     [{ terminalScrollback: '5000' }, /terminalScrollback must be one of/],
   ]) {
     await assert.rejects(prefs.write({ sessionTabs: 'multiple', ...bad }), message);

@@ -260,7 +260,11 @@ test('a long streamed reply keeps its streamed render while resolving the final 
   const sentBeforeEnd = worker.sent.length;
 
   await render(finalText, false);
-  assert.equal(document.querySelector('[data-transcript-pending]')?.hidden, true, 'marks the final parse pending without a visible placeholder');
+  assert.equal(
+    document.querySelector('[data-transcript-pending]')?.hidden,
+    true,
+    'marks the final parse pending without a visible placeholder'
+  );
   assert.equal(document.querySelector('h2')?.textContent, 'Streamed Heading', 'streamed heading remains visible');
   assert.equal(document.querySelector('strong'), null, 'final AST has not been synchronously parsed on main thread');
   assert.equal(worker.sent.length, sentBeforeEnd + 1, 'dispatches final full parse to worker host');
@@ -359,7 +363,11 @@ test('a long paced reply ending while its whole parse runs off-thread shows all 
 
   await worker.flushNext();
   await advance(400);
-  assert.equal(document.querySelector('.markdown')?.classList.contains('streaming'), false, 'settled once its parse lands');
+  assert.equal(
+    document.querySelector('.markdown')?.classList.contains('streaming'),
+    false,
+    'settled once its parse lands'
+  );
   assert.match(document.querySelector('.markdown')?.textContent ?? '', /says the last thing\./);
 });
 
@@ -559,6 +567,38 @@ test('MarkdownDocumentView normalizes leading-whitespace slotKeys and preserves 
   assert.equal(document.querySelector('[data-transcript-pending]'), null);
 });
 
+test('text shown as its waiting fallback does not fade in again when its parse lands; only text new with the parse fades', async (t) => {
+  const { root, document } = installTestDom(t, { rootId: 'root' });
+  const { MarkdownDocumentView } = await import('./MarkdownDocumentView');
+  const { markdownPagesOf, unitsOf } = await import('./markdown-document');
+  const { StreamFadeTimeline } = await import('./markdown-stream-fade');
+  const timeline = new StreamFadeTimeline();
+  const shown = 'Already **shown** words.';
+  const grown = `${shown} Then new ones.`;
+  const view = (units) =>
+    React.createElement(MarkdownDocumentView, {
+      root: markdownPagesOf(units),
+      fadeTimeline: timeline,
+      copyControl: () => null,
+    });
+  const pass = (text) => {
+    const read = timeline.read(text, performance.now());
+    timeline.commit(read);
+  };
+
+  pass(shown);
+  const waiting = { key: 'wait@0', slotKey: '@0', node: null, base: 0, from: 0, end: shown.length, held: false };
+  await act(async () => root.render(view([{ ...waiting, text: shown, pending: true }])));
+  assert.ok(document.querySelector('p.markdown-plain'), 'the text shows as its fallback while its parse is pending');
+
+  pass(grown);
+  await act(async () => root.render(view(unitsOf(parseMarkdownToHast(grown), 0, 0, grown.length))));
+  assert.equal(document.querySelector('strong')?.textContent, 'shown', 'the parse landed');
+  const fading = [...document.querySelectorAll('[data-stream-fade]')].map((node) => node.textContent).join('');
+  assert.doesNotMatch(fading, /Already|shown|words/, 'text the fallback showed does not fade again');
+  assert.match(fading, /Then new ones/, 'text new with the parse fades in');
+});
+
 test('a nonempty prior tail AST growing past the 64 KiB cap shows current tail text instead of freezing on the stale partial AST', async (t) => {
   const { document, render } = await mount(t);
   await render('Start', true);
@@ -657,13 +697,21 @@ test('offscreen MarkdownResponse rows preserve the main-thread sync parse budget
           React.createElement(
             MarkdownParseOffscreenContext.Provider,
             { key: `off-${index}`, value: true },
-            React.createElement('div', { 'data-role': 'offscreen' }, React.createElement(MarkdownResponse, { text, streaming: false }))
+            React.createElement(
+              'div',
+              { 'data-role': 'offscreen' },
+              React.createElement(MarkdownResponse, { text, streaming: false })
+            )
           )
         ),
         React.createElement(
           MarkdownParseOffscreenContext.Provider,
           { value: false },
-          React.createElement('div', { 'data-role': 'visible' }, React.createElement(MarkdownResponse, { text: visibleText, streaming: false }))
+          React.createElement(
+            'div',
+            { 'data-role': 'visible' },
+            React.createElement(MarkdownResponse, { text: visibleText, streaming: false })
+          )
         )
       )
     );
@@ -721,7 +769,11 @@ test('a row its entry mounts parses in that commit whatever its length, outside 
         React.createElement(
           MarkdownParseOffscreenContext.Provider,
           { value: true },
-          React.createElement('div', { 'data-role': 'normal' }, React.createElement(MarkdownResponse, { text: normalOffscreenText, streaming: false }))
+          React.createElement(
+            'div',
+            { 'data-role': 'normal' },
+            React.createElement(MarkdownResponse, { text: normalOffscreenText, streaming: false })
+          )
         ),
         React.createElement(
           MarkdownParseOffscreenContext.Provider,
@@ -878,7 +930,10 @@ test('a parsed paragraph completed past the main-thread bound shows its punctuat
   assert.ok(completed.length > SYNC_MARKDOWN_PARSE_MAX_UTF16_UNITS, 'the completed paragraph parses on the worker');
   await render(completed, true);
   assert.equal(worker.sent.filter((message) => message.replied).length, 0, 'no worker parse has answered');
-  assert.ok(shownText(document).endsWith('until it is Done!'), `the close shows at once: …${shownText(document).slice(-60)}`);
+  assert.ok(
+    shownText(document).endsWith('until it is Done!'),
+    `the close shows at once: …${shownText(document).slice(-60)}`
+  );
 });
 
 test('an open paragraph past the bound, grown before its first parse lands, keeps its new words when that older parse lands', async (t) => {
@@ -935,7 +990,11 @@ async function streamKeeping(t, steps) {
     before = shown;
     const owed = owedLetters(delivered);
     const at = lettersShown(owed, shownTextOf(shown));
-    assert.equal(at, owed.length, `${when}: shows …${owed.slice(Math.max(0, at - 40), at)}| but not ${owed.slice(at, at + 40)}…`);
+    assert.equal(
+      at,
+      owed.length,
+      `${when}: shows …${owed.slice(Math.max(0, at - 40), at)}| but not ${owed.slice(at, at + 40)}…`
+    );
   };
   for (const [index, step] of steps.entries()) {
     if (step === 'answer') await worker.flushNext();
@@ -966,11 +1025,21 @@ test('text added inside an open inline code span stays literal when an older par
 });
 
 test('a code block whose parse ends on a blank line runs on without an extra blank line', async (t) => {
-  const lines = Array.from({ length: 160 }, (_, index) => `const value${index} = ${index}; // line ${index}`).join('\n');
+  const lines = Array.from({ length: 160 }, (_, index) => `const value${index} = ${index}; // line ${index}`).join(
+    '\n'
+  );
   const fence = `\`\`\`js\n${lines}\nconst last = 1;\n\n`;
   assert.ok(fence.length > SYNC_MARKDOWN_PARSE_MAX_UTF16_UNITS, 'the open fence parses on the worker');
-  const { document } = await streamKeeping(t, [fence, 'answer', `${fence}const next = 2;\n`, `${fence}const next = 2;\nconst more = 3;\n`]);
-  assert.match(document.querySelector('.markdown pre')?.textContent ?? '', /const last = 1;\n\nconst next = 2;\nconst more = 3;/);
+  const { document } = await streamKeeping(t, [
+    fence,
+    'answer',
+    `${fence}const next = 2;\n`,
+    `${fence}const next = 2;\nconst more = 3;\n`,
+  ]);
+  assert.match(
+    document.querySelector('.markdown pre')?.textContent ?? '',
+    /const last = 1;\n\nconst next = 2;\nconst more = 3;/
+  );
 });
 
 /** A held live reply rendered through `steps`: a text to deliver, or 'oldest' / 'newest' to answer that parse still out.
@@ -990,7 +1059,11 @@ async function heldKeeping(t, steps) {
     await act(async () => root.render(viewOf('held', live.doc.current())));
     live.doc.flush();
     const shown = shownNow();
-    assertKept(before, shown, `step ${index} (${step.length > 12 ? `delivery of …${JSON.stringify(step.slice(-40))}` : step})`);
+    assertKept(
+      before,
+      shown,
+      `step ${index} (${step.length > 12 ? `delivery of …${JSON.stringify(step.slice(-40))}` : step})`
+    );
     before = shown;
   }
   return { document, live, text: () => shownTextOf(shownNow()) };
@@ -1110,11 +1183,53 @@ test('I2’s oracle lets syntax go only as its structure forms, a destination or
     ['<p>Intro\n- item</p>', '<p>Intro</p><ul><li>item</li></ul>', true, 'a bullet with its item'],
     ['<p>a [docs](https://e.co/x</p>', '<p>a <a>docs</a></p>', false, 'a destination with an inert link'],
     ['<p>a [docs](</p>', '<p>a <a>docs</a></p>', true, 'brackets with an inert link'],
-    ['<p>a [docs](https://e.co/x)</p>', '<p>a <a href="https://e.co/x">docs</a></p>', true, 'a destination with its link'],
+    [
+      '<p>a [docs](https://e.co/x)</p>',
+      '<p>a <a href="https://e.co/x">docs</a></p>',
+      true,
+      'a destination with its link',
+    ],
+    [
+      '<p>or a |</p>',
+      '<p>or a <span class="markdown-source">\\| b</span></p>',
+      true,
+      'an escape shown as written again',
+    ],
+    ['<p>or a |</p>', '<p>or a <span class="markdown-source">\\ b</span></p>', false, 'an escaped pipe gone'],
+    ['<p>or a |</p>', '<p>or a \\| b</p>', false, 'an escape parsed, not shown as written'],
+    [
+      '<p>or a |</p>',
+      '<p>or a <span class="markdown-source">\\<code>|</code> b</span></p>',
+      false,
+      'a pipe moved into code',
+    ],
+    ['<p>or a |</p>', '<p>or a <span class="markdown-source">\\<br>| b</span></p>', false, 'a backslash a line before'],
+    [
+      '<p>Total\n42. </p>',
+      '<p>Total\n<span class="markdown-source">\\42. x</span></p>',
+      false,
+      'a backslash before a digit',
+    ],
+    [
+      '<p>[a](https://e.co</p>',
+      '<p>[a](<span class="markdown-source">\\https://e.co x</span></p>',
+      false,
+      'a backslash before a destination letter',
+    ],
     ['<p>[a](https://e.co "Tip"</p>', '<p>[a](https://e.co</p>', false, 'a title without its link'],
-    ['<p>[a](https://e.co "Tip")</p>', '<p><a href="https://e.co" title="Tip">a</a></p>', true, 'a title with its link'],
+    [
+      '<p>[a](https://e.co "Tip")</p>',
+      '<p><a href="https://e.co" title="Tip">a</a></p>',
+      true,
+      'a title with its link',
+    ],
     ['<p>see ![plot](https://e.co/c.png</p>', '<p>see plot</p>', false, 'an image destination without the image'],
-    ['<p>see ![plot](https://e.co/c.png)</p>', '<p>see <img src="https://e.co/c.png" alt="plot"></p>', true, 'an image'],
+    [
+      '<p>see ![plot](https://e.co/c.png)</p>',
+      '<p>see <img src="https://e.co/c.png" alt="plot"></p>',
+      true,
+      'an image',
+    ],
     ['<pre><code>x\n\n</code></pre>', '<pre><code>x\n</code></pre>', false, 'a blank line in code'],
     ['<pre><code>  x</code></pre>', '<pre><code>x</code></pre>', false, 'indentation in code'],
     ['<pre><code>a**b</code></pre>', '<pre><code>ab</code></pre>', false, 'syntax characters in code'],
@@ -1137,11 +1252,21 @@ test('I2’s oracle names one more change: cells past a table’s declared colum
   const table = (first, second) =>
     `<table><thead><tr><th>a</th><th>b</th></tr></thead><tbody><tr>${first}</tr><tr>${second}</tr></tbody></table>`;
   const cases = [
-    [written, table('<td>1</td><td>2</td>', '<td>4</td><td>5</td>'), true, 'a row’s third cell under a two-column head'],
+    [
+      written,
+      table('<td>1</td><td>2</td>', '<td>4</td><td>5</td>'),
+      true,
+      'a row’s third cell under a two-column head',
+    ],
     [written, table('<td>2</td>', '<td>4</td><td>5</td>'), false, 'a declared cell'],
     [written, table('<td>1</td><td>2</td>', '<td>5</td>'), false, 'the next row’s first cell'],
     [written, '<p>| a | b |\n| --- | --- |\n| 1 | 2 |\n| 4 | 5 |</p>', false, 'a third cell with no table formed'],
-    ['<p>a b c</p>', '<table><tbody><tr><td>a</td><td>b</td></tr></tbody></table>', false, 'prose that was never a row'],
+    [
+      '<p>a b c</p>',
+      '<table><tbody><tr><td>a</td><td>b</td></tr></tbody></table>',
+      false,
+      'prose that was never a row',
+    ],
     [
       '<table><tbody><tr><td>a</td><td>b<span class="markdown-source"> | c</span></td></tr></tbody></table>',
       '<table><tbody><tr><td>a</td><td>b</td></tr></tbody></table>',
@@ -1180,12 +1305,19 @@ test('the delivery check waits only for a line the healer may hold as a table he
   owedWhole('| a | b |\n| --- | --- |\n| 1 | 2', 'rows under a formed head');
   owedWhole(`${lead}a | b\n--- | ---`, 'a head with its delimiter row, before any body row');
   owedWhole(`${lead}a | b\n--- | ---\n`, 'a head with its delimiter row and its line break');
-  assert.equal(waitingFrom(`${lead}a | b\n--- | --- | ---`), lead.length, 'a delimiter row with more cells than its head');
+  assert.equal(
+    waitingFrom(`${lead}a | b\n--- | --- | ---`),
+    lead.length,
+    'a delimiter row with more cells than its head'
+  );
   assert.equal(waitingFrom(`${lead}a | b\n--- | :`), lead.length, 'a delimiter row still being written');
   assert.equal(waitingFrom(`${lead}see s://e`), lead.length + 4, 'a path still being written');
 });
 
-const OPEN_LIST = Array.from({ length: 70 }, (_, index) => `- item ${index}: words with **bold** and [a link](https://e.co/${index})`).join('\n');
+const OPEN_LIST = Array.from(
+  { length: 70 },
+  (_, index) => `- item ${index}: words with **bold** and [a link](https://e.co/${index})`
+).join('\n');
 
 /** A held live reply showing `before` (its open list's parse landed, a long paragraph's parse still out), then the
  *  update to `after`; what that update parsed on the main thread, and what it shows. */
@@ -1211,7 +1343,13 @@ test('text an update adds to an open list the worker parses shows before that pa
   const long = `Long ${'paragraph '.repeat(500)}`;
   const update = async (paragraphs) => {
     const before = `${Array.from({ length: paragraphs }, (_, index) => `Paragraph ${index}.`).join('\n\n')}\n\n${long}\n\n${OPEN_LIST}`;
-    const run = await updateOpenList(root, document, String(paragraphs), before, `${before}\n- added item! with **bold** words`);
+    const run = await updateOpenList(
+      root,
+      document,
+      String(paragraphs),
+      before,
+      `${before}\n- added item! with **bold** words`
+    );
     // A parse landing for another block publishes the reply again: the open list's text is what it was.
     const block = run.live.pending.find((entry) => entry.text.startsWith('Long'));
     assert.ok(block, 'the long paragraph parses on the worker');
@@ -1255,4 +1393,59 @@ test('a parse of an open block’s last lines slower than the budget is not run 
     `no parse at or past the slow length ${slowAt}: ${run.live.parsedNow}`
   );
   assert.match(run.shownNow(), /added item! .*another item done$/);
+});
+
+test('an escaped pipe shown parsed keeps showing when one slow parse leaves its grown line to show as written', async (t) => {
+  const { root, document } = installTestDom(t, { rootId: 'root' });
+  await preloadSyncMarkdownParser();
+  let lag = 0;
+  t.mock.method(performance, 'now', () => lag);
+  let slow = false;
+  const live = heldLiveDocument(() => {
+    if (slow) lag += SYNC_MARKDOWN_PARSE_BUDGET_MS + 1;
+  });
+  const lead = `Opening ${'word '.repeat(830)}Run \`ls | wc -l\` to`;
+  assert.ok(lead.length > SYNC_MARKDOWN_PARSE_MAX_UTF16_UNITS, 'the open paragraph parses on the worker');
+  // The parse of ` count, ` after the landed parse runs slowly: no last line that long parses again in the render. The
+  // pipe's line after `or` parses (`x a \| `, shorter) and shows `a |`; once ` b a` follows, it is too long and shows as
+  // written, `a \| b a`: the pipe shows again behind its backslash.
+  const steps = [
+    { text: lead, answer: true },
+    { text: `${lead} count, `, answer: true, slow: true },
+    { text: `${lead} count, or`, answer: true },
+    { text: `${lead} count, or a \\| `, shows: 'ora|' },
+    { text: `${lead} count, or a \\| b a`, shows: 'ora\\|ba' },
+    { text: `${lead} count, or a \\| b as text.\n\nAfter.` },
+  ];
+  let before = [];
+  const check = (when, delivered) => {
+    const shown = shownOf(document.getElementById('root'));
+    assertKept(before, shown, when);
+    before = shown;
+    const owed = owedLetters(delivered);
+    assert.equal(lettersShown(owed, shownTextOf(shown)), owed.length, `${when}: shows all it owes`);
+    return shownTextOf(shown);
+  };
+  const show = () => act(async () => root.render(viewOf('escaped-pipe', live.doc.current())));
+  for (const step of steps) {
+    slow = Boolean(step.slow);
+    live.doc.update(step.text);
+    await show();
+    live.doc.flush();
+    const shown = check(`delivered …${JSON.stringify(step.text.slice(-12))}`, step.text);
+    if (step.shows) assert.ok(shown.endsWith(step.shows), `shows …${shown.slice(-20)}, not …${step.shows}`);
+    while (step.answer && live.pending.length > 0) {
+      await live.answer(live.pending[0]);
+      await show();
+      check(`answer after …${JSON.stringify(step.text.slice(-12))}`, step.text);
+    }
+    slow = false;
+  }
+  while (live.pending.length > 0) {
+    await live.answer(live.pending[0]);
+    await show();
+    check('a later answer', steps.at(-1).text);
+  }
+  assert.ok(shownTextOf(before).endsWith('ora|bastext.After.'), shownTextOf(before).slice(-30));
+  live.doc.retire();
 });

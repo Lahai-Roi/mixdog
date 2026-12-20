@@ -510,11 +510,35 @@ async fn ensure_archive(
     Ok(())
 }
 
+/// The whole of `transcript` as the dump a recovery reminder names. Artifacts are content-addressed, so the
+/// execution archive a pass writes of the same transcript is this file; `None` when it could not be stored.
+pub(super) async fn transcript_dump(ctx: &TailContext<'_>, transcript: &[AgentMessage]) -> Option<Artifact> {
+    let text = serialize_archive(ctx, transcript).await.ok()?;
+    ctx.store(&text).await
+}
+
 pub async fn build_execution_tail(ctx: &TailContext<'_>, transcript: &[AgentMessage], options: &TailOptions) -> Result<TailOutput, String> {
     build_execution_tail_fitting(ctx, transcript, options, None).await
 }
 
 type ReplayFit<'a> = (&'a (dyn Fn(Vec<AgentMessage>) -> usize + Sync), usize);
+
+/// Drops the oldest retained group, giving its tokens back to the budget.
+fn drop_oldest_group(kept: &mut Kept, tokens: &mut u64) {
+    let (_, (_, cost)) = kept.pop_first().expect("non-empty");
+    *tokens = tokens.saturating_sub(cost);
+}
+
+/// Where the tail starts: the whole conversation when it is preserved, else the request of the earliest kept group or
+/// latest request, moved back to any pending notification.
+fn tail_anchor(messages: &[AgentMessage], first_kept: usize, latest: Option<usize>, pending_indexes: &[usize], preserve_conversation: bool) -> usize {
+    if preserve_conversation {
+        return 0;
+    }
+    let latest_kept = latest.unwrap_or(first_kept);
+    let start = request_start(messages, first_kept.min(latest_kept)).unwrap_or(0);
+    pending_indexes.iter().copied().fold(start, usize::min)
+}
 
 pub(super) async fn build_execution_tail_fitting(
     ctx: &TailContext<'_>,
@@ -556,8 +580,7 @@ pub(super) async fn build_execution_tail_fitting(
     }
     // Adding the archive reference may displace an older retained group.
     while !kept.is_empty() && tokens + recovery.tokens > budget {
-        let (_, (_, cost)) = kept.pop_first().expect("non-empty");
-        tokens = tokens.saturating_sub(cost);
+        drop_oldest_group(&mut kept, &mut tokens);
     }
     if recovery.tokens > budget {
         return Err("compact: tool-history budget cannot hold its recovery reference; original context preserved".into());
@@ -595,13 +618,7 @@ pub(super) async fn build_execution_tail_fitting(
     {
         let replay_bytes = |kept: Kept, recovery: &Recovery| -> usize {
             let first_kept = kept.keys().next().copied().unwrap_or(messages.len());
-            let latest_kept = latest.unwrap_or(first_kept);
-            let anchor = if options.preserve_conversation {
-                0
-            } else {
-                let start = request_start(&messages, first_kept.min(latest_kept)).unwrap_or(0);
-                pending_indexes.iter().copied().fold(start, usize::min)
-            };
+            let anchor = tail_anchor(&messages, first_kept, latest, &pending_indexes, options.preserve_conversation);
             let tail = assemble_tail(
                 messages[anchor..].iter().cloned(),
                 kept,
@@ -616,8 +633,7 @@ pub(super) async fn build_execution_tail_fitting(
             let mut best = (initial_bytes, kept.clone(), recovery.clone(), tokens);
             ensure_archive(ctx, transcript, &previous_recovery, &mut archive, &mut recovery).await?;
             while kept.len() > 1 && tokens + recovery.tokens > budget {
-                let (_, (_, cost)) = kept.pop_first().expect("non-empty");
-                tokens = tokens.saturating_sub(cost);
+                drop_oldest_group(&mut kept, &mut tokens);
             }
             let mut cand_bytes = replay_bytes(kept.clone(), &recovery);
             if cand_bytes < best.0 {
@@ -691,13 +707,7 @@ pub(super) async fn build_execution_tail_fitting(
         }
     }
     let first_kept = kept.keys().next().copied().unwrap_or(messages.len());
-    let latest_kept = latest.unwrap_or(first_kept);
-    let anchor = if options.preserve_conversation {
-        0
-    } else {
-        let start = request_start(&messages, first_kept.min(latest_kept)).unwrap_or(0);
-        pending_indexes.iter().copied().fold(start, usize::min)
-    };
+    let anchor = tail_anchor(&messages, first_kept, latest, &pending_indexes, options.preserve_conversation);
     let retained_groups = kept.len();
     let omitted_groups = groups.len().saturating_sub(retained_groups);
     let assembly = Assemble { anchor, preserve_conversation: options.preserve_conversation, pending: &pending };

@@ -5,4 +5,4 @@ description: Conclusion, core cause, and one decisive fact
 aliases: brief, short
 ---
 
-Give the result and the strongest reason or fact behind it.
+Include only the outcome, decisive reason, and essential verification or blocker. Skip background, headings, and minor caveats.

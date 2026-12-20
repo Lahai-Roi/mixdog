@@ -20,6 +20,7 @@ import { describeError, ErrorMarker, ErrorNotice, errorWithKind, WordedError } f
 import { localizeSessionNotice } from './session-notice';
 import { requestOpenModelPicker } from './model-picker-event';
 import { quotaResetLabel } from './quota-continue';
+import { resumeFailedTurn } from './use-conversation-retry';
 import type { CommandSurface as CommandSurfaceName, SettingsSection } from './slash-commands';
 import type { Snapshot, TranscriptItem } from './desktop-types';
 import { ImageRefusalActions } from './ImageRefusalActions';
@@ -314,6 +315,11 @@ export function useConversationComposerActions({
           return sessionId ? host.abortSession(sessionId, options) : { aborted: false };
         }),
       composerInvokeResult: <T,>(action: () => T | Promise<T>) => composerActions.current.invokeResult(action),
+      composerResumeTurn: (turnKey: string) => {
+        const sessionId = routeSessionIdRef.current;
+        armFollowOnSubmitRef.current();
+        return composerActions.current.invokeResult(() => resumeFailedTurn(sessionId, turnKey));
+      },
       composerQueuedRestored: (ids: string[]) => {
         if (ids.length === 0) return;
         const restored = new Set(ids);
@@ -525,9 +531,6 @@ function errorRowNode(
     onOpenSettings(section?: SettingsSection | null): void;
   }
 ): ReactNode {
-  const retryKey = [...row.failures]
-    .reverse()
-    .find((failure) => turnPromptText(settledItems, settledTurnKeys, failure.turnKey))?.turnKey;
   const errors = row.failures.map(({ item }) =>
     errorWithKind(
       String(item?.errorDetails || item?.detail || item?.message || item?.text || item?.label || t('Failed')),
@@ -545,6 +548,9 @@ function errorRowNode(
       ? failureNotices.map((entry) => new WordedError(entry?.text ?? ''))
       : errors;
   const lastItem = row.failures.at(-1)?.item;
+  const hasRetryInput =
+    lastItem?.retryContinuation === true ||
+    row.failures.some((failure) => turnPromptText(settledItems, settledTurnKeys, failure.turnKey));
   const reason = String(lastItem?.detail || '');
   const presentation = describeError(errors.at(-1));
   const failureKind = presentation.kind;
@@ -595,8 +601,8 @@ function errorRowNode(
         footnoteTitle={skipped?.title}
         action={errorRemedy(failureKind, { readOnly, imageRefusal, sessionId, onOpenSettings })}
         onRetry={
-          presentation.retryable && !readOnly && retryKey && !transcriptRowArchived(row)
-            ? () => onRetryTurn(retryKey)
+          presentation.retryable && !readOnly && hasRetryInput && !transcriptRowArchived(row)
+            ? () => onRetryTurn(row.turnKey)
             : undefined
         }
         retryDisabled={retryDisabled}
@@ -694,15 +700,18 @@ function toolActivityRowNode(
   // answer or brought by the state) eases the row.
   const settled = isSettledQuestionCard(questionCard);
   const shape = parts.map((part) => (part.tools ? 't' : part.asked || settled ? 'a' : 'w')).join('');
-  if (parts.length === 1 && parts[0]?.tools) {
+  if (!parts.length) return null;
+  const only = parts.length === 1 ? parts[0]?.tools : undefined;
+  if (only) {
+    // A question left out of the row (no card of its own) leaves its calls without it; an untouched row keeps its array.
+    const kept = only.length === row.items.length && only.every((item, at) => item === row.items[at]);
     return quietTools ? null : (
       <ToolTurnProvider {...record} visualized={turnCards?.visualized}>
         <HeightSeat motionKey={shape}>
           <ToolActivityGroup
-            items={row.items}
+            items={kept ? row.items : only}
             disclosureScope={disclosureScope}
             turnKey={row.turnKey}
-            running={row.open === true}
             liveOutput={row.open === true ? liveShellOutput : undefined}
           />
         </HeightSeat>
@@ -723,7 +732,6 @@ function toolActivityRowNode(
                 items={part.tools}
                 disclosureScope={disclosureScope}
                 turnKey={row.turnKey}
-                running={row.open === true && part === lastPart}
                 liveOutput={row.open === true && part === lastPart ? liveShellOutput : undefined}
               />
             );
@@ -752,6 +760,7 @@ function assistantRowNode(
     quietTools,
     turnCards,
     dayDividerAt,
+    tail,
   }: {
     disclosureScope: string;
     renderAssistantRow?: (props: TranscriptAssistantRowProps) => ReactNode;
@@ -760,6 +769,7 @@ function assistantRowNode(
     quietTools: boolean;
     turnCards?: TurnCardsSeat;
     dayDividerAt?: number;
+    tail: boolean;
   }
 ): ReactNode {
   const completionRow = row.completion ?? (row.item?.kind === 'turndone' ? row.item : undefined);
@@ -774,8 +784,10 @@ function assistantRowNode(
     item: row.item,
     live: Boolean(row.live),
     revealKey: row.key,
-    // The coding transcript paces its live text; agent chat shows it whole.
-    paced: !quietTools,
+    paced: true,
+    // Only the last row reveals its text paced: once any row comes after a text, still arriving or still revealing, the
+    // text shows whole in that commit and the row lands below it.
+    followed: !tail,
     completion: row.completion,
     backgroundWork: isLatestCompletion ? backgroundWorkCounts(snapshot) : undefined,
     completionActivityKey: completionActivityKey(sessionId, turnIdentity),
@@ -847,7 +859,10 @@ export function transcriptRowNode(
     quietTools = false,
     turnCards,
     dayDividerAt,
+    tail = true,
   }: {
+    /** The row is the transcript's last but its working band (default): only its text reveals paced. */
+    tail?: boolean;
     /** The date shown above the row's message (transcriptDayDividerAt). */
     dayDividerAt?: number;
     /** Coding mode: the turn's visualize cards, seated above its changed-files card. */
@@ -930,6 +945,7 @@ export function transcriptRowNode(
     quietTools,
     turnCards,
     dayDividerAt,
+    tail,
   });
 }
 

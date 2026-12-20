@@ -1,6 +1,7 @@
 #![allow(clippy::disallowed_methods, reason = "tests read the shipped tree on the test thread")]
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -155,6 +156,10 @@ fn the_shipped_freedog_preset_parses_cleanly() {
     let loaded = load(&Disk, &Layout { upstream_rules: &rules, shipped_presets: &shipped, data_dir: Path::new("/no-data") }, FREEDOG).expect("freedog resolves");
     assert_eq!(enabled_ids(&loaded), ["shared/00-core", "shared/10-boundaries", "lead/LEAD"]);
     assert!(loaded.fallback.is_none());
+    assert_eq!(loaded.disabled.iter().collect::<Vec<_>>(), ["shared/52-plan"], "the shipped id names the renamed rule");
+    let (identity, lead) = loaded.lead_identity_split().expect("the Freedog Lead carries the identity line");
+    assert_eq!(identity.as_deref(), Some("You are Mixdog, a coding agent."));
+    assert!(!lead.contains("You are Mixdog") && lead.starts_with("# Lead\n\n- "), "{lead}");
     let knobs = loaded.knobs();
     assert_eq!(knobs.eager_native.as_ref().map(Vec::len), Some(16));
     assert_eq!((knobs.offload_grep_chars, knobs.offload_preview_chars, knobs.delivery_shell_chars), (Some(50_000), Some(8000), Some(24_000)));
@@ -359,13 +364,72 @@ fn an_unlistable_rule_folder_is_a_failure_not_an_empty_one() {
 }
 
 #[test]
-fn a_lead_override_without_the_identity_line_or_with_a_broken_marker_is_invalid() {
+fn a_broken_tool_marker_or_an_empty_block_is_invalid() {
     assert!(rule_body_problems(LEAD_BLOCK, LEAD).is_empty());
-    assert!(rule_body_problems(LEAD_BLOCK, "# Lead\n\n- You are someone else.\n").join("\n").contains(LEAD_IDENTITY_TEXT));
     assert!(rule_body_problems("shared/a", "<!-- tools: agent -->\n- ok").is_empty());
     assert!(!rule_body_problems("shared/a", "<!-- tools: agent\n- broken").is_empty());
     assert!(!rule_body_problems("shared/a", "  ").is_empty());
     assert_eq!(marked_tools("<!-- tools: Skill, agent -->\n- a\n<!-- tools: agent -->\n- b"), ["Skill", "agent"]);
+}
+
+/// The Lead identity is a property of the composition: a preset whose Lead block drops the identity line is invalid unless
+/// an enabled `lead/identity` block carries it, as the shipped one of a `mixdog`-based preset does for an unchanged Lead.
+#[test]
+fn the_lead_identity_must_survive_the_composition() {
+    let roots = roots();
+    let mut mem = world();
+    mem.put(roots.1.join("freedog/rules/lead/LEAD.md"), "# Lead\n\n- You are someone else.\n");
+    let failure = load(&mem, &layout(&roots), FREEDOG).unwrap_err();
+    assert!(failure.diagnostics.join("\n").contains(LEAD_IDENTITY_TEXT), "{failure:?}");
+    // Upstream v1.5.8 layout: the identity in its own file, the Lead without the line.
+    let mut mem = world();
+    mem.put(roots.0.join("lead/LEAD.md"), "# Working With the User\n\n- Be brief.\n");
+    mem.put(roots.0.join("lead/identity.md"), "You are Mixdog, a coding agent.");
+    user(&mut mem, "mine", json!({ "schemaVersion": 1, "id": "mine", "label": "Mine", "base": "mixdog" }));
+    mem.put(user_presets_dir(Path::new("/data")).join("mine/rules/lead/LEAD.md"), "# Working With the User\n\n- Be brief.\n");
+    let loaded = load(&mem, &layout(&roots), "mine").expect("an unchanged shipped Lead is valid on mixdog");
+    assert_eq!(loaded.lead_identity_split(), None, "the identity block carries it alone");
+    user(&mut mem, "mine", json!({ "schemaVersion": 1, "id": "mine", "label": "Mine", "base": "mixdog", "rules": { "disabled": ["lead/identity"] } }));
+    assert!(load(&mem, &layout(&roots), "mine").unwrap_err().diagnostics.join("\n").contains(LEAD_IDENTITY_TEXT));
+    // Freedog's Lead carries the line in replace mode: the line goes to the identity slot and the Lead keeps the rest.
+    let loaded = load(&mem, &layout(&roots), FREEDOG).expect("freedog");
+    assert_eq!(loaded.lead_identity_split(), Some((Some("You are Mixdog, a coding agent.".to_owned()), "# Lead\n\n- Be brief.".to_owned())));
+    // A Lead with the line beside an identity block gives the line up to it.
+    user(&mut mem, "both", json!({ "schemaVersion": 1, "id": "both", "label": "Both", "base": "mixdog" }));
+    mem.put(user_presets_dir(Path::new("/data")).join("both/rules/lead/LEAD.md"), "# Lead\r\n\r\n- You are Mixdog, a coding agent.\r\n- Be brief.\r\n");
+    let loaded = load(&mem, &layout(&roots), "both").expect("both");
+    assert_eq!(loaded.lead_identity_split(), Some((None, "# Lead\n\n- Be brief.".to_owned())));
+}
+
+/// A legacy shared-rule id in `rules.disabled` reads as the id upstream renamed it to, from the preset's own file and from
+/// its last good copy alike, without rewriting either; an id a block of the composition still has is that block.
+#[test]
+fn legacy_disabled_ids_read_as_their_renamed_rules_in_memory_only() {
+    let roots = roots();
+    let mut mem = world();
+    mem.0.remove(&roots.0.join("shared/25-plan.md"));
+    mem.put(roots.0.join("shared/52-plan.md"), "<!-- tools: todo -->\n- Plan.");
+    let loaded = load(&mem, &layout(&roots), FREEDOG).expect("the shipped freedog's legacy id");
+    assert!(loaded.disabled.contains("shared/52-plan") && !loaded.disabled.contains("shared/25-plan"), "{:?}", loaded.disabled);
+    let legacy = json!({ "schemaVersion": 1, "id": "mine", "label": "Mine", "base": "mixdog", "rules": { "disabled": ["shared/25-plan", "shared/52-plan"] } });
+    user(&mut mem, "mine", legacy.clone());
+    let loaded = load(&mem, &layout(&roots), "mine").expect("mine");
+    assert!(loaded.block("shared/52-plan").expect("listed").disabled);
+    assert_eq!(loaded.disabled.iter().collect::<Vec<_>>(), ["shared/52-plan"]);
+    let file = user_presets_dir(Path::new("/data")).join("mine").join(PRESET_FILE);
+    assert_eq!(mem.read(&file), Some(legacy.to_string().into_bytes()), "the preset file keeps what it says");
+    // A preset's own block of the legacy name is that block, never the renamed rule.
+    mem.put(user_presets_dir(Path::new("/data")).join("mine/rules/shared/25-plan.md"), "Own plan.");
+    user(&mut mem, "mine", json!({ "schemaVersion": 1, "id": "mine", "label": "Mine", "base": "mixdog", "rules": { "disabled": ["shared/25-plan"] } }));
+    let loaded = load(&mem, &layout(&roots), "mine").expect("mine");
+    assert!(loaded.block("shared/25-plan").expect("own").disabled && !loaded.block("shared/52-plan").expect("shipped").disabled);
+    // The last good copy is read the same way.
+    mem.0.remove(&user_presets_dir(Path::new("/data")).join("mine/rules/shared/25-plan.md"));
+    mem.put(&file, "{ not json");
+    mem.put(lkg_root(Path::new("/data")).join("mine").join(PRESET_FILE), &legacy.to_string());
+    let loaded = load(&mem, &layout(&roots), "mine").expect("the last good copy");
+    assert!(loaded.fallback.is_some() && loaded.block("shared/52-plan").expect("listed").disabled);
+    assert_eq!(normalize_disabled(BTreeSet::from(["shared/99-none".to_owned()]), &BTreeSet::new()), BTreeSet::from(["shared/99-none".to_owned()]), "an unknown id is left to be refused");
 }
 
 #[test]

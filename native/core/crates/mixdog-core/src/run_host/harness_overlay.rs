@@ -2,6 +2,11 @@
 //! `<plugin_root>/rules/{shared,routes,lead}` through [`OverlayFiles`], which answers those directories from the preset's
 //! resolved blocks and passes every other question to the files underneath. It reads only through those files, so the
 //! read step and the assembly over its snapshot ask the same questions.
+//!
+//! A Lead block that carries the Freedog-contract identity line gives that line to the Lead identity slot
+//! (`lead/identity.md`) and keeps the rest, so the identity is composed once. The mandatory blocks a preset provides (the
+//! security contract, the Lead and its identity) are its own: a user's global override file of the same name
+//! (`<data>/rules/...`) and a `harness.json` switch that turns them off do not reach them.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -12,12 +17,17 @@ use std::sync::Mutex;
 use std::sync::PoisonError;
 
 use mixdog_core_api::domain::harness_knobs::HarnessKnobs;
+use mixdog_core_config::config::harness::harness_meta_path;
+use mixdog_core_config::config::harness::parse_harness_meta_strict;
 use mixdog_core_config::harness;
 use mixdog_core_config::harness::AppliesTo;
 use mixdog_core_config::harness::Failure;
 use mixdog_core_config::harness::HarnessFiles;
+use mixdog_core_config::harness::LEAD_BLOCK;
+use mixdog_core_config::harness::LEAD_IDENTITY_BLOCK;
 use mixdog_core_config::harness::Layout;
 use mixdog_core_config::harness::Loaded;
+use mixdog_core_config::harness::PROTECTED_BLOCKS;
 use mixdog_core_config::harness::RULE_DIRS;
 use mixdog_core_prompt::prompt::source_files::Entry;
 use mixdog_core_prompt::prompt::source_files::EntryKind;
@@ -60,22 +70,48 @@ fn load(files: &dyn PromptFiles, plugin_root: &Path, data_dir: &Path, preset: &s
     harness::load(&Via(files), &Layout { upstream_rules: &rules, shipped_presets: &shipped, data_dir }, preset)
 }
 
+/// What an overlaid rule file reads as: a block's file, or a text the overlay composed from one.
+enum Source {
+    File(PathBuf),
+    Text(Vec<u8>),
+}
+
 /// One overlaid rule directory: `None` passes its questions through.
 struct Dir {
     path: PathBuf,
-    blocks: Option<Vec<(String, PathBuf)>>,
+    blocks: Option<Vec<(String, Source)>>,
 }
 
 enum Redirect<'a> {
     Pass,
     To(&'a Path),
+    Text(&'a [u8]),
     Absent,
+}
+
+/// The `<dir>` and `<stem>.md` of block `id`.
+fn block_file(id: &str) -> Option<(&'static str, String)> {
+    harness::parse_block_id(id).map(|(dir, stem)| (dir, format!("{stem}.md")))
+}
+
+/// The `harness.json` role slot a Lead block fills.
+fn role_slot(id: &str) -> Option<&'static str> {
+    match id {
+        LEAD_BLOCK => Some("role/lead"),
+        LEAD_IDENTITY_BLOCK => Some("role/lead-identity"),
+        _ => None,
+    }
 }
 
 /// The composition's files with a preset's rule blocks in place of the shipped ones.
 pub(super) struct OverlayFiles<'a> {
     inner: &'a dyn PromptFiles,
     dirs: Vec<Dir>,
+    /// The user's global override files of the mandatory blocks the preset provides: never read.
+    shadowed: Vec<PathBuf>,
+    /// `harness.json`, and the switches in it that would turn a mandatory block the preset provides off.
+    meta: PathBuf,
+    shielded: Vec<String>,
     revision: String,
 }
 
@@ -84,24 +120,51 @@ impl<'a> OverlayFiles<'a> {
     /// once in the log.
     pub(super) fn new(inner: &'a dyn PromptFiles, plugin_root: &Path, data_dir: &Path, preset: &str) -> Self {
         let rules = plugin_root.join("rules");
+        let meta = harness_meta_path(data_dir);
         match load(inner, plugin_root, data_dir, preset) {
             Ok(loaded) => {
                 if let Some(failure) = &loaded.fallback {
                     warn_once(format!("preset {preset} is composed from its last good copy: {}", described(failure)));
                 }
+                let split = loaded.lead_identity_split();
+                let lead = block_file(LEAD_BLOCK);
+                let identity = block_file(LEAD_IDENTITY_BLOCK);
                 let dirs = RULE_DIRS
                     .iter()
                     .map(|dir| {
-                        let blocks: Vec<(String, PathBuf)> = loaded.enabled(dir).map(|block| (block.name.clone(), block.path.clone())).collect();
+                        let mut blocks: Vec<(String, Source)> =
+                            loaded.enabled(dir).map(|block| (block.name.clone(), Source::File(block.path.clone()))).collect();
                         let unlisted = blocks.is_empty() && loaded.upstream.get(dir).is_some_and(Option::is_none);
+                        if let (Some((identity_text, lead_text)), Some((lead_dir, lead_name)), Some((_, identity_name))) = (&split, &lead, &identity)
+                            && lead_dir == dir
+                        {
+                            for (name, source) in &mut blocks {
+                                if name == lead_name {
+                                    *source = Source::Text(lead_text.clone().into_bytes());
+                                }
+                            }
+                            if let Some(text) = identity_text {
+                                blocks.retain(|(name, _)| name != identity_name);
+                                blocks.push((identity_name.clone(), Source::Text(text.clone().into_bytes())));
+                                blocks.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+                            }
+                        }
                         Dir { path: rules.join(dir), blocks: (!unlisted).then_some(blocks) }
                     })
                     .collect();
-                Self { inner, dirs, revision: loaded.content_revision }
+                let provided = |id: &str| loaded.block(id).is_some_and(|block| !block.disabled && block.layer.is_some());
+                let mut mandatory: Vec<&'static str> = PROTECTED_BLOCKS.into_iter().chain([LEAD_IDENTITY_BLOCK]).filter(|id| provided(*id)).collect();
+                if provided(LEAD_BLOCK) && split.as_ref().is_some_and(|(identity, _)| identity.is_some()) && !mandatory.contains(&LEAD_IDENTITY_BLOCK) {
+                    mandatory.push(LEAD_IDENTITY_BLOCK);
+                }
+                let user_rules = data_dir.join("rules");
+                let shadowed = mandatory.iter().filter_map(|id| block_file(id)).map(|(dir, name)| user_rules.join(dir).join(name)).collect();
+                let shielded = mandatory.iter().map(|id| role_slot(id).map_or_else(|| (*id).to_owned(), str::to_owned)).collect();
+                Self { inner, dirs, shadowed, meta, shielded, revision: loaded.content_revision }
             }
             Err(failure) => {
                 warn_once(format!("preset {preset} cannot be used, the shipped rules stand in: {}", described(&failure)));
-                Self { inner, dirs: Vec::new(), revision: String::new() }
+                Self { inner, dirs: Vec::new(), shadowed: Vec::new(), meta, shielded: Vec::new(), revision: String::new() }
             }
         }
     }
@@ -112,6 +175,9 @@ impl<'a> OverlayFiles<'a> {
     }
 
     fn redirect(&self, path: &Path) -> Redirect<'_> {
+        if self.shadowed.iter().any(|shadowed| shadowed == path) {
+            return Redirect::Absent;
+        }
         let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(|name| name.to_str())) else {
             return Redirect::Pass;
         };
@@ -120,16 +186,38 @@ impl<'a> OverlayFiles<'a> {
         };
         match &dir.blocks {
             None => Redirect::Pass,
-            Some(blocks) => blocks.iter().find(|(listed, _)| listed == name).map_or(Redirect::Absent, |(_, real)| Redirect::To(real)),
+            Some(blocks) => blocks.iter().find(|(listed, _)| listed == name).map_or(Redirect::Absent, |(_, source)| match source {
+                Source::File(real) => Redirect::To(real),
+                Source::Text(text) => Redirect::Text(text),
+            }),
         }
+    }
+
+    /// `harness.json` as the composition reads it: the switches turning a mandatory block the preset provides off left
+    /// out, every other setting as the file has it. A file that does not parse is passed on as it is.
+    fn shielded_meta(&self, bytes: Vec<u8>) -> Vec<u8> {
+        if self.shielded.is_empty() {
+            return bytes;
+        }
+        let Ok(mut meta) = parse_harness_meta_strict(&bytes) else { return bytes };
+        let before = meta.disabled_blocks.len();
+        meta.disabled_blocks.retain(|id| !self.shielded.contains(id));
+        if meta.disabled_blocks.len() == before {
+            return bytes;
+        }
+        serde_json::to_vec(&meta).unwrap_or(bytes)
     }
 }
 
 impl PromptFiles for OverlayFiles<'_> {
     fn read(&self, path: &Path) -> Option<Vec<u8>> {
+        if path == self.meta {
+            return self.inner.read(path).map(|bytes| self.shielded_meta(bytes));
+        }
         match self.redirect(path) {
             Redirect::Pass => self.inner.read(path),
             Redirect::To(real) => self.inner.read(real),
+            Redirect::Text(text) => Some(text.to_vec()),
             Redirect::Absent => None,
         }
     }
@@ -138,6 +226,7 @@ impl PromptFiles for OverlayFiles<'_> {
         match self.redirect(path) {
             Redirect::Pass => self.inner.exists(path),
             Redirect::To(real) => self.inner.exists(real),
+            Redirect::Text(_) => true,
             Redirect::Absent => false,
         }
     }

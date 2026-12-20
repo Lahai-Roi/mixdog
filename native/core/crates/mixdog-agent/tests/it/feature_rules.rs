@@ -3,11 +3,14 @@
 use mixdog_agent::agent_tool::flow::preset::resolve_agent_spawn_preset;
 use mixdog_agent::env::TailReminder;
 use mixdog_agent::native_search::parse_native_tool_search;
+use mixdog_agent::tail_rules::OwnedTailRule;
 use mixdog_agent::tail_rules::RuleTailReminder;
+use mixdog_agent::tail_rules::TAIL_REMINDER_RULES;
 use mixdog_agent::tail_rules::TailContext;
 use mixdog_agent::tail_rules::TailLanguage;
 use mixdog_agent::tail_rules::TailRole;
 use mixdog_agent::tail_rules::TailRule;
+use mixdog_agent::tail_rules::match_owned_tail_reminders;
 use mixdog_agent::tail_rules::model_family_id;
 use serde_json::json;
 
@@ -39,7 +42,42 @@ fn the_reminder_needs_every_tag_to_hold_model_language_and_role() {
     assert_eq!(reminder(TailRole::Lead, korean).text("claude-sonnet-4-5"), None, "another model");
     assert_eq!(reminder(TailRole::Lead, Some(("en", "English"))).text("claude-opus-5-5"), None, "another language");
     assert_eq!(reminder(TailRole::Lead, None).text("claude-opus-5-5"), None, "no language block");
-    assert_eq!(reminder(TailRole::Worker, korean).text("claude-opus-5-5"), None, "a worker session");
+    assert_eq!(reminder(TailRole::Agent, korean).text("claude-opus-5-5"), None, "an agent session");
+}
+
+#[test]
+fn shipped_tail_reminder_rules_start_empty() {
+    assert!(TAIL_REMINDER_RULES.is_empty());
+}
+
+#[test]
+fn tail_role_matches_four_roles_and_maps_legacy_worker_to_agent() {
+    let rule = |role: &[&str]| {
+        vec![OwnedTailRule {
+            id: "r".into(),
+            label: "R".into(),
+            role: role.iter().map(|s| (*s).to_owned()).collect(),
+            text: "Nudge.".into(),
+            ..Default::default()
+        }]
+    };
+    let matches = |session_role: TailRole, tags: &[&str]| {
+        let ctx = TailContext { provider: "openai".into(), language: None, role: session_role };
+        !match_owned_tail_reminders(&ctx, "gpt-5", &rule(tags)).is_empty()
+    };
+    for (session_role, tag) in [(TailRole::Lead, "lead"), (TailRole::Mixy, "mixy"), (TailRole::Bot, "bot"), (TailRole::Agent, "agent")] {
+        assert!(matches(session_role, &[tag]), "{session_role:?} matches {tag}");
+        assert!(matches(session_role, &[]), "{session_role:?} matches omitted role");
+        for other in ["lead", "mixy", "bot", "agent"] {
+            if other != tag {
+                assert!(!matches(session_role, &[other]), "{session_role:?} must not match {other}");
+            }
+        }
+    }
+    assert!(matches(TailRole::Agent, &["worker"]), "legacy worker matches Agent");
+    assert!(!matches(TailRole::Lead, &["worker"]));
+    assert!(!matches(TailRole::Mixy, &["worker"]));
+    assert!(!matches(TailRole::Bot, &["worker"]));
 }
 
 #[test]
@@ -49,6 +87,62 @@ fn a_model_family_drops_its_date_and_routing_prefix_so_snapshots_share_a_rule() 
     assert_eq!(model_family_id("anthropic/claude-opus-5-5"), "claude-opus-5-5");
     assert_eq!(model_family_id("Claude-Opus-5-5"), "claude-opus-5-5");
     assert!(reminder(TailRole::Lead, Some(("ko", "Korean"))).text("claude-opus-5-5-20251101").is_some());
+
+    let ctx = TailContext { provider: "openai".into(), language: None, role: TailRole::Agent };
+    let rules = vec![mixdog_agent::tail_rules::OwnedTailRule {
+        id: "gpt-rule".into(),
+        label: "GPT".into(),
+        model: vec!["gpt-5.4".into(), "-thinking".into()],
+        text: "Stay crisp.".into(),
+        ..Default::default()
+    }];
+    assert_eq!(mixdog_agent::tail_rules::match_owned_tail_reminders(&ctx, "gpt-5.4", &rules).len(), 1);
+    assert_eq!(mixdog_agent::tail_rules::match_owned_tail_reminders(&ctx, "openai/gpt-5.4-20260101", &rules).len(), 1);
+    assert!(mixdog_agent::tail_rules::match_owned_tail_reminders(&ctx, "gpt-5.3", &rules).is_empty());
+    assert!(mixdog_agent::tail_rules::match_owned_tail_reminders(&ctx, "", &rules).is_empty());
+}
+
+#[test]
+fn a_trailing_star_is_a_prefix_of_the_folded_id_and_a_family_is_its_prefix() {
+    use mixdog_agent::tail_rules::model_tag_matches;
+    for model in ["gpt-6.3-astra", "gpt-6.3-mini", "GPT-6.3-Mini-20260101", "openrouter/gpt-6.3-astra"] {
+        assert!(model_tag_matches("gpt-6.3*", model), "{model}");
+    }
+    assert!(!model_tag_matches("gpt-6.3*", "gpt-6.2-astra"));
+    assert!(!model_tag_matches("gpt-6.3", "gpt-6.3-astra"), "a plain tag stays the exact family");
+    assert!(model_tag_matches("claude-opus*", "claude-opus-5-5"));
+    assert!(model_tag_matches("claude-opus*", "us.anthropic.claude-opus-5-5-v1:0"));
+    assert!(!model_tag_matches("claude-opus*", "claude-sonnet-5"));
+}
+
+#[test]
+fn a_tag_with_a_colon_names_the_raw_id_exactly() {
+    use mixdog_agent::tail_rules::model_tag_matches;
+    assert!(model_tag_matches("qwen3:32b", "qwen3:32b"));
+    assert!(model_tag_matches("Qwen3:32B", "qwen3:32b"));
+    assert!(!model_tag_matches("qwen3:32b", "qwen3:8b"));
+    assert!(!model_tag_matches("qwen3:32b", "qwen3"));
+    assert!(model_tag_matches("qwen3", "qwen3:8b"), "a plain tag still names the folded family");
+}
+
+#[test]
+fn provider_tags_match_case_insensitively() {
+    let rules = vec![OwnedTailRule { id: "p".into(), provider: vec!["OpenAI-OAuth".into()], text: "Nudge.".into(), ..Default::default() }];
+    let ctx = |provider: &str| TailContext { provider: provider.into(), language: None, role: TailRole::Lead };
+    assert_eq!(match_owned_tail_reminders(&ctx("openai-oauth"), "gpt-6.3", &rules).len(), 1);
+    assert!(match_owned_tail_reminders(&ctx("openai"), "gpt-6.3", &rules).is_empty());
+    let family = vec![OwnedTailRule { id: "a".into(), provider: vec!["Anthropic".into()], text: "Nudge.".into(), ..Default::default() }];
+    assert_eq!(match_owned_tail_reminders(&ctx("anthropic-oauth"), "claude-opus-5-5", &family).len(), 1);
+}
+
+#[test]
+fn a_route_provider_replaces_the_sessions_for_provider_scoped_rules() {
+    let reminder = mixdog_agent::tail_rules::DynamicTailReminder {
+        context: TailContext { provider: "anthropic-oauth".into(), language: None, role: TailRole::Lead },
+        rules: vec![OwnedTailRule { id: "o".into(), provider: vec!["openai-oauth".into()], text: "Hop nudge.".into(), ..Default::default() }],
+    };
+    assert_eq!(reminder.text("gpt-6.3-astra"), None);
+    assert_eq!(reminder.route_text(Some("openai-oauth"), "gpt-6.3-astra").as_deref(), Some("<system-reminder>Hop nudge.</system-reminder>"));
 }
 
 #[test]

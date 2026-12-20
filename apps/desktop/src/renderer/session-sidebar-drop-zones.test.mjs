@@ -282,7 +282,8 @@ test('the Favorites outline clears when the pointer is over a non-target without
   assert.equal(favorites.dataset.sessionDrop, undefined);
 });
 
-test('a session-move drag near the sidebar edge auto-scrolls the list', async (t) => {
+// The edge scroll once took every dragover near the list as a move, so a gap showed no no-drop cursor.
+test('a session-move drag near the sidebar edge auto-scrolls the list and leaves the drop to what is under it', async (t) => {
   const { document, window } = await mount(t);
   const scroller = document.querySelector('.session-sidebar-sessions > .session-sidebar-scroll');
   scroller.getBoundingClientRect = () => rect(100, 500);
@@ -291,8 +292,120 @@ test('a session-move drag near the sidebar edge auto-scrolls the list', async (t
   Object.defineProperty(scroller, 'scrollTop', { configurable: true, writable: true, value: 0 });
 
   await act(async () => void fire(window, recentRow(document, 'free'), 'dragstart'));
-  await act(async () => void fire(window, document.body, 'dragover', { clientX: 50, clientY: 495 }));
+  let edge;
+  await act(async () => {
+    edge = fire(window, document.body, 'dragover', { clientX: 50, clientY: 495 });
+  });
+  assert.equal(edge.defaultPrevented, false, 'a position nothing takes shows the no-drop cursor');
+  assert.equal(edge.dataTransfer.dropEffect, '');
   await new Promise((resolve) => setTimeout(resolve, 80));
   assert.ok(scroller.scrollTop > 0, 'bottom edge scrolls down');
   await act(async () => void fire(window, recentRow(document, 'free'), 'dragend'));
+});
+
+// HTML5-dragged rows, folders and sections had no keyboard path.
+test('Alt+Arrow moves a session row, a project folder and a section heading one shown place', async (t) => {
+  const B = { path: 'C:\\Work\\Beta', name: 'Beta', alias: null };
+  const { document, window } = await mount(
+    t,
+    [
+      row('one', { activityAt: 30 }),
+      row('two', { activityAt: 20 }),
+      row('star', { favorite: true, activityAt: 5 }),
+      row('inA', { cwd: A.path, activityAt: 40 }),
+      row('inB', { cwd: B.path, activityAt: 10 }),
+    ],
+    [A, B]
+  );
+  const key = (target) =>
+    act(async () =>
+      target.dispatchEvent(
+        new window.KeyboardEvent('keydown', { key: 'ArrowDown', altKey: true, bubbles: true, cancelable: true })
+      )
+    );
+  const swapped = (list) => [list[1], list[0], ...list.slice(2)];
+
+  // Beside the folders the loose sessions sit in No project (Freedog), where their rows move the same way.
+  const looseIds = () =>
+    [...noProject(document).querySelectorAll('[data-session-id]')].map((node) => node.dataset.sessionId);
+  const rows = looseIds();
+  assert.deepEqual(rows.slice(0, 2), ['one', 'two']);
+  await key(noProject(document).querySelector('[data-session-id="one"] button'));
+  assert.deepEqual(looseIds(), swapped(rows));
+
+  const folders = () => [...document.querySelectorAll('section.project-group')];
+  const shelves = folders();
+  assert.equal(shelves.length, 3, 'Alpha, Beta and No project');
+  await key(shelves[0].querySelector('.project-folder-toggle'));
+  assert.deepEqual(folders(), swapped(shelves));
+  for (const section of folders()) {
+    assert.equal(section.hasAttribute('data-drag-handle'), false, 'the drop target is no grip');
+    assert.equal(section.querySelectorAll(':scope > [data-drag-handle]').length, 1, 'its heading is the one grip');
+  }
+});
+
+test('Alt+Arrow moves a section heading one shown place past the hidden groups', async (t) => {
+  // No folders: Recent lists every session, so it stands as a section of its own.
+  const { document, window } = await mount(t, [row('one'), row('star', { favorite: true })]);
+  const key = (target) =>
+    act(async () =>
+      target.dispatchEvent(
+        new window.KeyboardEvent('keydown', { key: 'ArrowDown', altKey: true, bubbles: true, cancelable: true })
+      )
+    );
+  const swapped = (list) => [list[1], list[0], ...list.slice(2)];
+  // Needs you and Working sit hidden between Favorites and Recent: one press passes both.
+  const sections = () => [...document.querySelectorAll('section[data-drop-line]:not(.project-group)')];
+  const shown = sections();
+  assert.equal(shown[0], document.querySelector('.sidebar-favorites'));
+  for (const section of shown) {
+    assert.equal(section.hasAttribute('data-drag-handle'), false, 'the drop target is no grip');
+    assert.equal(section.querySelectorAll(':scope > [data-drag-handle]').length, 1, 'its heading is the one grip');
+  }
+  await key(shown[0].querySelector(':scope > .sidebar-category-header button'));
+  assert.deepEqual(sections(), swapped(shown));
+});
+
+// A project with no sessions has no folder, yet Alt+Arrow swapped with it (and with a Projects section of only
+// such projects): the press moved nothing the user could see.
+test('Alt+Arrow steps over the empty project folders the sidebar hides', async (t) => {
+  const project = (name) => ({ path: `C:\\Space\\${name}`, name, alias: null });
+  const [gamma, delta, empty] = [project('Gamma'), project('Delta'), project('Empty')];
+  const key = (target, name) =>
+    act(async () =>
+      target.dispatchEvent(
+        new window.KeyboardEvent('keydown', { key: name, altKey: true, bubbles: true, cancelable: true })
+      )
+    );
+  const { document, window } = await mount(
+    t,
+    [row('g', { cwd: gamma.path, activityAt: 40 }), row('d', { cwd: delta.path, activityAt: 10 })],
+    [gamma, delta, empty]
+  );
+  const folders = () =>
+    [...document.querySelectorAll('section.project-group')].map((node) => node.getAttribute('aria-label'));
+  assert.deepEqual(folders(), ['Gamma', 'Delta']);
+  const toggle = (name) => document.querySelector(`section.project-group[aria-label="${name}"] .project-folder-toggle`);
+  await key(toggle('Delta'), 'ArrowDown');
+  await key(toggle('Delta'), 'ArrowUp');
+  assert.deepEqual(folders(), ['Delta', 'Gamma'], 'down had no shown folder to pass; up passed Gamma');
+});
+
+test('Alt+Arrow on the last shown section does not swap it with a Projects section of empty projects', async (t) => {
+  // Only an archived session: neither Alpha nor No project has a folder to show (Freedog lists loose sessions in No
+  // project), while Recent and Archived stand as sections.
+  const { document, window } = await mount(t, [row('gone', { archived: true })], [A]);
+  const key = (target, name) =>
+    act(async () =>
+      target.dispatchEvent(
+        new window.KeyboardEvent('keydown', { key: name, altKey: true, bubbles: true, cancelable: true })
+      )
+    );
+  assert.equal(document.querySelector('section.project-group'), null, 'Alpha has no session, so no folder');
+  const sections = () => [...document.querySelectorAll('section[data-drop-line]:not(.project-group)')];
+  const shown = sections();
+  const last = shown.at(-1);
+  await key(last.querySelector(':scope > .sidebar-category-header button'), 'ArrowDown');
+  await key(last.querySelector(':scope > .sidebar-category-header button'), 'ArrowUp');
+  assert.deepEqual(sections(), [...shown.slice(0, -2), last, shown.at(-2)]);
 });

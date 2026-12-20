@@ -15,7 +15,7 @@ use mixdog_core_api::{Caller, ConnectionNotifier, CoreError, CoreRequest, Domain
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use super::pipeline::{Liveness, VoiceError, VoiceErrorCode, VoicePipeline};
+use super::pipeline::{Liveness, VoiceError, VoiceErrorCode, VoicePipeline, converted_wav_path};
 use super::prompt::{PromptContext, build_prompt_hint};
 use super::setup::{ProgressHint, VoiceSetup, VoiceVocabularyStore};
 use crate::lane::{io_on_lane, on_lane};
@@ -32,7 +32,7 @@ pub trait ProgressHints: Send + Sync {
     fn hint_for(&self, thread: &ThreadId) -> Arc<dyn ProgressHint>;
 }
 
-/// Session facts used to bias Whisper toward project, title, active files, and recent terms.
+/// Session facts used to bias Whisper toward project, title, and recent terms.
 #[async_trait]
 pub trait SessionPromptSource: Send + Sync {
     async fn prompt_context(&self, thread: &ThreadId) -> PromptContext;
@@ -120,7 +120,7 @@ fn write_recording(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> 
 #[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
 fn remove_recording(path: &std::path::Path) {
     let _ = std::fs::remove_file(path);
-    let _ = std::fs::remove_file(path.with_extension("wav"));
+    let _ = std::fs::remove_file(converted_wav_path(path));
 }
 
 pub(crate) fn audio_extension(mime: &str) -> &'static str {
@@ -346,7 +346,6 @@ mod tests {
         let service = VoiceService::new(pipeline, setup, Arc::new(NoHints)).with_prompt_source(Arc::new(FixedPrompt(PromptContext {
             project_path: Some("/repo/mixdog-voice".into()),
             session_title: Some("Whisper 정확도".into()),
-            recent_files: vec!["src/voice/whisper_server.rs".into()],
             recent_texts: vec!["`VoicePipeline`에서 beam_size 확인".into()],
         })));
 
@@ -1081,7 +1080,7 @@ impl VoiceService {
                 if prompt_context.project_path.is_none() {
                     prompt_context.project_path = fallback_project;
                 }
-                let prompt = build_prompt_hint(&prompt_context, &self.pipeline.settings().vocabulary);
+                let prompt = build_prompt_hint(&prompt_context, &self.pipeline.settings().vocabulary, Some(&self.pipeline.whisper_language()));
                 let attachment = format!("dictation-{}", uuid::Uuid::new_v4());
                 struct ForgetOnDrop<'a>(&'a VoicePipeline, &'a str);
                 impl Drop for ForgetOnDrop<'_> {
@@ -1091,11 +1090,13 @@ impl VoiceService {
                 }
                 let _forget = ForgetOnDrop(&self.pipeline, &attachment);
                 let result = match self.require_dictation_enabled(generation) {
-                    Ok(()) => self
-                        .pipeline
-                        .transcribe_with_prompt_and_liveness(&path, Some(&attachment), prompt.as_deref(), &cancel, &liveness)
-                        .await
-                        .map_err(voice_error),
+                    Ok(()) => {
+                        self.setup.fetch_missing_vad().await;
+                        self.pipeline
+                            .transcribe_with_prompt_and_liveness(&path, Some(&attachment), prompt.as_deref(), &cancel, &liveness)
+                            .await
+                            .map_err(voice_error)
+                    }
                     Err(error) => Err(error),
                 };
                 let remove_path = path.clone();

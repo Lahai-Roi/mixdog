@@ -504,14 +504,9 @@ pub(crate) fn spawn_observed_until(
     };
     let process = WinProcess { pid: info.dwProcessId, handle: info.hProcess };
     observe(Stage::Created);
-    let assigned = if joined_at_creation {
-        Ok(())
-    } else if unsafe { AssignProcessToJobObject(job, info.hProcess) } == 0 {
+    let started = if !joined_at_creation && unsafe { AssignProcessToJobObject(job, info.hProcess) } == 0 {
         Err(io::Error::last_os_error())
     } else {
-        Ok(())
-    };
-    let started = assigned.and_then(|()| {
         observe(Stage::Joined);
         if abandoned() {
             Err(io::Error::new(io::ErrorKind::Interrupted, "spawn abandoned"))
@@ -520,7 +515,7 @@ pub(crate) fn spawn_observed_until(
         } else {
             Ok(())
         }
-    });
+    };
     unsafe { CloseHandle(info.hThread) };
     if let Err(error) = started {
         // Ended and waited for before the error is answered: the child then holds nothing of this process's.

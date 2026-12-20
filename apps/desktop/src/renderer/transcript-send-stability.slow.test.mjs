@@ -59,6 +59,7 @@ const HARNESS = `
     const [settledItems, setSettledItems] = useState(history);
     const [optimisticPrompts, setOptimisticPrompts] = useState([]);
     const [busy, setBusy] = useState(false);
+    const [liveItem, setLiveItem] = useState(null);
     const [draft, setDraft] = useState('one\\ntwo\\nthree');
     const [dock, setDock] = useState({ goal: false, quota: false, btw: false, banner: null, pickers: false, draft: false });
     const viewport = useRef(null), content = useRef(null);
@@ -74,7 +75,10 @@ const HARNESS = `
       submit: async (content, options) => {
         await new Promise((resolve) => setTimeout(resolve, 120));
         setBusy(true);
-        setTimeout(() => setSettledItems((items) => [...items, { kind: 'user', id: options.id, text: String(content) }]), 200);
+        // A prompt sent behind a streaming reply stays unread until the model reads it.
+        if (!window.liveReply) {
+          setTimeout(() => setSettledItems((items) => [...items, { kind: 'user', id: options.id, text: String(content) }]), 200);
+        }
         return true;
       },
     });
@@ -103,13 +107,22 @@ const HARNESS = `
         return composerSubmit(text, { id: 'sent-1', submittedAt: window.submittedAt });
       };
       window.setDock = (patch) => flushSync(() => setDock((previous) => ({ ...previous, ...patch })));
+      window.streamReply = (text) => {
+        window.liveReply = true;
+        flushSync(() => {
+          setBusy(true);
+          setLiveItem({ kind: 'assistant', id: 'live-reply', text, streaming: true });
+        });
+      };
     });
     const pendingItems = pendingPromptTranscriptItems(optimisticPrompts, settledItems);
     const settled = projectSettledTranscriptRows({
       sessionKey: SESSION, items: settledItems, turnKeys: transcriptTurnKeys(settledItems), failedTurns: new Set(),
     });
+    // While a reply streams, a sent prompt waits after it (steer), as the pane routes it.
     const rows = appendLiveTranscriptRows({
-      sessionKey: SESSION, settled, pendingItems, liveItem: null,
+      sessionKey: SESSION, settled, pendingItems: liveItem ? empty : pendingItems,
+      steerItems: liveItem ? pendingItems : empty, liveItem,
       thinking: busy || pendingItems.length > 0, turnRunning: busy,
     });
     return <section className="conversation">
@@ -307,7 +320,7 @@ async function launchSendFixture(t, surface) {
 }
 
 for (const surface of ['phone', 'desktop']) {
-  test(`${surface}: the sent bubble, the composer and the history move together in one frame`, async (t) => {
+  test(`${surface}: the sent bubble shows whole where it rests in the frame the composer clears`, async (t) => {
     const { page, errors } = await launchSendFixture(t, surface);
     const before = await page.evaluate(async () => (await window.sampleFrames(2, 'fixture:sent-1')).at(-1));
     const frames = await page.evaluate(async () => {
@@ -321,25 +334,61 @@ for (const surface of ['phone', 'desktop']) {
     assert.ok(landed >= 0, 'the sent bubble reaches the screen');
     const shrunk = frames.findIndex((frame) => frame.composer.height < before.composer.height - 1);
     assert.ok(shrunk >= 0, 'the composer card clears and shrinks');
-    // The heart of it: the composer never shrinks without the bubble.
+    // The composer never shrinks without the bubble, and the bubble shows in that same frame: no blank frame between.
     assert.equal(shrunk, landed, 'the composer shrinks in the very frame the bubble lands');
+    const resting = frames.at(-1);
+    assert.ok(
+      Math.abs(frames[landed].row.height - resting.row.height) <= 0.5,
+      `${surface}: the bubble's row lands at its full height (${frames[landed].row.height} of ${resting.row.height}px)`
+    );
 
-    // The same frame carries the final layout: from there nothing moves, not
-    // the bubble, the history above it, nor the composer, through the host's
-    // acknowledgement and the durable row replacing the optimistic one.
-    const resting = frames[landed];
+    // From there nothing rides: the bubble, the history and the composer stay put, and the end is kept in every frame.
     for (const [index, frame] of frames.slice(landed).entries()) {
+      const at = landed + index;
       for (const part of ['row', 'last', 'composer']) {
         assert.ok(
           Math.abs(frame[part].top - resting[part].top) <= 1,
-          `${surface}: ${part} moved ${frame[part].top - resting[part].top}px at frame ${landed + index}`
+          `${surface}: ${part} moved ${frame[part].top - resting[part].top}px at frame ${at}`
         );
       }
-      assert.ok(Math.abs(frame.gap) <= 1, `${surface}: the transcript stays at its end (${frame.gap})`);
+      assert.ok(Math.abs(frame.gap) <= 1, `${surface}: the transcript left its end (${frame.gap}) at frame ${at}`);
+    }
+    // At rest, through the host's acknowledgement and the durable row replacing the optimistic one.
+    for (const frame of frames.slice(-12)) {
+      for (const part of ['row', 'last', 'composer']) {
+        assert.ok(Math.abs(frame[part].top - resting[part].top) <= 1, `${surface}: ${part} still moving at rest`);
+      }
     }
     // The bubble rests just above the working band, that above the composer.
     assert.ok(resting.row.bottom <= resting.status.top + 1, 'the bubble sits above the working band');
     assert.ok(resting.status.bottom <= resting.composer.top, 'the working band sits above the composer');
+  });
+
+  test(`${surface}: a bubble sent while a reply streams shows where it rests from its first frame`, async (t) => {
+    const { page, errors } = await launchSendFixture(t, surface);
+    await page.evaluate(async () => {
+      window.streamReply('A reply still streaming, long enough to wrap onto more than one line on a narrow phone.');
+      await window.atRest();
+    });
+    const frames = await page.evaluate(async () => {
+      const sampling = window.sampleFrames(40, 'fixture:sent-1');
+      window.sendPrompt('one more thing');
+      return sampling;
+    });
+    assert.deepEqual(errors, []);
+    const landed = frames.findIndex((frame) => frame.row);
+    assert.ok(landed >= 0, 'the sent bubble reaches the screen');
+    const resting = frames.at(-1);
+    for (const [index, frame] of frames.slice(landed).entries()) {
+      const at = landed + index;
+      for (const part of ['row', 'status', 'composer']) {
+        assert.ok(
+          Math.abs(frame[part].top - resting[part].top) <= 1,
+          `${surface}: ${part} moved ${frame[part].top - resting[part].top}px at frame ${at}`
+        );
+      }
+      assert.ok(Math.abs(frame.gap) <= 1, `${surface}: the transcript left its end (${frame.gap}) at frame ${at}`);
+    }
   });
 }
 

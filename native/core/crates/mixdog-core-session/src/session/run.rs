@@ -392,6 +392,19 @@ pub enum CallMark {
     ToolApproval,
     /// The tool batch is over and the turn goes back to the model (`onToolPhaseCompleted`: `requesting`).
     ToolPhaseCompleted,
+    /// The model thinks with no reasoning text shown: a thinking block opened, was signed or ended encrypted, redacted or
+    /// omitted. Its time counts as thinking.
+    Thinking,
+    /// `true`: the model's thinking streams as progress updates, shown as text, which end no thinking; `false`: the updates
+    /// ended, and output that follows ends the thinking.
+    ThinkingUpdates(bool),
+    /// A fragment of a tool call's arguments streamed, its length in UTF-16 units: output the live count estimates.
+    ToolArgs(u64),
+    /// An attempt of the model call starts: a thinking block it streams counts from here.
+    Attempt,
+    /// The attempt failed and will not be kept: what it streamed is streamed again or not at all, save the text it kept
+    /// (its length in UTF-16 units).
+    AttemptDiscarded(u64),
 }
 
 /// What a compaction pass's summary model used (`accumulateCompactUsage`).
@@ -403,6 +416,8 @@ pub struct CompactUsageReport {
     pub reasoning_tokens_complete: bool,
     /// The convention of the adapter that produced the usage.
     pub input_excludes_cache: bool,
+    /// The summary request's time (`requestMs`); 0 when unknown.
+    pub request_ms: u64,
 }
 
 /// The request the loop is about to send, as its pre-send check judged it.
@@ -758,6 +773,20 @@ impl SteerPermit {
         }
     }
 
+    pub(crate) fn is_unarmed(&self) -> bool {
+        self.shared.as_ref().is_some_and(|shared| matches!(*shared.phase.lock().unwrap_or_else(std::sync::PoisonError::into_inner), PermitPhase::Unarmed))
+    }
+
+    pub(crate) fn sender(&self) -> mpsc::Sender<ProducerMsg> {
+        self.shared.as_ref().expect("live permit").tx.clone()
+    }
+
+    /// Suppresses [`Drop`]'s `NotSent` after handing the commit message to the actor while keeping
+    /// the shared phase `Unarmed` so a concurrent Stop/turn-end/undo still revokes it synchronously.
+    pub(crate) fn detach_for_actor_commit(mut self) {
+        self.shared.take().expect("live permit");
+    }
+
     pub fn attempt_id(&self) -> AttemptId {
         self.shared.as_ref().expect("live permit").attempt_id
     }
@@ -928,8 +957,60 @@ impl Drop for ArmedSteerPermit {
     }
 }
 
+/// One-use reservation permit for a native/API steering drain. Unlike [`SteerPermit`], the caller
+/// builds the transcript rows after reserving and submits them together through [`Self::queue_commit`];
+/// dropping without committing releases the reservation as `NotSent`.
+pub struct NativeSteerPermit {
+    permit: SteerPermit,
+    turn: TurnId,
+    cancel: CancellationToken,
+}
+
+impl std::fmt::Debug for NativeSteerPermit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeSteerPermit").field("permit", &self.permit).field("turn", &self.turn).finish()
+    }
+}
+
+impl NativeSteerPermit {
+    pub(crate) fn new_in_actor(permit: SteerPermit, turn: TurnId, cancel: CancellationToken) -> Self {
+        Self { permit, turn, cancel }
+    }
+
+    pub(crate) fn disarm_in_actor(self) {
+        self.permit.disarm_in_actor();
+    }
+
+    pub fn attempt_id(&self) -> AttemptId {
+        self.permit.attempt_id()
+    }
+
+    pub fn inputs(&self) -> &[SteerInput] {
+        self.permit.inputs()
+    }
+
+    /// Hands `items` to the originating session actor's ordered producer lane to dequeue this
+    /// reservation's entries and commit `items` in one atomic outbox unit.
+    pub async fn queue_commit(self, items: Vec<ItemCommit>) -> Result<Queued, RunError> {
+        if self.cancel.is_cancelled() || !self.permit.is_unarmed() {
+            return Err(RunError::Cancelled);
+        }
+        let tx = self.permit.sender();
+        let (ack, rx) = oneshot::channel();
+        let msg = ProducerMsg::CommitSteerAttempt { turn: self.turn.clone(), attempt_id: self.permit.attempt_id(), items, ack };
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => return Err(RunError::Cancelled),
+            sent = tx.send(msg) => sent.map_err(|_| RunError::Closed)?,
+        }
+        self.permit.detach_for_actor_commit();
+        Ok(Queued { rx, scoped: false })
+    }
+}
+
 pub(super) type SteerConsumeReply = oneshot::Sender<Result<(Vec<SteerInput>, Option<oneshot::Receiver<Result<(), RunError>>>), RunError>>;
 pub(super) type SteerReserveReply = oneshot::Sender<Result<Option<SteerPermit>, RunError>>;
+pub(super) type NativeSteerReserveReply = oneshot::Sender<Result<Option<NativeSteerPermit>, RunError>>;
 pub(super) type SteerIntentReply = oneshot::Sender<Result<Option<oneshot::Receiver<Result<(), RunError>>>, RunError>>;
 pub(super) type SteerFinishReply = oneshot::Sender<Result<Vec<SteerInput>, RunError>>;
 pub(super) type PreparedSteerBefore = Box<(ItemCommit, mixdog_protocol::message_class::RowFacts)>;
@@ -982,6 +1063,17 @@ pub(crate) enum ProducerMsg {
         turn: TurnId,
         request: DrainRequest,
         reply: oneshot::Sender<Vec<SteerInput>>,
+    },
+    ReserveNativeSteers {
+        turn: TurnId,
+        request: DrainRequest,
+        reply: NativeSteerReserveReply,
+    },
+    CommitSteerAttempt {
+        turn: TurnId,
+        attempt_id: AttemptId,
+        items: Vec<ItemCommit>,
+        ack: oneshot::Sender<Result<(), RunError>>,
     },
     PeekSteers {
         turn: TurnId,
@@ -1667,6 +1759,37 @@ impl RunPort {
             biased;
             () = self.cancel.cancelled() => Err(RunError::Cancelled),
             res = rx => res.map_err(|_| RunError::Closed),
+        }
+    }
+
+    /// Whether the run's cancellation token has fired.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+
+    /// Resolves once the run's cancellation token fires.
+    pub async fn cancelled(&self) {
+        self.cancel.cancelled().await;
+    }
+
+    /// Reserves the input that [`Self::take_steers`] would take at this boundary without dequeuing
+    /// deliverable entries yet, keeping them in the queue until the returned [`NativeSteerPermit`]
+    /// commits their dequeue and injected transcript rows in one atomic outbox unit (or is dropped).
+    pub async fn reserve_native_steers(&self, request: DrainRequest) -> Result<Option<NativeSteerPermit>, RunError> {
+        if self.cancel.is_cancelled() {
+            return Err(RunError::Cancelled);
+        }
+        let (reply, rx) = oneshot::channel();
+        let msg = ProducerMsg::ReserveNativeSteers { turn: self.turn.clone(), request, reply };
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => return Err(RunError::Cancelled),
+            sent = self.tx.send(msg) => sent.map_err(|_| RunError::Closed)?,
+        }
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => Err(RunError::Cancelled),
+            res = rx => res.map_err(|_| RunError::Closed)?,
         }
     }
 

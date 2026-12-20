@@ -80,6 +80,7 @@ test('shortcuts: grouped in order, every key its own kbd joined by "or"', async 
           ['Next tab', ['Ctrl+Shift+]']],
           ['Previous tab', ['Ctrl+Shift+[']],
           ['Go back / forward', ['Alt+←', 'Alt+→', 'Ctrl+[', 'Ctrl+]']],
+          ['Move tab', ['Ctrl+Shift+PageUp', 'Ctrl+Shift+PageDown']],
         ],
       ],
       [
@@ -91,6 +92,7 @@ test('shortcuts: grouped in order, every key its own kbd joined by "or"', async 
           ['Search sessions (no tab open)', ['Ctrl+F']],
           ['Switch tab / pane', ['Ctrl+PageUp', 'Ctrl+PageDown']],
           ['Focus pane above / below', ['Ctrl+↑', 'Ctrl+↓']],
+          ['Move focused item in its list', ['Alt+↑', 'Alt+↓']],
         ],
       ],
       [
@@ -219,14 +221,16 @@ test('system: an authoritative up-to-date state beats a differing cached latest 
   }
 });
 
-test('output style: group is titled and each style shows its description', async () => {
+test('output style: group is titled and renders each style row with a radio choice and no description meta', async () => {
   const data = {
     outputStyles: { styles: [{ id: 'simple', label: 'Simple', description: 'Concise summary' }], configured: 'simple' },
   };
   const cleanup = await render('output-style', {}, data);
   try {
     assert.equal(groupTitles()[0], 'Response style');
-    assert.equal(document.querySelector('.settings-resource-meta').textContent, 'Concise summary');
+    assert.ok(document.body.textContent.includes('Simple'));
+    assert.equal(document.querySelector('input[type="radio"]')?.checked, true);
+    assert.equal(document.querySelector('.settings-resource-meta'), null);
   } finally {
     await cleanup();
   }

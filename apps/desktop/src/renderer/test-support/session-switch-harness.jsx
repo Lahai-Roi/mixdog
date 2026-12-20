@@ -13,6 +13,7 @@ import { PaneConversation } from '../app-snapshot-views';
 import { AgentSessionPanel } from '../AgentSessionPanel';
 import { PaneWorkspace } from '../PaneWorkspace';
 import { defaultSessionLaneStore } from '../session-lane-store';
+import { remoteCatchUpChanged, setRemoteCatchUpSource } from '../remote-catch-up';
 import { publishSessionRailSlot } from '../session-rail-layout';
 import {
   activateTabInPaneLeaf,
@@ -90,7 +91,7 @@ function publish(t) {
   t.sub.published = { fold: t.sub.fold, requests: t.requests.length };
   emit({
     sessionId: t.id,
-    snapshot,
+    snapshot: t.revisions ? { ...snapshot, ...t.revisions } : snapshot,
     frameSource: 'live',
     streamPosition: { epoch: `e${t.resumes}`, seq: ++stamp, order: stamp },
   });
@@ -516,7 +517,12 @@ const core = {
     const record = `${id}-m${t.turn}`;
     const items = callIds.map((callId) => {
       const live = t.loose.find((held) => held.run?.callId === callId);
-      const call = { type: 'toolCall', id: live?.id ?? `call:${callId}`, name: live?.name ?? 'read', input: input(callId) };
+      const call = {
+        type: 'toolCall',
+        id: live?.id ?? `call:${callId}`,
+        name: live?.name ?? 'read',
+        input: input(callId),
+      };
       return stored({ ...call, run: { callId, count: 1, completedCount: 0 }, meta: {} }, record);
     });
     t.loose = t.loose.filter((held) => !items.some((item) => item.id === held.id));
@@ -524,8 +530,9 @@ const core = {
     tell(t, ['thread/transcript/changed', { lineage: 1, change: { op: 'insert', unit: unitOf(t.records.at(-1)) } }]);
   },
   /** The reply starts streaming (a row no record holds). */
-  stream(id, delta = '') {
+  stream(id, delta = '', revisions) {
     const t = thread(id);
+    if (revisions) t.revisions = { ...t.revisions, ...revisions };
     if (!t.live) {
       t.live = { id: `${id}-r${t.turn}`, text: '' };
       tell(t, [
@@ -1399,6 +1406,9 @@ const rowText = (leafId, key) =>
     ?.textContent ?? null;
 
 installChatTextSize();
+// The sessions whose publications the phone's feed holds after the page was away (`rig.catchUp`).
+let catchingUp = new Set();
+setRemoteCatchUpSource((id) => catchingUp.has(id));
 let panelHost = null;
 createRoot(document.getElementById('root')).render(<Workspace />);
 window.rig = {
@@ -1447,6 +1457,12 @@ window.rig = {
     watchingCalls = true;
   },
   store: defaultSessionLaneStore,
+  /** The phone's feed holds the publications of sessions `ids` after the page was away, or (none) releases them, as its
+   *  wake confirmation does (remote-session-states.ts `pending`). */
+  catchUp(ids = []) {
+    catchingUp = new Set(ids);
+    remoteCatchUpChanged();
+  },
   /** Every pane draws its side dock, folded, and its session panel beside the conversation (`sideDock`). */
   dock() {
     docked = true;

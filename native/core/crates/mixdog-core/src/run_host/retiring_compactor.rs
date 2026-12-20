@@ -38,6 +38,35 @@ impl Compactor for RetiringCompactor {
         self.inner.compact(request).await
     }
 
+    async fn compact_prepared(
+        &self,
+        request: CompactRequest<'_>,
+        prepared: &mixdog_agent::compact::prep::PreparedSummary,
+    ) -> Result<CompactOutput, CompactError> {
+        self.inner.compact_prepared(request, prepared).await
+    }
+
+    fn summary_prep(&self) -> Option<Arc<mixdog_agent::compact::prep::SummaryPrep>> {
+        self.inner.summary_prep()
+    }
+
+    fn can_prepare_summary(&self) -> Result<(), &'static str> {
+        self.inner.can_prepare_summary()
+    }
+
+    fn pin_summary(&self) -> Option<Arc<dyn Compactor>> {
+        self.inner.pin_summary()
+    }
+
+    async fn prepare_summary(
+        &self,
+        messages: &[AgentMessage],
+        budget_tokens: u64,
+        spent: Option<&mixdog_agent::env::SummarySpendLog>,
+    ) -> Option<Result<mixdog_agent::compact::compactor::Handoff, CompactError>> {
+        self.inner.prepare_summary(messages, budget_tokens, spent).await
+    }
+
     async fn adopted(&self, messages: &[AgentMessage]) {
         self.world.retire_fork(&self.thread);
         self.inner.adopted(messages).await;

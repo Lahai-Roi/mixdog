@@ -42,7 +42,7 @@ async function mountVoicePane(t) {
     if (request.capability === 'transcribeAudio') asked.lastTranscription = promise;
     return promise;
   };
-  installMicrophone(t, pane.window);
+  await installMicrophone(t, pane.window);
   const settle = async (done) => {
     for (let round = 0; round < 50 && !done(); round += 1) {
       await act(async () => {
@@ -83,11 +83,7 @@ test('a voice send never shows its words in the field: the draft clears with the
     'no commit shows the words in the field without their row'
   );
   const ended = commits.find((commit) => !commit.take);
-  assert.deepEqual(
-    ended,
-    { field: '', row: true, take: false, chips: 0 },
-    'the take ends in the commit that sends'
-  );
+  assert.deepEqual(ended, { field: '', row: true, take: false, chips: 0 }, 'the take ends in the commit that sends');
   assert.equal(input().value, '');
   assert.ok(document.querySelector('.transcript').textContent.includes(`Please ${WORDS}`));
 });

@@ -48,7 +48,12 @@ pub struct LiveContextWorld {
     pub session: Arc<dyn RouteSession>,
     pub host: Arc<dyn SurfaceHost>,
     pub lowering: Arc<LoweringFor>,
+    /// The whole window of a provider's model, whose headroom the trigger keeps free.
+    pub model_window: Arc<ModelWindow>,
 }
+
+/// A provider's and model's whole window, when known.
+pub type ModelWindow = dyn Fn(&str, &str) -> Option<u64> + Send + Sync;
 
 /// The rows of the transcript signature: each message's own stored row (`message_of` keeps it), as
 /// the session's messages carry them in Node. A message no row was read for (the system prompt's blocks, built from
@@ -121,12 +126,18 @@ pub(super) fn snapshot_tools(
     referenced: Vec<String>,
     provider: &str,
 ) -> Vec<ToolDefinition> {
+    let harness_disabled: Vec<String> = header
+        .get("harnessDisabledTools")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_str).map(|s| mixdog_js::js_trim(s).to_owned()).filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default();
+    let harness_off = |name: &str| mixdog_tools::policy::surface::tool_disabled_in(name, &harness_disabled).is_some();
     let mut names = HashSet::new();
     let mut out: Vec<ToolDefinition> = base
         .into_iter()
         .filter(|tool| {
             let name = mixdog_js::js_trim(&tool.name).to_owned();
-            !name.is_empty() && names.insert(name)
+            !name.is_empty() && !harness_off(&name) && names.insert(name)
         })
         .collect();
     let provider = mixdog_js::js_trim(provider).to_lowercase();
@@ -143,7 +154,7 @@ pub(super) fn snapshot_tools(
     // `deferredModeAnchor`.
     let anchor = catalog.iter().find_map(|tool| {
         let name = mixdog_js::js_trim(tool.get("name").and_then(Value::as_str)?);
-        (!name.is_empty() && !name.starts_with("mcp__") && !names.contains(name)).then(|| name.to_owned())
+        (!name.is_empty() && !name.starts_with("mcp__") && !harness_off(name) && !names.contains(name)).then(|| name.to_owned())
     });
     discovered.extend(anchor);
     if discovered.is_empty() {
@@ -163,7 +174,7 @@ pub(super) fn snapshot_tools(
         }
     }
     for (name, tool) in by_name {
-        if !tool.is_object() || !discovered.contains(&name) || names.contains(&name) {
+        if !tool.is_object() || !discovered.contains(&name) || harness_off(&name) || names.contains(&name) {
             continue;
         }
         names.insert(name);
@@ -226,6 +237,7 @@ impl LiveContextWorld {
             header: Default::default(),
             model: text(route, "model"),
             context_window: route.get("contextWindow").cloned().unwrap_or(Value::Null),
+            model_window: (self.model_window)(&provider, &text(route, "model")),
             cwd: Value::String(text(header, "cwd")),
             mode: Value::String(self.host.mode(Some(header))),
             messages: Vec::new(),
@@ -290,10 +302,12 @@ impl LiveContextWorld {
         let agent_mode = is_agent_mode_session(&header);
         let request_native = native_request_tools(&Value::Object(header.clone()));
         let replay_owner = ProviderId::from(provider.as_str());
+        let model_window = (self.model_window)(&provider, &model);
         Ok(Some(ContextSnapshot {
             provider,
             model,
             context_window: route.get("contextWindow").cloned().unwrap_or(Value::Null),
+            model_window,
             cwd: Value::String(text(&header, "cwd")),
             mode: Value::String(self.host.mode(Some(&header))),
             messages,
@@ -520,6 +534,7 @@ pub(crate) mod tests {
             session: running.clone(),
             host: running.clone(),
             lowering: Arc::new(|_: &ThreadId, _: &str| (Arc::new(TextOnly) as Arc<dyn MediaMeter>, Arc::new(TextOnly) as Arc<dyn ImageIdentities>)),
+            model_window: Arc::new(|_: &str, _: &str| None),
         };
         let snapshot = world.snapshot(Some(&ThreadId::from("s_a"))).await.expect("read").expect("a snapshot");
         let expected = super::super::factory::session_messages(&running.header, &running.committed).expect("messages");

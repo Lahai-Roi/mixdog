@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { EventEmitter } from 'node:events';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -125,22 +126,13 @@ test('nextestWindowsPathAdditions and checkWindowsTestPath pass at 8191 chars an
   });
   assert.equal(additions.prepended.length, 40);
   assert.equal(additions.appended.length, 1);
-  assert.equal(
-    additions.prepended[37],
-    'E:/build-root/runner/mixdog-core-tests-build/target-windows\\debug'
-  );
-  assert.equal(
-    additions.prepended[38],
-    'E:/build-root/runner/mixdog-core-tests-build/target-windows\\debug\\deps'
-  );
+  assert.equal(additions.prepended[37], 'E:/build-root/runner/mixdog-core-tests-build/target-windows\\debug');
+  assert.equal(additions.prepended[38], 'E:/build-root/runner/mixdog-core-tests-build/target-windows\\debug\\deps');
   assert.equal(
     additions.prepended[39],
     'C:\\Users\\ci-user\\.rustup\\toolchains\\1.99.1-x86_64-pc-windows-msvc\\lib\\rustlib\\x86_64-pc-windows-msvc\\lib'
   );
-  assert.equal(
-    additions.appended[0],
-    'C:\\Users\\ci-user\\.rustup\\toolchains\\1.99.1-x86_64-pc-windows-msvc\\bin'
-  );
+  assert.equal(additions.appended[0], 'C:\\Users\\ci-user\\.rustup\\toolchains\\1.99.1-x86_64-pc-windows-msvc\\bin');
 
   // Hosted/compacted PATH stays well under 8191 and passes.
   const ok = checkWindowsTestPath('C:\\WINDOWS\\system32;C:\\WINDOWS;D:\\.cargo\\bin', additions);
@@ -163,11 +155,13 @@ test('nextestWindowsPathAdditions and checkWindowsTestPath pass at 8191 chars an
 test('compacted Windows PATH stays under 8192 chars after 39 nextest build-out entries are prepended (and cmd.exe resolves ping on win32)', () => {
   const nextestPrefix = Array.from(
     { length: 39 },
-    (_, i) => `E:/build-root/runner/mixdog-core-tests-build/target-windows\\debug\\build\\crate-${String(i).padStart(2, '0')}-0123456789abcdef\\out`
+    (_, i) =>
+      `E:/build-root/runner/mixdog-core-tests-build/target-windows\\debug\\build\\crate-${String(i).padStart(2, '0')}-0123456789abcdef\\out`
   ).join(';');
   const bloatedHost = Array.from(
     { length: 40 },
-    (_, i) => `C:\\Users\\ci-user\\AppData\\Local\\Microsoft\\WinGet\\Packages\\Vendor.Tool${String(i).padStart(2, '0')}_Microsoft.Winget.Source_8wekyb3d8bbwe\\bin-x86_64`
+    (_, i) =>
+      `C:\\Users\\ci-user\\AppData\\Local\\Microsoft\\WinGet\\Packages\\Vendor.Tool${String(i).padStart(2, '0')}_Microsoft.Winget.Source_8wekyb3d8bbwe\\bin-x86_64`
   ).join(';');
   const env = {
     Path: `C:\\WINDOWS\\system32;C:\\WINDOWS;C:\\Users\\ci-user\\.cargo\\bin;${bloatedHost}`,
@@ -176,7 +170,10 @@ test('compacted Windows PATH stays under 8192 chars after 39 nextest build-out e
     MIXDOG_ISOLATED_FROM_USERPROFILE: 'C:\\Users\\ci-user',
   };
   const uncompactedWithNextest = `${nextestPrefix};${env.Path}`;
-  assert.ok(uncompactedWithNextest.length >= 8192, `fixture reproduces >=8192-char cmd.exe PATH overflow (got ${uncompactedWithNextest.length})`);
+  assert.ok(
+    uncompactedWithNextest.length >= 8192,
+    `fixture reproduces >=8192-char cmd.exe PATH overflow (got ${uncompactedWithNextest.length})`
+  );
   if (process.platform === 'win32') {
     const broken = spawnSync('cmd.exe', ['/C', 'ping -n 1 127.0.0.1 >nul'], {
       env: { ...process.env, PATH: uncompactedWithNextest },
@@ -187,7 +184,10 @@ test('compacted Windows PATH stays under 8192 chars after 39 nextest build-out e
 
   applyWindowsPath(env, { exists: (dir) => !dir.includes('nonexistent') });
   const compactedWithNextest = `${nextestPrefix};${env.PATH}`;
-  assert.ok(compactedWithNextest.length < 8192, `compacted PATH with nextest entries must stay under 8192 (got ${compactedWithNextest.length})`);
+  assert.ok(
+    compactedWithNextest.length < 8192,
+    `compacted PATH with nextest entries must stay under 8192 (got ${compactedWithNextest.length})`
+  );
 
   if (process.platform === 'win32') {
     const res = spawnSync('cmd.exe', ['/C', 'ping -n 1 127.0.0.1 >nul'], {
@@ -199,7 +199,17 @@ test('compacted Windows PATH stays under 8192 chars after 39 nextest build-out e
 });
 
 test('splitArgs parses --parallel-partitions and rejects invalid values', () => {
-  const parsed = splitArgs(['--junit', 'out.xml', '--parallel-partitions', '4', '--', '--profile', 'ci', '--', '--no-tests=fail']);
+  const parsed = splitArgs([
+    '--junit',
+    'out.xml',
+    '--parallel-partitions',
+    '4',
+    '--',
+    '--profile',
+    'ci',
+    '--',
+    '--no-tests=fail',
+  ]);
   assert.equal(parsed.options.junit, 'out.xml');
   assert.equal(parsed.options.parallelPartitions, 4);
   assert.deepEqual(parsed.scope, ['--profile', 'ci']);
@@ -329,6 +339,7 @@ test('planPartitionThreads and buildParallelPlan cap total threads to machine co
   assert.equal(plan.parallelPasses.length, 4);
   // Every process running at once counts against the cores: the partitions and the test-group pass beside them.
   assert.equal(plan.groupPass.concurrent, true);
+  assert.equal(plan.groupPass.deferred, false);
   const concurrent = [...plan.parallelPasses, plan.groupPass];
   assert.equal(
     concurrent.reduce((sum, pass) => sum + pass.testThreads, 0),
@@ -352,6 +363,7 @@ test('planPartitionThreads and buildParallelPlan cap total threads to machine co
       parallelPartitions,
     });
     assert.equal(groupPass.concurrent, true);
+    assert.equal(groupPass.deferred, false);
     assert.equal(groupPass.testThreads, 2);
     assert.equal(parallelPasses.length, parallelPartitions);
     assert.equal(new Set(parallelPasses.map((pass) => pass.testThreads)).size, 1);
@@ -359,6 +371,37 @@ test('planPartitionThreads and buildParallelPlan cap total threads to machine co
       parallelPasses.reduce((sum, pass) => sum + pass.testThreads, groupPass.testThreads),
       totalCores
     );
+  }
+  for (const overrides of [
+    { platform: 'darwin', totalCores: 10, parallelPartitions: 2 },
+    { platform: 'darwin' },
+    { scope: ['--profile', 'ci', '-E', 'package(=mixdog-exthost-worker)'] },
+    { extra: ['--run-ignored', 'only'] },
+    { scope: ['--profile', 'default', '-E', 'all()'] },
+    { totalCores: 16 },
+  ]) {
+    const options = {
+      scope: ['--profile', 'ci', '-E', 'all()'],
+      extra: [],
+      platform: 'win32',
+      totalCores: 20,
+      parallelPartitions: 10,
+      junitPath: 'junit.xml',
+      configText: NEXTEST_TOML,
+      ...overrides,
+    };
+    const { parallelPasses, groupPass } = buildParallelPlan(options);
+    assert.equal(groupPass.concurrent, true);
+    assert.equal(groupPass.deferred, false, JSON.stringify(overrides));
+    assert.equal(
+      parallelPasses.reduce((sum, pass) => sum + pass.testThreads, groupPass.testThreads),
+      options.totalCores
+    );
+    if (options.totalCores === 10)
+      assert.deepEqual(
+        parallelPasses.map((pass) => pass.testThreads),
+        [4, 4]
+      );
   }
   // One core has no second share: the test-group pass runs after the partition instead of beside it.
   const oneCore = buildParallelPlan({
@@ -672,7 +715,9 @@ test('runParallelPlan runs 4 partitions concurrently, deduplicates ignored cases
       ignoredCases.filter((c) => c.name === 'ignored_helper').map((c) => c.status),
       ['ignored']
     );
-    const fakeByName = new Map([['pkg', { manifest: 'crates/pkg/Cargo.toml', targets: [{ kind: 'lib', name: 'pkg' }] }]]);
+    const fakeByName = new Map([
+      ['pkg', { manifest: 'crates/pkg/Cargo.toml', targets: [{ kind: 'lib', name: 'pkg' }] }],
+    ]);
     const receiptView = invocationRecords(ignoredXml, fakeByName, ['--profile', 'ci']);
     assert.equal(receiptView.problems.length, 0);
     assert.equal(
@@ -712,9 +757,7 @@ test('runParallelPlan runs 4 partitions concurrently, deduplicates ignored cases
 
     // 5. Duplicate EXECUTED testcase across partitions still fails loudly.
     let stderr3 = '';
-    const dupRun = await runParallelPlan(
-      baseOpts('duplicate-executed', {}, { stderrWrite: (s) => (stderr3 += s) })
-    );
+    const dupRun = await runParallelPlan(baseOpts('duplicate-executed', {}, { stderrWrite: (s) => (stderr3 += s) }));
     assert.equal(dupRun.status, 1);
     assert.match(stderr3, /duplicate executed testcase pkg shared_case/);
 
@@ -742,7 +785,7 @@ test('runParallelPlan runs 4 partitions concurrently, deduplicates ignored cases
     const blockedRun = await runParallelPlan({
       ...baseOpts(
         'ok',
-        { PATH: 'C:\\WINDOWS\\system32;' + 'X'.repeat(8150) },
+        { PATH: `C:\\WINDOWS\\system32;${'X'.repeat(8150)}` },
         {
           scope: [
             '--binaries-metadata',
@@ -806,7 +849,10 @@ test('PATH-check failure closes MIXDOG_RECEIPT with exit status 1 and the limit 
           'rust-build-meta': {
             'build-directory': 'E:/build-root/target-windows',
             'base-output-directories': ['debug'],
-            'linked-paths': Array.from({ length: 120 }, (_, i) => `debug/build/crate-${String(i).padStart(3, '0')}-0123456789abcdef/out`),
+            'linked-paths': Array.from(
+              { length: 120 },
+              (_, i) => `debug/build/crate-${String(i).padStart(3, '0')}-0123456789abcdef/out`
+            ),
           },
         }),
         'utf8'
@@ -844,4 +890,75 @@ test('PATH-check failure closes MIXDOG_RECEIPT with exit status 1 and the limit 
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
+});
+
+test('the full Windows gate starts groups in the first freed slot and waits for it before exclusive tests', async (t) => {
+  const work = mkdtempSync(join(tmpdir(), 'mixdog-run-nextest-defer-'));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  const active = new Map();
+  const started = [];
+  const spawnImpl = (_cmd, args) => {
+    const config = parseToml(readFileSync(args[args.indexOf('--config-file') + 1], 'utf8'));
+    const file = config.profile.ci.junit.path;
+    const id = file.slice('junit.'.length, -'.xml'.length);
+    const child = new EventEmitter();
+    started.push(id);
+    if (id !== 'serial') assert.equal(args[args.indexOf('--test-threads') + 1], '2');
+    active.set(id, (code = 0) => {
+      active.delete(id);
+      const failure = code ? '<failure type="test failure">boom</failure>' : '';
+      writeFileSync(
+        join(work, file),
+        `<testsuites tests="1"><testsuite name="pkg" tests="1" failures="${code ? 1 : 0}"><testcase name="${id}" classname="pkg">${failure}</testcase></testsuite></testsuites>`
+      );
+      child.emit('close', code, null);
+    });
+    return child;
+  };
+  const run = runParallelPlan({
+    scope: ['--profile', 'ci', '-E', 'all()'],
+    extra: ['--no-tests=fail'],
+    junitPath: join(work, 'junit.xml'),
+    configText: NEXTEST_TOML,
+    platform: 'win32',
+    totalCores: 20,
+    parallelPartitions: 10,
+    env: {},
+    checkPath: false,
+    spawnImpl,
+    stdoutWrite: () => {},
+    stderrWrite: () => {},
+  });
+  const parts = Array.from({ length: 10 }, (_, i) => `part-${i + 1}`);
+  assert.deepEqual(started, parts);
+  active.get('part-4')(100);
+  await flush();
+  assert.deepEqual(started, [...parts, 'groups']);
+  assert.equal(active.size, 10);
+  for (const [id, finish] of active) {
+    if (id !== 'groups') finish(id === 'part-2' ? 2 : 0);
+  }
+  await flush();
+  assert.deepEqual([...active.keys()], ['groups']);
+  active.get('groups')();
+  await flush();
+  assert.deepEqual([...active.keys()], ['serial']);
+  active.get('serial')();
+  const { status, mergedXml } = await run;
+  assert.equal(status, 2, 'the first failure in plan order wins');
+  const cases = parseJunit(mergedXml);
+  assert.deepEqual(
+    cases.map((tc) => tc.name),
+    [...parts, 'groups', 'serial']
+  );
+  assert.deepEqual(
+    cases.filter((tc) => tc.status === 'fail').map((tc) => tc.name),
+    ['part-2', 'part-4']
+  );
+  const packages = new Map([['pkg', { manifest: 'crates/pkg/Cargo.toml', targets: [{ kind: 'lib', name: 'pkg' }] }]]);
+  const receipt = invocationRecords(mergedXml, packages, ['--profile', 'ci']);
+  assert.deepEqual(receipt.problems, []);
+  assert.equal(receipt.records.length, 12);
+  for (const id of started) assert.equal(existsSync(join(work, `junit.${id}.xml`)), false);
 });

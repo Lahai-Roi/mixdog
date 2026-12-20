@@ -15,6 +15,8 @@ use mixdog_core_api::domain::harness_knobs;
 use mixdog_core_api::domain::harness_knobs::HarnessKnobs;
 
 use crate::config::agent_routes::agent_editor_id;
+use crate::config::harness::SHARED_RULE_RENAMES;
+use crate::config::harness::backup_path;
 use mixdog_js::JsRegex;
 use mixdog_js::js_trim;
 use serde::Deserialize;
@@ -34,6 +36,8 @@ pub const MIXDOG_LABEL: &str = "Mixdog 기본";
 /// The rule directories a preset may provide, in the order the prompt reads them.
 pub const RULE_DIRS: [&str; 3] = ["shared", "routes", "lead"];
 pub const LEAD_BLOCK: &str = "lead/LEAD";
+/// The Lead identity's own block (upstream `rules/lead/identity.md`).
+pub const LEAD_IDENTITY_BLOCK: &str = "lead/identity";
 /// Blocks `rules.disabled` may not name: the security contract and the Lead identity.
 pub const PROTECTED_BLOCKS: [&str; 2] = ["shared/10-boundaries", LEAD_BLOCK];
 /// The v1 keys, dotted, that are validated but take no effect yet. Every other key is live: `tools.eager`, `offload.*`,
@@ -126,6 +130,149 @@ pub fn lkg_root(data_dir: &Path) -> PathBuf {
 /// `<data>/harness/archive`.
 pub fn archive_root(data_dir: &Path) -> PathBuf {
     harness_root(data_dir).join(ARCHIVE_DIR)
+}
+
+/// The user files one official reset or delete takes away, moved (never deleted) into
+/// `<data>/harness/archive/<UTC time>-<kind>[-<n>]/files/<path below the data folder>`, with a `meta.json` listing them.
+/// The folder is reserved on the first file moved; [`Self::restore`] puts every moved file back, last first.
+pub struct UserFileArchive {
+    data_dir: PathBuf,
+    kind: String,
+    folder: Option<PathBuf>,
+    moved: Vec<(PathBuf, PathBuf)>,
+    /// The folders made below `files/` for the moved files, given up again when every file goes back.
+    made: Vec<PathBuf>,
+}
+
+#[allow(clippy::disallowed_methods, reason = "body of the durability-io lane jobs that reset or delete a user's instruction files")]
+impl UserFileArchive {
+    pub fn new(data_dir: &Path, kind: &str) -> Self {
+        Self { data_dir: data_dir.to_owned(), kind: kind.to_owned(), folder: None, moved: Vec::new(), made: Vec::new() }
+    }
+
+    fn folder(&mut self) -> Result<PathBuf, String> {
+        if let Some(folder) = &self.folder {
+            return Ok(folder.clone());
+        }
+        let root = archive_root(&self.data_dir);
+        std::fs::create_dir_all(&root).map_err(|error| format!("creating {}: {error}", root.display()))?;
+        let stem = format!("{}-{}", chrono::Utc::now().format("%Y%m%dT%H%M%S%3fZ"), self.kind);
+        for attempt in 0..1000_u32 {
+            let candidate = root.join(if attempt == 0 { stem.clone() } else { format!("{stem}-{attempt}") });
+            match std::fs::create_dir(&candidate) {
+                Ok(()) => {
+                    self.folder = Some(candidate.clone());
+                    return Ok(candidate);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(format!("creating {}: {error}", candidate.display())),
+            }
+        }
+        Err(format!("no free archive folder for {stem} in {}", root.display()))
+    }
+
+    /// Moves the file `from`, archived as the user file `original` it stands for (its path below the data folder), when it
+    /// exists. A folder where the file should be is refused and nothing moves. Whether a file moved.
+    pub fn take_as(&mut self, from: &Path, original: &Path) -> Result<bool, String> {
+        let meta = match std::fs::symlink_metadata(from) {
+            Ok(meta) => meta,
+            Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => return Ok(false),
+            Err(error) => return Err(format!("reading {}: {error}", from.display())),
+        };
+        if meta.is_dir() {
+            return Err(format!("{} is a folder, not a file", from.display()));
+        }
+        let relative = original.strip_prefix(&self.data_dir).map_err(|_| format!("{} is outside the data folder", original.display()))?.to_owned();
+        let target = self.folder()?.join("files").join(&relative);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| format!("creating {}: {error}", parent.display()))?;
+            self.made.push(parent.to_owned());
+        }
+        std::fs::rename(from, &target).map_err(|error| format!("archiving {}: {error}", from.display()))?;
+        self.moved.push((from.to_owned(), target));
+        Ok(true)
+    }
+
+    /// [`Self::take_as`] of the file at `path` itself.
+    pub fn take(&mut self, path: &Path) -> Result<bool, String> {
+        self.take_as(path, path)
+    }
+
+    /// The `.bak` beside `path`, then `path`: a backup that cannot move leaves the file in place, and a file that cannot
+    /// move puts its backup back. Whether `path` moved.
+    pub fn take_with_backup(&mut self, path: &Path) -> Result<bool, String> {
+        let backup = self.take(&backup_path(path))?;
+        match self.take(path) {
+            Ok(moved) => Ok(moved),
+            Err(error) => {
+                if backup
+                    && let Some((original, target)) = self.moved.pop()
+                    && let Err(back) = std::fs::rename(&target, &original)
+                {
+                    self.moved.push((original, target));
+                    return Err(format!("{error}; its backup stays archived ({back})"));
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Whether any file was moved.
+    pub fn is_empty(&self) -> bool {
+        self.moved.is_empty()
+    }
+
+    /// Puts every moved file back where it was, last first. A file that cannot go back stays archived (and listed); the
+    /// first such failure is the error.
+    pub fn restore(&mut self) -> Result<(), String> {
+        let mut first = None;
+        let mut kept = Vec::new();
+        while let Some((path, target)) = self.moved.pop() {
+            if let Err(error) = std::fs::rename(&target, &path) {
+                first.get_or_insert_with(|| format!("restoring {} from {}: {error}", path.display(), target.display()));
+                kept.push((path, target));
+            }
+        }
+        kept.reverse();
+        self.moved = kept;
+        first.map_or(Ok(()), Err)
+    }
+
+    /// Writes `meta.json` beside the moved files; a folder left with nothing in it (every file restored) is given up, its
+    /// emptied subfolders with it.
+    pub fn finish(self) -> Result<(), String> {
+        let Some(folder) = &self.folder else { return Ok(()) };
+        if self.moved.is_empty() {
+            for made in &self.made {
+                for dir in made.ancestors().take_while(|dir| dir.starts_with(folder)) {
+                    if std::fs::remove_dir(dir).is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir(folder.join("files"));
+            let _ = std::fs::remove_dir(folder);
+            return Ok(());
+        }
+        let entries: Vec<Value> = self
+            .moved
+            .iter()
+            .filter_map(|(_, target)| target.strip_prefix(folder.join("files")).ok())
+            .map(|relative| serde_json::json!({ "path": relative.to_string_lossy().replace('\\', "/"), "action": "moved" }))
+            .collect();
+        let meta = serde_json::json!({ "kind": self.kind, "at": chrono::Utc::now().to_rfc3339(), "relativeTo": "data", "entries": entries });
+        std::fs::write(folder.join("meta.json"), preset_bytes(&meta)).map_err(|error| format!("writing {}: {error}", folder.display()))
+    }
+}
+
+/// The user file `path` and its `.bak` moved into one archive folder of `kind` ([`UserFileArchive`]), both or neither.
+/// Whether `path` moved.
+pub fn archive_with_backup(data_dir: &Path, path: &Path, kind: &str) -> Result<bool, String> {
+    let mut archive = UserFileArchive::new(data_dir, kind);
+    let moved = archive.take_with_backup(path);
+    // The listing is a record: the files are archived without it.
+    let _ = archive.finish();
+    moved
 }
 
 /// `<plugin_root>/harness/presets`: the shipped presets.
@@ -571,7 +718,8 @@ pub fn marked_tools(body: &str) -> Vec<String> {
     tools
 }
 
-/// Why `body` cannot serve as block `block_id`; empty when it can.
+/// Why `body` cannot serve as block `block_id`; empty when it can. Whether the Lead identity survives is a property of the
+/// whole composition ([`resolve`]): it may live in [`LEAD_IDENTITY_BLOCK`] or in [`LEAD_BLOCK`].
 pub fn rule_body_problems(block_id: &str, body: &str) -> Vec<String> {
     let mut problems = Vec::new();
     let trimmed = js_trim(body);
@@ -583,9 +731,6 @@ pub fn rule_body_problems(block_id: &str, body: &str) -> Vec<String> {
         problems.push(format!("{block_id} is not plain text"));
         return problems;
     }
-    if block_id == LEAD_BLOCK && !LEAD_IDENTITY.is_match(&trimmed.replace("\r\n", "\n")) {
-        problems.push(format!("{block_id} must keep the line `{LEAD_IDENTITY_TEXT}` followed by more text"));
-    }
     for (index, line) in body.split('\n').enumerate() {
         let line = line.strip_suffix('\r').unwrap_or(line);
         let opened = js_trim(line).starts_with("<!--") && line.to_lowercase().contains("tools");
@@ -594,6 +739,23 @@ pub fn rule_body_problems(block_id: &str, body: &str) -> Vec<String> {
         }
     }
     problems
+}
+
+/// The Lead identity sentence a Freedog-contract `lead/LEAD` body carries on its `- You are Mixdog, a coding agent.` line
+/// (followed by more text), without the bullet; `None` when it carries none.
+pub fn lead_identity_line(body: &str) -> Option<String> {
+    let text = js_trim(body).replace("\r\n", "\n");
+    LEAD_IDENTITY.captures(&text).and_then(|caps| caps.get(1)).map(str::to_owned)
+}
+
+/// `body` without its first Lead identity line, which the identity slot carries instead; `body` itself when it has none. It
+/// is read as [`lead_identity_line`] reads it: trimmed, with LF line ends.
+pub fn without_lead_identity(body: &str) -> String {
+    let text = js_trim(body).replace("\r\n", "\n");
+    match LEAD_IDENTITY.find(&text) {
+        Some(range) => format!("{}{}", &text[..range.start], &text[range.end..]),
+        None => body.to_owned(),
+    }
 }
 
 /// What the harness reads from the disk: the prompt overlay answers it from the composition's files, the editor
@@ -767,6 +929,17 @@ impl Loaded {
         self.blocks.iter().filter(move |block| block.dir == dir && !block.disabled)
     }
 
+    /// The Lead identity laid into its own slot: when the enabled [`LEAD_BLOCK`] carries the Freedog-contract identity line,
+    /// that block's text without the line, with the sentence [`LEAD_IDENTITY_BLOCK`] is to carry when no enabled block of
+    /// that id does (`None` when one does, which then carries it alone). `None` when the Lead block carries no such line.
+    pub fn lead_identity_split(&self) -> Option<(Option<String>, String)> {
+        let enabled = |id: &str| self.block(id).filter(|block| !block.disabled).and_then(|block| self.bodies.get(&block.id));
+        let lead = String::from_utf8_lossy(enabled(LEAD_BLOCK)?).into_owned();
+        let identity = lead_identity_line(&lead)?;
+        let carried = enabled(LEAD_IDENTITY_BLOCK).is_some_and(|body| !js_trim(&String::from_utf8_lossy(body)).is_empty());
+        Some(((!carried).then_some(identity), without_lead_identity(&lead)))
+    }
+
     /// The file a block's text falls back to when the layer it comes from drops it: the next layer down that holds
     /// the same name, else the shipped rule of that name.
     pub fn below(&self, block: &Block) -> Option<PathBuf> {
@@ -890,6 +1063,37 @@ pub fn load_user(files: &dyn HarnessFiles, layout: &Layout, id: &str, dir: &Path
     resolve(files, layout, id, chain)
 }
 
+/// `rules.disabled` with each legacy shared-rule id (one [`SHARED_RULE_RENAMES`] renumbered) read as the id it was renamed
+/// to, in memory only: the preset files keep what they say. An id that still names a block of the composition (a preset's
+/// own file of that name, or a shipped one) is that block and stays.
+pub fn normalize_disabled(disabled: BTreeSet<String>, known: &BTreeSet<String>) -> BTreeSet<String> {
+    disabled
+        .into_iter()
+        .map(|id| {
+            if known.contains(&id) {
+                return id;
+            }
+            id.strip_prefix("shared/")
+                .and_then(|stem| SHARED_RULE_RENAMES.iter().find(|(old, _)| *old == stem))
+                .map_or(id.clone(), |(_, new)| format!("shared/{new}"))
+        })
+        .collect()
+}
+
+/// Whether the Lead identity takes part in the composition: an enabled [`LEAD_IDENTITY_BLOCK`] with text, or the
+/// [`LEAD_IDENTITY_TEXT`] line in an enabled [`LEAD_BLOCK`].
+fn composes_lead_identity(blocks: &[Block], bodies: &BTreeMap<String, Vec<u8>>) -> bool {
+    let enabled_body = |id: &str| {
+        blocks
+            .iter()
+            .find(|block| block.id == id && !block.disabled)
+            .and_then(|block| bodies.get(&block.id))
+            .map(|bytes| String::from_utf8_lossy(bytes).replace("\r\n", "\n"))
+    };
+    enabled_body(LEAD_IDENTITY_BLOCK).is_some_and(|body| !js_trim(&body).is_empty())
+        || enabled_body(LEAD_BLOCK).is_some_and(|body| lead_identity_line(&body).is_some())
+}
+
 fn resolve(files: &dyn HarnessFiles, layout: &Layout, id: &str, chain: Vec<Layer>) -> Result<Loaded, Failure> {
     let builtin = chain.is_empty();
     let shipped_layer = chain.iter().position(|layer| layer.shipped);
@@ -903,17 +1107,24 @@ fn resolve(files: &dyn HarnessFiles, layout: &Layout, id: &str, chain: Vec<Layer
         let base = chain[0].preset.base.as_str();
         diagnostics.push(format!("rules.mode must be {} (or absent): a preset based on {base} keeps its base's mode", mode.as_str()));
     }
-    let disabled: BTreeSet<String> = chain.iter().filter_map(|layer| layer.preset.rules.as_ref()).flat_map(|rules| rules.disabled.iter().cloned()).collect();
     let upstream: BTreeMap<&'static str, Option<Vec<String>>> =
         RULE_DIRS.iter().map(|dir| (*dir, files.names(&layout.upstream_rules.join(dir)).ok().flatten().map(markdown))).collect();
-    let mut upstream_dirs = BTreeSet::new();
+    let layer_files = |index: Option<usize>, dir: &str| index.and_then(|index| chain[index].files.get(dir).cloned()).unwrap_or_default();
     let mut known: BTreeSet<String> = BTreeSet::new();
+    for dir in RULE_DIRS {
+        let shipped = upstream.get(dir).cloned().flatten().unwrap_or_default();
+        let (base_files, own_files) = (layer_files(shipped_layer, dir), layer_files(user_layer, dir));
+        known.extend(shipped.iter().chain(&base_files).chain(&own_files).map(|name| format!("{dir}/{}", stem_of(name))));
+    }
+    let disabled = normalize_disabled(
+        chain.iter().filter_map(|layer| layer.preset.rules.as_ref()).flat_map(|rules| rules.disabled.iter().cloned()).collect(),
+        &known,
+    );
+    let mut upstream_dirs = BTreeSet::new();
     let mut blocks = Vec::new();
     for dir in RULE_DIRS {
         let shipped = upstream.get(dir).cloned().flatten().unwrap_or_default();
-        let layer_files = |index: Option<usize>| index.and_then(|index| chain[index].files.get(dir).cloned()).unwrap_or_default();
-        let (base_files, own_files) = (layer_files(shipped_layer), layer_files(user_layer));
-        known.extend(shipped.iter().chain(&base_files).chain(&own_files).map(|name| format!("{dir}/{}", stem_of(name))));
+        let (base_files, own_files) = (layer_files(shipped_layer, dir), layer_files(user_layer, dir));
         let mut picked: BTreeMap<String, Option<usize>> = BTreeMap::new();
         if !(mode == Some(RulesMode::Replace) && !base_files.is_empty()) {
             upstream_dirs.insert(dir);
@@ -954,6 +1165,9 @@ fn resolve(files: &dyn HarnessFiles, layout: &Layout, id: &str, chain: Vec<Layer
             if !blocks.iter().any(|block| block.id == *protected && !block.disabled) {
                 diagnostics.push(format!("{protected} is missing"));
             }
+        }
+        if !composes_lead_identity(&blocks, &bodies) {
+            diagnostics.push(format!("{LEAD_BLOCK} must keep the line `{LEAD_IDENTITY_TEXT}` followed by more text, unless {LEAD_IDENTITY_BLOCK} carries the identity"));
         }
     }
     if !diagnostics.is_empty() {

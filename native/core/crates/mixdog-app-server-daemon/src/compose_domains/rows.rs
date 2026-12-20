@@ -3,6 +3,8 @@
 
 use std::sync::Arc;
 
+use super::adapters::DaemonHarnessPreview;
+use super::adapters::RefreshingInstructionsChanged;
 use mixdog_core_api::DomainService;
 use mixdog_core_base::support::on_lane;
 use mixdog_core_config::config::Config;
@@ -74,6 +76,8 @@ pub(super) async fn build(
     publisher: Arc<dyn mixdog_core_api::state::StatePublisher>,
     tool_modules: Arc<ToolModules>,
     session_attachments: Arc<dyn mixdog_core_ports::ports::domain_sessions::SessionAttachments>,
+    harness_tools: Arc<dyn super::HarnessToolSource>,
+    doctor: Arc<dyn super::DoctorHost>,
 ) -> Result<Rows, ComposeDomainsError> {
     let tokens = &inputs.tokens;
     let seams = &inputs.seams;
@@ -104,6 +108,20 @@ pub(super) async fn build(
     );
     services.push(host.clone());
 
+    if let Err(error) = mixdog_core_domains::domains::instructions::migrate_shared_rules(inputs.paths.data_dir.clone(), tokens).await {
+        tracing::warn!(%error, "the user's shared-rule edits were not moved to the current rule ids");
+    }
+    harness_tools.refresh_harness().await;
+    let instructions_changed = Arc::new(RefreshingInstructionsChanged::new(seams.instructions_changed.clone(), harness_tools.clone()));
+    let harness_preview = Arc::new(DaemonHarnessPreview::new(
+        inputs.paths.package_root.join("src"),
+        inputs.paths.data_dir.clone(),
+        config.clone(),
+        harness_tools,
+        inputs.catalog.clone(),
+        doctor,
+        tokens.interactive_io,
+    ));
     let instructions = InstructionsService::new(
         InstructionPaths {
             shipped_orchestration: inputs.paths.package_root.join("src").join("orchestration"),
@@ -113,7 +131,8 @@ pub(super) async fn build(
             data_dir: inputs.paths.data_dir.clone(),
         },
         tool_modules,
-        seams.instructions_changed.clone(),
+        instructions_changed,
+        harness_preview,
         inputs.scopes.scopes("instructions")?,
         tokens,
     );

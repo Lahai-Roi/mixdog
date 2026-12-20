@@ -82,15 +82,13 @@ export async function prefetchAlwaysAllowed(api: AlwaysAllowedApi | undefined, a
   await alwaysAllowedCache.load(agentId, () => readAlwaysAllowed(api, agentId));
 }
 
-export function AlwaysAllowedList({
-  api,
-  agentId,
-  active = true,
-}: {
-  api?: AlwaysAllowedApi;
-  agentId: string;
-  active?: boolean;
-}) {
+/** The notice and busy belong to one bot: another bot starts clear, and a
+ *  revoke still in flight for the previous one lands nowhere. */
+export function AlwaysAllowedList(props: Parameters<typeof AlwaysAllowed>[0]) {
+  return <AlwaysAllowed key={props.agentId} {...props} />;
+}
+
+function AlwaysAllowed({ api, agentId, active = true }: { api?: AlwaysAllowedApi; agentId: string; active?: boolean }) {
   const subscribe = useCallback((listener: () => void) => alwaysAllowedCache.subscribe(agentId, listener), [agentId]);
   const items = useSyncExternalStore(subscribe, () => alwaysAllowedCache.peek(agentId)) ?? NO_ITEMS;
   const [error, setError] = useState('');

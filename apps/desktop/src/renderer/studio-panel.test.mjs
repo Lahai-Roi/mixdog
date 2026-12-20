@@ -320,6 +320,10 @@ test('an open board shows only its results by day, takes results from All, and n
     [...host.querySelectorAll('.studio-tile[data-studio-asset-id]')].map((node) => node.dataset.studioAssetId);
   const days = () => [...host.querySelectorAll('.studio-day-heading')].map((node) => node.textContent);
   assert.deepEqual(tiles(), ['today-1', 'yesterday-1', 'week-1', 'earlier-1']);
+  for (const tile of host.querySelectorAll('.studio-tile[data-studio-asset-id]')) {
+    assert.equal(tile.getAttribute('draggable'), 'true');
+    assert.equal(tile.getAttribute('data-drag-handle'), '', 'a draggable work is a drag handle');
+  }
   const earlierMonth = new Intl.DateTimeFormat('en', { year: 'numeric', month: 'long' }).format(
     new Date(now - 30 * DAY)
   );
@@ -712,14 +716,21 @@ test('an outside result folds in without waiting for an unrelated running genera
   base.works.unshift(asset('outside-1', 'Saved by the agent media tool', 10));
   await windowFocus();
   await act(async () => settle(50));
-  assert.equal(shownTiles(host).includes('outside-1'), true, 'outside result folds in while unrelated run is in flight');
+  assert.equal(
+    shownTiles(host).includes('outside-1'),
+    true,
+    'outside result folds in while unrelated run is in flight'
+  );
   base.works.unshift(asset('generated-1', 'A glowing jellyfish', 5));
   await act(async () => {
     finishJob();
     await settle(100);
   });
   const tiles = shownTiles(host);
-  assert.ok(tiles.includes('generated-1') && tiles.includes('outside-1'), 'both results remain visible once the run settles');
+  assert.ok(
+    tiles.includes('generated-1') && tiles.includes('outside-1'),
+    'both results remain visible once the run settles'
+  );
   await view.unmount();
 });
 
@@ -810,11 +821,17 @@ test('a first-seen live done makes its own gallery read instead of joining an ea
       await settle(50);
     });
 
-    assert.ok(shownTiles(host).includes('live-done-1'), 'the landed result appears while the earlier page read is still in flight');
+    assert.ok(
+      shownTiles(host).includes('live-done-1'),
+      'the landed result appears while the earlier page read is still in flight'
+    );
 
     releaseFirstRead();
     await act(async () => settle(50));
-    assert.ok(shownTiles(host).includes('live-done-1'), 'the landed result stays visible after the earlier read settles');
+    assert.ok(
+      shownTiles(host).includes('live-done-1'),
+      'the landed result stays visible after the earlier read settles'
+    );
   } finally {
     releaseBoardsRead();
     releaseFirstRead();

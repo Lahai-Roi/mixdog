@@ -7,6 +7,7 @@ use super::*;
 type FireReply = oneshot::Sender<Result<super::super::quota_resume_scheduler::FireOutcome, String>>;
 
 use super::super::quota_lane::failure_text as error_text;
+use mixdog_core_goal::quota_settlement::{RETRY_CONTINUE_INSTRUCTION, RetryPrompt};
 
 #[derive(PartialEq, Eq)]
 pub(super) enum RouteSwitchCompaction {
@@ -75,6 +76,11 @@ pub(super) struct SideAsks {
 }
 
 impl SideAsks {
+    /// A question, the user's or a background one, still waits for its answer.
+    pub(super) fn in_flight(&self) -> bool {
+        self.user.is_some() || self.background.is_some()
+    }
+
     /// A turn starts: advances generation, clears cached state, and takes any pending background waiters so the actor
     /// immediately replies empty to them. Returns `(cancel_side, stale_waiters)`.
     pub(super) fn turn_starts(&mut self) -> (bool, Vec<(Option<OpId>, Waiter)>) {
@@ -235,8 +241,13 @@ impl SessionActor {
         let (generation, intent) = if background {
             let generation = self.side_asks.generation;
             // The session's one side run is the user's question: it is not ended for a guess. A turn under way has
-            // moved on from the conversation the guess is of, and a failed or interrupted turn skips suggestions.
-            if self.side_asks.user.is_some() || self.turn_busy() || self.side_asks.last_turn_completed == Some(false) {
+            // moved on from the conversation the guess is of, a failed or interrupted turn skips suggestions, and so does an
+            // approval still waiting on the person, whose answer comes before any next message.
+            if self.side_asks.user.is_some()
+                || self.turn_busy()
+                || self.side_asks.last_turn_completed == Some(false)
+                || self.book.open_requests().next().is_some()
+            {
                 self.effect_done(Effect::Reply { op: req.op, tx: Some(tx), value: json!({ "text": "" }) });
                 return Ok(());
             }
@@ -325,6 +336,7 @@ impl SessionActor {
     /// The compaction's number once it starts; `None` when it is refused (its answer is given). `requested`: a user's own
     /// compaction, told when it changed nothing.
     pub(super) fn compact_start(&mut self, op: Option<OpId>, tx: Waiter, options: Option<Value>, requested: bool) -> Option<u64> {
+        self.disarm_idle_prep();
         if self.pending_undo_blocking() {
             self.replied(op, tx, Err(undo_pending()));
             return None;
@@ -442,7 +454,7 @@ impl SessionActor {
         use super::super::idle_auto_clear::idle_window_elapsed;
         use super::super::idle_auto_clear::session_activity_timestamp;
         let header = &self.acked.header;
-        if header.get("owner").is_some_and(|owner| mixdog_js::js_trim(&mixdog_js::value_to_string(owner)).eq_ignore_ascii_case("agent")) {
+        if mixdog_store::agent_mode::is_agent_owner(header) {
             return None;
         }
         let options = input.options.as_ref();
@@ -473,6 +485,79 @@ impl SessionActor {
         let activity = session_activity_timestamp(&session, 0.0, self.deps.compaction.cache_warm_use_at(&self.id), &|_| None);
         let now = self.deps.clock.now_ms() as f64;
         idle_window_elapsed(&config, activity, now).then_some((config, activity, now))
+    }
+
+    /// The auto-clear settings an idle summary is prepared under: a Lead or chat thread with auto-clear on. A worker's
+    /// thread never gets one: it is rarely resumed and is reaped.
+    fn idle_prep_config(&self) -> Option<super::super::idle_auto_clear::IdleConfig> {
+        let header = &self.acked.header;
+        if super::super::close::is_worker(header) || self.deleting || self.tombstoned || self.cell.closed.load(SeqCst) {
+            return None;
+        }
+        let route = self.deps.compaction.route_config(header);
+        route.auto_clear.as_ref().and_then(super::super::idle_auto_clear::idle_config_of).filter(|config| config.enabled)
+    }
+
+    /// A turn settled: shortly before the cache of the thread's last request expires, its summary is written in the
+    /// background on that still-warm cache and held, never applied while the thread sits idle; the auto-clear at the next
+    /// send swaps it in. Each arm and each turn start replaces the one before.
+    pub(super) fn arm_idle_prep(&mut self) {
+        self.disarm_idle_prep();
+        if self.idle_prep_config().is_none() {
+            return;
+        }
+        let Some(at) = self.deps.compaction.idle_prep_at(&self.id, &self.acked.header) else { return };
+        let delay = Duration::from_millis((at - self.deps.clock.now_ms() as f64).max(0.0) as u64);
+        let (jobs, generation, due) = (self.jobs_tx.clone(), self.idle_prep.load(SeqCst), self.deps.clock.sleep(delay));
+        self.idle_prep_timer = Some(super::IdlePrepTask(tokio::spawn(async move {
+            due.await;
+            let _ = jobs.send(JobDone::IdlePrepDue(generation));
+        })));
+        self.idle_prep_armed = true;
+    }
+
+    /// A turn starts, the history is rewound or compacted (or the thread is armed anew): the idle summary's timer, a meter
+    /// read under way and a host task not yet at its fork start nothing. A closed or unloaded thread drops the task.
+    pub(super) fn disarm_idle_prep(&mut self) {
+        self.idle_prep.fetch_add(1, SeqCst);
+        self.idle_prep_timer = None;
+        self.idle_prep_armed = false;
+    }
+
+    fn idle_prep_blocked(&self, generation: u64) -> bool {
+        generation != self.idle_prep.load(SeqCst) || self.turn_held() || self.compacting() || self.idle_clearing
+    }
+
+    /// The idle summary's time came: the context meter decides whether the context is worth one (`minContextPercent` of the
+    /// trigger, as the auto-clear decides).
+    pub(super) fn idle_prep_due(&mut self, generation: u64) {
+        // A stale wake must not detach the timer a later arm holds.
+        if generation != self.idle_prep.load(SeqCst) {
+            return;
+        }
+        self.idle_prep_timer = None;
+        if self.idle_prep_blocked(generation) {
+            return;
+        }
+        let Some(config) = self.idle_prep_config() else { return };
+        let (jobs, gauge, thread) = (self.jobs_tx.clone(), self.deps.context_status.clone(), self.id.clone());
+        tokio::spawn(async move {
+            use super::super::idle_auto_clear::{context_status_of, idle_prep_worth};
+            let status = gauge.context_status(Some(thread), None).await.unwrap_or(Value::Null);
+            let _ = jobs.send(JobDone::IdlePrepChecked(generation, idle_prep_worth(&config, &context_status_of(&status))));
+        });
+    }
+
+    /// Still idle and worth it: the host starts the summary, tracked so a turn start stops it, and asking right before its
+    /// fork whether a turn began meanwhile; nothing of the transcript changes.
+    pub(super) fn idle_prep_checked(&mut self, generation: u64, worth: bool) {
+        if !worth || self.idle_prep_blocked(generation) {
+            return;
+        }
+        let (compaction, thread, live) = (self.deps.compaction.clone(), self.id.clone(), self.idle_prep.clone());
+        self.idle_prep_timer = Some(super::IdlePrepTask(tokio::spawn(async move {
+            compaction.prepare_idle(&thread, &move || live.load(SeqCst) == generation).await;
+        })));
     }
 
     /// The start waiting in `deferred_start` is checked against the context meter (`idleAutoClearDue`): a context below the
@@ -659,7 +744,7 @@ impl SessionActor {
     /// screen), else the prompt the failed turn replays.
     fn retry_turn(
         retained: Option<super::super::quota_lane::Retained>,
-        prompt: Option<String>,
+        prompt: Option<RetryPrompt>,
         provenance: Option<Value>,
     ) -> Result<Option<super::super::quota_lane::RetryTurn>, CoreError> {
         if let Some(retained) = retained {
@@ -675,16 +760,20 @@ impl SessionActor {
             };
             return Ok(Some(super::super::quota_lane::RetryTurn {
                 input: TurnInput { prompt, options: Some(options) },
-                hidden: true,
+                continuation: retained.continuation,
                 provenance,
                 prior: Some(prior),
             }));
         }
         Ok(prompt.map(|prompt| {
-            let options = mixdog_protocol::thread::SubmitOptions { display_text: Some(prompt.clone()), retry_failed_turn: Some(true), ..Default::default() };
+            let (prompt, display_text, continuation) = match prompt {
+                RetryPrompt::Replay(text) => (text.clone(), Some(text), false),
+                RetryPrompt::Continue => (RETRY_CONTINUE_INSTRUCTION.to_owned(), None, true),
+            };
+            let options = mixdog_protocol::thread::SubmitOptions { display_text, retry_failed_turn: Some(true), ..Default::default() };
             super::super::quota_lane::RetryTurn {
                 input: TurnInput { prompt: PromptContent::Text(prompt), options: Some(options) },
-                hidden: false,
+                continuation,
                 provenance,
                 prior: None,
             }
@@ -700,12 +789,15 @@ impl SessionActor {
             self.cell.gate_holds.fetch_add(1, SeqCst);
             return;
         }
-        self.retry_hidden = retry.hidden;
+        let mut body = self.deps.transcript.user_message(&retry.input, 0);
+        if retry.continuation {
+            body["meta"]["synthetic"] = Value::Bool(true);
+            body["meta"]["transcript"]["retryContinuation"] = Value::Bool(true);
+        }
+        self.retry_hidden = retry.prior.is_some() && !retry.continuation;
         self.retry_provenance = Some(retry.provenance);
         self.retry_prior = retry.prior;
-        // A retry is no new acceptance: a hidden one runs the visible message again and shows no row, a visible one is a
-        // fresh text prompt; neither records a missing original, and neither was typed for this turn.
-        self.start_run(retry.input, 0, None, None, None, false);
+        self.start_prompt(retry.input, body, None, None, None);
     }
 
     /// The rest of `retryFailedTurn`: the claim, then either the retry turn starts at once (and

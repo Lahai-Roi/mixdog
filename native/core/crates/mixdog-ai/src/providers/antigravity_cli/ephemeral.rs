@@ -16,7 +16,6 @@ use mixdog_fsio::ReadProof;
 use mixdog_fsio::Unlaned;
 use mixdog_fsio::WriteProof;
 use mixdog_rt::LaneToken;
-use rand::RngCore as _;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -344,7 +343,7 @@ async fn prepare_runtime(ctx: &AgyEphemeralCtx, cancel: &CancellationToken) -> R
                     AgyEphemeralError::Auth(sanitized)
                 }
             }
-            ErrorKind::RateLimited => AgyEphemeralError::RateLimited(sanitized),
+            ErrorKind::RateLimited | ErrorKind::QuotaExhausted => AgyEphemeralError::RateLimited(sanitized),
             ErrorKind::Overloaded => AgyEphemeralError::Unavailable(sanitized),
             _ => AgyEphemeralError::Failed(sanitized),
         }
@@ -369,7 +368,7 @@ async fn prepare_runtime(ctx: &AgyEphemeralCtx, cancel: &CancellationToken) -> R
 }
 
 async fn create_sandbox_on_lane(data_dir: &Path, kind_dir: &str, io: CredentialIo) -> Result<(TempDirGuard, PathBuf), AgyEphemeralError> {
-    let dir = data_dir.join("acp-agents").join(kind_dir).join(format!("req-{}", random_uuid_v4()));
+    let dir = data_dir.join("acp-agents").join(kind_dir).join(format!("req-{}", crate::registry::accounting::random_uuid()));
     let target = dir.clone();
     io.write_required(move |lane| mixdog_fsio::create_dir_all(lane, &target))
         .await
@@ -2356,7 +2355,7 @@ fn map_classified_error(message: &str, rpc_code: Option<i64>) -> AgyEphemeralErr
         AcpSessionError::Provider(err) => {
             let sanitized = credentials::sanitize_diagnostic(&err.message);
             match err.kind {
-                ErrorKind::RateLimited => AgyEphemeralError::RateLimited(sanitized),
+                ErrorKind::RateLimited | ErrorKind::QuotaExhausted => AgyEphemeralError::RateLimited(sanitized),
                 ErrorKind::Auth => AgyEphemeralError::Auth(sanitized),
                 ErrorKind::Permission | ErrorKind::Policy => AgyEphemeralError::Refused(sanitized),
                 ErrorKind::Overloaded => AgyEphemeralError::Unavailable(sanitized),
@@ -2412,32 +2411,6 @@ fn map_rpc_error(err: AcpRpcError) -> AgyEphemeralError {
         }
         other => AgyEphemeralError::Failed(credentials::sanitize_diagnostic(&other.to_string())),
     }
-}
-
-fn random_uuid_v4() -> String {
-    let mut bytes = [0u8; 16];
-    rand::rng().fill_bytes(&mut bytes);
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        bytes[0],
-        bytes[1],
-        bytes[2],
-        bytes[3],
-        bytes[4],
-        bytes[5],
-        bytes[6],
-        bytes[7],
-        bytes[8],
-        bytes[9],
-        bytes[10],
-        bytes[11],
-        bytes[12],
-        bytes[13],
-        bytes[14],
-        bytes[15],
-    )
 }
 
 #[cfg(test)]

@@ -73,6 +73,36 @@ async function leftStreaming(p, after) {
   for (const id of after) await p.act((session) => window.rig.ws.open(window.rig.ws.session(session)), id);
 }
 
+test('a phone shows a restored reply in one step and paces only new live text', async (t) => {
+  const p = await rig(t, { width: 360, height: 800, phone: true });
+  await p.act((text) => {
+    const { core, ws } = window.rig;
+    core.seed('A', 3);
+    ws.open(ws.session('A'));
+    core.prompt('A');
+    core.stream('A', text, { snapshotRevision: 1 });
+  }, first);
+  let initial = squashed(first);
+  const shown = await paintedFrames(p, () => {}, KEY, { until: initial });
+  assert.equal(shown.at(-1), initial);
+  let text = first;
+  for (const change of [{ snapshotRevision: 2 }, { catchUpRevision: 1 }]) {
+    const resume = new Function('rig', `rig.core.stream('A', ${JSON.stringify(away)}, ${JSON.stringify(change)});`);
+    text += away;
+    const restored = squashed(text);
+    const back = await paintedFrames(p, resume, KEY, { until: restored });
+    assert.equal(back.at(-1), restored);
+    assert.deepEqual([...new Set(back.filter((n) => n !== null && n !== initial))], [restored]);
+    initial = restored;
+  }
+  const complete = squashed(text + later);
+  const live = await paintedFrames(p, new Function('rig', `rig.core.stream('A', ${JSON.stringify(later)});`), KEY, {
+    until: complete,
+  });
+  assert.ok(live.some((n) => n > initial && n < complete));
+  assert.equal(live.at(-1), complete);
+});
+
 test('back to a kept session whose reply streamed on while the reader was away: it goes on from what it showed, paced', async (t) => {
   const p = await rig(t);
   // With one session after it, A stays mounted under it (session-switch-transcript.mjs leftLongSession).
@@ -132,20 +162,36 @@ async function leaveRevealing(p, after, { frames = 6, back = 0 } = {}) {
     async (painted, more, away, key, whole, frames, back) => {
       const read = new Function(`return (${painted})`)();
       const { core, ws } = window.rig;
-      const frame = () => new Promise((resolve) => requestAnimationFrame(resolve));
-      core.stream('A', more);
-      for (let at = 0; at < frames; at += 1) await frame();
-      const left = read(key);
-      ws.open(ws.session(away));
-      const out = [];
-      if (back === 0) return { left, frames: out };
-      for (let at = 0; at < back; at += 1) await frame();
-      ws.open(ws.session('A'));
-      for (let at = 0; at < 600 && !(out.at(-1) >= whole); at += 1) {
-        await frame();
-        out.push(read(key));
+      // The reveal paces by the page clock, the case counts frames: the clock moves a 60 Hz frame each frame, so a slow
+      // runner's long frames do not run the reveal ahead of them.
+      const clock = performance.now;
+      let time = clock();
+      performance.now = () => time;
+      const frame = () =>
+        new Promise((resolve) =>
+          requestAnimationFrame(() => {
+            time += 1000 / 60;
+            resolve();
+          })
+        );
+      try {
+        core.stream('A', more);
+        for (let at = 0; at < frames; at += 1) await frame();
+        const left = read(key);
+        ws.open(ws.session(away));
+        const out = [];
+        if (back === 0) return { left, frames: out };
+        for (let at = 0; at < back; at += 1) await frame();
+        ws.open(ws.session('A'));
+        for (let at = 0; at < 600 && !(out.at(-1) >= whole); at += 1) {
+          await frame();
+          out.push(read(key));
+        }
+        return { left, frames: out };
+      } finally {
+        const ahead = Math.max(0, time - clock());
+        performance.now = () => clock() + ahead;
       }
-      return { left, frames: out };
     },
     PAINTED,
     more,

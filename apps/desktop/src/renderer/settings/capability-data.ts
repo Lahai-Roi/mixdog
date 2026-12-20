@@ -2,7 +2,6 @@ import type {
   DesktopApi,
   DesktopCapability,
   DesktopCapabilityReadRequest,
-  DesktopModelOption,
   DesktopReadCapability,
   DesktopUpdaterState,
   SessionSnapshot,
@@ -25,8 +24,8 @@ export type CapabilityApi = Partial<
     | 'invokeCapability'
     | 'readCapabilities'
     | 'listProviderModels'
-    | 'setModelRoute'
-    | 'setFast'
+    | 'listProjects'
+    | 'sections'
     | 'getSnapshot'
     | 'listSessions'
     | 'listAgentPool'
@@ -102,8 +101,8 @@ export interface PanelContext {
   ): Promise<T | undefined>;
   /** Re-read just the plugin/skill/MCP sections, without a full sweep. */
   refreshExtensions(): Promise<void>;
-  route(model: DesktopModelOption): Promise<void>;
-  setFast(enabled: boolean): Promise<void>;
+  /** Re-read just the instruction-file and harness-meta sections, without a full sweep. */
+  refreshHarness(): Promise<void>;
   confirm(options: SettingsConfirmation): void;
   notice(message: string, tone?: 'info' | 'warn'): void;
   updaterState: DesktopUpdaterState;
@@ -141,12 +140,12 @@ export const SECTION_READS: ReadonlyArray<readonly [string, DesktopCapability, u
   ['compaction', 'getCompactionSettings'],
   ['outputStyles', 'listOutputStyles'],
   ['instructionFiles', 'listInstructionFiles'],
+  ['harnessMeta', 'getHarnessMeta'],
   ['orchestrationMode', 'getConfiguredOrchestrationMode'],
   ['providerSetup', 'getProviderSetup'],
   ['recap', 'getRecapSettings'],
   ['sessionTitles', 'getSessionTitleSettings'],
   ['cacheWarming', 'getCacheWarmingSettings'],
-  ['heartbeat', 'getHeartbeatSettings'],
   ['reactions', 'getReactionSettings'],
   ['toolModules', 'getToolModuleSettings'],
   ['update', 'getUpdateSettings'],
@@ -451,6 +450,8 @@ export function preloadCapabilitySettings(
 
 /** Sections a plugin/skill/MCP change can touch. */
 export const EXTENSION_SECTIONS = ['plugins', 'skills', 'disabledSkills', 'mcp'] as const;
+/** Sections a harness or instruction-file change can touch. */
+export const HARNESS_SECTIONS = ['instructionFiles', 'harnessMeta'] as const;
 
 /** Overlay refreshed sections onto a settings data object and mark them loaded. */
 export function applySectionRefresh(

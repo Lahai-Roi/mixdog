@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { desktopSlashCommandDescription, resolveDesktopSlashCommand } from './slash-commands.ts';
 import {
+  DEVICE_SETTINGS_CATEGORIES,
   SETTINGS_CATEGORIES,
+  isHarnessCategory,
   settingsCategoriesForSurface,
   settingsCategoryForSurface,
 } from './settings/settings-items.ts';
@@ -47,8 +49,18 @@ test('developer settings are a local-only Support category ahead of shortcuts', 
   assert.equal(settingsCategoryForSurface('developer', false), 'developer');
 });
 
-test('the rail runs in Basics, AI behavior, Integrations and Support sections, Bots right after General', () => {
+test('the rail runs in Basics, AI behavior, Integrations, Support and Harness configuration sections, Bots right after General', () => {
   const local = settingsCategoriesForSurface(false);
+  const harnessOrder = [
+    'harness-system',
+    'harness-roles',
+    'harness-tools',
+    'output-style',
+    'delegation',
+    'harness-model',
+    // Freedog presets: role assignment and the live request, beside the editors above.
+    'harness',
+  ];
   assert.deepEqual(
     local.map((category) => category.value),
     [
@@ -57,11 +69,8 @@ test('the rail runs in Basics, AI behavior, Integrations and Support sections, B
       'notifications',
       'skin',
       'display',
-      'output-style',
       'context',
       'work',
-      'delegation',
-      'harness',
       'worktrees',
       'providers',
       'models',
@@ -71,15 +80,35 @@ test('the rail runs in Basics, AI behavior, Integrations and Support sections, B
       'developer',
       'shortcuts',
       'about',
+      ...harnessOrder,
     ]
   );
   const groups = local.map((category) => category.group);
   assert.deepEqual(
     groups.filter((group, index) => group !== groups[index - 1]),
-    ['Basics', 'AI behavior', 'Integrations', 'Support'],
+    ['Basics', 'AI behavior', 'Integrations', 'Support', 'Harness configuration'],
     'each section is one adjacent run'
   );
   assert.equal(SETTINGS_CATEGORIES.find((category) => category.value === 'bots')?.label, 'Bots');
+  const deviceIds = new Set(DEVICE_SETTINGS_CATEGORIES.map((category) => category.value));
+  for (const id of harnessOrder) {
+    assert.equal(isHarnessCategory(id), true, id);
+    assert.equal(deviceIds.has(id), false, `${id} stays a PC-side page`);
+    for (const [remote, open] of [
+      [false, false],
+      [true, false],
+      [true, true],
+    ]) {
+      assert.equal(
+        settingsCategoriesForSurface(remote, open).some((category) => category.value === id),
+        true,
+        `${id} visible for remote=${remote} open=${open}`
+      );
+      assert.equal(settingsCategoryForSurface(id, remote, open), id);
+    }
+  }
+  assert.equal(isHarnessCategory('system'), false);
+  assert.equal(isHarnessCategory('general'), false);
 });
 
 test('every surface lists Bots', () => {

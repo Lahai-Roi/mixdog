@@ -286,13 +286,23 @@ function oversizedRow(row: Record<string, unknown>): Record<string, unknown> {
   return cutAt(low);
 }
 
+/** `row` whose serialized size is measured on its first read: only a window's byte budget reads it. */
+function measuredOnRead(row: unknown): RemoteTranscriptRow {
+  let bytes: number | undefined;
+  return {
+    row,
+    get bytes() {
+      bytes ??= serializedBytes(row);
+      return bytes;
+    },
+  };
+}
+
 /** A row's phone copy as tail (`history` false: the rows a phone opened on and
  *  every later one) or as revealed history, and its serialized size. */
 export function remoteTranscriptRow(item: unknown, history: boolean): RemoteTranscriptRow {
-  if (!item || typeof item !== 'object') return { row: item, bytes: serializedBytes(item) };
-  const result = projectRow(item, history);
-  result.bytes ??= serializedBytes(result.row);
-  return result as RemoteTranscriptRow;
+  if (!item || typeof item !== 'object') return measuredOnRead(item);
+  return projectRow(item, history) as RemoteTranscriptRow;
 }
 
 function projectRow(item: object, history: boolean, identities?: Map<string, string>): ProjectedItem {
@@ -312,7 +322,7 @@ function projectRow(item: object, history: boolean, identities?: Map<string, str
   }
   const base = projected ?? (item as Record<string, unknown>);
   if (base.kind !== 'tool') {
-    const message = { row: base };
+    const message = measuredOnRead(base);
     cached[role] = message;
     return message;
   }

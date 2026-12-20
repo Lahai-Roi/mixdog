@@ -1,6 +1,6 @@
 {
   "name": "@mixdog/relay",
-  "version": "1.5.7",
+  "version": "1.5.8",
   "private": true,
   "license": "Apache-2.0",
   "description": "Mixdog remote relay: pairs phone clients with a desktop over outbound WebSockets.",
@@ -15,8 +15,8 @@
     "node": ">=22.0.0"
   },
   "dependencies": {
-    "nodemailer": "^10.6.3",
-    "ws": "^8.23.1"
+    "nodemailer": "^10.6.7",
+    "ws": "^8.23.2"
   },
   "devDependencies": {
     "typescript": "^5.9.3"

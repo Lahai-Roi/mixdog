@@ -16,7 +16,7 @@ const lazyChunkBoundary = {
 const ANDROID_UA =
   'Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36';
 
-// Settings opened on the harness page, its calls answered from the core contract's fixtures.
+// Settings opened on the Freedog presets page, its calls answered from the core contract's fixtures.
 const MOUNT = `
   import "./process-shim";
   import React from "react";
@@ -30,25 +30,14 @@ const MOUNT = `
     { group: "harness", id: "freedog", label: "Freedog", shipped: true, readOnly: true, mode: "replace", revision: "f-1", contentRevision: "fc-1",
       appliesTo: { roles: ["lead", "@assigned"], models: ["*"] } },
     { group: "harness", id: "my-lite", label: "My Lite with a rather long preset name", base: "freedog", mode: "replace",
-      disabled: ["shared/25-plan"], inertKeys: ["tools", "skills", "offload", "compaction", "loopGuard", "meter"],
-      revision: "ml-1", contentRevision: "mlc-1" },
+      disabled: ["shared/25-plan"], revision: "ml-1", contentRevision: "mlc-1" },
   ];
-  const BLOCKS = [
-    { id: "shared/00-core", dir: "shared", modified: true, userOverride: true, bytes: 2419, tools: ["explore", "apply_patch", "edit", "Skill"] },
-    { id: "shared/10-boundaries", dir: "shared", locked: true, bytes: 2115, tools: ["worktree"] },
-    { id: "shared/25-plan", dir: "shared", disabled: true, bytes: 900, tools: ["todo"] },
-    { id: "shared/30-exploration-and-a-long-block-name", dir: "shared", bytes: 1200, tools: [] },
-    { id: "lead/LEAD", dir: "lead", locked: true, bytes: 2251, tools: ["agent"] },
-  ];
-  const LONG = Array.from({ length: 30 }, (_, i) => "- Line " + i + " of the block text, long enough to wrap inside a narrow pane on a phone screen.").join("\\n");
-  const rule = (id) => ({ group: "rule", id, presetId: id.split("/")[0], blockId: id.split("/").slice(1).join("/"),
-    body: LONG, defaultBody: LONG + "\\n- One more.", userOverride: true, modified: true, revision: id + "@1" });
+  const LONG = Array.from({ length: 30 }, (_, i) => "- Line " + i + " of the system prompt, long enough to wrap inside a narrow pane on a phone screen.").join("\\n");
   const STATE = { workflow: { name: "default" }, sessionProvider: "anthropic", sessionModel: "claude-opus-5-5",
     orchestrationMode: "balanced", harnessPresetId: "my-lite", harnessAppliedRevision: "mlc-0" };
   const answer = (request) => {
-    const { capability, args = [] } = request;
+    const { capability } = request;
     if (capability === "listInstructionFiles") return LIST;
-    if (capability === "getInstructionFile") return args[0] === "harness" ? { ...LIST.find((item) => item.id === args[1]), blocks: BLOCKS } : rule(args[1]);
     if (capability === "getOutputStyle") return { current: { id: "simple", label: "Simple" } };
     if (capability === "toolsStatus") return { tools: [], requestSnapshot: { system: [LONG, "# Environment"], tools: [{ name: "read", description: "Read a file" }] } };
     return null;
@@ -126,10 +115,10 @@ async function openHarness({ width, height, phone }) {
     await page.addStyleTag({ content: file.text });
   }
   await page.addScriptTag({ content: bundle.outputFiles.find((file) => file.path.endsWith('.js')).text });
-  const rail = '.mixdog-settings__rail-group button[aria-label="Core instructions & harness presets"]';
+  const rail = '.mixdog-settings__rail-group button[aria-label="Freedog presets"]';
   await page.waitForSelector(rail, { timeout: 5000 });
   await page.click(rail);
-  await page.waitForSelector('.harness-pane--editor .harness-draft textarea', { timeout: 5000 });
+  await page.waitForSelector('.harness-assign .harness-assign-select', { timeout: 5000 });
   await page.waitForSelector('.harness-strip--live', { timeout: 5000 });
   await page.evaluate(async () => {
     await document.fonts.ready;
@@ -150,7 +139,7 @@ const measure = (page) =>
     const body = document.querySelector('.mixdog-settings__body');
     const outside = [
       ...document.querySelectorAll(
-        '.harness-panel :is(.harness-topbar, .harness-badge, .harness-context, .harness-context-fields, .harness-pane, .harness-tabs, .mx-select-root, .settings-action, textarea, .harness-tree-item, .harness-pre, .harness-strip, .harness-assign-row, .harness-assign-role, .harness-assign-warn)'
+        '.harness-panel :is(.harness-note, .harness-context, .harness-context-fields, .harness-pane, .mx-select-root, .settings-action, .harness-pre, .harness-strip, .harness-assign-row, .harness-assign-role, .harness-assign-warn)'
       ),
     ]
       .filter((node) => {
@@ -165,22 +154,21 @@ const measure = (page) =>
       stage: { left: stage.left, right: stage.right },
       outside,
       bodyOverflow: body.scrollWidth - body.clientWidth,
-      tree: box('.harness-pane--tree').toJSON(),
-      editor: box('.harness-pane--editor').toJSON(),
+      assign: box('.harness-assign').toJSON(),
+      preview: box('.harness-preview').toJSON(),
       roleName: box('.harness-assign-row:nth-child(2) .harness-assign-role').toJSON(),
       roleSelect: box('.harness-assign-row:nth-child(2) .harness-assign-select').toJSON(),
       roleWarnings: document.querySelectorAll('.harness-assign-warn').length,
     };
   });
 
-test('desktop width: the block tree and the editor sit side by side and the page stays inside Settings', async () => {
+test('desktop width: role assignment, the conversation and its live request stack inside Settings', async () => {
   const { page, errors } = await openHarness({ width: 1160, height: 831 });
   const layout = await measure(page);
   assert.deepEqual(errors, []);
   assert.deepEqual(layout.outside, []);
   assert.ok(layout.bodyOverflow <= 1, `horizontal overflow ${layout.bodyOverflow}px`);
-  assert.ok(layout.tree.right <= layout.editor.left + 0.5, 'tree left of the editor');
-  assert.ok(Math.abs(layout.tree.top - layout.editor.top) < 1, 'tree and editor share a top line');
+  assert.ok(layout.assign.bottom <= layout.preview.top + 0.5, 'the live request below role assignment');
   assert.ok(layout.roleName.right <= layout.roleSelect.left + 0.5, 'a role name sits left of its preset');
   assert.equal(layout.roleWarnings, 1, 'a missing preset assigned to a role is named');
   await page.close();
@@ -192,8 +180,8 @@ test('phone width: the panes stack in one column inside the screen', async () =>
   assert.deepEqual(errors, []);
   assert.deepEqual(layout.outside, []);
   assert.ok(layout.bodyOverflow <= 1, `horizontal overflow ${layout.bodyOverflow}px`);
-  assert.ok(layout.tree.bottom <= layout.editor.top + 0.5, 'editor below the tree');
-  assert.ok(layout.editor.right <= 412 && layout.editor.left >= 0);
+  assert.ok(layout.assign.bottom <= layout.preview.top + 0.5, 'the live request below role assignment');
+  assert.ok(layout.preview.right <= 412 && layout.preview.left >= 0);
   assert.ok(layout.roleName.bottom <= layout.roleSelect.top + 0.5, 'a role preset stacks below its name');
   await page.close();
 });

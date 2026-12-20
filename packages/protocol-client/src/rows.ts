@@ -209,12 +209,14 @@ function envelopeExecution(envelope: string): Obj | null {
       .replaceAll('&gt;', '>')
       .replaceAll('&amp;', '&') ?? '';
   const id = field('task-id');
-  const status = field('status');
   const summary = field('summary');
-  if (!id || !summary || !/^(completed|failed|cancelled)$/.test(status)) return null;
+  // A check-in's envelope says `running`; its delivery's status is `check-in` (mixdog-tools `CHECK_IN_STATUS`).
+  const status =
+    field('status') === 'running' && summary.startsWith('Check-in, not a completion: ') ? 'check-in' : field('status');
+  if (!id || !summary || !/^(completed|failed|cancelled|check-in)$/.test(status)) return null;
   let surface: string;
   if (summary.startsWith('Agent "')) surface = 'agent';
-  else if (summary.startsWith('Shell task ')) surface = 'shell';
+  else if (summary.startsWith('Shell task ') || status === 'check-in') surface = 'shell';
   else surface = /^(\S+) task /.exec(summary)?.[1] || 'tool';
   return { id, status, surface };
 }
@@ -487,6 +489,13 @@ export function isTranscriptHiddenToolRow(row: {
   completedCount?: unknown;
   imported?: unknown;
 }): boolean {
+  // A background tool call's report card is judged as the tool it ran; a question's shows only as the question's card.
+  const reported = node.reportedToolName(row.name, row.args);
+  if (
+    reported &&
+    (node.isQuestionToolName(reported) || node.isTranscriptHiddenToolItem({ name: reported, result: row.result }))
+  )
+    return true;
   const target = node.toolCallDisplayIdentity(row.name, row.args);
   if (
     node.isTranscriptHiddenControlToolName(target.name) ||
@@ -495,6 +504,22 @@ export function isTranscriptHiddenToolRow(row: {
     return true;
   if (row.imported === true) return false;
   return node.isTranscriptHiddenToolItem({ name: target.name, result: row.result });
+}
+
+/** A tool row the transcript draws nothing for where it stands: one it does not show (`isTranscriptHiddenToolRow`), or
+ *  another session's open, which shows as a card of the turn that launched its work. */
+export function isTranscriptUndrawnToolRow(
+  row: Parameters<typeof isTranscriptHiddenToolRow>[0] & { openedBy?: unknown }
+): boolean {
+  return isObj(row.openedBy) || isTranscriptHiddenToolRow(row);
+}
+
+/** A character that paints something (not whitespace or a markdown marker). */
+const PAINTING_CHAR = /[^`*_~[\]()<>#|\\!\s]/;
+
+/** Whether still-streaming `text` paints anything: a reply's row shows only with text that does. */
+export function textPaints(text: string): boolean {
+  return PAINTING_CHAR.test(text);
 }
 
 /** A row only the live turn shows, which a reload does not restore: a run notice (restored notices carry their routine,
@@ -577,9 +602,9 @@ const liveMergeable = (row: Obj): boolean => row.kind === 'tool' && row.aggregat
 
 /** Collapses every run of two or more consecutive finished tool rows of one bucket into one `__aggregate__` card, shaped exactly
  * like the live turn's (restore.mjs `buildRestoredAggregateItem`), and drops the tool rows the transcript hides. A non-tool row ends
- * a run. */
-export function mergeToolRows(rows: readonly Obj[]): Obj[] {
-  return runToEnd(mergeToolRowsSteps(rows));
+ * a run, and so does the row `follows` names: the row a live text began after, whose own row stands there once it ends. */
+export function mergeToolRows(rows: readonly Obj[], follows?: Json): Obj[] {
+  return runToEnd(mergeToolRowsSteps(rows, undefined, follows));
 }
 
 const runToEnd = (steps: Generator<void, Obj[], void>): Obj[] => {
@@ -661,15 +686,16 @@ export function mergeToolRowsFrom(
   held: readonly Obj[] | undefined,
   rows: readonly Obj[],
   from: number,
-  same?: { readonly until: number; readonly moved: number }
+  same?: { readonly until: number; readonly moved: number },
+  follows?: Json
 ): Obj[] {
   const marks = held && mergeMarks.get(held);
-  if (!held || !marks) return mergeToolRows(rows);
+  if (!held || !marks) return mergeToolRows(rows, follows);
   let at = marks.length;
   while (at >= 2 && (marks[at - 2] ?? 0) > from) at -= 2;
   const kept = marks[at - 1];
   const resumeFrom = marks[at - 2];
-  if (at === 0 || kept === undefined || resumeFrom === undefined) return mergeToolRows(rows);
+  if (at === 0 || kept === undefined || resumeFrom === undefined) return mergeToolRows(rows, follows);
   // The first mark of `held` whose own row lies in the stretch shared with it.
   let stop = -1;
   let end = rows.length;
@@ -685,19 +711,23 @@ export function mergeToolRowsFrom(
     }
   }
   const merged = runToEnd(
-    mergeToolRowsSteps(rows, {
-      rows: held.slice(0, kept),
-      marks: marks.slice(0, at),
-      from: resumeFrom,
-      end,
-    })
+    mergeToolRowsSteps(
+      rows,
+      {
+        rows: held.slice(0, kept),
+        marks: marks.slice(0, at),
+        from: resumeFrom,
+        end,
+      },
+      follows
+    )
   );
   if (stop >= 0 && same) {
     const made = mergeMarks.get(merged);
     const resume = marks[stop + 1];
     // The merge ended on the mark the shared stretch has there: what follows is what `held` made after it.
     if (!made || resume === undefined || made.at(-2) !== end || made.at(-1) !== merged.length) {
-      return mergeToolRowsFrom(held, rows, from);
+      return mergeToolRowsFrom(held, rows, from, undefined, follows);
     }
     const grew = merged.length - resume;
     for (let next = stop + 2; next < marks.length; next += 2) {
@@ -785,7 +815,8 @@ export function createMergedRowProjection<K>(projectFor: (key: K) => (row: unkno
 
 export function* mergeToolRowsSteps(
   rows: readonly Obj[],
-  resume?: { rows: Obj[]; marks: number[]; from: number; end?: number }
+  resume?: { rows: Obj[]; marks: number[]; from: number; end?: number },
+  follows?: Json
 ): Generator<void, Obj[], void> {
   const merged: Obj[] = resume?.rows ?? [];
   const marks: number[] = resume?.marks ?? [];
@@ -873,10 +904,11 @@ export function* mergeToolRowsSteps(
     ) {
       if (!run.turnId && itemTurnId) run.turnId = itemTurnId;
       run.members.push({ item, category });
-      continue;
+    } else {
+      yield* flushRun();
+      run = { bucket, live, turnId: itemTurnId, members: [{ item, category }] };
     }
-    yield* flushRun();
-    run = { bucket, live, turnId: itemTurnId, members: [{ item, category }] };
+    if (follows != null && item.id === follows) yield* flushRun();
   }
   yield* flushRun();
   let lastOther = merged.length - 1;
@@ -1347,7 +1379,8 @@ function userMessageRow(item: Obj, m: Obj): Obj | null {
     ...(finite(m.at) && m.at ? { at: m.at } : {}),
     ...postedField(m.posted ?? ext.posted, messageId),
   };
-  switch (m.source ?? details.source) {
+  const source = m.source ?? details.source;
+  switch (source) {
     case 'schedule-result':
       return { kind: 'notice', id, ...routineNotice(ext, body.attachments), ...stamp };
     case 'held-request':
@@ -1357,10 +1390,19 @@ function userMessageRow(item: Obj, m: Obj): Obj | null {
       return { ...body, steered: true };
     case 'task-notification':
       return taskNotificationCard(id, asObj(ext.execution), text(body.text), messageId, m);
-    default: // `import` renders verbatim, as a plain prompt
-      return body;
+    default: {
+      // `import` renders verbatim, as a plain prompt; any other source names the runtime's own message to the model.
+      const runtime =
+        (typeof source === 'string' && !PERSON_SOURCES.has(source)) ||
+        ext.synthetic === true ||
+        ext.retryContinuation === true;
+      return runtime && body.typed !== true ? { ...body, synthetic: true } : body;
+    }
   }
 }
+
+/** The user-row sources whose text is a person's (or a routine's marker), shown as a prompt. */
+const PERSON_SOURCES = new Set(['import', 'routine-trigger']);
 
 function attachmentPart(p: Obj): Obj {
   const blob = asObj(p.blob);

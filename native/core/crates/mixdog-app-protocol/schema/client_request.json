@@ -861,6 +861,28 @@
       ],
       "type": "object"
     },
+    "AgentResetAgentDefinitionParams": {
+      "description": "Params of `agent/resetAgentDefinition`.",
+      "properties": {
+        "agentId": {
+          "type": "string"
+        },
+        "opId": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "agentId",
+        "opId"
+      ],
+      "type": "object"
+    },
     "AgentRestoreAgentDefinitionParams": {
       "description": "Params of `agent/restoreAgentDefinition`.",
       "properties": {
@@ -2068,6 +2090,13 @@
     "ConfigGetHeartbeatSettingsParams": {
       "description": "Params of `config/getHeartbeatSettings`.",
       "properties": {
+        "agentId": {
+          "description": "The bot whose check-ins are read; none for Mixy.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "threadId": {
           "type": [
             "string",
@@ -2618,6 +2647,13 @@
       "additionalProperties": false,
       "description": "Params of `config/setHeartbeatEnabled`.",
       "properties": {
+        "agentId": {
+          "description": "The bot whose check-ins change; none for Mixy.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "enabled": {
           "type": "boolean"
         },
@@ -2641,6 +2677,13 @@
       "additionalProperties": false,
       "description": "Params of `config/setHeartbeatInterval`.",
       "properties": {
+        "agentId": {
+          "description": "The bot whose check-ins change; none for Mixy.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "minutes": {
           "format": "int64",
           "type": "integer"
@@ -5770,6 +5813,106 @@
       ],
       "type": "object"
     },
+    "InstructionsDeleteModelRuleParams": {
+      "additionalProperties": false,
+      "description": "Params of `instructions/deleteModelRule`.",
+      "properties": {
+        "expectedRevision": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "opId": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "opId"
+      ],
+      "type": "object"
+    },
+    "InstructionsDeleteProjectInstructionParams": {
+      "additionalProperties": false,
+      "description": "Params of `instructions/deleteProjectInstruction`.",
+      "properties": {
+        "expectedRevision": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "opId": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "opId"
+      ],
+      "type": "object"
+    },
+    "InstructionsDeleteSystemRuleParams": {
+      "additionalProperties": false,
+      "description": "Params of `instructions/deleteSystemRule`.",
+      "properties": {
+        "expectedRevision": {
+          "description": "The rule's `revision` as last listed: a rule changed or recreated since is not deleted.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "opId": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "opId"
+      ],
+      "type": "object"
+    },
+    "InstructionsGetHarnessMetaParams": {
+      "description": "Params of `instructions/getHarnessMeta`.",
+      "properties": {
+        "threadId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "InstructionsGetInstructionFileParams": {
       "description": "Params of `instructions/getInstructionFile`.",
       "properties": {
@@ -5792,8 +5935,111 @@
       ],
       "type": "object"
     },
-    "InstructionsListInstructionFilesParams": {
-      "description": "Params of `instructions/listInstructionFiles`.",
+    "InstructionsHarnessMetaPatch": {
+      "additionalProperties": false,
+      "description": "Patch payload for `instructions/saveHarnessMeta`.",
+      "properties": {
+        "classDisabledTools": {
+          "additionalProperties": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "description": "The whole per-class map (`lead`, `bot`, `agent`, `readonlyAgent`), replacing the stored one; other keys are dropped.",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "classToolLoading": {
+          "additionalProperties": {
+            "additionalProperties": {
+              "$ref": "#/definitions/InstructionsHarnessToolLoading"
+            },
+            "type": "object"
+          },
+          "description": "The whole per-class map of tool loading overrides (tool id to `eager` or `deferred`), replacing the stored one; unknown classes and entries equal to the default are dropped.",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "disabledBlocks": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "disabledTools": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "order": {
+          "additionalProperties": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "InstructionsHarnessPreviewOptions": {
+      "additionalProperties": false,
+      "description": "Options payload for `instructions/previewHarness`.",
+      "properties": {
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "projectId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "provider": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "role": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "InstructionsHarnessToolLoading": {
+      "description": "How a tool is offered to a new session: its full definition from the first request, or listed and loaded on request.",
+      "enum": [
+        "eager",
+        "deferred"
+      ],
+      "type": "string"
+    },
+    "InstructionsListHarnessToolsParams": {
+      "additionalProperties": false,
+      "description": "Params of `instructions/listHarnessTools`.",
       "properties": {
         "threadId": {
           "type": [
@@ -5802,6 +6048,209 @@
           ]
         }
       },
+      "type": "object"
+    },
+    "InstructionsListInstructionFilesParams": {
+      "description": "Params of `instructions/listInstructionFiles`.",
+      "properties": {
+        "group": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "threadId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "InstructionsModelRuleInput": {
+      "additionalProperties": false,
+      "description": "Input payload for `instructions/saveModelRule`.",
+      "properties": {
+        "body": {
+          "type": "string"
+        },
+        "expectedRevision": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "language": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "model": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "provider": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "role": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "body",
+        "id"
+      ],
+      "type": "object"
+    },
+    "InstructionsPreviewHarnessParams": {
+      "additionalProperties": false,
+      "description": "Params of `instructions/previewHarness`.",
+      "properties": {
+        "options": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/InstructionsHarnessPreviewOptions"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "threadId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "InstructionsPreviewModelRuleMatchesParams": {
+      "additionalProperties": false,
+      "description": "Params of `instructions/previewModelRuleMatches`: the tags of a model rule being edited, each list empty for \"any\".",
+      "properties": {
+        "language": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "model": {
+          "description": "Exact ids, `family*` / `prefix*` patterns, or raw ids with `:`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "provider": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "role": {
+          "description": "`lead`, `mixy`, `bot`, `agent`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "threadId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "InstructionsProjectInstructionInput": {
+      "additionalProperties": false,
+      "description": "Input payload for `instructions/saveProjectInstruction`.",
+      "properties": {
+        "body": {
+          "type": "string"
+        },
+        "expectedRevision": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "projectPath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "body",
+        "id"
+      ],
+      "type": "object"
+    },
+    "InstructionsResetHarnessCategoryParams": {
+      "additionalProperties": false,
+      "description": "Params of `instructions/resetHarnessCategory`.",
+      "properties": {
+        "category": {
+          "type": "string"
+        },
+        "opId": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "category",
+        "opId"
+      ],
       "type": "object"
     },
     "InstructionsResetInstructionFileParams": {
@@ -5831,10 +6280,102 @@
       ],
       "type": "object"
     },
+    "InstructionsSaveHarnessMetaParams": {
+      "additionalProperties": false,
+      "description": "Params of `instructions/saveHarnessMeta`.",
+      "properties": {
+        "input": {
+          "$ref": "#/definitions/InstructionsHarnessMetaPatch"
+        },
+        "opId": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "input",
+        "opId"
+      ],
+      "type": "object"
+    },
     "InstructionsSaveInstructionFileParams": {
       "description": "Params of `instructions/saveInstructionFile`.",
       "properties": {
         "input": true,
+        "opId": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "input",
+        "opId"
+      ],
+      "type": "object"
+    },
+    "InstructionsSaveModelRuleParams": {
+      "additionalProperties": false,
+      "description": "Params of `instructions/saveModelRule`.",
+      "properties": {
+        "input": {
+          "$ref": "#/definitions/InstructionsModelRuleInput"
+        },
+        "opId": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "input",
+        "opId"
+      ],
+      "type": "object"
+    },
+    "InstructionsSaveProjectInstructionParams": {
+      "additionalProperties": false,
+      "description": "Params of `instructions/saveProjectInstruction`.",
+      "properties": {
+        "input": {
+          "$ref": "#/definitions/InstructionsProjectInstructionInput"
+        },
+        "opId": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "input",
+        "opId"
+      ],
+      "type": "object"
+    },
+    "InstructionsSaveSystemRuleParams": {
+      "additionalProperties": false,
+      "description": "Params of `instructions/saveSystemRule`.",
+      "properties": {
+        "input": {
+          "$ref": "#/definitions/InstructionsSystemRuleInput"
+        },
         "opId": {
           "type": "string"
         },
@@ -5871,6 +6412,35 @@
       "required": [
         "mode",
         "opId"
+      ],
+      "type": "object"
+    },
+    "InstructionsSystemRuleInput": {
+      "additionalProperties": false,
+      "description": "Input payload for `instructions/saveSystemRule`: without `id`, a new custom system rule placed last in the system-rule order; with `id`, an edit of that custom rule.",
+      "properties": {
+        "body": {
+          "type": "string"
+        },
+        "expectedRevision": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "label": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "body",
+        "label"
       ],
       "type": "object"
     },
@@ -18152,6 +18722,29 @@
       "type": "object"
     },
     {
+      "description": "Today's session configure action `resetAgentDefinition`.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "agent/resetAgentDefinition"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/AgentResetAgentDefinitionParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
       "description": "Today's session configure action `purgeAgentDefinition`.",
       "properties": {
         "id": {
@@ -18832,6 +19425,282 @@
         },
         "params": {
           "$ref": "#/definitions/InstructionsSetInstructionFilesParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Today's session read action `getHarnessMeta`.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "instructions/getHarnessMeta"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/InstructionsGetHarnessMetaParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Today's session configure action `saveHarnessMeta`.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "instructions/saveHarnessMeta"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/InstructionsSaveHarnessMetaParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Today's session configure action `resetHarnessCategory`.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "instructions/resetHarnessCategory"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/InstructionsResetHarnessCategoryParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Today's session configure action `saveModelRule`.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "instructions/saveModelRule"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/InstructionsSaveModelRuleParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Today's session configure action `deleteModelRule`.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "instructions/deleteModelRule"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/InstructionsDeleteModelRuleParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Session configure action `saveSystemRule`: creates or edits a user's own system rule.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "instructions/saveSystemRule"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/InstructionsSaveSystemRuleParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Session configure action `deleteSystemRule`: deletes a user's own system rule.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "instructions/deleteSystemRule"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/InstructionsDeleteSystemRuleParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Today's session read action `previewHarness`.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "instructions/previewHarness"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/InstructionsPreviewHarnessParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Session read action `previewModelRuleMatches`: the configured routes a model rule's tags reach.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "instructions/previewModelRuleMatches"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/InstructionsPreviewModelRuleMatchesParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Today's session read action `listHarnessTools`.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "instructions/listHarnessTools"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/InstructionsListHarnessToolsParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Today's session configure action `saveProjectInstruction`.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "instructions/saveProjectInstruction"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/InstructionsSaveProjectInstructionParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Today's session configure action `deleteProjectInstruction`.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "instructions/deleteProjectInstruction"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/InstructionsDeleteProjectInstructionParams"
         }
       },
       "required": [

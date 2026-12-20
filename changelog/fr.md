@@ -5,6 +5,69 @@ la section Unreleased est vide, et l'estampille avec la version publiée.
 
 ## Unreleased
 
+## v1.5.8 - 2026-12-20
+
+Le harness d’agents amélioré de Mixdog permet de personnaliser tous ses prompts dans Réglages et réutilise davantage de texte en cache pour augmenter le taux de succès du cache de prompt.
+
+### Nouvelles fonctionnalités
+
+- **Prompt système** — Ajout de Réglages › Configuration du harness pour modifier et réorganiser les règles système, ajouter ou supprimer les vôtres, choisir la langue de réponse et prévisualiser le prompt complet.
+- **Instructions par rôle** — Ajout d’éditeurs pour les règles du Lead et des bots et celles des sous-agents. Les prompts de Style de sortie et Mode de délégation sont aussi modifiables.
+- **Instructions du modèle** — Ajout de règles par fournisseur, modèle, rôle et langue de réponse, avec un aperçu des modèles concernés.
+- **Utilisation des outils** — Ajout d’interrupteurs par outil dans Configuration du harness. Pour les nouvelles discussions, choisissez par type de session les outils à charger immédiatement ou à la demande.
+- **Compaction en arrière-plan** — Ajout d’une option dans Réglages › Contexte › Compactage. Activée par défaut, elle prépare un résumé avant que la conversation n’atteigne sa limite.
+- **Limites affichées** — Ajout d’un menu au panneau Utilisation de la barre latérale pour masquer certaines limites de chaque fournisseur (#644).
+
+### Modifications
+
+- Les sous-agents Codex ayant le même rôle dans une conversation peuvent réutiliser le même préfixe de prompt en cache.
+- La sélection automatique conserve le modèle de secours opérationnel tant que son cache de prompt reste utilisable, même après le renouvellement du quota du modèle principal.
+- Le compactage réutilise les prompts en cache pour les résumés en arrière-plan, conserve les demandes récentes et les résultats des vérifications, sans notification supplémentaire dans la discussion.
+- Dans Workflows, vous pouvez modifier les instructions et la personnalité des agents intégrés en plus de leur modèle. Pour les fichiers d’instructions du projet ou du dossier personnel, ouvrez Réglages › Façon de travailler.
+- La configuration initiale propose d’installer Git si nécessaire et affiche « Vérification… » au lieu de « Connecté » jusqu’à la lecture des identifiants de chaque fournisseur.
+- La dictée utilise votre langue et la détection vocale de Silero pour distinguer les réponses courtes du bruit ambiant. Sur Android, elle importe correctement les enregistrements WAV.
+- La suggestion du prochain message disparaît à la saisie et revient quand vous videz le champ. Sur téléphone, balayez le champ vers la droite pour l’accepter.
+- Les suggestions tiennent sur une ligne, sans badge `Tab`. Aucune suggestion en début de conversation ni après un échec ou une interruption. Mixdog écarte questions, compliments et propositions trop longues.
+- « Confirmer les réponses aux questions » et « Suggérer le prochain message » se trouvent désormais dans Réglages › Général au lieu de Réglages › Affichage.
+- « Réflexion » disparaît pendant l’exécution d’un outil ou l’affichage d’un autre état. Le temps et les tokens apparaissent après deux secondes ; le temps de travail exclut l’attente de réponses ou d’approbations.
+- L’estimation des tokens en direct inclut texte, arguments des outils et raisonnement, sans recompter les réponses régénérées. Elle ne diminue pas en cours de réponse et revient à zéro après compactage.
+- Pour économiser la mémoire quand de nombreuses discussions sont ouvertes, Mixdog décharge la plupart des discussions masquées après environ une minute au lieu de dix.
+- Mixdog écrit moins sur disque : listes de discussions et cookies inchangés ignorés, mises à jour de l’index regroupées et suivi des modifications sans copies répétées.
+- Utilisation présente des tableaux simplifiés sur ordinateur et téléphone, un résumé en grille 2×2 sur téléphone et des icônes de fournisseurs rondes dans la barre latérale.
+- Sur téléphone, le défilement est plus fluide sans flou d’arrière-plan. Les boutons des messages sont plus petits et les panneaux se ferment depuis le point de relâchement (#645).
+
+### Corrections de bugs
+
+- Doctor indiquait à tort que la base de données de mémoire arrêtée fonctionnait ou que Git manquait sans l’avoir vérifié. Le terminal signale désormais les vérifications en cours.
+- Doctor ouvrait la mauvaise page de réglages pour réparer les modèles locaux. Il ouvre maintenant celle du modèle local intégré.
+- La base de données de mémoire ne démarrait pas sous Arch Linux ou sur les systèmes utilisant les paramètres régionaux russes (#642, #643).
+- Après un commit, un espace vide persistait ou le bouton Git disparaissait au-dessus du champ de message.
+- Des appels d’outils et des messages ultérieurs s’affichaient avant le texte de réponse qui les précédait.
+- Les étapes en arrière-plan terminées affichaient « Tool » au lieu de leur nom. Les outils masqués comme les questions n’affichent plus d’avis de fin, même dans les conversations existantes.
+- Un arrêt prématuré de la génération pouvait couper le dernier caractère du titre d’une conversation. Mixdog essaie maintenant le modèle configuré suivant.
+- Sur téléphone, après une reconnexion ou un retour au premier plan, les réponses se rejouaient ou la position de lecture se perdait. La conversation s’actualise désormais en une fois.
+- Dans les réponses longues, Rechercher laissait les résultats hors champ. Le texte trouvé est désormais centré (#648).
+- La capture d’écran se poursuivait sur l’ordinateur après la fin du partage d’écran à distance (#660).
+- L’envoi de messages depuis le téléphone via le relais se bloquait à la reconnexion de l’ordinateur (#659).
+- Antigravity ACP rejetait des appels d’outils valides après une annulation ou une reconnexion (#615, #619, thanks @oneulddu).
+- Antigravity se fermait alors qu’un outil fonctionnait encore en arrière-plan (#616).
+- Antigravity CLI enregistrait les jetons de connexion dans le trousseau de session macOS plutôt que dans des fichiers distincts (#617).
+- À la reprise, un avis laissait croire au modèle que les agents Mixdog et les tâches en arrière-plan avaient redémarré en même temps qu’Antigravity (#620).
+- Annuler ne permettait pas de retirer uniquement le message sélectionné de la file d’attente d’un agent occupé (#579, thanks @22nsuk).
+- À la reprise, les sous-agents chargeaient tous les outils d’un coup au lieu de continuer à les charger à la demande (#581, thanks @jiisq).
+- Après une réponse partielle, Réessayer affichait l’instruction automatique de poursuite comme si vous l’aviez envoyée.
+- Les nouvelles questions et demandes d’approbation captaient le focus du clavier ou faisaient défiler la discussion jusqu’en bas pendant la lecture d’anciens messages.
+- Les sessions des bots ignoraient les réglages de contexte du modèle ou les modifications de `AGENT.md` et d’autres instructions (#638, #587).
+- La liste des webhooks restait vide jusqu’à l’ouverture de Projets et les tâches planifiées ou déclenchées par webhook ne renvoyaient pas leurs résultats au bot (#614, #629).
+- Les dépassements de délai du compactage étaient signalés comme des dépassements de la capacité du contexte (#583).
+- En attendant le résumé généré en arrière-plan, l’état affichait une phrase aléatoire au lieu de « Compactage de la conversation ».
+- La jauge d’utilisation du contexte oscillait après le compactage.
+- Si la demande de résumé en cache était indisponible, une erreur de compactage interrompait la réponse au lieu de relancer le compactage sans cache (#661, thanks @Lahai-Roi).
+- Sous Windows, des commandes pouvaient encore s’exécuter et modifier des fichiers après expiration du délai de démarrage (#663, thanks @Lahai-Roi).
+- Sous Windows, la fusion des modifications d’un agent isolé échouait si le projet suivait des liens symboliques vers des fichiers (#665, thanks @Lahai-Roi).
+- Sur mobile, les requêtes en cours pouvaient échouer si vous changiez d’application au moment de la déconnexion (#667).
+- Sur les tablettes et téléphones dépliés, Entrée envoyait le message au lieu d’insérer un saut de ligne et Retour fermait l’application plutôt que l’écran actuel (#668).
+
 ## v1.5.7 - 2026-12-17
 
 Cette version ajoute le nettoyage manuel et automatique des points de contrôle, rend les longues conversations Antigravity ACP plus fiables et supprime l'espace superflu au-dessus de la zone de saisie sur mobile.

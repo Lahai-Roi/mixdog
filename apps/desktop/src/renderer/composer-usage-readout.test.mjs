@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { installTestDom } from './test-support/test-dom.mjs';
 
@@ -13,8 +14,10 @@ const {
   formatCompactTokens,
   fittingVariant,
   liveTokensPerSecond,
+  sameLiveSample,
   readoutVariants,
   usageReadoutParts,
+  composerReadoutParts,
   sessionUsageTotals,
   outputTokensPerSecond,
   totalTokens,
@@ -181,9 +184,9 @@ const totals = {
   speedMs: 15000,
 };
 
-// A turn starting swaps the session's "48 tok/s" for the live "413 tok/s" and
+// A turn's first billed call swaps the session's "48 tok/s" for the turn's "413 tok/s" and
 // back: at no width may that flip the line between the worded and icon form.
-test('the usage line keeps its form when a call starts streaming and when it ends', async (t) => {
+test('the usage line keeps its form when the turn’s figure replaces the session’s and when it ends', async (t) => {
   const { createRoot } = await import('react-dom/client');
   const { act } = React;
   const resizes = [];
@@ -242,7 +245,21 @@ test('the usage line keeps its form when a call starts streaming and when it end
   assert.ok(seen.has('worded 3') && seen.has('icons 1'), `every form is reached: ${[...seen]}`);
 });
 
-test('tok/s is timed output over request time; cache hit is read over the whole prompt', () => {
+// The PC composer takes its card once the readout's worded form outgrows the
+// line (useOneLineOverflow): a total or share growing mid-turn must not be what
+// tips it, so every form is chosen against the widest figure it can draw.
+test('a token total or cache share growing keeps the width the composer line reserves for it', () => {
+  const reserved = (usage) =>
+    readoutVariants(composerReadoutParts(sessionUsageTotals({ usageReadout: { ...totals, ...usage } }))).map((items) =>
+      items.map((item) => item.fit?.text ?? item.text)
+    );
+  const early = reserved({ input: 10, cacheRead: 5, cacheWrite: 0, output: 20 });
+  const late = reserved({ input: 600_000, cacheRead: 9_000_000, output: 80_000 });
+  assert.deepEqual(late, early);
+  assert.equal(formatCompactTokens(999_949_999).length <= '000.0M'.length, true);
+});
+
+test('tok/s is the timed output over its time; cache hit is read over the whole prompt', () => {
   const usage = sessionUsageTotals({ usageReadout: totals });
   assert.equal(outputTokensPerSecond(usage), 48);
   assert.equal(cacheHitShare(usage), 38000 / (1200 + 38000 + 2100));
@@ -275,6 +292,20 @@ test('tok/s is the request-time rate (first-token wait included); a record witho
     outputTokensPerSecond(sessionUsageTotals({ usageReadout: { ...base, requestOutputTokens: 500, requestMs: 5000 } })),
     100
   );
+});
+
+// A call whose 87 billed tokens arrived in one burst 37 ms before the end of its 7 s request reads 12.4 tok/s, not 2,351:
+// a record that also carries sums timed from the first output reads its request sums.
+test('a burst-delivered call reads its billed output over request time', () => {
+  const usageReadout = {
+    input: 671,
+    output: 87,
+    requestOutputTokens: 87,
+    requestMs: 7000,
+    generationOutputTokens: 87,
+    generationMs: 37,
+  };
+  assert.equal(outputTokensPerSecond(sessionUsageTotals({ usageReadout })), 87_000 / 7000);
 });
 
 test('total tokens sum input, cache read, cache write and output; compact like 12.3k / 1.2M', () => {
@@ -325,36 +356,103 @@ test('the figures are the session sums, not a mean of per-turn rates', () => {
   assert.equal(usageReadoutText(sum), '4.3k 38/s 75.0%');
 });
 
-test('the streaming call shows its own live rate, past the floors, in place of the session speed', () => {
-  const live = (outputTokens, at, startedAt = 10_000) => ({ active: true, liveCall: { startedAt, outputTokens, at } });
-  // 300 estimated tokens over 4 s since its request started.
-  assert.equal(liveTokensPerSecond(live(300, 14_000)), 75);
-  // Not before 50 estimated tokens and 1.5 s of streaming.
-  assert.equal(liveTokensPerSecond(live(49, 20_000)), null);
-  assert.equal(liveTokensPerSecond(live(200, 11_499)), null);
-  assert.equal(liveTokensPerSecond(live(60, 11_500)), 40);
-  // Between calls there is no live call (or no active spinner).
-  assert.equal(liveTokensPerSecond({ active: true }), null);
-  assert.equal(liveTokensPerSecond({ active: true, liveCall: null }), null);
-  assert.equal(liveTokensPerSecond({ ...live(300, 14_000), active: false }), null);
-  assert.equal(liveTokensPerSecond(null), null);
+/** A spinner as the runtime publishes it while a turn runs: the streaming call's estimate (`liveCall`) and, once a call of
+ *  the turn reported its usage, the turn's billed output over its calls' request time (`turnSpeed`). */
+const turnSpinner = (turnSpeed, liveCall = null) => ({ active: true, liveCall, ...(turnSpeed ? { turnSpeed } : {}) });
 
-  const usage = sessionUsageTotals({ usageReadout: totals });
-  assert.equal(usageReadoutText(usage, 75), '42.1k 75/s 92.0%');
-  // The live rate stands even before the session has any timed call.
-  assert.equal(usageReadoutText(null, 75), '75/s');
-  // Each new sample re-renders: the figure follows the call's latest sample.
-  const render = (spinner) =>
-    renderToStaticMarkup(
-      React.createElement(ComposerUsageReadout, {
-        snapshot: { sessionId: 's1', stats: { usageReadout: totals }, spinner },
-        onOpenUsage() {},
-      })
+// Recorded on an Opus turn with summarized thinking: the second call's summary came in two bursts, it thought unseen for
+// 6.7 s, then its whole 957-token reply landed within 3 ms; the provider billed it 1,422 tokens over 12.3 s.
+const burstCall = [
+  { startedAt: 423_040, at: 425_901, outputTokens: 38 },
+  { startedAt: 423_040, at: 428_052, outputTokens: 87 },
+  { startedAt: 423_040, at: 435_108, outputTokens: 1111 },
+  { startedAt: 423_040, at: 435_911, outputTokens: 1187 },
+];
+const firstCall = { outputTokens: 439, ms: 3344 };
+const bothCalls = { outputTokens: 439 + 1422, ms: 3344 + 12_334 };
+
+test('the live rate is the turn’s billed output over its calls’ request time, however its text arrived', () => {
+  assert.deepEqual(
+    burstCall.map((call) => liveTokensPerSecond(turnSpinner(null, call))),
+    [null, null, null, null],
+    'no figure of its own before a call of the turn is billed'
+  );
+  assert.deepEqual(
+    [...new Set(burstCall.map((call) => Math.round(liveTokensPerSecond(turnSpinner(firstCall, call)))))],
+    [131],
+    'the bursts of the call streaming now do not move it'
+  );
+  assert.equal(Math.round(liveTokensPerSecond(turnSpinner(bothCalls))), 119);
+  assert.equal(liveTokensPerSecond({ ...turnSpinner(bothCalls), active: false }), null, 'the turn ended');
+  assert.equal(liveTokensPerSecond(null), null);
+  assert.equal(liveTokensPerSecond({ active: true, turnSpeed: { outputTokens: 10, ms: 0 } }), null);
+});
+
+test('a spinner is a new live sample only when the turn’s speed moves or the turn ends', () => {
+  assert.equal(sameLiveSample(turnSpinner(firstCall, burstCall[0]), turnSpinner(firstCall, burstCall[3])), true);
+  assert.equal(sameLiveSample(turnSpinner(firstCall), { ...turnSpinner(firstCall), label: 'Reading files' }), true);
+  assert.equal(sameLiveSample(turnSpinner(firstCall), turnSpinner(bothCalls)), false);
+  assert.equal(sameLiveSample(turnSpinner(null), turnSpinner(firstCall)), false);
+  assert.equal(sameLiveSample({ active: true, liveCall: null }, { active: true }), true);
+  assert.equal(sameLiveSample({ active: true, liveCall: null }, { active: false }), false, 'the turn ending is heard');
+  assert.equal(sameLiveSample(null, { active: false }), true);
+});
+
+test('the composer readout holds a calm live tok/s through a turn and returns to the session figure after it', async (t) => {
+  const { createRoot } = await import('react-dom/client');
+  const { act } = React;
+  globalThis.ResizeObserver = class {
+    observe() {}
+    disconnect() {}
+  };
+  globalThis.MutationObserver = window.MutationObserver;
+  globalThis.getComputedStyle = window.getComputedStyle.bind(window);
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  const line = document.createElement('div');
+  Object.defineProperty(line, 'clientWidth', { configurable: true, get: () => 2000 });
+  document.body.append(line);
+  const root = createRoot(line);
+  t.after(() => {
+    act(() => root.unmount());
+    line.remove();
+    delete globalThis.ResizeObserver;
+    delete globalThis.MutationObserver;
+    delete globalThis.getComputedStyle;
+    delete globalThis.IS_REACT_ACT_ENVIRONMENT;
+  });
+  const speedShown = (spinner) => {
+    act(() =>
+      root.render(
+        React.createElement(ComposerUsageReadout, {
+          snapshot: { sessionId: 's1', stats: { usageReadout: totals }, spinner },
+          onOpenUsage() {},
+        })
+      )
     );
-  assert.match(render(live(300, 14_000)), /<svg[\s\S]*42\.1k<\/span>.*<svg[\s\S]*75\/s<\/span>.*<svg[\s\S]*92\.0%<\/span>/);
-  assert.match(render(live(500, 15_000)), /<svg[\s\S]*100\/s<\/span>/);
-  // When the call ends the spinner drops its live call and the session figure returns.
-  assert.match(render({ active: true, liveCall: null }), /<svg[\s\S]*48\/s<\/span>/);
+    return [...line.querySelectorAll('.composer-readout-item')].map((item) => item.textContent)[1];
+  };
+  // The composer draws the icon form only (Freedog): the value without its unit word or separator.
+  assert.equal(speedShown(undefined), '48/s');
+  const shown = burstCall.map((call) => speedShown(turnSpinner(null, call)));
+  assert.deepEqual([...new Set(shown)], ['48/s'], 'the session figure stands until a call of the turn is billed');
+  assert.equal(speedShown(turnSpinner(firstCall, burstCall[1])), '131/s');
+  assert.equal(speedShown(turnSpinner(firstCall)), '131/s', 'a tool call keeps the turn’s figure');
+  assert.equal(speedShown(turnSpinner(bothCalls)), '119/s');
+  assert.equal(speedShown({ active: false }), '48/s');
+  // The live figure keeps to the room of three digits whatever it reads, so its neighbours never move.
+  const reserved = [9, 64, 413].map((speed) =>
+    readoutVariants(composerReadoutParts(sessionUsageTotals({ usageReadout: totals }), speed)).map(
+      (items) =>
+        renderToStaticMarkup(React.createElement(FittedReadout, { variants: [items], title: 'Usage' })).match(
+          /class="composer-readout-steady" data-fit="([^"]+)"/
+        )?.[1]
+    )
+  );
+  assert.deepEqual(reserved[0], ['000 tok/s', '000/s', '000/s', '000/s']);
+  assert.deepEqual(reserved[1], reserved[0]);
+  assert.deepEqual(reserved[2], reserved[0]);
+  const css = readFileSync(new URL('./desktop/15-composer.css', import.meta.url), 'utf8');
+  assert.match(css, /\.composer-readout-steady::after \{[^}]*content: attr\(data-fit\);[^}]*visibility: hidden;/);
 });
 
 test('the readout hides until the session reported usage, then is one button with no hover card', () => {

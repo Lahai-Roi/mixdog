@@ -540,6 +540,7 @@ export function noteIngressDelivery(socket) {
     if (state.reservedQueue.shift()) state.reservedCompleted -= 1;
     announced = state.announcedQueue.shift() ?? false;
   }
+  // A large frame already arriving behind this delivery still needs the pool.
   if (!state.overflowDeliveries && !state.reservedCompleted && state.pending <= state.window) releaseIngressReservation(socket);
   return announced;
 }

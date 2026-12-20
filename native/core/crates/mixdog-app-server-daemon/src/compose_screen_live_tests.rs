@@ -245,6 +245,41 @@ async fn the_end_of_a_screen_ends_its_track_and_tells_the_host() {
     assert!(mixdog_rt::time::timeout(Duration::from_secs(5), shots.changed()).await.expect("capture stopped").is_err());
 }
 
+/// A capture that says when it is let go.
+struct Watched(Arc<std::sync::atomic::AtomicBool>);
+
+#[async_trait]
+impl MediaFrameSource for Watched {
+    fn kind(&self) -> FrameSourceKind {
+        FrameSourceKind::Screen { display: 0 }
+    }
+
+    async fn next_frame(&mut self) -> Result<Option<VideoFrame>, MediaError> {
+        std::future::pending().await
+    }
+}
+
+impl Drop for Watched {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn the_end_of_a_screen_lets_its_capture_go() {
+    let ends: [fn(&ScreenLive); 2] = [|live| live.sink().geometry_changed(KEY, None), |live| live.closed(KEY, None)];
+    for end in ends {
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let screens = Arc::new(Screens { capture: Mutex::new(Some(Ok(Box::new(Watched(dropped.clone()))))) });
+        let (live, _env) = live(screens);
+        live.sink().geometry_changed(KEY, Some(geometry(8, 4)));
+        let shared = until(|| live.track(KEY).ok()).await;
+        end(&live);
+        until(|| dropped.load(std::sync::atomic::Ordering::SeqCst).then_some(())).await;
+        drop(shared);
+    }
+}
+
 #[tokio::test]
 async fn the_helpers_frames_are_the_track_while_it_serves_and_the_capture_returns_after() {
     let (live, _env) = live(Screens::capturing(vec![picture(8, 4, [1, 2, 3])]));

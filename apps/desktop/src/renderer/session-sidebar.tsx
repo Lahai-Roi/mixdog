@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { projectSessionOrdering, rowsOfIds, type SessionOrderingProjection } from './session-sidebar-ordering';
 import { projectIdentity } from './project-catalog-cache';
 import type { DesktopProjectSummary, DesktopSessionSummary } from '../shared/contract';
@@ -36,6 +36,7 @@ import {
   sessionsSurface,
   type SessionRowContext,
   type SidebarSectionContext,
+  sidebarSectionShown,
 } from './session-sidebar-render';
 import { sessionAttentionOf, useSessionAttentionIndex } from './session-attention-index';
 import {
@@ -58,6 +59,7 @@ import {
   groupProjectSessions,
   NO_PROJECT_GROUP_KEY,
   projectBranchKey,
+  shownProjectGroups,
   type ProjectSessionGroup,
   type SectionSessionDrop,
   type SessionGapDrop,
@@ -358,10 +360,7 @@ function useSessionOrdering(
     () => rowsOfIds(projection.favoriteIds, sessionsById),
     [projection.favoriteIds, sessionsById]
   );
-  const activityFavoriteIds = useMemo(
-    () => activityFavoriteRows.map((session) => session.id),
-    [activityFavoriteRows]
-  );
+  const activityFavoriteIds = useMemo(() => activityFavoriteRows.map((session) => session.id), [activityFavoriteRows]);
   const sharedFavoriteIds = useMemo(
     () => sharedSidebarOrder(SIDEBAR_FAVORITE_PREFIX, activityFavoriteIds, sharedOrder),
     [activityFavoriteIds, sharedOrder]
@@ -407,6 +406,7 @@ function useSessionOrdering(
   }, []);
   return {
     allRows,
+    activityOrder: projection.allIds,
     orderPrefs,
     customOrders,
     activityFavoriteRows,
@@ -497,6 +497,7 @@ function useProjectGroups({
   customOrders,
   updateProjectOpen,
   statusPlacement,
+  folderShown,
 }: {
   allRows: readonly DesktopSessionSummary[];
   projects: readonly DesktopProjectSummary[];
@@ -506,6 +507,8 @@ function useProjectGroups({
   customOrders: CustomSessionOrders;
   updateProjectOpen: (update: (current: OpenMap) => OpenMap) => void;
   statusPlacement: SidebarStatusPlacement;
+  /** Whether a folder shows, for Alt+Arrow to step over the ones that do not. */
+  folderShown(key: string): boolean;
 }) {
   // Membership holds every unarchived session of the project (drops, menus,
   // the custom order); the folder shows only the ones resting there.
@@ -530,7 +533,7 @@ function useProjectGroups({
     SIDEBAR_PROJECT_PREFIX,
     'mixdog:session-sidebar-project-order',
     activityProjectKeys,
-    { dropAnchor: ':scope > .project-folder' }
+    { dropAnchor: ':scope > .project-folder', accepts: (_source, target) => folderShown(target) }
   );
   const projectOrders = useMemo(() => {
     const orders = new Map<string, DesktopSessionSummary[]>();
@@ -823,6 +826,7 @@ function useSidebarStatusPlacement({
   hiddenSections,
   editor,
   scrollHold,
+  selectedId,
 }: {
   liveRows: ReturnType<typeof useSessionOrdering>['liveRows'];
   allRows: ReturnType<typeof useSessionOrdering>['allRows'];
@@ -832,6 +836,7 @@ function useSidebarStatusPlacement({
   hiddenSections: ReturnType<typeof useSidebarHiddenSections>['hiddenSections'];
   editor: Pick<ReturnType<typeof useSessionEditor>, 'editingSessionId'>;
   scrollHold: ReturnType<typeof useUserScrollHold>;
+  selectedId: string;
 }) {
   const attentionOf = (sessionId: string) =>
     sessionAttentionOf(attentionIndex, sessionId, {
@@ -847,14 +852,26 @@ function useSidebarStatusPlacement({
     () => new Set(editor.editingSessionId ? [editor.editingSessionId] : []),
     [editor.editingSessionId]
   );
+  const openIds = useMemo(() => new Set(selectedId ? [selectedId] : []), [selectedId]);
   const statusPlacementRef = useRef<SidebarStatusPlacement | undefined>(undefined);
+  const workingGraceRef = useRef(new Map<string, number>());
+  const [graceTick, graceEnded] = useReducer((count: number) => count + 1, 0);
   statusPlacementRef.current = placeStatusSessions(
     liveRows,
     attentionOf,
     shownPlacingGroups,
     statusPlacementRef.current,
-    renamingIds
+    renamingIds,
+    openIds,
+    { now: performance.now(), until: workingGraceRef.current }
   );
+  const graceDeadline = Math.min(...workingGraceRef.current.values());
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a timer may fire before the deadline; graceTick re-runs this so the remainder is scheduled again
+  useEffect(() => {
+    if (!Number.isFinite(graceDeadline)) return;
+    const timer = window.setTimeout(graceEnded, Math.max(0, graceDeadline - performance.now()));
+    return () => window.clearTimeout(timer);
+  }, [graceDeadline, graceTick]);
   // Like the catalog: a session changes group once the reader's scroll is over.
   const statusPlacement = scrollHold.hold('placement', statusPlacementRef.current);
   const rowsById = useMemo(() => new Map(allRows.map((session) => [session.id, session])), [allRows]);
@@ -1034,6 +1051,7 @@ export const SessionSidebar = React.memo(function SessionSidebar({
   );
   const {
     allRows,
+    activityOrder,
     orderPrefs,
     customOrders,
     activityFavoriteRows,
@@ -1054,12 +1072,18 @@ export const SessionSidebar = React.memo(function SessionSidebar({
     hiddenSections,
     editor,
     scrollHold,
+    selectedId: selection.kind === 'session' ? selection.id : '',
   });
   const sectionOrder = useSharedSidebarOrder(
     SIDEBAR_SECTION_PREFIX,
     'mixdog:session-sidebar-section-order',
     SIDEBAR_SECTIONS,
-    { dropAnchor: ':scope > .sidebar-category-header', placeNewAtDefault: true }
+    {
+      dropAnchor: ':scope > .sidebar-category-header',
+      placeNewAtDefault: true,
+      // Alt+Arrow steps over the categories that are not shown.
+      accepts: (_source, target) => !hiddenSections.has(target) && sidebarSectionShown(target, sectionContext),
+    }
   );
   const folders = useProjectFolderState();
   const projectsShown = !hiddenSections.has('projects');
@@ -1074,6 +1098,8 @@ export const SessionSidebar = React.memo(function SessionSidebar({
     customOrders,
     updateProjectOpen: folders.updateProjectOpen,
     statusPlacement,
+    folderShown: (key) =>
+      shownProjectGroups(projectGroups, Boolean(sessionDrop?.dragging)).some((group) => group.key === key),
   });
   const {
     sessionGroupKeys,
@@ -1141,6 +1167,7 @@ export const SessionSidebar = React.memo(function SessionSidebar({
     panelActive,
     sessionsReady,
     statusPlacement,
+    rowOrder: activityOrder,
   });
   const {
     recentSentinelRef,
@@ -1333,6 +1360,7 @@ export const SessionSidebar = React.memo(function SessionSidebar({
             panelActive={panelActive}
             sessionsReady={sessionsReady}
             statusPlacement={statusPlacement}
+            rowOrder={activityOrder}
           />
           {sessionsSurface({
             panelActive,

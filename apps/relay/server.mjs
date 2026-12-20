@@ -577,6 +577,8 @@ export function attachDesktop(relay, deviceId, socket) {
     if (previous.socket) {
       releaseLeg(previous.socket);
       try {
+        // A half-open leg would hold its queued phone uploads until ws's close
+        // timeout; destroying it settles their send callbacks now.
         if (previous.socket.bufferedAmount > 0) previous.socket.terminate();
         else previous.socket.close(4000, 'superseded');
       } catch {

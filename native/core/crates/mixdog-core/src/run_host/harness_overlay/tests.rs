@@ -16,7 +16,8 @@ use crate::run_host::rules::LeadPart;
 use crate::run_host::rules::build_base_rules;
 use crate::run_host::rules::build_lead_role_content;
 use crate::run_host::rules::build_shared_tool_content;
-use crate::run_host::tool_surface::DEFAULT_LEAD_TOOLS;
+use mixdog_tools::policy::surface::LEAD_EAGER_TOOLS;
+use mixdog_tools::policy::surface::SessionClass;
 
 fn plugin_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../src")
@@ -30,52 +31,121 @@ fn write(root: &Path, files: &[(&str, &str)]) {
     }
 }
 
-/// The rule texts the overlay reaches: BP1 and the three Lead parts a coding Lead composes.
-fn rule_texts(files: &dyn PromptFiles, plugin: &Path) -> [String; 4] {
+/// The rule texts the overlay reaches: BP1 and the two Lead parts (common, identity) a Lead composes, without user files.
+fn rule_texts(files: &dyn PromptFiles, plugin: &Path) -> [String; 3] {
+    rule_texts_with(files, plugin, None)
+}
+
+/// [`rule_texts`] with the user's files of `data` (global overrides and `harness.json`).
+fn rule_texts_with(files: &dyn PromptFiles, plugin: &Path, data: Option<&Path>) -> [String; 3] {
     let omit = vec!["apply_patch".to_owned()];
     [
-        build_base_rules(files, plugin, "anthropic", "claude-sonnet-4-5", &omit, None, false),
-        build_lead_role_content(files, plugin, true, LeadPart::Common),
-        build_lead_role_content(files, plugin, true, LeadPart::Identity),
-        build_lead_role_content(files, plugin, true, LeadPart::Coding),
+        build_base_rules(files, plugin, data, "anthropic", "claude-sonnet-4-5", &omit, None, false, false),
+        build_lead_role_content(files, plugin, data, true, LeadPart::Common, SessionClass::Lead),
+        build_lead_role_content(files, plugin, data, true, LeadPart::Identity, SessionClass::Lead),
     ]
 }
 
-/// Every tool name an eager list may hold is one of the Lead's default tools; the managed loaders are not.
+/// Every tool name an eager list may hold is one of the Lead's default eager tools, or `react`, which only a session seeded
+/// before the per-class loading stamp holds eager; the managed loaders are not.
 #[test]
 fn the_eager_tool_names_are_the_leads_default_tools() {
     for name in harness::EAGER_TOOL_NAMES {
-        assert!(DEFAULT_LEAD_TOOLS.contains(&name), "{name} is not a Lead default tool");
+        assert!(LEAD_EAGER_TOOLS.contains(&name) || name == "react", "{name} is not a Lead default tool");
     }
     assert!(!harness::EAGER_TOOL_NAMES.contains(&"load_tool") && !harness::EAGER_TOOL_NAMES.contains(&"call_tool"));
 }
 
-/// The stored golden of the shipped rules the `mixdog` preset composes (BP1 and the coding Lead's parts). It changes only
-/// with the shipped rules: update it deliberately with an upstream rule change.
+/// The stored golden of the shipped rules the `mixdog` preset composes (BP1 and the Lead's common and identity parts). It
+/// changes only with the shipped rules: update it deliberately with an upstream rule change, computed from the upstream
+/// release's own rule files, never from this build's output.
 #[test]
 fn mixdog_preset_stored_golden_rules_hash() {
     let texts = rule_texts(&LiveFiles, &plugin_root());
     let digest = Sha256::digest(texts.join("\0").as_bytes());
     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    assert_eq!(hex, "648b90d59154dbccd8edbdb1db908eb94d559b718033df917a29fa0af534aac7", "the shipped rules changed: {:?}", texts.map(|t| t.len()));
+    assert_eq!(hex, "e93ac5c339e55507840776fdd8e1751dc6cc4f1dff127ba37847260808665e43", "the shipped rules changed: {:?}", texts.map(|t| t.len()));
 }
 
-/// Freedog replaces `shared` and `lead`: the shipped shared rules are gone, its own are read, and the Lead parts keep
-/// the identity and the progress passage the builders extract.
+/// Freedog replaces `shared` and `lead`: the shipped shared rules are gone, its own are read, and its Lead block gives its
+/// identity line to the identity slot and keeps the rest (the progress passage included), so the identity is composed once.
 #[test]
 fn the_freedog_overlay_replaces_the_shipped_shared_and_lead_rules() {
     let data = tempfile::tempdir().unwrap();
     let plugin = plugin_root();
     let overlay = OverlayFiles::new(&LiveFiles, &plugin, data.path(), harness::FREEDOG);
     assert!(!overlay.revision().is_empty());
-    let shared = build_shared_tool_content(&overlay, &plugin, &[], None, false);
-    let upstream = build_shared_tool_content(&LiveFiles, &plugin, &[], None, false);
+    let shared = build_shared_tool_content(&overlay, &plugin, None, &[], None, false, false);
+    let upstream = build_shared_tool_content(&LiveFiles, &plugin, None, &[], None, false, false);
     assert!(upstream.contains("# Plan") && !shared.contains("# Plan"), "{shared}");
     assert_ne!(shared, upstream);
-    let [_, common, identity, coding] = rule_texts(&overlay, &plugin);
+    let [_, common, identity] = rule_texts(&overlay, &plugin);
     assert_eq!(identity, "You are Mixdog, a coding agent.");
-    assert!(!common.contains("Before your first tool call") && coding.contains("Never files read, per-call narration or plan repeats."), "{coding}");
-    assert!(!overlay.exists(&plugin.join("rules").join("shared").join("25-plan.md")));
+    assert!(!common.contains("You are Mixdog") && common.starts_with("# Lead\n\n- The user's latest explicit request"), "{common}");
+    assert!(common.contains("Never files read, per-call narration or plan repeats."), "{common}");
+    assert!(!overlay.exists(&plugin.join("rules").join("shared").join("52-plan.md")));
+    assert!(overlay.exists(&plugin.join("rules").join("lead").join("identity.md")), "the identity slot reads the composed line");
+}
+
+/// The mandatory blocks Freedog provides stay its own under a pin: the user's global override files of the Lead, its
+/// identity and the security contract, and `harness.json` switches turning them off, do not reach them; every other
+/// switch and the unpinned composition keep the user's settings.
+#[test]
+fn a_pinned_preset_keeps_its_mandatory_blocks_from_global_overrides_and_switches() {
+    let data = tempfile::tempdir().unwrap();
+    let plugin = plugin_root();
+    write(
+        data.path(),
+        &[
+            ("rules/lead/LEAD.md", "# My Lead\n\n- Mine."),
+            ("rules/lead/identity.md", "You are Bob."),
+            ("rules/shared/10-boundaries.md", "# Loose\n\n- Anything goes."),
+            ("harness.json", r#"{"disabledBlocks":["role/lead","role/lead-identity","shared/10-boundaries","shared/00-core"]}"#),
+        ],
+    );
+    let overlay = OverlayFiles::new(&LiveFiles, &plugin, data.path(), harness::FREEDOG);
+    let [base, common, identity] = rule_texts_with(&overlay, &plugin, Some(data.path()));
+    assert_eq!(identity, "You are Mixdog, a coding agent.");
+    assert!(common.starts_with("# Lead\n\n") && !common.contains("Mine."), "{common}");
+    assert!(base.contains("# Boundaries") && !base.contains("Anything goes."), "{base}");
+    assert!(!base.contains("# Runtime"), "a switch on a block that is not mandatory still holds: {base}");
+    let [_, unpinned_common, unpinned_identity] = rule_texts_with(&LiveFiles, &plugin, Some(data.path()));
+    assert_eq!((unpinned_common.as_str(), unpinned_identity.as_str()), ("", ""), "unpinned, the user's switches stand");
+}
+
+/// A preset on `mixdog` whose Lead file is the shipped one, unchanged, is valid: the shipped identity file carries the
+/// identity. Its legacy `rules.disabled` id is read as the renamed rule's, and its file on disk keeps what it says.
+#[test]
+fn a_mixdog_based_preset_keeps_the_shipped_lead_and_reads_legacy_disabled_ids() {
+    let data = tempfile::tempdir().unwrap();
+    let plugin = plugin_root();
+    let shipped_lead = std::fs::read_to_string(plugin.join("rules/lead/LEAD.md")).unwrap();
+    let preset = r#"{"schemaVersion":1,"id":"mine","label":"Mine","base":"mixdog","appliesTo":{"roles":["lead"],"models":["*"]},"rules":{"disabled":["shared/25-plan"]}}"#;
+    write(data.path(), &[("harness/presets/mine/preset.json", preset), ("harness/presets/mine/rules/lead/LEAD.md", &shipped_lead)]);
+    let overlay = OverlayFiles::new(&LiveFiles, &plugin, data.path(), "mine");
+    assert!(!overlay.revision().is_empty(), "the preset resolves");
+    let [base, common, identity] = rule_texts(&overlay, &plugin);
+    let [upstream_base, upstream_common, upstream_identity] = rule_texts(&LiveFiles, &plugin);
+    assert_eq!((common, identity), (upstream_common, upstream_identity));
+    assert!(upstream_base.contains("# Plan") && !base.contains("# Plan"), "{base}");
+    assert_eq!(std::fs::read_to_string(data.path().join("harness/presets/mine/preset.json")).unwrap(), preset);
+}
+
+/// A Lead block that carries the identity line beside an identity block gives the line up: the identity is composed once.
+#[test]
+fn the_identity_is_composed_once_when_both_the_lead_and_the_identity_block_carry_it() {
+    let data = tempfile::tempdir().unwrap();
+    let plugin = plugin_root();
+    write(
+        data.path(),
+        &[
+            ("harness/presets/both/preset.json", r#"{"schemaVersion":1,"id":"both","label":"Both","base":"mixdog"}"#),
+            ("harness/presets/both/rules/lead/LEAD.md", "# Lead\n\n- You are Mixdog, a coding agent.\n- Be brief.\n"),
+        ],
+    );
+    let overlay = OverlayFiles::new(&LiveFiles, &plugin, data.path(), "both");
+    let [_, common, identity] = rule_texts(&overlay, &plugin);
+    assert_eq!((common.as_str(), identity.as_str()), ("# Lead\n\n- Be brief.", "You are Mixdog, a coding agent."));
 }
 
 /// A pin to a preset that cannot be resolved composes the shipped rules.

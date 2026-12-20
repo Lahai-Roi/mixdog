@@ -961,6 +961,9 @@ test('per-server settings: folder, key file and auto-reconnect are saved for the
   assert.equal(dialog.querySelector('h3').textContent, 'vps settings');
   const [folder, key] = dialog.querySelectorAll('input[type="text"]');
   const reconnect = dialog.querySelector('input[type="checkbox"]');
+  assert.equal(reconnect.getAttribute('role'), 'switch', 'auto-reconnect is the shared switch, not a check box');
+  assert.equal(reconnect.getAttribute('aria-label'), 'Reconnect automatically when the connection drops');
+  assert.ok(reconnect.closest('.compact-switch'));
   assert.equal(folder.value, '/srv/app');
   assert.equal(reconnect.checked, false);
   await typeInto(folder, '~/work');
@@ -985,6 +988,23 @@ test('per-server settings: folder, key file and auto-reconnect are saved for the
   assert.equal(document.querySelector('.conn-dialog'), null);
 });
 
+test('per-server settings: the header close button and Escape each close the dialog without saving', async (t) => {
+  const { window, document, calls, rowButton } = await mountPanel(t, {
+    sshListHosts: () => Promise.resolve([SAVED]),
+  });
+  await click(rowButton('Settings'));
+  const close = document.querySelector('.conn-dialog > header > button');
+  assert.equal(close?.getAttribute('aria-label'), 'Close');
+  assert.ok(close.querySelector('.dialog-close-x'));
+  assert.notEqual(document.activeElement, close, 'focus opens on the first field, not on the close button');
+  await click(close);
+  assert.equal(document.querySelector('.conn-dialog'), null);
+  await click(rowButton('Settings'));
+  await press(window, document.activeElement, 'Escape');
+  assert.equal(document.querySelector('.conn-dialog'), null);
+  assert.deepEqual(calls, []);
+});
+
 test('per-server settings: the models this server can use list the providers enabled on this PC; a restriction is saved as a list', async (t) => {
   const { document, calls, rowButton } = await mountPanel(t, {
     readCapabilities: () =>
@@ -1005,22 +1025,47 @@ test('per-server settings: the models this server can use list the providers ena
   await settle();
   const dialog = document.querySelector('.conn-dialog');
   assert.equal(dialog.querySelector('.ssh-providers legend').textContent, 'Models this server can use');
-  const all = () => dialog.querySelector('.ssh-providers input[type="checkbox"]');
-  assert.equal(all().checked, true, 'every provider enabled on this PC until restricted');
-  const providerLabels = () => [...dialog.querySelectorAll('.ssh-providers label.ssh-check')];
-  assert.equal(providerLabels().length, 1, 'the list is hidden while everything is allowed');
-  await click(all());
-  const labels = providerLabels().map((label) => label.textContent);
+  const select = () =>
+    dialog.querySelector('.ssh-providers [role="combobox"][aria-label="Models this server can use"]');
+  const menuOptions = () => [
+    ...(document.getElementById(select().getAttribute('aria-controls'))?.querySelectorAll('[role="option"]') || []),
+  ];
+  const chosen = () => menuOptions().map((option) => [option.textContent, option.getAttribute('aria-selected')]);
+  assert.equal(select().textContent, 'Every provider enabled on this PC', 'every provider until restricted');
+  await click(select());
+  assert.equal(
+    document.getElementById(select().getAttribute('aria-controls')).getAttribute('aria-multiselectable'),
+    'true'
+  );
+  const labels = chosen().map(([label]) => label);
   assert.equal(labels.length, 3);
   assert.equal(
     labels.some((label) => /google/i.test(label)),
     false,
     'a provider that is not signed in is not offered'
   );
-  const boxes = providerLabels()
-    .map((label) => label.querySelector('input'))
-    .slice(1);
-  await click(boxes[0]);
+  assert.deepEqual(
+    chosen().map(([, selected]) => selected),
+    ['true', 'false', 'false']
+  );
+  await click(menuOptions()[0]);
+  assert.equal(select().getAttribute('aria-expanded'), 'true', 'a multi-select menu stays open');
+  assert.deepEqual(
+    chosen().map(([, selected]) => selected),
+    ['false', 'false', 'false'],
+    'unchecking every provider leaves the restriction, as before'
+  );
+  assert.equal(select().textContent, 'None');
+  await click(menuOptions()[1]);
+  await click(menuOptions()[2]);
+  assert.equal(select().textContent, `${labels[1]} and 1 more`);
+  await click(menuOptions()[2]);
+  assert.equal(select().textContent, labels[1]);
+  await act(async () =>
+    menuOptions()[0].dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+  );
+  assert.equal(select().getAttribute('aria-expanded'), 'false', 'the first Escape closes only the menu');
+  assert.ok(document.querySelector('.conn-dialog'), 'the dialog stays open');
   await click(buttonNamed(document, 'Save'));
   await settle();
   const [, , saved] = calls[0];

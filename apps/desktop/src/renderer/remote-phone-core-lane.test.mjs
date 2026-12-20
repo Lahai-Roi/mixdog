@@ -7,6 +7,7 @@ import { connect, sessionReducer } from '../../../../packages/protocol-client/sr
 import { MockNetwork } from '../../../../packages/protocol-client/src/mock.ts';
 import { phoneChatAdapter } from './remote-protocol-chat.ts';
 import { createRemoteSessionInbox } from './remote-session-inbox.ts';
+import { remoteCatchUpPending, subscribeRemoteCatchUp } from './remote-catch-up.ts';
 import { totalBudgetedChars } from './renderer-cache-budget.ts';
 
 const protocolOptions = JSON.parse(
@@ -226,6 +227,117 @@ test('the page is handed each state of a thread the phone follows: its first fol
   await phone.client.close();
 });
 
+test('a surviving phone feed publishes only the folded wake head, then every live frame', async (t) => {
+  const c = core();
+  let head = 1;
+  let blob = Promise.withResolvers();
+  const phone = await realClient((request, conn) => {
+    if (request.method === 'feed/heads') {
+      conn.serverSend({ id: request.id, result: { feedIds: ['t1'], positions: [{ epoch: 'e1', seq: head }] } });
+    } else if (request.method === 'blob/read') {
+      blob.resolve(() =>
+        conn.serverSend({ id: request.id, result: { bytesB64: Buffer.from('20').toString('base64') } })
+      );
+    } else c.serve(request, conn);
+  });
+  const { client } = phone;
+  t.after(() => client.close());
+  const adapter = phoneChatAdapter();
+  const page = pageOf(client);
+  let catchUp;
+  page.host.onCatchUp = (listener) => {
+    catchUp = listener;
+    return () => {};
+  };
+  t.after(adapter.install(page.host));
+  // What the conversation's return reads (remote-catch-up.ts): whether t1's publications are held, and what was published
+  // when it was told.
+  const notices = [];
+  t.after(subscribeRemoteCatchUp(() => notices.push([remoteCatchUpPending('t1'), page.seen.length])));
+  const folded = (seq) =>
+    new Promise((resolve) => {
+      const off = client.store.subscribe(() => {
+        if (client.store.thread('t1')?.feed.seq !== seq) return;
+        off();
+        resolve();
+      });
+    });
+  const first = folded(1);
+  await client.resumeThread('t1', { lastItems: 50 });
+  await first;
+  const original = page.seen[0].snapshot.snapshotRevision;
+  catchUp(true);
+  assert.equal(remoteCatchUpPending('t1'), true, "away, the thread's publications are held");
+  const away = notices.length;
+  for (const seq of [2, 4]) {
+    const arrived = folded(seq + 1);
+    frame(phone.conn(), c, 't1', `Read ${seq}`, seq);
+    await arrived;
+    assert.equal(page.seen.length, 1);
+  }
+  await adapter.calls.refreshSessionState(['t1'], page.host);
+  assert.equal(page.seen.length, 1);
+  head = 6;
+  phone.conn().serverSend({
+    method: 'thread/name/updated',
+    params: { threadId: 't1', title: { blob: { digest: 'sha256:cc', bytes: 2, mediaType: 'text/plain' } } },
+    feed: { id: 't1', epoch: 'e1', seq: head },
+  });
+  const finish = await blob.promise;
+  const confirming = client.confirmFeeds(['t1'], (id) => catchUp(false, id));
+  await client.call('thread/read', { threadId: 't1' });
+  const live = folded(10);
+  frame(phone.conn(), c, 't1', '21', 7);
+  frame(phone.conn(), c, 't1', '22', 9);
+  finish();
+  await live;
+  assert.equal(await confirming, true);
+  catchUp(false);
+  assert.equal(page.seen[1].snapshot.desktopSessionTitle, '20', 'the last fold need not be a frame');
+  assert.equal(remoteCatchUpPending('t1'), false, 'the confirmed wake ends the hold');
+  assert.deepEqual(
+    notices.slice(away).find(([pending]) => !pending),
+    [false, 2],
+    'the hold is told ended only once what it held is published'
+  );
+  const revision = page.seen[1].snapshot.catchUpRevision;
+  assert.ok(revision > 0);
+  assert.equal(page.seen[1].snapshot.snapshotRevision, original);
+  assert.deepEqual(
+    page.seen.slice(2).map(({ snapshot }) => [snapshot.desktopSessionTitle, snapshot.catchUpRevision]),
+    [
+      ['21', revision],
+      ['22', revision],
+    ]
+  );
+  catchUp(true);
+  head = 10;
+  assert.equal(await client.confirmFeeds(['t1'], (id) => catchUp(false, id)), true);
+  catchUp(false);
+  assert.equal(page.seen.length, 4, 'an empty wake reconciles nothing');
+  await adapter.calls.refreshSessionState(['t1'], page.host);
+  assert.equal(page.seen.at(-1).snapshot.snapshotRevision, original);
+  assert.equal(page.seen.at(-1).snapshot.catchUpRevision, revision);
+
+  // Losing the subscription also retires its fence, even if a pending blob never returns.
+  catchUp(true);
+  blob = Promise.withResolvers();
+  head = 11;
+  phone.conn().serverSend({
+    method: 'thread/name/updated',
+    params: { threadId: 't1', title: { blob: { digest: 'sha256:dd', bytes: 2, mediaType: 'text/plain' } } },
+    feed: { id: 't1', epoch: 'e1', seq: head },
+  });
+  await blob.promise;
+  const stopped = client.confirmFeeds(['t1'], (id) => catchUp(false, id));
+  await client.call('thread/read', { threadId: 't1' });
+  await client.unsubscribeThread('t1');
+  page.viewSettled();
+  assert.equal(await stopped, true);
+  catchUp(false);
+  assert.deepEqual(page.seen.slice(5), [UNLOADED('t1')]);
+});
+
 test('a large tool result reaches the page bounded with its truncation note, and "show full output" still returns all of it', async () => {
   const c = core();
   const whole = `${'head-'.repeat(2000)}${'x'.repeat(40_000)}-the-end`;
@@ -272,7 +384,11 @@ test('a tool output the core sent cut is read from the core when "show full outp
     run: { result: shown },
     meta: {
       ...stored.meta,
-      ext: { remoteOutputTruncated: whole.length, remoteOutputOnRequest: true, remoteOutputNotes: { result: { kind: 'omitted', at: shown.length, omitted: whole.length - shown.length } } },
+      ext: {
+        remoteOutputTruncated: whole.length,
+        remoteOutputOnRequest: true,
+        remoteOutputNotes: { result: { kind: 'omitted', at: shown.length, omitted: whole.length - shown.length } },
+      },
     },
   });
   const reads = [];
@@ -293,7 +409,10 @@ test('a tool output the core sent cut is read from the core when "show full outp
   assert.equal(reads.length, 0, 'nothing is read ahead of the ask');
   const full = await adapter.calls.readTranscriptItem(['t1', 'call1'], page.host);
   assert.equal(full.result, whole, 'the ask reads the uncut output from the core');
-  assert.deepEqual(reads.map((request) => request.params), [{ threadId: 't1', itemIds: ['call1'] }]);
+  assert.deepEqual(
+    reads.map((request) => request.params),
+    [{ threadId: 't1', itemIds: ['call1'] }]
+  );
   stop();
   await phone.client.close();
 });
@@ -312,7 +431,11 @@ test('"show full output" of an aggregate\'s member reads the row from the core u
     meta: {
       status: 'completed',
       at: 1,
-      ext: { remoteOutputTruncated: wholeOf(id).length, remoteOutputOnRequest: true, remoteOutputStats: { lines: 300, nonBlankLines: 300 } },
+      ext: {
+        remoteOutputTruncated: wholeOf(id).length,
+        remoteOutputOnRequest: true,
+        remoteOutputStats: { lines: 300, nonBlankLines: 300 },
+      },
     },
   });
   // Two restored calls and two live ones: an aggregate each. The core stores the live one `c` out of line (a blob).
@@ -321,7 +444,7 @@ test('"show full output" of an aggregate\'s member reads the row from the core u
   const reads = [];
   const serve = (request, conn) => {
     if (request.method === 'blob/read') {
-      assert.equal(request.params.digest, 'sha256:cc', 'the real client reads the stub\'s own descriptor');
+      assert.equal(request.params.digest, 'sha256:cc', "the real client reads the stub's own descriptor");
       return conn.serverSend({ id: request.id, result: { bytesB64: Buffer.from(blobText).toString('base64') } });
     }
     if (request.method !== 'thread/items/read') return c.serve(request, conn);
@@ -339,15 +462,46 @@ test('"show full output" of an aggregate\'s member reads the row from the core u
   await settled();
   const cards = page.seen[0].snapshot.items.filter((item) => item.aggregate === true);
   assert.equal(cards.length, 2);
-  for (const member of cards.flatMap((card) => card.toolMembers)) assert.equal(member.remoteOutputOnRequest, true, `${member.id} is read on request`);
+  for (const member of cards.flatMap((card) => card.toolMembers))
+    assert.equal(member.remoteOutputOnRequest, true, `${member.id} is read on request`);
   assert.equal(reads.length, 0, 'nothing is read ahead of the ask');
   assert.equal((await adapter.calls.readTranscriptItem(['t1', 'a'], page.host)).result, wholeOf('a'));
   const live = await adapter.calls.readTranscriptItem(['t1', 'call-c'], page.host);
   assert.equal(live.id, 'call-c');
   assert.equal(live.result, wholeOf('c'), 'the blob-backed output is read whole');
-  assert.deepEqual(reads.map((params) => params.itemIds), [['a'], ['c']], 'the live member is asked for under the core\'s id');
+  assert.deepEqual(
+    reads.map((params) => params.itemIds),
+    [['a'], ['c']],
+    "the live member is asked for under the core's id"
+  );
   stop();
   await phone.client.close();
+});
+
+test('a return whose connection drops stays pending until the restored subscription publishes the thread', async (t) => {
+  const c = core();
+  const phone = await realClient(c.serve);
+  t.after(() => phone.client.close());
+  const adapter = phoneChatAdapter();
+  const page = pageOf(phone.client);
+  let catchUp;
+  page.host.onCatchUp = (listener) => {
+    catchUp = listener;
+    return () => {};
+  };
+  t.after(adapter.install(page.host));
+  await phone.client.resumeThread('t1', { lastItems: 50 });
+  await settled();
+  const notices = [];
+  t.after(subscribeRemoteCatchUp(() => notices.push([remoteCatchUpPending('t1'), page.seen.length])));
+  catchUp(true);
+  const before = page.seen.length;
+  await phone.redial();
+  await settled();
+  assert.ok(page.seen.length > before, 'the restore publishes the thread');
+  assert.equal(remoteCatchUpPending('t1'), false);
+  const ended = notices.find(([pending]) => !pending);
+  assert.ok(ended && ended[1] > before, `the hold is told ended only once the restore is published, not ${ended}`);
 });
 
 test('a thread the core lost while the phone was away ends on the page as gone, once; a released one as unloaded, once', async () => {
@@ -391,7 +545,16 @@ test('history calls share one cache until client replacement, including a reply 
   const c = core();
   const waiting = Promise.withResolvers();
   const result = {
-    data: [{ type: 'toolCall', id: 'past', name: 'shell', input: {}, output: 'X'.repeat(65_536), meta: { status: 'completed' } }],
+    data: [
+      {
+        type: 'toolCall',
+        id: 'past',
+        name: 'shell',
+        input: {},
+        output: 'X'.repeat(65_536),
+        meta: { status: 'completed' },
+      },
+    ],
   };
   const first = await realClient((request, conn) => {
     if (request.method !== 'thread/items/list') return c.serve(request, conn);

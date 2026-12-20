@@ -493,7 +493,7 @@ function QuotaHistory({
             const full = quotaValue(row, true);
             const range = rangeLabel(row.startMs, row.endMs);
             return (
-              <tr key={key} data-active={key === anchor ? 'true' : undefined}>
+              <tr key={key} aria-current={key === anchor ? 'true' : undefined}>
                 <td>
                   <button
                     type="button"
@@ -551,7 +551,7 @@ function QuotaHistory({
         <nav className="quota-history-pager" aria-label={t('Window history')}>
           <button
             type="button"
-            className="stats-period-arrow"
+            className="mx-icon-button is-sm stats-period-arrow"
             aria-label={t('Previous')}
             title={t('Previous')}
             disabled={page <= 0}
@@ -562,7 +562,7 @@ function QuotaHistory({
           <span>{`${page + 1} / ${pageCount}`}</span>
           <button
             type="button"
-            className="stats-period-arrow"
+            className="mx-icon-button is-sm stats-period-arrow"
             aria-label={t('Next')}
             title={t('Next')}
             disabled={page >= pageCount - 1}
@@ -676,9 +676,9 @@ function quotaCards(loaded: Row, windowView: boolean, now: number, summary: Row)
   };
   let paceNote = '';
   if (paceDelta !== null && Math.round(paceDelta) > 0) {
-    paceNote = t('{{points}} pts ahead of an even pace', { points: Math.round(paceDelta) });
+    paceNote = t('{{points}} pts over pace', { points: Math.round(paceDelta) });
   } else if (paceDelta !== null && Math.round(paceDelta) < 0) {
-    paceNote = t('{{points}} pts behind an even pace', { points: Math.round(-paceDelta) });
+    paceNote = t('{{points}} pts under pace', { points: Math.round(-paceDelta) });
   }
   const spanMs = statsNumber(focus.endMs) - statsNumber(focus.startMs);
   const unitFor = (ms: number) => (ms > DAY_MS ? DAY_MS : HOUR_MS);
@@ -800,6 +800,9 @@ export function QuotaUsageBody({ api }: { api: QuotaApi }) {
     .flatMap((row) => (Array.isArray(row.windows) ? row.windows.map(String) : []));
 
   const { cards, used, runsOutAt } = quotaCards(loaded, windowView, now, summary);
+  // A note two figures share (not enough measured usage) reads once, under the row.
+  const notes = cards.flatMap((card) => (card.note ? [card.note] : []));
+  const sharedNote = notes.find((note, index) => notes.indexOf(note) !== index) ?? '';
   const selectors = (
     <div className="quota-selectors">
       {subscriptionOptions.length > 0 && (
@@ -829,12 +832,11 @@ export function QuotaUsageBody({ api }: { api: QuotaApi }) {
         />
       )}
       {/* biome-ignore lint/a11y/useSemanticElements: tag must stay a div; <fieldset> brings its own border and padding. */}
-      <div className="quota-windows" role="group" aria-label={t('Limit window')}>
+      <div className="mx-segmented mx-segmented-compact quota-windows" role="group" aria-label={t('Limit window')}>
         {windowLabels.map((option) => (
           <button
             key={option}
             type="button"
-            className="quota-window"
             aria-pressed={option === label}
             disabled={busy}
             onClick={() => {
@@ -884,9 +886,15 @@ export function QuotaUsageBody({ api }: { api: QuotaApi }) {
           />
           <div className="stats-cards">
             {cards.map((card) => (
-              <StatCard key={card.label} {...card} loading={loading} />
+              <StatCard
+                key={card.label}
+                {...card}
+                note={card.note === sharedNote ? undefined : card.note}
+                loading={loading}
+              />
             ))}
           </div>
+          {sharedNote && !loading && <p className="stats-note">{sharedNote}</p>}
           <QuotaMix
             models={models}
             outside={outside}

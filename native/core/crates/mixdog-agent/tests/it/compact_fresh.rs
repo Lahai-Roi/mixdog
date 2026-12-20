@@ -353,6 +353,30 @@ async fn a_compacted_round_with_signed_thinking_is_a_request_anthropic_accepts()
     assert_pairs(&body);
 }
 
+/// Between turns (`/compact`, auto-clear before a submit, a heir's compaction) a transcript a stopped turn left on a signed
+/// round has the round ended, and no active-turn continuation is put ahead of the user's own prompt.
+#[tokio::test]
+async fn a_compaction_between_turns_ends_a_signed_round_without_a_continuation() {
+    let mut rows = signed_round();
+    rows[4]["content"] = serde_json::json!("second ".repeat(20_000));
+    let messages: Vec<_> = rows.iter().map(|row| mixdog_agent::message_row::message_of(row).unwrap()).collect();
+    let owner = replay_owner();
+    let meter = MessageMeter { media: &TextOnly, replay_owner: &owner };
+    let archive = PreviewArchive { session: "thinking".into() };
+    let ctx = FreshContext {
+        tail: TailContext { meter: &meter, rows: &Rows, archive: &archive, redactor: &compact_support::NoRedaction, preview: true },
+        attachments: &NoAttachments,
+    };
+    let options = FreshOptions { context_window: 40_000, force: true, active_turn: false, ..Default::default() };
+    let compacted = fresh_context_compact_messages(&ctx, &messages, 100_000, &options).await.unwrap().messages;
+    assert!(compacted.iter().all(|m| m.source != Some(mixdog_agent::message::Source::ActiveTurnContinuation)), "{compacted:#?}");
+    let body = wire_of(&compacted);
+    assert!(!body.to_string().contains("signature"), "{body}");
+    let sent = body["messages"].as_array().unwrap();
+    assert_eq!(sent[sent.len() - 1]["content"][0]["text"], ".", "the round is ended: {body}");
+    assert_pairs(&body);
+}
+
 /// The prefix a compaction leaves as it was keeps its thinking, and nothing is ended or added.
 #[tokio::test]
 async fn a_compaction_that_keeps_the_prefix_keeps_signed_thinking() {
@@ -998,6 +1022,128 @@ impl Drop for TestDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+#[test]
+fn file_restore_budget_takes_half_the_post_compaction_target_up_to_fifty_thousand_tokens() {
+    use mixdog_agent::compact::file_restore::{MAX_RESTORED_FILES, PER_FILE_MAX_TOKENS, RESTORE_BUDGET_MAX_TOKENS, restore_budget_tokens};
+    assert_eq!((MAX_RESTORED_FILES, PER_FILE_MAX_TOKENS, RESTORE_BUDGET_MAX_TOKENS), (5, 5_000, 50_000));
+    assert_eq!(restore_budget_tokens(400_000), 50_000, "large targets stop at the hard cap");
+    assert_eq!(restore_budget_tokens(100_000), 50_000);
+    assert_eq!(restore_budget_tokens(30_000), 15_000, "a 200k window's default 15% target");
+    assert_eq!(restore_budget_tokens(4_000), 2_000, "a small window keeps half its target for the work");
+}
+
+/// Six edited files omitted from the kept tail, each about 3,300 tokens on disk.
+#[allow(clippy::disallowed_methods, reason = "test-only: writes temporary fixture files on disk")]
+fn six_edited_files(root: &std::path::Path) -> Vec<mixdog_agent::message::AgentMessage> {
+    use serde_json::json;
+    std::fs::create_dir_all(root.join("src")).expect("mkdir src");
+    for n in 1..=6 {
+        let body: String = (1..=120).map(|i| format!("file{n}_line_{i:03}_{}\n", "x".repeat(40))).collect();
+        std::fs::write(root.join(format!("src/f{n}.rs")), body).expect("write fixture");
+    }
+    std::fs::write(root.join("src/tail.rs"), "tail\n").expect("write tail");
+    let filler = "older_history_filler ".repeat(4_000);
+    let mut rows = vec![json!({ "role": "user", "content": "Refactor the six modules" })];
+    for n in 1..=6 {
+        rows.push(json!({
+            "role": "assistant",
+            "content": "",
+            "toolCalls": [
+                { "id": format!("e{n}"), "name": "edit", "arguments": { "file_path": format!("src/f{n}.rs"), "old_string": "a", "new_string": "b" } },
+                { "id": format!("g{n}"), "name": "grep", "arguments": { "pattern": format!("needle{n}"), "path": "docs" } }
+            ]
+        }));
+        rows.push(json!({ "role": "tool", "toolCallId": format!("e{n}"), "content": format!("Updated src/f{n}.rs (1 replacement)") }));
+        rows.push(json!({ "role": "tool", "toolCallId": format!("g{n}"), "content": filler.clone() }));
+    }
+    rows.push(json!({ "role": "assistant", "content": "", "toolCalls": [{ "id": "r_tail", "name": "read", "arguments": { "file_path": "src/tail.rs" } }] }));
+    rows.push(json!({ "role": "tool", "toolCallId": "r_tail", "content": "tail" }));
+    rows.iter().map(node_message).collect()
+}
+
+#[tokio::test]
+async fn fresh_compaction_restores_five_whole_files_of_up_to_five_thousand_tokens_and_scales_down_on_a_small_target() {
+    use mixdog_agent::compact::file_restore::DiskFileRestorer;
+    use mixdog_agent::compact::fresh::fresh_context_compact_messages_with_file_restore;
+    use mixdog_agent::message::Source;
+
+    let temp = TestDir::new("five");
+    let messages = six_edited_files(temp.path());
+    let restorer = DiskFileRestorer::new(Some(temp.path().to_path_buf()), mixdog_rt::testing::tokens().interactive_io);
+    let owner = replay_owner();
+    let meter = MessageMeter { media: &TextOnly, replay_owner: &owner };
+    let archive = PreviewArchive { session: "five-files".into() };
+    let ctx = FreshContext {
+        tail: TailContext { meter: &meter, rows: &Rows, archive: &archive, redactor: &compact_support::NoRedaction, preview: false },
+        attachments: &NoAttachments,
+    };
+    let opts = FreshOptions {
+        force: true,
+        active_turn: true,
+        handoff_text: "## Goal\nRefactor.\n## Progress\nEdited six modules.".into(),
+        context_window: 200_000,
+        require_reduction: false,
+        ..Default::default()
+    };
+    let restored_files = |text: &str| (1..=6).filter(|n| text.contains(&format!("### src/f{n}.rs"))).count();
+
+    let roomy = fresh_context_compact_messages_with_file_restore(&ctx, &messages, 200_000, &opts, Some(&restorer)).await.expect("compacts");
+    let restore = roomy.messages.iter().find(|m| m.source == Some(Source::CompactFileRestore)).expect("restore row").text();
+    assert_eq!(restored_files(&restore), 5, "five files are restored: {restore}");
+    assert!(
+        (1..=6).any(|n| restore.contains(&format!("### src/f{n}.rs [lines 1-120 of 120]")) && restore.contains(&format!("file{n}_line_120_"))),
+        "a ~3,300-token file is restored whole: {restore}"
+    );
+
+    let small = fresh_context_compact_messages_with_file_restore(&ctx, &messages, 10_000, &opts, Some(&restorer)).await.expect("compacts small");
+    let restore_row = small.messages.iter().find(|m| m.source == Some(Source::CompactFileRestore)).expect("restore row");
+    let restore = restore_row.text();
+    let restore_tokens = meter.messages(std::slice::from_ref(restore_row));
+    assert!(restored_files(&restore) < 5, "a 10k target cannot hold five files: {restore}");
+    assert!(restore_tokens <= 5_000 + 600, "excerpts stay within half the target (plus the index): {restore_tokens}");
+}
+
+#[tokio::test]
+async fn a_fresh_summary_names_the_dump_of_the_transcript_it_replaced_except_to_an_agent_that_cannot_read_it() {
+    use mixdog_agent::compact::fresh::{Handoff, TRANSCRIPT_POINTER_LEAD};
+    use mixdog_agent::message::Source;
+    use serde_json::json;
+
+    let messages: Vec<_> = [
+        json!({ "role": "user", "content": "Fix the parser" }),
+        json!({ "role": "assistant", "content": "Looking at the parser now." }),
+        json!({ "role": "user", "content": "Also keep the old API" }),
+    ]
+    .iter()
+    .map(node_message)
+    .collect();
+    let owner = replay_owner();
+    let meter = MessageMeter { media: &TextOnly, replay_owner: &owner };
+    let archive = PreviewArchive { session: "pointer".into() };
+    let opts = FreshOptions { force: true, handoff_text: "## Goal\n- Fix the parser.".into(), context_window: 200_000, ..Default::default() };
+    let summary_of = |preview: bool| {
+        let ctx = FreshContext {
+            tail: TailContext { meter: &meter, rows: &Rows, archive: &archive, redactor: &compact_support::NoRedaction, preview },
+            attachments: &NoAttachments,
+        };
+        let messages = messages.clone();
+        let opts = opts.clone();
+        async move { fresh_context_compact_messages(&ctx, &messages, 100_000, &opts).await.expect("compacts").messages }
+    };
+
+    let compacted = summary_of(false).await;
+    let summary = compacted.iter().find(|m| m.source == Some(Source::CompactSummary)).expect("summary").text();
+    let pointer = summary.lines().find(|l| l.starts_with(TRANSCRIPT_POINTER_LEAD)).unwrap_or_else(|| panic!("no transcript pointer: {summary}"));
+    assert!(pointer.contains("<DATA>/tool-results/pointer/") && pointer.contains(".txt"), "{pointer}");
+    assert!(summary.find(pointer) < summary.find("## Goal"), "the pointer rides the header, ahead of the body: {summary}");
+    assert!(Handoff::from_messages(compacted.clone()).render_body(true).contains(TRANSCRIPT_POINTER_LEAD));
+    assert!(!Handoff::from_messages(compacted).render_body(false).contains(TRANSCRIPT_POINTER_LEAD), "an agent without the archive is not pointed at it");
+
+    let previewed = summary_of(true).await;
+    let previewed = previewed.iter().find(|m| m.source == Some(Source::CompactSummary)).expect("preview summary").text();
+    assert!(previewed.lines().any(|l| l == pointer), "a preview measures the pointer the real pass writes: {previewed}");
 }
 
 #[tokio::test]

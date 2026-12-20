@@ -72,9 +72,7 @@ if (launchApplication) {
 
 function scheduleMarkdownBodyPreload(): void {
   const load = (): void => {
-    void import('./markdown-body-loader')
-      .then((module) => module.preloadMarkdownBody())
-      .catch(() => undefined);
+    void import('./markdown-body-loader').then((module) => module.preloadMarkdownBody()).catch(() => undefined);
   };
   if (typeof window.requestIdleCallback === 'function') {
     window.requestIdleCallback(load, { timeout: 1_500 });

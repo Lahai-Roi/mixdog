@@ -55,7 +55,17 @@ const WHISPER_BEAM_SIZE: &str = "5";
 const WHISPER_BEST_OF: &str = "5";
 const NO_SPEECH_PROB_THRESHOLD: f64 = 0.6;
 const AVG_LOGPROB_THRESHOLD: f64 = -1.0;
+/// Decoding sent with every request, so a server default changing under a pinned build bump cannot move it:
+/// greedy-certain first pass, a retry 0.2 hotter while the output is repetitive (entropy) or unsure (log
+/// probability), and a window skipped as silence when both its no-speech probability and log probability say so.
+/// The server takes temperature only per request.
+const DECODING_FIELDS: [(&str, &str); 5] =
+    [("temperature", "0.0"), ("temperature_inc", "0.2"), ("entropy_thold", "2.4"), ("logprob_thold", "-1.0"), ("no_speech_thold", "0.6")];
 const PHANTOM_NO_SPEECH_PROB_THRESHOLD: f64 = 0.4;
+
+/// Silero VAD settings, stated so a server default changing under a runtime bump cannot move them: speech
+/// probability 0.5, speech shorter than 250 ms dropped, 100 ms of silence splits, 30 ms of padding kept.
+const VAD_ARGS: [&str; 8] = ["-vt", "0.5", "-vspd", "250", "-vsd", "100", "-vp", "30"];
 
 /// Vulkan builds of `whisper.cpp@306c88f4` default to `--flash-attn`, which stalls on
 /// `NV_coopmat2` (~8.5 s/pass vs ~0.2 s with `-nfa`). Metal and CPU builds stay untouched.
@@ -86,6 +96,10 @@ pub(crate) fn server_args(contract: &ServerContract, port: u16) -> Vec<String> {
     if is_vulkan_backend(contract.backend.as_deref()) {
         args.push("-nfa".to_owned());
     }
+    if let Some(vad) = &contract.vad_model {
+        args.extend(["--vad".to_owned(), "-vm".to_owned(), vad.to_string_lossy().into_owned()]);
+        args.extend(VAD_ARGS.iter().map(|arg| (*arg).to_owned()));
+    }
     args
 }
 
@@ -100,8 +114,9 @@ enum Command {
     /// A request that was given a handle is over, however it ended.
     Done,
     Stop(oneshot::Sender<()>),
-    /// A failed request: the contract is no longer satisfiable on this child.
-    Teardown(oneshot::Sender<()>),
+    /// A failed request: the contract is no longer satisfiable on the child it was served by, named by
+    /// its id. A newer child is left alone.
+    Teardown(u64, oneshot::Sender<()>),
     /// The idle timer armed at this generation fired.
     IdleRelease(u64),
 }
@@ -113,7 +128,7 @@ struct InFlight(mpsc::Sender<Command>);
 /// Tears the child down when a request is abandoned mid-flight (its caller was cancelled), as a
 /// failed request does: a child still working on an abandoned request, or wedged in it, is not
 /// reused. Node aborts the in-flight request when the server is torn down (`inflight` controllers).
-struct TeardownIfDropped(Option<mpsc::Sender<Command>>);
+struct TeardownIfDropped(Option<(mpsc::Sender<Command>, u64)>);
 
 impl TeardownIfDropped {
     fn disarm(&mut self) {
@@ -128,6 +143,8 @@ struct Handle {
     port: u16,
     process: Arc<dyn RunningProcess>,
     activity: watch::Receiver<u64>,
+    /// The id of the child serving it.
+    child: u64,
     _in_flight: InFlight,
 }
 
@@ -181,14 +198,15 @@ impl WhisperEngine for WhisperServer {
         // Queued behind a start in flight, as a lock on the record was; the actor has counted the
         // request as in flight when this answers.
         let mut handle = self.shared.ask(Command::Handle).await?;
-        let mut abandoned = TeardownIfDropped(Some(self.shared.sender().clone()));
+        let child = handle.child;
+        let mut abandoned = TeardownIfDropped(Some((self.shared.sender().clone(), child)));
         let result = self.post_inference(&handle.host, handle.port, &handle.process, &mut handle.activity, wav, language, prompt, liveness).await;
         abandoned.disarm();
         drop(handle);
         if result.is_err() {
             // The contract is no longer satisfiable on this child; the next ensure_ready
             // recreates it.
-            self.shared.ask(Command::Teardown).await;
+            self.shared.ask(|reply| Command::Teardown(child, reply)).await;
         }
         result
     }
@@ -339,7 +357,7 @@ fn read_wav(path: &Path) -> std::io::Result<Vec<u8>> {
     std::fs::read(path)
 }
 
-/// `file`, `response_format=verbose_json`, optional `language`, and optional `prompt`.
+/// `file`, `response_format=verbose_json`, the decoding fields, optional `language`, and optional `prompt`.
 pub(crate) fn multipart_body(boundary: &str, filename: &str, wav: &[u8], language: Option<&str>, prompt: Option<&str>) -> Vec<u8> {
     let mut body = Vec::with_capacity(wav.len() + 512 + prompt.map_or(0, str::len));
     // `file` carries the wav as `audio/wav` under its file name; the others are plain text.
@@ -355,6 +373,9 @@ pub(crate) fn multipart_body(boundary: &str, filename: &str, wav: &[u8], languag
     };
     field("file", filename, Some(wav));
     field("response_format", "verbose_json", None);
+    for (name, value) in DECODING_FIELDS {
+        field(name, value, None);
+    }
     if let Some(language) = language {
         field("language", language, None);
     }
@@ -543,6 +564,11 @@ mod tests {
         let body = multipart_body("B", "a.wav", b"RIFF", Some("ko"), Some("TypeScript, Mixdog."));
         let text = String::from_utf8(body).unwrap();
         assert!(text.contains("name=\"response_format\"\r\n\r\nverbose_json\r\n"));
+        for (name, value) in
+            [("temperature", "0.0"), ("temperature_inc", "0.2"), ("entropy_thold", "2.4"), ("logprob_thold", "-1.0"), ("no_speech_thold", "0.6")]
+        {
+            assert!(text.contains(&format!("name=\"{name}\"\r\n\r\n{value}\r\n")), "{name} missing");
+        }
         assert!(text.contains("name=\"language\"\r\n\r\nko\r\n"));
         assert!(text.ends_with("name=\"prompt\"\r\n\r\nTypeScript, Mixdog.\r\n--B--\r\n"));
         assert!(!text.contains("carry_initial_prompt"));
@@ -621,7 +647,7 @@ mod tests {
     #[test]
     fn a_vocabulary_read_back_on_silence_is_dropped_and_kept_when_spoken() {
         let vocabulary = vec!["김서연".to_owned(), "Kubernetes".to_owned()];
-        let hint = super::super::prompt::build_prompt_hint(&super::super::prompt::PromptContext::default(), &vocabulary);
+        let hint = super::super::prompt::build_prompt_hint(&super::super::prompt::PromptContext::default(), &vocabulary, None);
         let take = |no_speech: f64| {
             serde_json::json!({"text": "김서연, Kubernetes.", "segments": [{"text": "김서연, Kubernetes.", "no_speech_prob": no_speech, "avg_logprob": -0.3}]})
                 .to_string()
@@ -649,6 +675,7 @@ mod tests {
             thread_count: 1,
             host: "127.0.0.1".into(),
             backend: None,
+            vad_model: None,
         };
         let server = WhisperServer::new(0, Some(Duration::from_millis(1)), &Processes::for_tests());
         let outcome = mixdog_rt::time::timeout(Duration::from_secs(60), async {
@@ -657,7 +684,7 @@ mod tests {
                     async { futures::future::join_all((0..3).map(|_| server.ensure_ready(&contract))).await },
                     async { futures::future::join_all((0..3).map(|_| server.stop())).await },
                     async { futures::future::join_all((0..3).map(|_| server.shared.ask(Command::Handle))).await },
-                    async { futures::future::join_all((0..3).map(|_| server.shared.ask(Command::Teardown))).await },
+                    async { futures::future::join_all((0..3u64).map(|child| server.shared.ask(move |reply| Command::Teardown(child, reply)))).await },
                 );
                 // The binary does not exist, so every start fails, never hangs.
                 assert!(starts.iter().all(|r| r.as_ref().unwrap_err().detail.contains("failed to start")));
@@ -685,6 +712,7 @@ mod tests {
             thread_count: 1,
             host: "127.0.0.1".into(),
             backend: None,
+            vad_model: None,
         };
         (dir, manager, server, contract)
     }
@@ -827,6 +855,50 @@ mod tests {
         assert_eq!(staying.await.unwrap().unwrap(), " hello world ");
         assert_eq!(manager.servers.lock().unwrap().len(), 1, "the start's child was torn down by the caller that left");
         server.stop().await;
+    }
+
+    /// Defect caught: a VAD weight landing mid-take changed the contract, and the next start killed the child
+    /// still serving that take.
+    #[tokio::test]
+    async fn a_contract_change_waits_for_the_take_in_flight() {
+        let (dir, manager, server, contract) = scripted_server(None);
+        let server = Arc::new(server);
+        let wav = dir.path().join("a.wav");
+        std::fs::write(&wav, b"RIFF").unwrap();
+        server.ensure_ready(&contract).await.unwrap();
+        manager.hang_inference.store(true, Ordering::SeqCst);
+        let take = tokio::spawn({
+            let server = server.clone();
+            async move { server.transcribe(&wav, None, None).await }
+        });
+        manager.inference_seen.notified().await;
+        let with_vad = ServerContract { vad_model: Some(dir.path().join("vad.bin")), ..contract.clone() };
+        // A replacement's warm-up must not hang: the take's request is already held.
+        manager.hang_inference.store(false, Ordering::SeqCst);
+        server.ensure_ready(&with_vad).await.unwrap();
+        let starts = || manager.calls.lock().unwrap().iter().filter(|c| c["file"].as_str().is_some_and(|f| f.contains("whisper-server"))).count();
+        assert_eq!((starts(), manager.servers.lock().unwrap().len()), (1, 1), "the busy child was replaced");
+        manager.release_inference.notify_one();
+        assert_eq!(take.await.unwrap().unwrap(), " hello world ");
+        server.ensure_ready(&with_vad).await.unwrap();
+        assert_eq!(starts(), 2, "the idle child keeps the old contract");
+        server.stop().await;
+    }
+
+    /// Defect caught: the teardown of a request whose child was since replaced tore down the replacement.
+    #[tokio::test]
+    async fn a_stale_teardown_leaves_the_newer_child_alone() {
+        let (_dir, manager, server, contract) = scripted_server(None);
+        server.ensure_ready(&contract).await.unwrap();
+        let stale = server.shared.ask(Command::Handle).await.unwrap().child;
+        server.stop().await;
+        server.ensure_ready(&contract).await.unwrap();
+        server.shared.ask(|reply| Command::Teardown(stale, reply)).await;
+        assert!(server.shared.ask(Command::Handle).await.is_ok(), "the stale teardown ended the newer child");
+        assert_eq!(manager.servers.lock().unwrap().len(), 1);
+        let current = server.shared.ask(Command::Handle).await.unwrap().child;
+        server.shared.ask(|reply| Command::Teardown(current, reply)).await;
+        assert!(manager.servers.lock().unwrap().is_empty(), "the serving child's own teardown still ends it");
     }
 
     /// A stop arriving during the warm-up ends it and the child.
@@ -1105,6 +1177,8 @@ mod tests {
 }
 
 struct Running {
+    /// Distinct for each child the actor starts, so a request's teardown reaches only its own child.
+    id: u64,
     process: Arc<dyn RunningProcess>,
     contract: ServerContract,
     port: u16,
@@ -1125,9 +1199,9 @@ impl Running {
 }
 impl Drop for TeardownIfDropped {
     fn drop(&mut self) {
-        let Some(commands) = self.0.take() else { return };
+        let Some((commands, child)) = self.0.take() else { return };
         let (reply, _) = oneshot::channel();
-        if let Err(mpsc::error::TrySendError::Full(teardown)) = commands.try_send(Command::Teardown(reply)) {
+        if let Err(mpsc::error::TrySendError::Full(teardown)) = commands.try_send(Command::Teardown(child, reply)) {
             tokio::spawn(async move {
                 let _ = commands.send(teardown).await;
             });
@@ -1186,6 +1260,7 @@ impl Core {
 async fn run_actor(core: Core, usage: Arc<Usage>, weak: mpsc::WeakSender<Command>, mut commands: mpsc::Receiver<Command>) {
     let mut running: Option<Running> = None;
     let mut pending: VecDeque<Command> = VecDeque::new();
+    let mut started: u64 = 0;
     loop {
         let command = match pending.pop_front() {
             Some(command) => command,
@@ -1196,15 +1271,20 @@ async fn run_actor(core: Core, usage: Arc<Usage>, weak: mpsc::WeakSender<Command
         };
         match command {
             Command::Start(contract, liveness, reply) => {
-                let alive = running.as_mut().is_some_and(|r| r.contract == contract && !r.exited());
+                // A child serving a request keeps serving under its old contract: the switch (a VAD weight that
+                // arrived, say) waits for the next start that finds it idle.
+                let busy = usage.inflight.load(Ordering::SeqCst) > 0;
+                let alive = running.as_mut().is_some_and(|r| (r.contract == contract || busy) && !r.exited());
                 let result = if alive {
                     Ok(())
                 } else {
                     teardown(&mut running).await;
                     let deadline = tokio::time::Instant::now() + READY_TIMEOUT;
                     match core.start(&contract, &liveness, deadline).await {
-                        Ok(started) => {
-                            running = Some(started);
+                        Ok(mut child) => {
+                            started += 1;
+                            child.id = started;
+                            running = Some(child);
                             warm_up(&mut running, &mut commands, &mut pending, deadline).await
                         }
                         Err(error) => Err(error),
@@ -1227,6 +1307,7 @@ async fn run_actor(core: Core, usage: Arc<Usage>, weak: mpsc::WeakSender<Command
                             port: r.port,
                             process: r.process.clone(),
                             activity: r.activity.subscribe(),
+                            child: r.id,
                             _in_flight: InFlight(commands),
                         })
                     }
@@ -1238,8 +1319,14 @@ async fn run_actor(core: Core, usage: Arc<Usage>, weak: mpsc::WeakSender<Command
                 usage.inflight.fetch_sub(1, Ordering::SeqCst);
                 core.arm_idle_release(&usage, &weak, running.is_some());
             }
-            Command::Stop(reply) | Command::Teardown(reply) => {
+            Command::Stop(reply) => {
                 teardown(&mut running).await;
+                let _ = reply.send(());
+            }
+            Command::Teardown(child, reply) => {
+                if running.as_ref().is_some_and(|r| r.id == child) {
+                    teardown(&mut running).await;
+                }
                 let _ = reply.send(());
             }
             Command::IdleRelease(armed) => {
@@ -1308,8 +1395,17 @@ impl Core {
             .map_err(|e| VoiceError::transcription_failed(format!("whisper-server failed to start: {e}")))?;
         let pid = process.pid();
         let detached = Arc::new(AtomicBool::new(false));
-        let running =
-            Running { process: process.clone(), contract: contract.clone(), port, log, activity, lane, pid_file: pid_path.clone(), detached: detached.clone() };
+        let running = Running {
+            id: 0,
+            process: process.clone(),
+            contract: contract.clone(),
+            port,
+            log,
+            activity,
+            lane,
+            pid_file: pid_path.clone(),
+            detached: detached.clone(),
+        };
         // A child that dies on its own takes its pid file with it (Node's `exit` handler).
         tokio::spawn({
             let pid_path = pid_path.clone();

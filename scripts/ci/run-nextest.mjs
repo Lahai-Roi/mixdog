@@ -11,10 +11,11 @@
 // `--list` (a standalone crate, which has no build-variant listing of its own) also records nextest's own listing of the run's scope in
 // the receipt: which binaries it has and how many tests each holds, so a target that vanished, or one that never ran, is visible.
 //
-// `--parallel-partitions <N>` runs N concurrent nextest processes over the parallelizable subset (`slice:1/N..N/N`, total test threads
-// capped to the host's CPU count) alongside a single-process `groups` pass for `test-group` overrides (so group `max-threads` limits hold
-// without waiting for the partitions to end), then runs any `threads-required != 1` overrides in a final exclusive `serial` pass,
-// merging every pass's JUnit report into `options.junit` and the one receipt.
+// `--parallel-partitions <N>` runs N concurrent nextest processes over the parallelizable subset (`slice:1/N..N/N`, total active test
+// threads capped to the host's CPU count) alongside a single-process `groups` pass for `test-group` overrides (so group `max-threads`
+// limits hold without waiting for all partitions to end; on the measured full 20-core Windows `ci` run with 10 partitions, `groups` starts
+// when the first slice finishes instead of reserving 2 cores up front), then runs any `threads-required != 1` overrides in a final
+// exclusive `serial` pass, merging every pass's JUnit report into `options.junit` and the one receipt.
 //
 // <scope args> (--manifest-path, --archive-file, --workspace-remap, --config-file, --profile, --features, -E ...) and <run-only args>
 // (--partition, --no-tests, --run-ignored, --status-level ...) both go to the run. Retries are not allowed: a JUnit retry element is a
@@ -77,7 +78,9 @@ export function invocationRecords(xml, byName, args) {
 export const WINDOWS_CMD_PATH_LIMIT = 8191;
 
 const normalizeWinDir = (dir) => {
-  const slash = String(dir ?? '').trim().replaceAll('/', '\\');
+  const slash = String(dir ?? '')
+    .trim()
+    .replaceAll('/', '\\');
   if (/^[A-Za-z]:\\*$/.test(slash)) return `${slash.slice(0, 2)}\\`;
   return slash.replace(/\\+$/, '');
 };
@@ -139,10 +142,7 @@ export function applyWindowsPath(env, options = {}) {
 }
 
 /** Directories cargo-nextest and the Rust toolchain add to a test process's Windows PATH. */
-export function nextestWindowsPathAdditions(
-  binariesMeta,
-  { targetDirRemap = '', sysroot = '', hostTriple = '' } = {}
-) {
+export function nextestWindowsPathAdditions(binariesMeta, { targetDirRemap = '', sysroot = '', hostTriple = '' } = {}) {
   const prepended = [];
   const meta = binariesMeta?.['rust-build-meta'];
   const base = targetDirRemap || meta?.['build-directory'] || meta?.['target-directory'] || '';
@@ -208,7 +208,10 @@ export function verifyWindowsTestPath(env, scope, toolchain) {
   return checkWindowsTestPath(env.PATH ?? '', additions);
 }
 
-const normalizeFilter = (filter) => String(filter ?? '').replace(/\r?\n\s*/g, ' ').trim();
+const normalizeFilter = (filter) =>
+  String(filter ?? '')
+    .replace(/\r?\n\s*/g, ' ')
+    .trim();
 
 function profileOf(args) {
   return optionValue(args, '--profile') ?? optionValue(args, '-P') ?? 'default';
@@ -470,10 +473,20 @@ export function mergeJunitReports(xmlStrings) {
   }
 
   const header = `<?xml version="1.0" encoding="UTF-8"?>\n<testsuites name="nextest-run" tests="${totalTests}" failures="${totalFailures}" errors="0" time="${totalTime.toFixed(3)}">`;
-  return renderedSuites.length ? `${header}\n${renderedSuites.join('\n')}\n</testsuites>\n` : `${header}\n</testsuites>\n`;
+  return renderedSuites.length
+    ? `${header}\n${renderedSuites.join('\n')}\n</testsuites>\n`
+    : `${header}\n</testsuites>\n`;
 }
 
-export function buildParallelPlan({ scope, extra, junitPath, configText, parallelPartitions, totalCores }) {
+export function buildParallelPlan({
+  scope,
+  extra,
+  junitPath,
+  configText,
+  parallelPartitions,
+  totalCores,
+  platform = process.platform,
+}) {
   if (optionValue(scope, '--partition') !== null || optionValue(extra, '--partition') !== null) {
     throw new Error('--parallel-partitions cannot be combined with an explicit --partition');
   }
@@ -486,10 +499,12 @@ export function buildParallelPlan({ scope, extra, junitPath, configText, paralle
   if (cleanFilters.length > 1) throw new Error('--parallel-partitions supports at most one -E/--filterset');
   const baseFilter = cleanFilters[0] ?? 'all()';
 
-  const { overrides, filter: scopedFilter, groupFilter, exclusiveFilter } = extractProcessScopedOverrides(
-    configText,
-    profile
-  );
+  const {
+    overrides,
+    filter: scopedFilter,
+    groupFilter,
+    exclusiveFilter,
+  } = extractProcessScopedOverrides(configText, profile);
   const parallelFilter = scopedFilter === 'all()' ? null : conjoin(baseFilter, outside(scopedFilter));
   const groupRunFilter =
     groupFilter === null || exclusiveFilter === 'all()'
@@ -510,11 +525,19 @@ export function buildParallelPlan({ scope, extra, junitPath, configText, paralle
     };
   };
 
-  // The 17 grouped tests finish in under a minute while the slices run for 7–8 minutes. Leave the slices
-  // equal shares on the 10- and 20-core runners rather than reserving a whole slice for the groups.
+  // On the Windows runner the 17 grouped tests took 15–20s, leaving two cores idle for over 9 minutes.
   const groupConcurrent = groupRunFilter !== null && parallelFilter !== null && totalCores > 1;
   const groupThreads = groupConcurrent ? Math.min(2, Math.max(1, totalCores - parallelPartitions)) : totalCores;
-  const shares = planPartitionThreads(parallelPartitions, groupConcurrent ? totalCores - groupThreads : totalCores);
+  const deferGroup =
+    groupConcurrent &&
+    platform === 'win32' &&
+    profile === 'ci' &&
+    baseFilter === 'all()' &&
+    runIgnoredMode([...scope, ...extra]) === 'default' &&
+    totalCores === 20 &&
+    parallelPartitions === 10;
+  const reserved = groupConcurrent && !deferGroup ? groupThreads : 0;
+  const shares = planPartitionThreads(parallelPartitions, totalCores - reserved);
   const parallelPasses =
     parallelFilter === null
       ? []
@@ -543,6 +566,7 @@ export function buildParallelPlan({ scope, extra, junitPath, configText, paralle
           partition: null,
           testThreads: groupThreads,
           concurrent: groupConcurrent,
+          deferred: deferGroup,
           extra: [...extraNoNoTests, '--no-tests=pass', '--test-threads', String(groupThreads)],
         });
 
@@ -674,7 +698,7 @@ export async function runParallelPlan({
   stdoutWrite = (text) => process.stdout.write(text),
   stderrWrite = (text) => process.stderr.write(text),
 }) {
-  const plan = buildParallelPlan({ scope, extra, junitPath, configText, parallelPartitions, totalCores });
+  const plan = buildParallelPlan({ scope, extra, junitPath, configText, parallelPartitions, totalCores, platform });
   if (checkPath) {
     const pathCheck = verifyWindowsTestPath(env, scope, toolchain ?? rustcToolchainInfo(env));
     if (!pathCheck.ok) {
@@ -684,7 +708,7 @@ export async function runParallelPlan({
   }
 
   const tempDir = mkdtempSync(join(tmpdir(), 'mixdog-nextest-'));
-  // Each wave's passes run at once and share the cores (buildParallelPlan); a wave starts when the one before it ended.
+  // Each wave's passes share the cores (buildParallelPlan); a deferred `groups` pass starts once a slice that funds it finishes.
   const waves = [
     [...plan.parallelPasses, ...(plan.groupPass?.concurrent ? [plan.groupPass] : [])],
     plan.groupPass && !plan.groupPass.concurrent ? [plan.groupPass] : [],
@@ -705,13 +729,15 @@ export async function runParallelPlan({
       if (existsSync(pass.junitPath)) rmSync(pass.junitPath);
     }
 
+    const runPass = (pass) => spawnNextestPass(pass, { env, command, spawnImpl, stdoutWrite, stderrWrite });
     const results = [];
     for (const wave of preparedWaves) {
-      results.push(
-        ...(await Promise.all(
-          wave.map((pass) => spawnNextestPass(pass, { env, command, spawnImpl, stdoutWrite, stderrWrite }))
-        ))
-      );
+      const running = [];
+      for (const pass of wave) {
+        if (pass.deferred) await Promise.race(running);
+        running.push(runPass(pass));
+      }
+      results.push(...(await Promise.all(running)));
     }
 
     let { status, xmlStrings, totalExecuted } = judgePassReports(results, { stdoutWrite, stderrWrite });

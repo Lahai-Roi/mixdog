@@ -5,5 +5,4 @@ description: Concrete explanation with full requested depth
 aliases: verbose, full
 ---
 
-Explain how and why, with evidence for each main point. Include examples,
-trade-offs or limits when they clarify the outcome or the user's choice.
+Include the full context, reasoning, trade-offs, and evidence needed to understand how and why. Explain unfamiliar terms before relying on them, and include concrete examples when they clarify a decision.

@@ -65,6 +65,7 @@ export function StudioRecentRow({
               aria-disabled={refused ? true : undefined}
               data-tooltip={refused ?? undefined}
               data-source={dragged ? '' : undefined}
+              data-drag-handle={!refused && hub ? '' : undefined}
               draggable={!refused && Boolean(hub)}
               onDragStart={(event) => {
                 draggingRef.current = true;
@@ -87,7 +88,7 @@ export function StudioRecentRow({
               data-tooltip={t('Remove from recent')}
               onClick={() => onForget(entry)}
             >
-              <X size={11} aria-hidden="true" />
+              <X size={12} aria-hidden="true" />
             </button>
           </span>
         );

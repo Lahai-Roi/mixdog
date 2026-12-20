@@ -3,7 +3,7 @@
 //! each its own method. These are the methods the protocol table documents as "Today's session configure action" / "session read
 //! action" (`mixdog-app-protocol/src/methods.rs`), and the
 //! methods Node reached through an action the table names differently.
-const CONFIGURE_ACTIONS: [&str; 171] = [
+const CONFIGURE_ACTIONS: [&str; 180] = [
     "thread/rememberPromptHistory",
     "thread/restoreNewerTranscript",
     "thread/restoreOlderTranscript",
@@ -41,6 +41,7 @@ const CONFIGURE_ACTIONS: [&str; 171] = [
     "agent/saveAgentDefinition",
     "agent/deleteAgentDefinition",
     "agent/restoreAgentDefinition",
+    "agent/resetAgentDefinition",
     "agent/purgeAgentDefinition",
     "agent/setAgentConnectors",
     "agent/setAgentConnectorEnabled",
@@ -56,6 +57,14 @@ const CONFIGURE_ACTIONS: [&str; 171] = [
     "instructions/saveInstructionFile",
     "instructions/resetInstructionFile",
     "instructions/setInstructionFiles",
+    "instructions/saveHarnessMeta",
+    "instructions/resetHarnessCategory",
+    "instructions/saveModelRule",
+    "instructions/deleteModelRule",
+    "instructions/saveProjectInstruction",
+    "instructions/deleteProjectInstruction",
+    "instructions/saveSystemRule",
+    "instructions/deleteSystemRule",
     "connector/addConnectorAccount",
     "config/setAutoUpdate",
     "config/setCacheWarmingEnabled",
@@ -177,7 +186,7 @@ const CONFIGURE_ACTIONS: [&str; 171] = [
     "diagnostics/runDoctor",
 ];
 
-const READ_ACTIONS: [&str; 90] = [
+const READ_ACTIONS: [&str; 94] = [
     "config/getSettingsSnapshot",
     "thread/contextStatus",
     "thread/getSessionUsage",
@@ -208,6 +217,10 @@ const READ_ACTIONS: [&str; 90] = [
     "config/getBotOrder",
     "instructions/listInstructionFiles",
     "instructions/getInstructionFile",
+    "instructions/getHarnessMeta",
+    "instructions/previewHarness",
+    "instructions/previewModelRuleMatches",
+    "instructions/listHarnessTools",
     "connector/listConnectorTools",
     "config/getAutoClear",
     "config/getCacheWarmingSettings",

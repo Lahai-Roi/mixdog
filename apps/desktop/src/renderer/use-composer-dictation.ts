@@ -14,7 +14,6 @@ import {
   VOICE_RECORDING_TOO_LARGE,
   VOICE_RECORDING_TOO_LONG,
   VOICE_RUNTIME_NOT_INSTALLED,
-  VOICE_TRANSCRIPTION_FAILED,
   VOICE_TRANSCRIPTION_TIMED_OUT,
   voiceErrorCode,
 } from '../shared/voice-error-codes';
@@ -38,6 +37,19 @@ export type DictationState = 'idle' | 'preparing' | 'recording' | 'transcribing'
 // Mobile browsers hand out a mic track that stays `muted` until audio flows.
 // Bounded, so a track that never reports `unmute` still records.
 const UNMUTE_WAIT_MS = 1_500;
+
+// A take this short holds no word to transcribe: whisper only hallucinates on it.
+const MIN_TAKE_MS = 500;
+// Opus at this rate is near-transparent for mono speech, so codec loss does
+// not cost the local model words; 120 s stays under 1.5 MB.
+const RECORDING_BITS_PER_SECOND = 96_000;
+
+const realClock = (): number => performance.now();
+let clock = realClock;
+
+export function _setDictationClockForTest(next?: () => number): void {
+  clock = next ?? realClock;
+}
 
 type DictationMeter = {
   context: AudioContext;
@@ -216,7 +228,6 @@ function transcriptionFailureText(reason: unknown): string | null {
       return t('Turn on voice transcription in Extensions to dictate.');
     case VOICE_CANCELLED:
       return null;
-    case VOICE_TRANSCRIPTION_FAILED:
     default:
       return t('Transcription failed. Try again.');
   }
@@ -361,6 +372,8 @@ export function useComposerDictation({
     meter: DictationMeter | null;
     /** Audio is actually being captured (state `recording`). */
     live: boolean;
+    /** `clock()` when the take went live. */
+    liveAt: number;
     /** The conversation the take was started in: its words land in that one's draft. */
     home: string;
     sessionId?: string;
@@ -451,8 +464,12 @@ export function useComposerDictation({
           audio: {
             channelCount: { ideal: 1 },
             sampleRate: { ideal: 16_000 },
+            // Keeps speaker playback out of the take.
             echoCancellation: true,
-            noiseSuppression: true,
+            // The browser's suppressor carves speech the local model was trained
+            // to hear through noise; it is left to the model.
+            noiseSuppression: false,
+            autoGainControl: true,
           },
         });
         if (attempt.cancelled || generation !== voiceGeneration.current) {
@@ -463,7 +480,7 @@ export function useComposerDictation({
         const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
           ? 'audio/webm;codecs=opus'
           : 'audio/webm';
-        recorder = media = new MediaRecorder(microphone, { mimeType, audioBitsPerSecond: 24_000 });
+        recorder = media = new MediaRecorder(microphone, { mimeType, audioBitsPerSecond: RECORDING_BITS_PER_SECOND });
         media.ondataavailable = (event) => {
           if (event.data && event.data.size > 0) chunks.push(event.data);
         };
@@ -476,6 +493,7 @@ export function useComposerDictation({
         stopTimer: 0,
         meter: null as DictationMeter | null,
         live: false,
+        liveAt: 0,
         home: conversation.current,
         sessionId: activeSessionId.current,
         projectPath: activeProjectScope.current,
@@ -485,6 +503,7 @@ export function useComposerDictation({
         void whenTrackLive(session.stream).then(() => {
           if (session.cancelled || recorder.state === 'inactive' || dictationSession.current !== session) return;
           session.live = true;
+          session.liveAt = clock();
           setDictationState('recording');
           warmTranscription();
         });
@@ -502,6 +521,11 @@ export function useComposerDictation({
           // A native take's audio is still being encoded: the state leaves recording now, as a browser take's does.
           if (session.cancelled || !session.live) {
             if (own) setDictationState('idle');
+            return;
+          }
+          if (clock() - session.liveAt < MIN_TAKE_MS) {
+            if (own) setDictationState('idle');
+            deliverNotice(session.home, t('No speech was detected.'), 'info');
             return;
           }
           if (!native && chunks.length === 0) {

@@ -142,6 +142,7 @@ fn tool_env() -> ToolEnv {
         notify: None,
         review: None,
         harness: Default::default(),
+        background: None,
     }
 }
 

@@ -62,6 +62,7 @@ const { Composer } = await import('./Composer.tsx');
 const { SendButton } = await import('./composer-surfaces.tsx');
 const { SteerContext } = await import('./steer-actions.ts');
 const { setVisualizeChoice } = await import('./visualize-feedback-store.ts');
+const { _setDictationClockForTest } = await import('./use-composer-dictation.ts');
 
 const CONTROLS = ['ComposerAddMenu', 'ComposerModelControls', 'ComposerModelLine'];
 const count = (name) => renders.get(name) || 0;
@@ -411,7 +412,7 @@ test('a running turn’s snapshots that change nothing the composer shows leave 
   }
 });
 
-test('a streaming call’s samples reach the session panel’s Usage row, not the rest of the panel', async (t) => {
+test('a running turn’s speed reaches the session panel’s Usage row, not the rest of the panel', async (t) => {
   window.mixdogDesktop = { ...capabilities(), invokeCapability: async () => ({ value: null }) };
   if (!globalThis.getComputedStyle) {
     globalThis.getComputedStyle = window.getComputedStyle.bind(window);
@@ -421,14 +422,14 @@ test('a streaming call’s samples reach the session panel’s Usage row, not th
   const { defaultSessionLaneStore: store } = await import('./session-lane-store.ts');
   const sessionId = 'rail-live-rate';
   store.setShownSessionIds([sessionId]);
-  const push = (outputTokens, label, busy = true) =>
+  const push = (outputTokens, ms, label, busy = true) =>
     store.apply({
       sessionId,
       snapshot: {
         sessionId,
         busy,
         stats: { usageReadout: { input: 1200, output: 300 } },
-        spinner: { active: true, label, liveCall: { startedAt: 1000, at: 3000, outputTokens } },
+        spinner: { active: true, label, turnSpeed: { outputTokens, ms } },
       },
       frameSource: 'live',
     });
@@ -436,7 +437,7 @@ test('a streaming call’s samples reach the session panel’s Usage row, not th
   const mounted = mountComposer();
   const usage = () => document.querySelector('[data-category="info"] .session-rail-usage')?.textContent ?? '';
   try {
-    await act(async () => push(200, 'Thinking'));
+    await act(async () => push(50, 1000, 'Thinking'));
     await mounted.render(
       React.createElement(SessionRail, {
         sessionId,
@@ -470,15 +471,17 @@ test('a streaming call’s samples reach the session panel’s Usage row, not th
       })
     );
     await settle();
+    await act(async () => push(250, 2500, 'Thinking'));
+    await settle();
     assert.match(usage(), /100 tok\/s/);
     const panel = count('SessionRailCategories');
-    await act(async () => push(200, 'Reading files'));
+    await act(async () => push(250, 2500, 'Reading files'));
     await settle();
-    await act(async () => push(400, 'Reading files'));
+    await act(async () => push(850, 4250, 'Reading files'));
     await settle();
-    assert.match(usage(), /200 tok\/s/, 'the live rate follows each sample');
+    assert.match(usage(), /200 tok\/s/, 'the live rate follows the turn’s calls');
     assert.equal(count('SessionRailCategories'), panel, 'the rest of the panel is not drawn again');
-    await act(async () => push(400, 'Reading files', false));
+    await act(async () => push(850, 4250, 'Reading files', false));
     await settle();
     assert.ok(count('SessionRailCategories') > panel, 'what the panel shows still reaches it');
   } finally {
@@ -652,6 +655,8 @@ test('stop and the + menu run the latest props after the parent passes new handl
 
 test('the send disc ends a live dictation take and sends the transcript', async () => {
   window.mixdogDesktop = capabilities(true);
+  let clock = 0;
+  _setDictationClockForTest(() => (clock += 1_000));
   const track = { muted: false, stop() {}, addEventListener() {}, removeEventListener() {} };
   const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
   let resolveMic;
@@ -712,5 +717,6 @@ test('the send disc ends a live dictation take and sends the transcript', async 
   } finally {
     await mounted.cleanup();
     delete globalThis.MediaRecorder;
+    _setDictationClockForTest();
   }
 });

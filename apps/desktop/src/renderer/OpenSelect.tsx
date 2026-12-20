@@ -15,6 +15,8 @@ interface OpenSelectOption {
   disabled?: boolean;
   /** A rule above this option, setting it (and those after it) apart. */
   separatorBefore?: boolean;
+  /** Section heading shown above this option inside the menu. */
+  groupLabel?: string;
   /** Shown before the label (an agent's face). */
   leading?: React.ReactNode;
 }
@@ -48,6 +50,8 @@ interface OpenSelectProps {
   /** Lays the options out as a grid of this many columns, each its `leading` above its label (the
    *  shapes of the aspect ratios); the arrows move along its rows and columns. */
   tiles?: number;
+  /** Rendered after the options inside the menu (an inline entry row). */
+  footer?: React.ReactNode;
 }
 
 type MenuPosition = CSSProperties & { transformOrigin?: string };
@@ -79,6 +83,7 @@ export function OpenSelect({
   tiles,
   multiple = false,
   values = [],
+  footer,
   onChange,
 }: OpenSelectProps) {
   const isChosen = (option: string) => (multiple ? values.includes(option) : option === current);
@@ -109,6 +114,7 @@ export function OpenSelect({
   const restoreFocusAfterDisabled = useRef(false);
   const justSelected = useRef(false);
   const justSelectedTimer = useRef(0);
+  const focusInMenu = useRef(false);
   const enabledIndexes = useMemo(() => options.flatMap((option, index) => (option.disabled ? [] : [index])), [options]);
   const selected = options.find((option) => option.value === current);
   const routeStyle = variant === 'route';
@@ -135,9 +141,10 @@ export function OpenSelect({
     // context pills sit at the bottom of the screen ON TOP of the input, so
     // they open above (the whole pill is the anchor) and fall below only
     // when above cannot hold the menu.
+    const groupCount = tiles ? 0 : options.reduce((sum, option) => sum + (option.groupLabel ? 1 : 0), 0);
     const estimatedHeight = tiles
       ? Math.ceil(options.length / tiles) * TILE_ROW_HEIGHT + 8
-      : Math.min(240, options.length * 30 + 8);
+      : Math.min(240, options.length * 30 + groupCount * 24 + 8);
     const rowWide = menuWidth === 'anchor';
     const geometry = anchoredPanelGeometry({
       trigger: anchorRect,
@@ -150,7 +157,7 @@ export function OpenSelect({
     const style = anchoredPanelStyle(geometry, anchorRect);
     const placed = { ...style, width: geometry.width, maxHeight: Math.min(tiles ? 320 : 240, style.maxHeight) };
     return rowWide ? onAnchorEdges(placed, anchorRect) : placed;
-  }, [contextPillStyle, menuMinWidth, menuWidth, options.length, settingsStyle, tiles]);
+  }, [contextPillStyle, menuMinWidth, menuWidth, options, settingsStyle, tiles]);
   const rememberPosition = useCallback(() => {
     const next = readPosition();
     if (next) preparedPosition.current = next;
@@ -209,6 +216,12 @@ export function OpenSelect({
   }, [menuOpen]);
   useEffect(() => {
     if (!menuOpen) preparedPosition.current = null;
+  }, [menuOpen]);
+  // A menu that closes while its footer field holds focus hands focus back to the trigger.
+  useEffect(() => {
+    if (menuOpen || !focusInMenu.current) return;
+    focusInMenu.current = false;
+    if (focusLost()) trigger.current?.focus();
   }, [menuOpen]);
   useEffect(() => {
     if (!menuOpen) return undefined;
@@ -307,6 +320,13 @@ export function OpenSelect({
     window.setTimeout(() => next?.focus(), 0);
   };
 
+  /** The menu's own `footer` field: typing, Space, Enter, Home/End and Left/Right are the field's. */
+  const footerField = (target: EventTarget | null): HTMLElement | null => {
+    const element = target as HTMLElement | null;
+    if (!element?.closest || !menu.current?.contains(element) || element.closest('.mx-menu-item')) return null;
+    return element.closest<HTMLElement>('input, textarea, [contenteditable]:not([contenteditable="false"])');
+  };
+
   const onKeyDown = (event: React.KeyboardEvent) => {
     if (event.key === 'Escape') {
       // A closed select leaves Escape to whatever holds it (a dialog, a selection).
@@ -321,6 +341,9 @@ export function OpenSelect({
       moveFocusAfterTrigger(event.shiftKey);
       return;
     }
+    const field = footerField(event.target);
+    // A one-line input has no use for Up/Down, so they still walk the options; a multi-line field keeps them.
+    if (field && !(field.tagName === 'INPUT' && (event.key === 'ArrowDown' || event.key === 'ArrowUp'))) return;
     if (event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey && event.key !== ' ') {
       const nextQuery = `${typeahead.current.value}${event.key}`.toLocaleLowerCase();
       typeahead.current.value = nextQuery;
@@ -426,12 +449,23 @@ export function OpenSelect({
             aria-multiselectable={multiple || undefined}
             style={tiles ? ({ ...menuPosition, '--mx-menu-columns': tiles } as CSSProperties) : menuPosition}
             onKeyDown={onKeyDown}
+            onFocus={() => {
+              focusInMenu.current = true;
+            }}
+            onBlur={(event) => {
+              if (!menu.current?.contains(event.relatedTarget as Node | null)) focusInMenu.current = false;
+            }}
           >
             {phoneSheet && <PhoneSheetHead title={tooltip || ariaLabel} />}
             {options.map((option, index) => (
               <React.Fragment key={option.value}>
                 {/* biome-ignore lint/a11y/useSemanticElements: <hr> default border/margin would change the styling. */}
                 {option.separatorBefore && <div className="usage-menu-separator" role="separator" />}
+                {option.groupLabel && (
+                  <div className="usage-menu-group" role="presentation">
+                    {option.groupLabel}
+                  </div>
+                )}
                 <button
                   type="button"
                   role="option"
@@ -460,6 +494,7 @@ export function OpenSelect({
                 </button>
               </React.Fragment>
             ))}
+            {footer}
           </div>,
           document.body
         )}

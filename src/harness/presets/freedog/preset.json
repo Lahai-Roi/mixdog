@@ -15,7 +15,7 @@
   },
   "rules": {
     "mode": "replace",
-    "disabled": ["shared/25-plan"]
+    "disabled": ["shared/52-plan"]
   },
   "tools": {
     "eager": {

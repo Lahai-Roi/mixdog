@@ -62,7 +62,10 @@ class Socket implements RelaySocket {
   }
   /** Bytes the phone wrote, strings by their UTF-8 length. */
   bytes(): number {
-    return this.sent.reduce((n, d) => n + (typeof d === 'string' ? new TextEncoder().encode(d).byteLength : d.byteLength), 0);
+    return this.sent.reduce(
+      (n, d) => n + (typeof d === 'string' ? new TextEncoder().encode(d).byteLength : d.byteLength),
+      0
+    );
   }
   words(): Array<Record<string, unknown>> {
     return this.sent.filter((d): d is string => typeof d === 'string').map((d) => JSON.parse(d));
@@ -132,7 +135,10 @@ async function pc(offer: { resume: boolean; binaryRecords: boolean }) {
     }
     const decoded = decodeRemoteTransportMessage(data);
     if (decoded.kind === 'control') {
-      const control = readRemoteTransportControl(await server!.openControl(decoded.box, RELAY_E2EE_RELAY_LANE), 'client');
+      const control = readRemoteTransportControl(
+        await server!.openControl(decoded.box, RELAY_E2EE_RELAY_LANE),
+        'client'
+      );
       if (control) controls.push(control);
       return;
     }
@@ -159,7 +165,9 @@ async function pc(offer: { resume: boolean; binaryRecords: boolean }) {
     if (through !== before) await acknowledge(socket);
   };
   const acknowledge = async (socket: Socket): Promise<void> => {
-    const ack = encodeRemoteTransportControl(await server!.sealControl(remoteTransportAck(through), RELAY_E2EE_RELAY_LANE));
+    const ack = encodeRemoteTransportControl(
+      await server!.sealControl(remoteTransportAck(through), RELAY_E2EE_RELAY_LANE)
+    );
     if (!lost.has(socket)) put(socket, ack.slice().buffer);
   };
   const issued = new Map<Socket, ReturnType<typeof createRelayE2EEChallenge>>();
@@ -183,7 +191,11 @@ async function pc(offer: { resume: boolean; binaryRecords: boolean }) {
     } else {
       const { records, deflate } = remoteTransportRecords(value);
       for (const record of records) {
-        messages.push(...encodeRemoteTransportRecord(await server!.encryptPacked(await packRelayE2EEPlaintext(record, deflate && server!.compressionEnabled))));
+        messages.push(
+          ...encodeRemoteTransportRecord(
+            await server!.encryptPacked(await packRelayE2EEPlaintext(record, deflate && server!.compressionEnabled))
+          )
+        );
         ends.push(messages.length);
       }
     }
@@ -255,6 +267,7 @@ function phone(far: Awaited<ReturnType<typeof pc>>, sockets: Socket[], visible =
   const closed: Array<{ code: number; reason: string }> = [];
   const sinkClosed = counted<{ code: number; reason: string }>();
   const resumes = counted<number>();
+  const legs: string[] = [];
   let dials = 0;
   const deps: RelayConnectorDeps = {
     visible,
@@ -267,7 +280,11 @@ function phone(far: Awaited<ReturnType<typeof pc>>, sockets: Socket[], visible =
       return next;
     },
     closed: (code, reason) => closed.push({ code, reason }),
-    resumed: () => resumes.push(performance.now()),
+    kept: () => legs.push('held'),
+    resumed: () => {
+      legs.push('resumed');
+      resumes.push(performance.now());
+    },
     webrtc: {
       createPeer: () => {
         throw new Error('no direct path in this test');
@@ -296,6 +313,7 @@ function phone(far: Awaited<ReturnType<typeof pc>>, sockets: Socket[], visible =
   return {
     state,
     ready,
+    legs,
     messages: messages.items,
     /** Settles once `n` messages reached the client. */
     received: messages.reach,
@@ -305,7 +323,7 @@ function phone(far: Awaited<ReturnType<typeof pc>>, sockets: Socket[], visible =
     sinkEnded: () => sinkClosed.reach(1),
     resumed: () => resumes.items.length,
     /** Settles once the session was taken up on a new leg. */
-    taken: () => resumes.reach(1),
+    taken: (count = 1) => resumes.reach(count),
     resumedAt: () => resumes.items[0] ?? 0,
     dials: () => dials,
   };
@@ -346,6 +364,28 @@ test('a socket loss while parking leaves the peer available for wake', async (t)
   await me.taken();
 });
 
+test('each foreground leg loss holds the session again before the next resume', async (t) => {
+  const far = await pc({ resume: true, binaryRecords: true });
+  const first = far.socket();
+  const second = far.socket();
+  const third = far.socket();
+  const me = phone(far, [first, second, third]);
+  far.challenge(first);
+  const writer = await me.ready;
+  t.after(() => writer.close(1000, 'done'));
+  first.onclose?.({ code: 1006, reason: '' });
+  assert.deepEqual(me.legs, ['held']);
+  far.challenge(second);
+  await me.taken();
+  second.onclose?.({ code: 1006, reason: '' });
+  assert.deepEqual(me.legs, ['held', 'resumed', 'held']);
+  far.challenge(third);
+  await me.taken(2);
+  await far.send(third, { method: 'item/completed', params: { n: 3 } });
+  await me.received(1);
+  assert.deepEqual(me.legs, ['held', 'resumed', 'held', 'resumed']);
+});
+
 test('a lost leg of a resumable session is taken up on the next leg with one proof: no hello, no close, each message once', async (t) => {
   const far = await pc({ resume: true, binaryRecords: true });
   const first = far.socket();
@@ -354,7 +394,12 @@ test('a lost leg of a resumable session is taken up on the next leg with one pro
   const dialedAt = performance.now();
   far.challenge(first);
   const writer = await me.ready;
-  const handshake = { ms: performance.now() - dialedAt, up: first.bytes(), down: far.written(first), words: first.sent.length };
+  const handshake = {
+    ms: performance.now() - dialedAt,
+    up: first.bytes(),
+    down: far.written(first),
+    words: first.sent.length,
+  };
   await far.send(first, { method: 'item/completed', params: { n: 1 } });
   writer.send(request(1));
   await me.received(1);
@@ -386,7 +431,10 @@ test('a lost leg of a resumable session is taken up on the next leg with one pro
   };
   // The E2EE leg alone: a full handshake is followed by the client's initialize, subscriptions and snapshots, a resume by nothing.
   t.diagnostic(`full handshake: ${JSON.stringify(handshake)}; resume: ${JSON.stringify(resume)}`);
-  assert.ok(resume.up + resume.down < handshake.up + handshake.down, 'the resume costs less than the handshake it replaces');
+  assert.ok(
+    resume.up + resume.down < handshake.up + handshake.down,
+    'the resume costs less than the handshake it replaces'
+  );
   const words = second.words();
   assert.deepEqual(
     words.map((w) => w.type),
@@ -405,7 +453,10 @@ test('a lost leg of a resumable session is taken up on the next leg with one pro
   ]);
   assert.deepEqual(far.delivered, [JSON.parse(request(1)), JSON.parse(request(2))], 'the send of the gap arrived once');
   const resumeWord = typeof second.sent[0] === 'string' ? new TextEncoder().encode(second.sent[0]).byteLength : 0;
-  assert.ok(resumeWord < 400, `the resume costs one small word (${resumeWord} bytes; the handshake leg wrote ${fullBytes})`);
+  assert.ok(
+    resumeWord < 400,
+    `the resume costs one small word (${resumeWord} bytes; the handshake leg wrote ${fullBytes})`
+  );
   writer.close(1000, 'done');
 });
 
@@ -521,7 +572,10 @@ test('a large message cut off mid-assembly by the lost leg is completed on the r
   const large = { method: 'item/completed', params: { text: 'x'.repeat(5 * REMOTE_TRANSPORT_PART_BYTES) } };
   const { records } = remoteTransportRecords(large);
   assert.ok(records.length > 2, `the message spans more binary parts (${records.length}) than arrive`);
-  assert.ok(records.every((record) => record[0] === REMOTE_TRANSPORT_PART_TAG), 'each record is a binary part');
+  assert.ok(
+    records.every((record) => record[0] === REMOTE_TRANSPORT_PART_TAG),
+    'each record is a binary part'
+  );
   // Only its first two parts reach the phone before the leg dies: the part assembler holds them, partly filled.
   await far.send(first, large, { records: 2 });
   await handled(far, writer);
@@ -617,6 +671,65 @@ test('a wake that comes while the suspension is still completing ends with the k
   // The suspension ends by keeping the session and closing its leg.
   await first.closing;
   assert.equal(dials, 2, 'the kept session dialed its next leg');
+  far.challenge(second);
+  await resumes.reach(1);
+  assert.deepEqual(sinkClosed, [], 'the client saw no close');
+  writer.send(request(2));
+  await far.received(2);
+  await handled(far, writer);
+  assert.deepEqual(far.delivered, [JSON.parse(request(1)), JSON.parse(request(2))]);
+  writer.close(1000, 'done');
+});
+
+test('a leg the network drops while the suspension is still completing keeps the session for the wake', async () => {
+  const far = await pc({ resume: true, binaryRecords: true });
+  const sockets = [far.socket(), far.socket()];
+  const [first, second] = sockets as [Socket, Socket];
+  let visible = true;
+  let dials = 0;
+  const resumes = counted<number>();
+  const sinkClosed: Array<{ code: number; reason: string }> = [];
+  const connector = createRelayConnector({
+    pairing: () => relayE2EEPairingMaterial(far.identity),
+    socketUrl: () => 'wss://relay.invalid/d/dev',
+    createSocket: () => {
+      const next = sockets[dials++];
+      if (!next) throw new Error('no socket');
+      return next;
+    },
+    resumed: () => resumes.push(1),
+    visible: () => visible,
+    webrtc: {
+      createPeer: () => {
+        throw new Error('no direct path in this test');
+      },
+      visible: () => visible,
+      log: () => {},
+    },
+  });
+  const sink: TransportSink = {
+    frame: () => assert.fail('a parsed value is handed over as it is'),
+    message: () => {},
+    closed: (code, reason) => sinkClosed.push({ code, reason }),
+  };
+  const opening = connector.open({} as never, sink);
+  await settle();
+  far.challenge(first);
+  const writer = await opening;
+
+  // The page goes to the background with a send still sealing, and the network drops the leg before the suspension ends.
+  writer.send(request(1));
+  visible = false;
+  connector.hidden();
+  connector.suspend();
+  first.onclose?.({ code: 1006, reason: '' });
+  await settle();
+  assert.deepEqual(sinkClosed, [], 'the suspension left the kept session alone');
+  assert.equal(dials, 1, 'a hidden page dials no leg');
+  visible = true;
+  connector.wake();
+  await settle();
+  assert.equal(dials, 2, 'the wake dialed the kept session its next leg');
   far.challenge(second);
   await resumes.reach(1);
   assert.deepEqual(sinkClosed, [], 'the client saw no close');

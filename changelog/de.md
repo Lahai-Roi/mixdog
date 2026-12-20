@@ -4,6 +4,69 @@ Wichtige Änderungen, die neuesten zuerst. Die Deploy-Pipeline verweigert einen 
 
 ## Unreleased
 
+## v1.5.8 - 2026-12-20
+
+Mit dem verbesserten Agenten-Harness von Mixdog lassen sich alle Harness-Prompts in den Einstellungen anpassen, und die stärkere Wiederverwendung gespeicherter Texte erhöht die Trefferquote im Prompt-Cache.
+
+### Neue Funktionen
+
+- **System-Prompt** — Unter Einstellungen › Harness-Konfiguration können Sie jetzt Systemregeln bearbeiten und umsortieren, eigene Regeln hinzufügen oder löschen, die Antwortsprache festlegen und den vollständigen Prompt in der Vorschau ansehen.
+- **Rollenanweisungen** — Neue Editoren für die gemeinsamen Regeln von Lead und Bots sowie für Sub-Agenten. Auch die Prompts für Ausgabestil und Delegationsmodus lassen sich bearbeiten.
+- **Modellanweisungen** — Regeln nach Anbieter, Modell, Rolle und Antwortsprache hinzugefügt. Eine Vorschau zeigt, für welche Modelle sie gelten.
+- **Tool-Nutzung** — Unter Harness-Konfiguration gibt es jetzt Schalter für einzelne Tools. Legen Sie je Sitzungstyp fest, welche Tools in neuen Chats sofort oder bei Bedarf laden.
+- **Hintergrundkomprimierung** — Neuer Schalter unter Einstellungen › Kontext › Komprimierung. Er ist standardmäßig aktiv und lässt eine Zusammenfassung erstellen, bevor die Unterhaltung ihr Limit erreicht.
+- **Angezeigte Limits** — Im Bereich „Nutzung“ der Seitenleiste können Sie über ein neues Menü einzelne Limits je Anbieter ausblenden (#644).
+
+### Änderungen
+
+- Sub-Agenten mit derselben Rolle in einer Unterhaltung können in Codex jetzt denselben zwischengespeicherten Anfang des Prompts wiederverwenden.
+- Die automatische Modellwahl bleibt beim verfügbaren Ersatzmodell, solange dessen Prompt-Cache nutzbar ist, auch wenn das Kontingent des Hauptmodells wieder verfügbar ist.
+- Die Komprimierung nutzt zwischengespeicherte Prompts für Hintergrundzusammenfassungen, behält die letzten Anfragen und Prüfergebnisse bei und verzichtet auf den zusätzlichen Hinweis im Chat.
+- In „Workflows“ lassen sich neben den Modellen integrierter Agenten auch deren Anweisungen und Persönlichkeit bearbeiten. Anweisungsdateien aus Projekt- oder Benutzerordner verwalten Sie unter Einstellungen › Arbeitsweise.
+- Die Einrichtung bietet bei Bedarf die Installation von Git an. Bis Mixdog die Zugangsdaten des jeweiligen Anbieters gelesen hat, erscheint „Wird geprüft…“ statt „Verbunden“.
+- Die Diktierfunktion nutzt Ihre Sprache und die Spracherkennung von Silero, um kurze Antworten von Hintergrundgeräuschen zu unterscheiden. Unter Android werden WAV-Aufnahmen jetzt korrekt importiert.
+- Vorschläge für die nächste Nachricht verschwinden beim Tippen und erscheinen wieder, wenn Sie das Eingabefeld leeren. Auf dem Smartphone zum Übernehmen nach rechts darüberwischen.
+- Vorschläge erscheinen einzeilig ohne `Tab`-Hinweis. Zu Gesprächsbeginn und nach fehlgeschlagenen oder abgebrochenen Antworten entfallen sie. Mixdog filtert Fragen, Lob und zu lange Vorschläge heraus.
+- „Antworten auf Fragen bestätigen“ und „Nächste Nachricht vorschlagen“ finden Sie jetzt unter Einstellungen › Allgemein statt unter Einstellungen › Anzeige.
+- Bei laufenden Tools oder anderen Statusmeldungen verschwindet „Denkt nach“. Zeit und Tokenzahl erscheinen nach zwei Sekunden; Wartezeiten auf Antworten oder Freigaben zählen nicht zur Arbeitszeit.
+- Die Live-Tokenschätzung erfasst eingehenden Text, Tool-Argumente und Denkschritte, wiederholte Antworten nur einmal. Sie sinkt während einer Antwort nicht und wird nach der Komprimierung zurückgesetzt.
+- Mixdog entlädt die meisten nicht angezeigten Chats nach etwa einer statt zehn Minuten. Das spart Arbeitsspeicher bei vielen offenen Chats.
+- Mixdog schreibt seltener auf den Datenträger: Unveränderte Chatlisten und Cookies werden übersprungen, Suchindexänderungen gebündelt und wiederholte Kopien bei der Änderungsverfolgung vermieden.
+- „Nutzung“ zeigt auf Desktop und Smartphone einfachere Tabellen, auf dem Smartphone eine 2×2-Übersicht und in der Seitenleiste runde Anbietersymbole.
+- Chats auf dem Smartphone scrollen ohne Hintergrundunschärfe flüssiger. Nachrichtenschaltflächen sind kleiner, und beim Wischen gleiten Bereiche ab der Stelle hinaus, an der Sie loslassen (#645).
+
+### Fehlerbehebungen
+
+- Doctor meldete eine gestoppte Speicherdatenbank als intakt oder ungeprüftes Git als fehlend. Das Terminal weist jetzt auf bereits laufende Prüfungen hin.
+- Doctor öffnete bei der Reparatur lokaler Modelle die falsche Einstellungsseite. Jetzt gelangen Sie direkt zum integrierten lokalen Modell.
+- Behoben, dass die Speicherdatenbank unter Arch Linux oder auf Systemen mit russischen Gebietseinstellungen nicht startete (#642, #643).
+- Nach einem Commit blieb über dem Nachrichtenfeld eine Lücke oder die Git-Schaltfläche verschwand.
+- Tool-Aufrufe und spätere Nachrichten erschienen vor dem vorangehenden Antworttext.
+- Nach Abschluss eines Hintergrundschritts stand statt seines Namens „Tool“. Verborgene Werkzeuge wie Rückfragen zeigen auch in bestehenden Chats keine Abschlussmeldung mehr.
+- Bei vorzeitigem Abbruch der Generierung endeten Unterhaltungstitel mitten in einem Zeichen. Mixdog versucht es jetzt mit dem nächsten konfigurierten Modell.
+- Nach erneuter Verbindung oder Rückkehr aus dem Hintergrund spielten Smartphones Antworten erneut ab oder verloren die Leseposition. Die Unterhaltung aktualisiert sich jetzt in einem Schritt.
+- „Suchen“ ließ Treffer in langen Antworten außerhalb des sichtbaren Bereichs. Jetzt wird die Fundstelle zentriert (#648).
+- Die Bildschirmaufnahme auf dem Computer lief nach dem Ende der Fernfreigabe weiter (#660).
+- Beim erneuten Verbinden des Computers blieb der Nachrichtenversand über das Relay auf dem Smartphone hängen (#659).
+- Antigravity ACP lehnte nach einem Abbruch oder einer erneuten Verbindung gültige Tool-Aufrufe ab (#615, #619, thanks @oneulddu).
+- Antigravity beendete sich, während noch ein Tool im Hintergrund lief (#616).
+- Antigravity CLI speicherte Anmeldetokens im macOS-Anmeldeschlüsselbund statt in separaten Dateien (#617).
+- Ein Hinweis beim Fortsetzen ließ das Modell fälschlich annehmen, mit Antigravity seien auch Mixdog-Agenten und Hintergrundaufgaben neu gestartet worden (#620).
+- Mit „Rückgängig“ ließ sich nicht gezielt die ausgewählte Nachricht aus der Warteschlange eines beschäftigten Agenten entfernen (#579, thanks @22nsuk).
+- Sub-Agenten luden beim Fortsetzen alle Tools auf einmal statt weiterhin bei Bedarf (#581, thanks @jiisq).
+- „Erneut versuchen“ zeigte nach einer unvollständigen Antwort die automatische Anweisung zum Fortsetzen als Ihre eigene Nachricht an.
+- Beim Lesen älterer Nachrichten übernahmen neue Fragen und Freigabeanfragen den Tastaturfokus oder ließen den Chat nach unten springen.
+- Bot-Sitzungen ignorierten die Kontexteinstellungen des Modells oder Änderungen an `AGENT.md` und anderen Anweisungen (#638, #587).
+- Die Webhook-Liste blieb bis zum Öffnen von „Projekte“ leer. Zeit- oder Webhook-gesteuerte Aufgaben meldeten ihre Ergebnisse nicht an den Bot zurück (#614, #629).
+- Zeitüberschreitungen bei der Komprimierung wurden als Überschreitung des Kontextlimits angezeigt (#583).
+- Beim Warten auf die Hintergrundzusammenfassung stand im Status ein zufälliger Text statt „Unterhaltung wird komprimiert“.
+- Die Anzeige der Kontextauslastung sprang nach der Komprimierung hin und her.
+- War die zwischengespeicherte Anfrage zur Zusammenfassung nicht verfügbar, brach die Antwort mit einem Komprimierungsfehler ab, statt die Komprimierung erneut zu versuchen (#661, thanks @Lahai-Roi).
+- Unter Windows konnten Befehle trotz Zeitüberschreitung beim Start später noch ausgeführt werden und Dateien ändern (#663, thanks @Lahai-Roi).
+- Unter Windows scheiterte das Zusammenführen von Änderungen isolierter Agenten, wenn das Projekt symbolische Links auf Dateien versionierte (#665, thanks @Lahai-Roi).
+- In der mobilen App konnten laufende Anfragen fehlschlagen, wenn Sie beim Verbindungsabbruch die App wechselten (#667).
+- Auf Tablets und aufgeklappten Faltgeräten sendete die Eingabetaste die Nachricht statt eines Zeilenumbruchs. „Zurück“ schloss die App statt der aktuellen Ansicht (#668).
+
 ## v1.5.7 - 2026-12-17
 
 Diese Version fügt die manuelle und automatische Bereinigung von Sicherungspunkten hinzu, macht lange Antigravity ACP-Unterhaltungen zuverlässiger und entfernt den zusätzlichen Abstand über dem mobilen Eingabefeld.

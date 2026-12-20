@@ -101,6 +101,7 @@ impl RouteResolver for StalledRoute {
             provider_name: "p".into(),
             model: "m".into(),
             context_window: 200_000,
+            model_window: 200_000,
             calibration: 1.0,
             fast: false,
             effort: None,
@@ -220,6 +221,101 @@ async fn a_summary_past_the_sessions_deadline_fails_the_compaction() {
     let messages = conversation();
     let error = compactor.compact(request(&messages)).await.err().expect("the summary never answers");
     assert!(matches!(error, CompactError::RouteFailed(ref m, _) if m == "The operation was aborted due to timeout"), "{error:?}");
+}
+
+/// A summary written in the background is swapped in at the trigger: it stands for the messages before its anchor, the
+/// messages since are kept verbatim after it, and no summary request is sent.
+#[tokio::test]
+async fn the_swap_lays_the_held_summary_before_the_verbatim_tail() {
+    let asked = Arc::new(Asked::default());
+    let compactor = FreshCompactor::for_session(session(settings(Some(200_000)), Some(1), asked.clone())).expect("a compactor");
+    let messages = conversation();
+    let prepared = mixdog_agent::compact::prep::PreparedSummary { text: "HELD SUMMARY of questions 0-3".into(), summary_ms: 1.0, route: None, anchor: 8 };
+    let output = compactor.compact_prepared(request(&messages), &prepared).await.expect("the held summary is swapped in");
+    assert!(!output.skipped);
+    assert!(asked.0.lock().unwrap().is_empty(), "the swap asks for no summary route");
+    let texts: Vec<String> = output.messages.iter().map(|m| format!("{:?}", m.message)).collect();
+    assert!(texts.iter().any(|t| t.contains("HELD SUMMARY of questions 0-3")), "{texts:#?}");
+    let tail: Vec<String> = messages[8..].iter().map(|m| format!("{:?}", m.message)).collect();
+    let at = texts.iter().position(|t| *t == tail[0]).expect("the tail is kept verbatim");
+    assert_eq!(texts[at..at + tail.len()], tail[..], "the messages since the anchor follow in order");
+    assert!(texts.iter().position(|t| t.contains("HELD SUMMARY")).is_some_and(|summary| summary < at), "the summary comes before the tail");
+}
+
+fn signed(id: &str) -> AgentMessage {
+    let call = mixdog_core_api::domain::provider::ToolCall {
+        id: id.to_owned(),
+        name: "read".to_owned(),
+        arguments: serde_json::json!({ "path": id }),
+        native_type: None,
+    };
+    let mut step = AgentMessage::assistant(String::new(), vec![call]);
+    step.message.thinking_blocks = Some(serde_json::json!([{ "type": "thinking", "thinking": "t", "signature": "sig" }]));
+    step
+}
+
+fn result(id: &str) -> AgentMessage {
+    AgentMessage::tool_result(id, Content::Text("ok".into()), mixdog_agent::message::ToolKind::Normal)
+}
+
+fn continuations(messages: &[AgentMessage]) -> usize {
+    messages.iter().filter(|m| m.source == Some(mixdog_agent::message::Source::ActiveTurnContinuation)).count()
+}
+
+/// The held summary over `messages[..anchor]` swapped in, inside a turn or between turns.
+async fn swapped(messages: &[AgentMessage], anchor: usize, active_turn: bool) -> Vec<AgentMessage> {
+    let prepared = mixdog_agent::compact::prep::PreparedSummary { text: "HELD SUMMARY".into(), summary_ms: 1.0, route: None, anchor };
+    let compactor = FreshCompactor::for_session(session(settings(Some(200_000)), Some(1), Arc::default())).expect("a compactor");
+    let output = compactor.compact_prepared(CompactRequest { active_turn, ..request(messages) }, &prepared).await.expect("the held summary is swapped in");
+    assert!(!output.skipped);
+    assert!(output.messages.iter().all(|m| m.message.thinking_blocks.is_none()), "the unbound thinking is dropped");
+    output.messages
+}
+
+/// Regression (live): the summary was held from the request that ended on a task notification; the turn went on with
+/// signed tool rounds before the swap. The swap ends the round, and the request ends on one continuation turn (a model
+/// without prefill refuses one ending on the assistant's ack).
+#[tokio::test]
+async fn a_swap_mid_tool_round_ends_the_request_on_a_user_turn() {
+    let mut messages = conversation();
+    messages.extend([
+        AgentMessage::user("go".to_owned()),
+        signed("a"),
+        result("a"),
+        AgentMessage::user("<task-notification>\n<status>completed</status>\n</task-notification>".to_owned()),
+    ]);
+    let anchor = messages.len();
+    messages.extend([signed("b"), result("b"), signed("c"), result("c")]);
+    let out = swapped(&messages, anchor, true).await;
+    assert_eq!(continuations(&out), 1, "{out:#?}");
+    assert_eq!(out.last().and_then(|m| m.source.clone()), Some(mixdog_agent::message::Source::ActiveTurnContinuation), "{out:#?}");
+}
+
+/// A summary held from a request that ended on a tool result, inside the round the turn goes on with: the round is ended
+/// once, after the verbatim steps, and only there is the turn continued.
+#[tokio::test]
+async fn a_swap_anchored_inside_the_round_continues_the_turn_once_at_its_end() {
+    let mut messages = conversation();
+    messages.extend([AgentMessage::user("go".to_owned()), signed("a"), result("a")]);
+    let anchor = messages.len();
+    messages.extend([signed("b"), result("b")]);
+    let out = swapped(&messages, anchor, true).await;
+    assert_eq!(continuations(&out), 1, "{out:#?}");
+    assert_eq!(out.last().and_then(|m| m.source.clone()), Some(mixdog_agent::message::Source::ActiveTurnContinuation), "{out:#?}");
+    let b = out.iter().position(|m| m.tool_calls().iter().any(|c| c.id == "b")).expect("step b is kept");
+    assert_eq!(out[b - 1].tool_call_id(), Some("a"), "nothing is put between result a and step b: {out:#?}");
+}
+
+/// Between turns (a manual pass, or an idle transcript a stopped turn left on a signed round) the user's own prompt
+/// follows: the round is ended with no active-turn continuation.
+#[tokio::test]
+async fn a_swap_between_turns_ends_the_round_without_a_continuation() {
+    let mut messages = conversation();
+    messages.extend([AgentMessage::user("go".to_owned()), signed("a"), result("a")]);
+    let anchor = messages.len() - 2;
+    let out = swapped(&messages, anchor, false).await;
+    assert_eq!(continuations(&out), 0, "{out:#?}");
+    assert!(out.last().is_some_and(|m| m.role() == mixdog_core_api::domain::provider::Role::Assistant && m.text() == "."), "the round is ended: {out:#?}");
 }
 
 #[tokio::test]

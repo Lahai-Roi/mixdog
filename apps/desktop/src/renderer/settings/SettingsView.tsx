@@ -6,6 +6,7 @@ import {
   Brain,
   Cable,
   Code,
+  FileText,
   FolderGit2,
   GitBranch,
   Hammer,
@@ -13,6 +14,7 @@ import {
   Keyboard,
   KeyRound,
   Layers,
+  Layers2,
   ListChecks,
   Paintbrush,
   Palette,
@@ -23,6 +25,7 @@ import {
   SlidersHorizontal,
   Smartphone,
   Sparkles,
+  Users,
   Wrench,
   X,
 } from 'lucide-react';
@@ -40,6 +43,7 @@ import { useMobileRemoteSurface, usePhoneSurfaceMarked } from '../mobile-surface
 import { useMobileBack } from '../mobile-back';
 import { acquireTitleBarDim, refreshTitleBarDim } from '../titlebar-dim';
 import { CapabilitySettings, getCachedCapabilitySettings, preloadCapabilitySettings } from './CapabilitySettings';
+import { prefetchHarnessTools } from './harness-state';
 import { preloadConnectionInfo } from './connection-info';
 import { preloadDesktopStatus } from './desktop-status-cache';
 import { preloadProviderPanel } from './provider-panel';
@@ -55,6 +59,7 @@ import {
   settingsCategoriesForSurface,
   settingsCategoryForSurface,
   type SettingsCategory,
+  type SettingsCategoryGroup,
 } from './settings-items';
 import './settings.css';
 
@@ -79,7 +84,13 @@ const CATEGORY_ICONS = {
   bots: Bot,
   notifications: Bell,
   context: Brain,
+  'harness-system': FileText,
+  'harness-model': Layers,
+  'harness-tools': Wrench,
   'output-style': PenLine,
+  delegation: ScrollText,
+  'harness-roles': Users,
+  harness: Layers2,
   providers: Cable,
   models: ListChecks,
   git: GitBranch,
@@ -95,9 +106,32 @@ const CATEGORY_ICONS = {
   display: Palette,
   work: Hammer,
   worktrees: FolderGit2,
-  delegation: ScrollText,
-  harness: Layers,
 } satisfies Record<SettingsCategory, typeof Settings>;
+
+function settingsGroupLabel(group: SettingsCategoryGroup): string {
+  switch (group) {
+    case 'Basics':
+      return t('Basics');
+    case 'AI behavior':
+      return t('AI behavior');
+    case 'Harness configuration':
+      return t('Harness configuration');
+    case 'Integrations':
+      return t('Integrations');
+    case 'Support':
+      return t('Support');
+  }
+}
+
+type FrameScheduler = 'requestIdleCallback' | 'cancelIdleCallback' | 'requestAnimationFrame' | 'cancelAnimationFrame';
+
+/** The window's scheduler bound to it, else the global one, else none (a test DOM may lack either). */
+function frameScheduler<K extends FrameScheduler>(name: K): (typeof globalThis)[K] | null {
+  const own = window[name];
+  if (typeof own === 'function') return own.bind(window) as (typeof globalThis)[K];
+  const shared = globalThis[name];
+  return typeof shared === 'function' ? shared : null;
+}
 
 /** Warms the active tab's cache immediately and defers non-active tab IPC
  *  warmups to idle time after first paint so opening Settings stays responsive. */
@@ -151,30 +185,15 @@ function useSettingsWarmup(api: NonNullable<SettingsViewProps['api']>, open: boo
     };
     const scheduleIdle = () => {
       if (cancelled) return;
-      const ric =
-        typeof window.requestIdleCallback === 'function'
-          ? window.requestIdleCallback.bind(window)
-          : typeof globalThis.requestIdleCallback === 'function'
-            ? globalThis.requestIdleCallback
-            : null;
+      const ric = frameScheduler('requestIdleCallback');
       if (ric) {
         idleHandle = ric(runDeferred, { timeout: 500 });
       } else {
         idleTimer = setTimeout(runDeferred, 0);
       }
     };
-    const raf =
-      typeof window.requestAnimationFrame === 'function'
-        ? window.requestAnimationFrame.bind(window)
-        : typeof globalThis.requestAnimationFrame === 'function'
-          ? globalThis.requestAnimationFrame
-          : null;
-    const cancelRaf =
-      typeof window.cancelAnimationFrame === 'function'
-        ? window.cancelAnimationFrame.bind(window)
-        : typeof globalThis.cancelAnimationFrame === 'function'
-          ? globalThis.cancelAnimationFrame
-          : null;
+    const raf = frameScheduler('requestAnimationFrame');
+    const cancelRaf = frameScheduler('cancelAnimationFrame');
     let frame: number | null = null;
     let frameTimer: ReturnType<typeof setTimeout> | null = null;
     if (raf) {
@@ -187,13 +206,7 @@ function useSettingsWarmup(api: NonNullable<SettingsViewProps['api']>, open: boo
       if (frame !== null && cancelRaf) cancelRaf(frame);
       if (frameTimer !== null) clearTimeout(frameTimer);
       if (idleHandle !== null) {
-        const cancelRic =
-          typeof window.cancelIdleCallback === 'function'
-            ? window.cancelIdleCallback.bind(window)
-            : typeof globalThis.cancelIdleCallback === 'function'
-              ? globalThis.cancelIdleCallback
-              : null;
-        cancelRic?.(idleHandle);
+        frameScheduler('cancelIdleCallback')?.(idleHandle);
       }
       if (idleTimer !== null) clearTimeout(idleTimer);
     };
@@ -278,7 +291,9 @@ export const SettingsView = memo(function SettingsView({
   useEffect(() => onOpenNetworkProxyRequest(() => openCategory('system')), [openCategory]);
   const deviceCategory = category === 'display' || category === 'skin';
   useEffect(() => {
-    if (!open || getCachedCapabilitySettings(api)) return;
+    if (!open) return;
+    prefetchHarnessTools(api);
+    if (getCachedCapabilitySettings(api)) return;
     void preloadCapabilitySettings(api).catch(() => undefined);
   }, [open, api]);
 
@@ -385,6 +400,8 @@ export const SettingsView = memo(function SettingsView({
         event.preventDefault();
         event.stopPropagation();
         if (nestedDialog) {
+          // A dialog with its own Escape listener (the Connection dialogs) answers it itself.
+          if (nestedDialog.dataset.settingsNestedDialog === 'own-escape') return;
           // Close buttons carry data-settings-nested-close because their
           // aria-labels are localized ("Close…" only holds in English).
           nestedDialog.querySelector<HTMLButtonElement>('[data-settings-nested-close], [aria-label^="Close"]')?.click();
@@ -468,7 +485,7 @@ export const SettingsView = memo(function SettingsView({
             {remoteSettings && (
               <div className="mixdog-settings__rail-group" data-settings-group="device">
                 <div className="mixdog-settings__rail-group-label">
-                  <Smartphone aria-hidden="true" size={13} />
+                  <Smartphone aria-hidden="true" size={14} />
                   <span>{t('This device')}</span>
                 </div>
                 {DEVICE_SETTINGS_CATEGORIES.map(railButton)}
@@ -483,7 +500,7 @@ export const SettingsView = memo(function SettingsView({
               {visibleCategories.map((item, index) => (
                 <Fragment key={item.value}>
                   {item.group !== visibleCategories[index - 1]?.group && (
-                    <div className="mixdog-settings__rail-section">{t(item.group)}</div>
+                    <div className="mixdog-settings__rail-section">{settingsGroupLabel(item.group)}</div>
                   )}
                   {railButton(item)}
                 </Fragment>

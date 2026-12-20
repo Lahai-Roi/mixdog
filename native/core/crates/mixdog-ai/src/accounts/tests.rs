@@ -153,12 +153,44 @@ async fn blocks_cap_replace_per_model_and_a_free_reading_lifts_them() {
     let free = |used| QuotaWindowInput { label: "5H".into(), used_pct: Some(used), ..QuotaWindowInput::default() };
     s.record_usage(PROVIDER, ID_A, vec![free(100.0)]).await.unwrap();
     assert_eq!(s.accounts(PROVIDER).await.unwrap()[0].blocks().len(), 2, "a full meter lifts nothing");
+    s.record_usage(PROVIDER, ID_A, vec![free(99.74)]).await.unwrap();
+    let row = &s.accounts(PROVIDER).await.unwrap()[0];
+    assert_eq!(row.blocks().len(), 1, "a meter under 100% lifts the inferred block");
+    assert_eq!((row.blocks()[0].blocked_until, row.blocks()[0].blocked_reset), (far, Some(true)), "a refusal's named reset outlasts the lagging meter");
     s.record_usage(PROVIDER, ID_A, vec![free(10.0)]).await.unwrap();
     let row = &s.accounts(PROVIDER).await.unwrap()[0];
-    assert!(row.blocks().is_empty());
+    assert_eq!(row.blocks().len(), 1, "a reading that names no later cycle leaves the reset block");
+    let cycle = |reset_at| vec![QuotaWindowInput { label: "5H".into(), used_pct: Some(10.0), reset_at: Some(reset_at), ..QuotaWindowInput::default() }];
+    s.record_usage(PROVIDER, ID_A, cycle(far + 30_000)).await.unwrap();
+    assert_eq!(s.accounts(PROVIDER).await.unwrap()[0].blocks().len(), 1, "the same cycle read seconds apart keeps it");
+    s.record_usage(PROVIDER, ID_A, cycle(far + MAX_BLOCK_MS)).await.unwrap();
+    let row = &s.accounts(PROVIDER).await.unwrap()[0];
+    assert!(row.blocks().is_empty(), "a free reading of a later cycle lifts it");
     assert_eq!(row.usage.as_ref().unwrap().windows[0].used_pct, Some(10.0));
+    s.block(PROVIDER, ID_A, far, "", BlockOptions { reset: true, quota: true, server_scheduled: true, ..BlockOptions::default() }).await.unwrap();
     s.clear_quota_state(PROVIDER, ID_A).await.unwrap();
-    assert!(s.accounts(PROVIDER).await.unwrap()[0].usage.is_none());
+    let row = &s.accounts(PROVIDER).await.unwrap()[0];
+    assert!(row.usage.is_none() && row.blocks().is_empty(), "a hand-pick clears the reset block too");
+}
+#[tokio::test]
+async fn a_named_reset_holds_until_the_refused_window_reads_a_later_cycle_not_another_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(&dir);
+    s.register(PROVIDER, ID_A, "A", false).await.unwrap();
+    let reset_5h = s.now_ms() + 3_600_000;
+    let reset_7d = reset_5h + 4 * 86_400_000;
+    let model = "claude-sonnet-4-5";
+    s.block(PROVIDER, ID_A, reset_5h, model, BlockOptions { reset: true, quota: true, server_scheduled: true, ..BlockOptions::default() }).await.unwrap();
+    let reading = |five_reset, five_used| {
+        vec![
+            QuotaWindowInput { label: "5H".into(), used_pct: Some(five_used), reset_at: Some(five_reset), ..QuotaWindowInput::default() },
+            QuotaWindowInput { label: "7D".into(), used_pct: Some(40.0), reset_at: Some(reset_7d), ..QuotaWindowInput::default() },
+        ]
+    };
+    s.record_usage(PROVIDER, ID_A, reading(reset_5h + 30_000, 99.74)).await.unwrap();
+    assert_eq!(s.accounts(PROVIDER).await.unwrap()[0].blocks().len(), 1, "the lagging refused 5H window holds it though 7D resets later");
+    s.record_usage(PROVIDER, ID_A, reading(reset_5h + 5 * 3_600_000, 10.0)).await.unwrap();
+    assert!(s.accounts(PROVIDER).await.unwrap()[0].blocks().is_empty(), "a free 5H reading of a later cycle lifts it");
 }
 #[tokio::test]
 async fn a_withdrawn_go_cap_frees_the_full_meter_it_measured_but_not_an_independent_refusal() {

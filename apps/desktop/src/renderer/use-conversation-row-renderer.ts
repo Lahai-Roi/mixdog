@@ -66,6 +66,7 @@ import { ChildSurfacePeekLines, childSurfacePeeksAt, useChildSurfacePeeks } from
 import { desktopToolActivityTerminalRuns } from './transcript-tool-core';
 import { ConnectorChatCard } from './connector-card';
 import { HeightSeat } from './transcript-height-motion';
+import { paintsNothing } from './transcript-list-row-nodes';
 import { connectorCardIds } from './connectors-model';
 import { useRoomContacts } from './agent-room-parts';
 import { type AvatarMotionState, useArrivalPulse } from './avatar-motion';
@@ -550,6 +551,7 @@ function chatCopyText(rows: readonly TranscriptRowModel[], index: number, card: 
 /** Renders one transcript row with the pane's retry and disclosure scope. */
 export function useConversationRowRenderer({
   snapshot,
+  controlsBusy,
   disclosureScope,
   readOnly,
   transitioning,
@@ -560,6 +562,7 @@ export function useConversationRowRenderer({
   liveItems = settledItems,
   optimisticActivityStartedAt,
   submit,
+  resumeTurn,
   questionCard,
   agentMode = false,
   historyStart = false,
@@ -569,6 +572,8 @@ export function useConversationRowRenderer({
   /** The rows begin with the conversation's first message: no older history is left to load above them. */
   historyStart?: boolean;
   snapshot: Snapshot;
+  /** The live lane's busy, when the rows show another lane (held over the page's return): the rows' controls read it. */
+  controlsBusy?: boolean;
   disclosureScope: string;
   readOnly: boolean;
   transitioning: boolean;
@@ -583,14 +588,15 @@ export function useConversationRowRenderer({
   liveItems?: TranscriptItem[];
   optimisticActivityStartedAt: number;
   submit: (content: DesktopPromptContent, options?: DesktopSubmitOptions) => Promise<unknown>;
+  resumeTurn: (turnKey: string) => Promise<boolean | undefined>;
   /** The pending ask_user card; it renders in place of its tool call. */
   questionCard: ReactNode;
 }) {
-  const { retryTurn } = useConversationRetry(settledItems, settledTurnKeys, submit);
+  const { retryTurn } = useConversationRetry(settledItems, settledTurnKeys, submit, resumeTurn);
   const latestCompletion = liveItems[lastTurnEnd(liveItems)];
   const snapshotBusy = Boolean(snapshot.busy);
   const snapshotSessionId = String(snapshot.sessionId || '').trim();
-  const retryDisabled = snapshotBusy || transitioning;
+  const retryDisabled = (controlsBusy ?? snapshotBusy) || transitioning;
   const { label } = useRoomContacts(agentMode);
   // Sessions waiting for the user now: a wait report shows only for them.
   const waiting = useSessionAttentionIndex().needsUser;
@@ -669,12 +675,7 @@ export function useConversationRowRenderer({
   const turnLoop = useMemo(() => {
     const live = turnLoopOf(liveItems, liveLoop);
     const next =
-      settledItems === liveItems
-        ? live
-        : {
-            ends: new Map([...turnLoopOf(settledItems, liveLoop).ends, ...live.ends]),
-            liveStartedAt: live.liveStartedAt,
-          };
+      settledItems === liveItems ? live : { ends: new Map([...turnLoopOf(settledItems, liveLoop).ends, ...live.ends]) };
     const previous = turnLoopRef.current;
     if (previous && sameTurnLoop(previous, next)) return previous;
     turnLoopRef.current = next;
@@ -722,6 +723,8 @@ export function useConversationRowRenderer({
     latestRef.current.onOpenSettings(section);
   }, []);
 
+  // Per list of rows: the key of its last row that paints, but the working band and a turn's gap.
+  const tails = new WeakMap<readonly TranscriptRowModel[], string | undefined>();
   // Agent mode: a turn's visualize opens leave one card, a tile per tab, under
   // its last row, once the turn ends (transcript-visualize-card.tsx), above the turn's
   // changed-files line when the row has one.
@@ -737,9 +740,12 @@ export function useConversationRowRenderer({
         roomTyping: currentRoomTyping,
         asking: currentAsking,
       } = latestRef.current;
+      // Only the last row that paints reveals its text paced (conversation-support.tsx); worked out below, once per list.
+      let tailKey: string | undefined;
       const rowNode = (targetRow: TranscriptRowModel, seat?: TurnCardsSeat, dayDividerAt?: number): ReactNode => {
         const options: TranscriptRowNodeOptions = {
           dayDividerAt,
+          tail: targetRow.key === tailKey,
           turnCards: seat,
           quietTools: agentMode,
           disclosureScope,
@@ -786,9 +792,9 @@ export function useConversationRowRenderer({
           });
           const node = rowNode(targetRow, seat, dayDivider);
           const block = handoffBlock(targetRows, targetIndex);
-          // A round's connect card coming in place eases the row open to it.
+          // A round's connect card coming in place eases the row open to it; a round that paints nothing stays blank.
           const connectorSeat =
-            targetRow._tag === 'ToolActivity' && !readOnly
+            targetRow._tag === 'ToolActivity' && !readOnly && (connectorIds.length > 0 || !paintsNothing(node))
               ? createElement(HeightSeat, { motionKey: connectorIds.length }, connectorCards)
               : null;
           return connectorSeat || block ? createElement(Fragment, null, node, block, connectorSeat) : node;
@@ -808,6 +814,18 @@ export function useConversationRowRenderer({
           waiting,
         });
       };
+      if (tails.has(rows)) tailKey = tails.get(rows);
+      else {
+        for (let at = rows.length - 1; at >= 0; at -= 1) {
+          const candidate = rows[at];
+          if (candidate._tag === 'Thinking' || candidate._tag === 'TurnGap') continue;
+          // A call a quiet chat leaves out or a report a hand-off line shows paints nothing: no row comes after the text.
+          if (paintsNothing(renderRow(candidate, at, rows, { cards: null, placed: false }))) continue;
+          tailKey = candidate.key;
+          break;
+        }
+        tails.set(rows, tailKey);
+      }
       const { cards, visualized, revealed, carries, previewContext } = turnCards(rows, index, row, {
         settledItems: currentSettledItems,
         settledTurnKeys: currentSettledTurnKeys,
@@ -1027,7 +1045,7 @@ function agentChatRow(
   // is about the result, not the diff.
   const changes = row._tag === 'AssistantPart' || row._tag === 'Error' ? row.turnChanges : undefined;
   const showChanges = Boolean(changes) && seat.revealed !== false;
-  // A turn status row ("Response complete", compaction) shows nothing.
+  // A turn status row ("Worked for …", compaction) shows nothing.
   if (place?.side === 'hidden' && !showChanges) return null;
   if (showChanges) seat.placed = true;
   const line = showChanges ? createElement(Fragment, null, bubble, seat.cards) : bubble;

@@ -40,6 +40,8 @@ import {
 } from './use-remote-browser-stream';
 import { useRemoteBrowserTabs } from './use-remote-browser-tabs';
 import { browserTakeoverCovers } from './browser-takeover-input';
+import { sheetHoldsBrowserSurface } from './surface-slots';
+import { SHEET_BACK_EVENT } from './touch-gestures';
 import { stepZoom } from './zoom-range';
 import { useZoomBarVisible, zoomBarAction } from './zoom-bar-pref';
 import { t } from './i18n';
@@ -64,6 +66,8 @@ type TouchView = {
   panning(): boolean;
   fitted(): boolean;
   fit(): void;
+  /** The phone's double tap at client point (x, y): zoom in about it, or back out. */
+  toggle(x: number, y: number): void;
   press(): void;
 };
 
@@ -143,6 +147,8 @@ function useRemoteTouch({
     }
     return createPhoneTouchController({
       ...shared,
+      panning: () => gestureRef.current.panning(),
+      zoomToggle: (x, y) => gestureRef.current.toggle(x, y),
       screen: () => ({ width: window.innerWidth, height: window.innerHeight }),
       indicator: (x, y, radius) => dot(x, y, radius * 2),
     });
@@ -194,7 +200,8 @@ function useRemotePageInput({
       createRemoteBrowserInputQueue({
         send: async (input, order) => {
           // A host serving ordered input takes each control as it comes.
-          if (order && remoteWebrtcHost(api)) await api.remoteBrowserControlOrdered!(ownerSessionId, input, order);
+          if (order && remoteWebrtcHost(api) && api.remoteBrowserControlOrdered)
+            await api.remoteBrowserControlOrdered(ownerSessionId, input, order);
           else await api?.remoteBrowserControl?.(ownerSessionId, input);
         },
         pipelined: () => remoteWebrtcHost(api),
@@ -519,6 +526,17 @@ export const TOUCH_INDICATOR_MS = 450;
 /** `onDockClose` is given when the panel shows another session's page: it
  *  replaces the default close (the focused dock) with the viewer's own dock,
  *  and a tab ✕ then only dismisses the view, leaving the page's tab. */
+/** The host's extras (tabs, history, saved logins, import) appear only once the connected host advertises them; a
+ *  reconnect may reach another host, so each ready connection renders the pane again. */
+function useRerenderOnRemoteConnectionReady(): void {
+  const [, setConnectionEpoch] = useState(0);
+  useEffect(() => {
+    const ready = () => setConnectionEpoch((epoch) => epoch + 1);
+    window.addEventListener(REMOTE_CONNECTION_READY_EVENT, ready);
+    return () => window.removeEventListener(REMOTE_CONNECTION_READY_EVENT, ready);
+  }, []);
+}
+
 export default function RemoteBrowserPane({
   sessionId,
   active,
@@ -551,7 +569,6 @@ export default function RemoteBrowserPane({
   // The phone sheet takes the PC browser dock's structure (header row with the
   // tab strip, ⋯ and close); every other surface keeps the pane as it was.
   const phone = useMobileRemoteSurface();
-  const [, setConnectionEpoch] = useState(0);
   // The picture input maps through and zoom transforms: the WebRTC video
   // while it is shown, else the frame image; and the geometry that goes with it.
   const webrtcRef = useRef<ReturnType<typeof useRemoteWebrtc> | null>(null);
@@ -616,6 +633,9 @@ export default function RemoteBrowserPane({
 
   const tapRef = useRef(() => {});
   tapRef.current = () => {
+    // The phone raises its keyboard from its typing bar only: a focus once the
+    // page has answered comes outside the tap, where iOS opens no keyboard.
+    if (phone) return;
     const field = keyboardRef.current;
     if (!field || !browserTakeoverCovers(ownerSessionId, frameRef.current?.documentId ?? '')) return;
     // Already focused after the keyboard was dismissed: focus again to re-raise it.
@@ -628,6 +648,7 @@ export default function RemoteBrowserPane({
     panning: () => false,
     fitted: () => true,
     fit: () => {},
+    toggle: () => {},
     press: () => {},
   });
   const { inputQueue, input, touch, touchLost, resetDocumentInput, finishComposition } = useRemotePageInput({
@@ -663,9 +684,10 @@ export default function RemoteBrowserPane({
     ? {
         pinch: remoteView.pinch,
         pan: remoteView.pan,
-        panning: () => true,
+        panning: remoteView.zoomed,
         fitted: () => true,
         fit: () => {},
+        toggle: remoteView.toggle,
         press: finishComposition,
       }
     : {
@@ -680,6 +702,7 @@ export default function RemoteBrowserPane({
         panning: () => frameZoom.zoomRef.current > 1,
         fitted: () => frameZoom.zoomRef.current === 1,
         fit: () => frameZoom.zoom.set(1),
+        toggle: () => {},
         press: finishComposition,
       };
   // Geometry is the host's; a phone takes the page at its own size on open
@@ -724,19 +747,32 @@ export default function RemoteBrowserPane({
     [api, inputQueue]
   );
 
+  // The sheet holding this page asks before Back or its swipe closes it: while
+  // the shown page can go back, it goes back instead.
+  const paneRef = useRef<HTMLDivElement | null>(null);
+  const pageBack = useRef((): boolean => false);
+  pageBack.current = () => {
+    if (!phone || !active || failure || !frame?.canGoBack || frame.dialog) return false;
+    void control({ type: 'back' });
+    return true;
+  };
+  useEffect(() => {
+    const onSheetBack = (event: Event) => {
+      const pane = paneRef.current;
+      const sheet = event.target as Element | null;
+      if (pane && sheet && sheetHoldsBrowserSurface(sheet, pane) && pageBack.current()) event.preventDefault();
+    };
+    document.addEventListener(SHEET_BACK_EVENT, onSheetBack, true);
+    return () => document.removeEventListener(SHEET_BACK_EVENT, onSheetBack, true);
+  }, []);
+
   const go = (raw: string) => {
     setHistorySuggestions([]);
     if (newTab) void openTab(raw);
     else navigate(raw);
   };
 
-  // The host's extras (tabs, history, saved logins, import) appear only once
-  // the connected host advertises them; a reconnect may reach another host.
-  useEffect(() => {
-    const ready = () => setConnectionEpoch((epoch) => epoch + 1);
-    window.addEventListener(REMOTE_CONNECTION_READY_EVENT, ready);
-    return () => window.removeEventListener(REMOTE_CONNECTION_READY_EVENT, ready);
-  }, []);
+  useRerenderOnRemoteConnectionReady();
   const {
     newTab,
     setNewTab,
@@ -824,7 +860,7 @@ export default function RemoteBrowserPane({
   });
 
   return (
-    <div className="browser-pane browser-remote-pane" data-surface-active={active ? 'true' : 'false'}>
+    <div ref={paneRef} className="browser-pane browser-remote-pane" data-surface-active={active ? 'true' : 'false'}>
       {phone && (
         <RemotePhoneHeader
           streamId={streamId}
@@ -860,7 +896,7 @@ export default function RemoteBrowserPane({
             aria-label={t('Import from browser')}
             data-tooltip={t('Import from browser')}
           >
-            <Link2 size={15} />
+            <Link2 size={16} />
           </button>
         )}
         {!phone && (

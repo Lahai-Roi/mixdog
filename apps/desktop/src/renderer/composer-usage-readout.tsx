@@ -32,9 +32,6 @@ interface SessionUsageTotals {
   speedMs: number;
 }
 
-const MIN_LIVE_MS = 1500;
-const MIN_LIVE_TOKENS = 50;
-
 function count(value: unknown): number {
   const n = Number(value);
   return Number.isFinite(n) && n > 0 ? n : 0;
@@ -97,18 +94,31 @@ export function formatCompactTokens(value: number): string {
   return `${rounded}${COMPACT_UNITS[unit]}`;
 }
 
-/** The streaming call's rate (spinner.liveCall: its request's start time, the
- *  runtime's token estimate so far and the time of that sample), or null
- *  between calls and before MIN_LIVE_MS / MIN_LIVE_TOKENS. */
+/** The live rate while a turn runs: the output its calls were billed over their request time so far
+ *  (`spinner.turnSpeed`), hidden thinking and a tool's arguments counted. What a call streams arrives in bursts behind
+ *  its thinking, so its text times nothing; null until a call of the turn reported its usage, and once the turn ends. */
 export function liveTokensPerSecond(spinner: unknown): number | null {
   const record = asRecord(spinner);
   if (!record || record.active === false) return null;
-  const call = asRecord(record.liveCall);
-  if (!call) return null;
-  const tokens = count(call.outputTokens);
-  const ms = count(call.at) - count(call.startedAt);
-  if (tokens < MIN_LIVE_TOKENS || ms < MIN_LIVE_MS) return null;
-  return (tokens * 1000) / ms;
+  const speed = asRecord(record.turnSpeed);
+  const ms = count(speed?.ms);
+  const output = count(speed?.outputTokens);
+  return ms > 0 && output > 0 ? (output * 1000) / ms : null;
+}
+
+function liveSample(spinner: unknown) {
+  const record = asRecord(spinner);
+  if (!record || record.active === false) return null;
+  const speed = asRecord(record.turnSpeed);
+  return { outputTokens: speed?.outputTokens, ms: speed?.ms };
+}
+
+/** Whether two spinners carry the same live rate, the one part of them liveTokensPerSecond reads. */
+export function sameLiveSample(left: unknown, right: unknown): boolean {
+  const a = liveSample(left);
+  const b = liveSample(right);
+  if (!a || !b) return a === b;
+  return a.outputTokens === b.outputTokens && a.ms === b.ms;
 }
 
 /** What a readout item draws before its value: a lucide icon, a small red
@@ -128,6 +138,8 @@ export interface ReadoutItem {
   /** The widest `text` / `word` a changing value takes: the line's form is
    *  chosen against these, so a value ticking by never flips it. */
   fit?: { text: string; word: string };
+  /** The value is drawn in the room of `fit`, so its changing never moves the items beside it. */
+  steady?: boolean;
 }
 
 interface ReadoutParts {
@@ -140,6 +152,10 @@ interface ReadoutParts {
 export function formatHitPercent(share: number): string {
   return `${(share * 100).toFixed(1)}%`;
 }
+
+/** The widest total formatCompactTokens draws and the widest share formatHitPercent draws, as the line reserves them. */
+const WIDEST_TOKENS = '000.0M';
+const WIDEST_PERCENT = '000.0%';
 
 /** One coin, face on: tokens. */
 export const Coin = createLucideIcon('coin', [
@@ -169,8 +185,20 @@ export function cacheHitReadoutItem(percent: string): ReadoutItem {
   };
 }
 
-/** The readout's three items, null where there is no data. `liveSpeed`
- *  replaces the session speed while a call streams. */
+/** The composer line's parts: the total and the share counted at the widest figure they draw, so one growing mid-turn
+ *  never tips the PC composer into its card (useOneLineOverflow reads the line's worded width). */
+export function composerReadoutParts(usage: SessionUsageTotals | null, liveSpeed: number | null = null): ReadoutParts {
+  const parts = usageReadoutParts(usage, liveSpeed);
+  const { total, hit } = parts;
+  return {
+    ...parts,
+    total: total && { ...total, fit: { text: WIDEST_TOKENS, word: tokensReadoutItem(WIDEST_TOKENS).word } },
+    hit: hit && { ...hit, fit: { text: WIDEST_PERCENT, word: cacheHitReadoutItem(WIDEST_PERCENT).word } },
+  };
+}
+
+/** The readout's three items, null where there is no data. `liveSpeed` (the running turn's billed output over its calls'
+ *  request time) replaces the session speed once a call of the turn is billed, until the turn ends. */
 export function usageReadoutParts(usage: SessionUsageTotals | null, liveSpeed: number | null = null): ReadoutParts {
   const total = totalTokens(usage);
   const speed = liveSpeed ?? outputTokensPerSecond(usage);
@@ -187,6 +215,7 @@ export function usageReadoutParts(usage: SessionUsageTotals | null, liveSpeed: n
           label: t('Output speed {{speed}}', { speed: `${speedValue} tok/s` }),
           word: `${speedValue} tok/s`,
           fit: { text: `${widestSpeed}/s`, word: `${widestSpeed} tok/s` },
+          steady: true,
         }
       : null,
     hit: hit === null ? null : cacheHitReadoutItem(formatHitPercent(hit)),
@@ -207,8 +236,8 @@ export function costReadoutItem(cost: string): ReadoutItem {
  *  with its cache hit (0.0% until a cache read lands), and the session's
  *  estimated cost after it where the row has the room. The cost is the first
  *  to go: the worded line without it comes before any icon form. */
-export function usageWithCostVariants(snapshot: Snapshot): ReadoutItem[][] {
-  const parts = usageReadoutParts(sessionUsageTotals(snapshot.stats), liveTokensPerSecond(snapshot.spinner));
+export function usageWithCostVariants(snapshot: Snapshot, liveSpeed: number | null = null): ReadoutItem[][] {
+  const parts = usageReadoutParts(sessionUsageTotals(snapshot.stats), liveSpeed);
   if (parts.total && !parts.hit) parts.hit = cacheHitReadoutItem(formatHitPercent(0));
   const variants = readoutVariants(parts);
   const usd = Number(asRecord(snapshot.stats)?.costUsd);
@@ -335,7 +364,13 @@ function ReadoutItems({ items }: { items: ReadoutItem[] }): ReactNode {
   return items.map((item) => (
     <span key={item.label} className="composer-readout-item" role="img" title={item.label} aria-label={item.label}>
       <ReadoutMark icon={item.icon} />
-      {item.text}
+      {item.steady && item.fit ? (
+        <span className="composer-readout-steady" data-fit={item.fit.text}>
+          {item.text}
+        </span>
+      ) : (
+        item.text
+      )}
       {item.separator ? (
         <span className="composer-readout-sep" aria-hidden="true">
           ·
@@ -509,8 +544,9 @@ export function FittedReadout({
 
 /** Muted icon + value items; a click opens the Usage view. */
 export function ComposerUsageReadout({ snapshot, onOpenUsage }: { snapshot: Snapshot; onOpenUsage(): void }) {
+  const liveSpeed = liveTokensPerSecond(snapshot.spinner);
   const variants = readoutVariants(
-    usageReadoutParts(sessionUsageTotals(snapshot.stats), liveTokensPerSecond(snapshot.spinner)),
+    composerReadoutParts(sessionUsageTotals(snapshot.stats), liveSpeed),
     KEEP_ORDER,
     DISPLAY_ORDER,
     { iconOnly: true }

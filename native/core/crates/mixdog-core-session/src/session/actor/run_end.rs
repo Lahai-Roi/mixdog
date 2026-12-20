@@ -94,6 +94,7 @@ impl SessionActor {
                         == Some(mixdog_agent::agent_tool::flow::worker_turns::COMPACT_FAILED_FAILURE)
             ),
             queued: self.queue_starts_unasked(),
+            submissions: slot.work.submissions.clone(),
         };
         // A worker's turn hears the final result first (`onTerminalResult`), then its outcome.
         // The outcome follows once the turn settled, as `askSession` returns after `runTurn`.
@@ -178,6 +179,7 @@ impl SessionActor {
         // `upsertLeadSession`: the workspace released, the lead's pool row goes idle; a worker's row takes the turn's end.
         self.deps.turn_starts.turn_settled(&self.id);
         self.side_asks.turn_ended(matches!(outcome, RunOutcome::Completed(_)));
+        self.arm_idle_prep();
         // `completeTurn`'s `setSession(mgr.getSession(...))` (`turn-settle.mjs:38`) re-installs the session through
         // `adoptSession`, whose `syncSessionCompaction` drops the resolved buffer the pre-send checks wrote and
         // follows the saved settings: a completed turn only.
@@ -259,7 +261,10 @@ impl SessionActor {
             self.late_turn_changes.clear();
         }
         let changes = changes.or(late);
-        let turn_loop = self.close_loop(&turn, self.deps.clock.now_ms());
+        // A wait on the person the run ended in (its requests were just taken) closes with it.
+        let ended_at = self.deps.clock.now_ms();
+        slot.paused.close(ended_at);
+        let turn_loop = self.close_loop(&turn, ended_at);
         match error {
             Some(error) => {
                 // `transcriptMeta` carries the turn's `completionVerb` (`beginTurn`), which the failure's end and completion name.
@@ -276,6 +281,7 @@ impl SessionActor {
                         .filter(|typed| slot.last_model.as_ref().is_some_and(|last| last.iid == typed.iid))
                         .or(slot.last_model.as_ref()),
                     started_at: slot.started_at,
+                    paused_ms: slot.paused.total,
                     turn_loop,
                     transcript: &transcript,
                     live: &mut slot.live,
@@ -310,6 +316,7 @@ impl SessionActor {
                         route_meta: &slot.route_meta,
                         last: slot.last_model.as_ref(),
                         started_at: slot.started_at,
+                        paused_ms: slot.paused.total,
                         turn_loop,
                         transcript: &slot.transcript,
                         live: &mut slot.live,
@@ -362,35 +369,9 @@ impl SessionActor {
             let record = Record::Run(RunRecord { rid: id(turn.as_str()), phase, attribution: None, attempt: None, end: None, at: Some(at), op: None, detail });
             // The settle's stamps are accepted before the record that ends the turn: Node writes the session record before it
             // reports the turn finished, so a list read after `turn/completed` already shows the stamped activity.
-            if completed {
-                // `ask-turn-settle.mjs:132-139`: the completed turn stamps the record's activity,
-                // and from this turn on an owner close of the session is recorded on it
-                // (`resumableAfterReap`).
-                let mut set = serde_json::Map::new();
-                set.insert("updatedAt".into(), json!(at));
-                set.insert("lastUsedAt".into(), json!(at));
-                set.insert("closeProvenance".into(), json!(1));
-                set.insert("lastTurnCompletedAt".into(), json!(at));
-                // `session.turnCoverage = turnToken` (`ask-turn-settle.mjs`). The loop's last iteration and
-                // the session's tool-call total are written by each model call (`persistIterationMetrics`).
-                set.insert("turnCoverage".into(), json!(turn.as_str()));
-                let meta = Record::Meta(MetaRecord { op: None, change: Slot::Inline(HeaderChange { set, ..Default::default() }) });
-                self.coverage = Some(self.accept_record_entry(meta, Class::Control, Display::None, Vec::new(), Vec::new()));
-            } else {
-                // A cancelled or failed turn is finalized too: `session.turnCoverage = turnCheckpointToken`
-                // (`ask-turn-failure.mjs:185`), and nothing else of the settle's stamps.
-                let mut set = serde_json::Map::new();
-                set.insert("turnCoverage".into(), json!(turn.as_str()));
-                // A cancelled turn is finalized through the close snapshot (`finalizeCancelledTurn` ->
-                // `prepareCloseSnapshot`, `ask-turn-failure.mjs:129`), which stamps the record's activity
-                // (`ask-turn-state.mjs:256-257`): a Stopped thread's row has `activityAt` = `updatedAt`.
-                if phase == RunPhase::Interrupted {
-                    set.insert("updatedAt".into(), json!(at));
-                    set.insert("lastUsedAt".into(), json!(at));
-                }
-                let meta = Record::Meta(MetaRecord { op: None, change: Slot::Inline(HeaderChange { set, ..Default::default() }) });
-                self.coverage = Some(self.accept_record_entry(meta, Class::Control, Display::None, Vec::new(), Vec::new()));
-            }
+            let set = turn_end_stamps(&turn, phase, at);
+            let meta = Record::Meta(MetaRecord { op: None, change: Slot::Inline(HeaderChange { set, ..Default::default() }) });
+            self.coverage = Some(self.accept_record_entry(meta, Class::Control, Display::None, Vec::new(), Vec::new()));
             // `clearTurnCheckpoint` once the terminal save landed: the draft goes with nothing left to recover. Until it goes,
             // a value marked meanwhile is taken out of it, as while the run streamed.
             if slot.journal.written() {
@@ -481,6 +462,7 @@ impl SessionActor {
         let facts = super::super::failure_record::Facts {
             raw: failed.transcript,
             started_at: failed.started_at,
+            paused_ms: failed.paused_ms,
             now,
             attempt_id: new_id(),
             route: super::super::failure_record::Route { provider: &provider, model: &model },
@@ -591,6 +573,7 @@ impl SessionActor {
         let facts = super::super::failure_record::Facts {
             raw: &raw,
             started_at: done.started_at,
+            paused_ms: done.paused_ms,
             now,
             attempt_id: new_id(),
             route: super::super::failure_record::Route { provider: "", model: "" },
@@ -660,5 +643,52 @@ impl SessionActor {
             route_provider: route("provider"),
             route_model: route("model"),
         }
+    }
+}
+
+/// The header stamps a turn's end accepts before its run record.
+fn turn_end_stamps(turn: &TurnId, phase: RunPhase, at: i64) -> serde_json::Map<String, Value> {
+    let mut set = serde_json::Map::new();
+    if phase == RunPhase::Completed {
+        // `ask-turn-settle.mjs:132-139`: the completed turn stamps the record's activity,
+        // and from this turn on an owner close of the session is recorded on it
+        // (`resumableAfterReap`).
+        set.insert("updatedAt".into(), json!(at));
+        set.insert("lastUsedAt".into(), json!(at));
+        set.insert("closeProvenance".into(), json!(1));
+        set.insert("lastTurnCompletedAt".into(), json!(at));
+        // `session.turnCoverage = turnToken` (`ask-turn-settle.mjs`). The loop's last iteration and
+        // the session's tool-call total are written by each model call (`persistIterationMetrics`).
+        set.insert("turnCoverage".into(), json!(turn.as_str()));
+        return set;
+    }
+    // A cancelled or failed turn is finalized too: `session.turnCoverage = turnCheckpointToken`
+    // (`ask-turn-failure.mjs:185`), and nothing else of the settle's stamps.
+    set.insert("turnCoverage".into(), json!(turn.as_str()));
+    // A cancelled turn is finalized through the close snapshot (`finalizeCancelledTurn` ->
+    // `prepareCloseSnapshot`, `ask-turn-failure.mjs:129`), which stamps the record's activity
+    // (`ask-turn-state.mjs:256-257`): a Stopped thread's row has `activityAt` = `updatedAt`.
+    if phase == RunPhase::Interrupted {
+        set.insert("updatedAt".into(), json!(at));
+        set.insert("lastUsedAt".into(), json!(at));
+    }
+    set
+}
+
+#[cfg(test)]
+mod turn_end_stamps_tests {
+    use super::*;
+
+    /// A completed turn stamps its activity, close provenance and coverage; a stopped one its coverage and activity; a
+    /// failed one its coverage alone.
+    #[test]
+    fn each_outcome_stamps_its_own_fields() {
+        let turn = TurnId::from("turn-1".to_owned());
+        assert_eq!(
+            Value::Object(turn_end_stamps(&turn, RunPhase::Completed, 7)),
+            json!({ "updatedAt": 7, "lastUsedAt": 7, "closeProvenance": 1, "lastTurnCompletedAt": 7, "turnCoverage": "turn-1" })
+        );
+        assert_eq!(Value::Object(turn_end_stamps(&turn, RunPhase::Interrupted, 7)), json!({ "turnCoverage": "turn-1", "updatedAt": 7, "lastUsedAt": 7 }));
+        assert_eq!(Value::Object(turn_end_stamps(&turn, RunPhase::Failed, 7)), json!({ "turnCoverage": "turn-1" }));
     }
 }

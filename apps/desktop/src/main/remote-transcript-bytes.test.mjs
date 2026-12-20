@@ -47,3 +47,20 @@ test('desktop-support still exports what moved to shared, unchanged', () => {
   assert.equal(support.REMOTE_TRANSCRIPT_TAIL_BYTES, shared.REMOTE_TRANSCRIPT_TAIL_BYTES);
   assert.equal(support.normalizedProviderModels, shared.normalizedProviderModels);
 });
+
+test('a message row is serialized only when its size is first read, and once', () => {
+  let serialized = 0;
+  const item = { kind: 'assistant', id: 'm1', text: 'hello', meta: {
+      toJSON: () => {
+        serialized += 1;
+        return 'meta';
+      },
+    },
+  };
+  const projected = remoteTranscriptRow(item, false);
+  assert.equal(serialized, 0, 'projection serializes nothing');
+  assert.equal(projected.bytes, Buffer.byteLength(JSON.stringify({ ...item, meta: 'meta' }), 'utf8'));
+  assert.equal(serialized, 1, 'the first read serializes it');
+  void projected.bytes;
+  assert.equal(serialized, 1, 'a later read does not');
+});

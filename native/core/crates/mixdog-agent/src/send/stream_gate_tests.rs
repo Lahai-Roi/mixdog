@@ -162,6 +162,7 @@ async fn gate_reads(steps: Vec<Step>) -> Vec<(&'static str, bool)> {
         notify: None,
         review: None,
         harness: Default::default(),
+        background: None,
     };
     let config = RunConfig::new(ThreadId::from("t-gate"), TurnId::from("r-gate"), "test-model");
     let run = Run::new(

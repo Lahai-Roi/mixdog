@@ -135,8 +135,15 @@ impl SessionStats {
         self.latest_cache_write = cache_write;
         self.latest_prompt = prompt;
         self.cost_usd += num(usage, "costUsd");
-        let known = usage.get("promptKnown") != Some(&Value::Bool(false));
         self.folded = true;
+        self.fold_readout(usage)
+    }
+
+    /// A model call's share of the readout totals alone (`foldUsageReadout`): a compaction's summary call counts there, as the
+    /// session record's totals and the usage ledger count it, and leaves the latest call's figures to the conversation's calls.
+    /// Returns whether the call's prompt was measured.
+    pub(crate) fn fold_readout(&mut self, usage: &Value) -> bool {
+        let known = usage.get("promptKnown") != Some(&Value::Bool(false));
         let mut readout = self.readout.take().unwrap_or_else(Readout::fresh);
         if known {
             let (cached, cache_write) = (positive(usage, "deltaCachedRead"), positive(usage, "deltaCacheWrite"));
@@ -201,6 +208,11 @@ impl SessionStats {
     /// The spinner counts whole non-negative tokens, so a fraction or a net negative total reads as its floor or 0.
     pub(crate) fn tokens(&self) -> (u64, u64) {
         (self.input.max(0.0) as u64, self.output.max(0.0) as u64)
+    }
+
+    /// The readout's speed sums: the timed output and its request time (`requestOutputTokens`, `requestMs`).
+    pub(crate) fn speed_sums(&self) -> (f64, f64) {
+        self.readout.as_ref().map_or((0.0, 0.0), |readout| (readout.request_output_tokens, readout.request_ms))
     }
 
     /// `state.stats` as the session publishes it, with the closed turns counted by the session (`stats.turns`).
@@ -308,6 +320,28 @@ mod tests {
         assert_eq!(SessionStats::opened(None).json(0)["usageReadout"], Value::Null);
     }
 
+    /// The speed is the billed output over the request time of the same calls. A call whose output arrived in one late burst
+    /// (87 tokens within 37 ms of a 7 s request) reads 12.4 tok/s, not thousands, and a stored record carrying a time
+    /// measured from the first output goes on from its request sums.
+    #[test]
+    fn the_speed_is_the_billed_output_over_request_time() {
+        let burst = json!({ "deltaInput": 1000, "deltaOutput": 87, "deltaPrompt": 1000, "requestMs": 7000, "generationMs": 37, "ts": 5 });
+        let mut stats = SessionStats::default();
+        stats.fold(&burst);
+        assert_eq!(stats.speed_sums(), (87.0, 7000.0));
+        let readout = stats.json(1)["usageReadout"].clone();
+        assert_eq!((readout["requestOutputTokens"].clone(), readout["requestMs"].clone()), (json!(87), json!(7000)));
+        assert_eq!(mixdog_agent::compact::pressure::fold_usage_readout(None, &burst, burst.get("requestMs")), readout);
+        let stored = json!({
+            "input": 671, "cacheRead": 7936, "cacheWrite": 0, "output": 86, "requestOutputTokens": 86, "requestMs": 7147,
+            "generationOutputTokens": 86, "generationMs": 5000,
+        });
+        let mut stats = SessionStats::opened(Some(&stored));
+        assert_eq!(stats.speed_sums(), (86.0, 7147.0));
+        stats.fold(&burst);
+        assert_eq!(stats.speed_sums(), (173.0, 14_147.0));
+    }
+
     /// An agent's report of its context between model calls moves the context's reading and nothing else: the totals and
     /// the latest call's figures stay as the last call left them.
     #[test]
@@ -327,6 +361,33 @@ mod tests {
         }
         assert_eq!(a, b);
         assert_eq!(after["latestInputTokens"], json!(1200));
+    }
+
+    /// A compaction's summary call joins the readout's totals and speed with its request time, as the session record and the
+    /// usage ledger count it, and leaves the conversation's latest call and context reading alone.
+    #[test]
+    fn a_compaction_summary_counts_in_the_readout_with_its_request_time() {
+        let mut stats = SessionStats::default();
+        stats.fold(&json!({ "deltaInput": 1000, "deltaOutput": 100, "deltaPrompt": 1000, "contextPromptTokens": 1000, "requestMs": 1000, "ts": 5 }));
+        let summary = super::super::live_rows::compact_usage_delta(
+            "s",
+            &super::super::run::CompactUsageReport {
+                iteration: 2,
+                usage: mixdog_core_api::domain::provider::Usage { input_tokens: 400, output_tokens: 300, ..Default::default() },
+                reasoning_tokens: None,
+                reasoning_tokens_complete: false,
+                input_excludes_cache: false,
+                request_ms: 2000,
+            },
+            6,
+        );
+        stats.fold_readout(&summary);
+        let json = stats.json(1);
+        assert_eq!(
+            json["usageReadout"],
+            json!({ "input": 1400, "cacheRead": 0, "cacheWrite": 0, "output": 400, "requestOutputTokens": 400, "requestMs": 3000 })
+        );
+        assert_eq!((json["latestOutputTokens"].clone(), json["currentContextTokens"].clone()), (json!(100), json!(1000)));
     }
 
     /// `num()` is `Number(v)` with a finite check: a numeric string, a fraction and a negative delta are

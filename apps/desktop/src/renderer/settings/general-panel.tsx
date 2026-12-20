@@ -28,6 +28,11 @@ import { ComposerStyleGroup } from './composer-style-preview';
 import { record } from '../record-utils';
 import { getStartupView, setStartupView, subscribeStartupView, type StartupView } from '../startup-view-preference';
 import { getTimeFormat, setTimeFormat, subscribeTimeFormat, type TimeFormat } from '../time-format-preference';
+import {
+  setToolActivityExpansion,
+  type ToolActivityExpansion,
+  useStoredToolActivityExpansion,
+} from '../tool-activity-expansion';
 import { isNativeDesktopWindow, isRemoteBrowserRenderer, isRemoteHostRenderer } from '../remote-ui-projection';
 import {
   getSidePanelMode,
@@ -43,7 +48,7 @@ import { setSessionTabMode, useSessionTabMode } from '../session-tab-mode';
 import { useMobileRemoteSurface } from '../mobile-surface';
 import { followHostDisplay } from '../host-display-sync';
 import { ActionButton, AutoSaveRow, Group, ResourceRow, SelectRow, ToggleRow } from './capability-controls';
-import { label, rows, type PanelContext } from './capability-data';
+import { label, rows, type PanelContext, sectionError } from './capability-data';
 import { ImportConversationsDialog } from './import-conversations-dialog';
 import { SessionRetentionSettings } from './session-retention-settings';
 import { AutoCleanupSetting } from './auto-cleanup-setting';
@@ -277,6 +282,38 @@ function SessionTabModeChoice({ pending }: Pick<PanelContext, 'pending'>) {
   );
 }
 
+function toolActivityExpansionOptions(): ReadonlyArray<{ value: ToolActivityExpansion; label: string }> {
+  return [
+    { value: 'collapsed', label: t('Collapsed') },
+    { value: 'commands', label: t('Commands and edits') },
+    { value: 'all', label: t('Everything') },
+  ];
+}
+
+function ToolActivityExpansionGroup({ pending }: Pick<PanelContext, 'pending'>) {
+  const value = useStoredToolActivityExpansion();
+  return (
+    <Group title={t('Tool activity')}>
+      <SelectRow
+        title={t('Expand tool activity')}
+        value={value}
+        disabled={Boolean(pending)}
+        options={toolActivityExpansionOptions()}
+        onChange={(next) => setToolActivityExpansion(next as ToolActivityExpansion)}
+      />
+    </Group>
+  );
+}
+
+function ConversationGroup({ pending }: Pick<PanelContext, 'pending'>) {
+  return (
+    <Group title={t('Conversation')}>
+      <QuestionConfirmToggle pending={pending} />
+      <NextMessageSuggestionToggle pending={pending} />
+    </Group>
+  );
+}
+
 export function DisplayPanel({ pending }: PanelContext) {
   const remoteSurface = isRemoteHostRenderer();
   const hostApi = desktopBridge<Partial<DesktopApi>>();
@@ -307,10 +344,9 @@ export function DisplayPanel({ pending }: PanelContext) {
         {!remoteSurface && <MarkdownDefaultViewChoice pending={pending} />}
       </Group>
       <ComposerStyleGroup pending={pending} />
-      <Group title={t('Conversation')}>
-        <QuestionConfirmToggle pending={pending} />
-        <NextMessageSuggestionToggle pending={pending} />
-      </Group>
+      {/* Over remote access General is the PC's page; these stay with this device's settings. */}
+      {remoteSurface && <ConversationGroup pending={pending} />}
+      <ToolActivityExpansionGroup pending={pending} />
     </>
   );
 }
@@ -370,10 +406,6 @@ function ImportConversationsRow({ pending }: Pick<PanelContext, 'pending'>) {
 export function GeneralPanel({ data, pending, run }: PanelContext) {
   const remoteSurface = isRemoteHostRenderer();
   const profile = record(data.profile);
-  const languageOptions = rows(profile.languages).map((entry) => ({
-    value: String(entry.id || entry.value || 'system'),
-    label: t(label(entry)),
-  }));
   const experienceLevelOptions = rows(profile.experienceLevels).map((entry) => ({
     value: String(entry.id || entry.value || ''),
     label: t(label(entry)),
@@ -391,13 +423,6 @@ export function GeneralPanel({ data, pending, run }: PanelContext) {
           onSave={(title) => void run('setProfile', [{ title }])}
         />
         <SelectRow
-          title={t('Language')}
-          value={String(profile.language || 'system')}
-          disabled={busy}
-          options={languageOptions}
-          onChange={(language) => void run('setProfile', [{ language }])}
-        />
-        <SelectRow
           title={t('Experience level')}
           value={String(profile.experienceLevel || '')}
           disabled={busy}
@@ -405,6 +430,7 @@ export function GeneralPanel({ data, pending, run }: PanelContext) {
           onChange={(experienceLevel) => void run('setProfile', [{ experienceLevel }])}
         />
       </Group>
+      {!remoteSurface && <ConversationGroup pending={pending} />}
       {!remoteSurface && (
         <Group>
           <ImportConversationsRow pending={pending} />
@@ -427,7 +453,7 @@ export function GeneralPanel({ data, pending, run }: PanelContext) {
  *  worktrees have their own page (worktrees-panel.tsx). */
 export function WorkPanel({ data, pending, run }: PanelContext) {
   const webSearchModule = record(record(data.toolModules).webSearch);
-  const rawInstructionFiles = record(data.toolModules).instructionFiles;
+  const rawInstructionFiles = sectionError(data, 'toolModules') ? '' : record(data.toolModules).instructionFiles;
   const instructionFilesMode = ['all', 'agents', 'claude', 'off'].includes(String(rawInstructionFiles))
     ? String(rawInstructionFiles)
     : 'off';

@@ -190,7 +190,6 @@
      clearly reads as the drag zone. */
   background: var(--mx-window-band);
   box-shadow: none;
-  cursor: grab;
   -webkit-app-region: no-drag;
 }
 /* Crossover floor: the ACTIVE tab stops at the width that still
@@ -285,22 +284,16 @@
   }
 }
 /* Tab DnD: the source tab stays in
-   place; a text-only ghost label rides the cursor and a 2px accent border
-   marks the insertion index between tabs (drop-target-left/right). */
+   place, dimmed (data-reordering); a text-only ghost label rides the cursor and the shared column drop
+   line (drag-feedback.css) marks the insertion index between tabs
+   (drop-target-left/right). */
 .workspace-tab.dragging {
   cursor: grabbing;
 }
 .workspace-tab.drop-target-left::after,
 .workspace-tab.drop-target-right::before {
-  content: "";
-  position: absolute;
   top: 0;
   height: 100%;
-  width: 8px;
-  /* 2px accent line centred in the box with an 8px dot at its top end. */
-  background:
-    radial-gradient(circle 4px at 4px 4px, var(--mx-accent) 98%, transparent) top / 8px 8px no-repeat,
-    linear-gradient(var(--mx-accent), var(--mx-accent)) center / 2px 100% no-repeat;
   pointer-events: none;
   z-index: 11;
 }
@@ -343,9 +336,6 @@
   z-index: 1000;
   margin: 0;
   pointer-events: none;
-}
-.workspace-tab:active {
-  cursor: grabbing;
 }
 /* Hover lifts only the plate; the label keeps its idle ink rather than
    jumping to the selection's full ink. */
@@ -613,12 +603,10 @@
   border-radius: var(--mx-radius-sm);
   background: transparent;
 }
-/* Same lucide mark as the strip's +: 18px @ stroke 2 draws a 10.5px cross on
-   a 1.5px line in ONE ink, and it sits on the cell centre with no optical
-   lift. */
+/* The tab close is the small tier: 20px box, 14px cross, 3px radius. */
 .workspace-tab-close svg {
-  width: 16px;
-  height: 16px;
+  width: 14px;
+  height: 14px;
 }
 .workspace-tab-close > :is(.codicon, .workspace-tab-dirty-glyph) {
   position: relative;

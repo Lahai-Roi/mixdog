@@ -8,7 +8,7 @@ import { isMarkdownPage, type MarkdownPageItem, type MarkdownUnit, publishedPage
 import { renderedFallbackCode } from './MarkdownSourceFallback';
 import { containsMarkdownMath, readCachedStreamingMarkdownAst, syncMarkdownParser } from './markdown-worker-client';
 import { extractPastedTextMarkers, sentPastes, storedPasteRead } from './transcript-attachments';
-import { isVisibleTranscriptItem, SENT_PASTE_PREVIEW_LINES, userTranscriptDisplayText } from './transcript-row';
+import { isVisibleTranscriptItem, sentPastePreview, userTranscriptDisplayText } from './transcript-row';
 import type { TranscriptRowModel } from './transcript-rows';
 
 /** A row that holds the query. `index` is the row's place in the rows it was found in, read at once and never kept. */
@@ -72,15 +72,6 @@ interface PromptText {
   readonly waiting: readonly string[];
 }
 
-function splitPreviewLines(text: string, maxLines: number): readonly [string, string] {
-  let pos = -1;
-  for (let count = 0; count < maxLines; count += 1) {
-    pos = text.indexOf('\n', pos + 1);
-    if (pos < 0) return [text, ''];
-  }
-  return [text.slice(0, pos), text.slice(pos + 1)];
-}
-
 function userText(item: TranscriptItem, session: string): PromptText {
   const pastes = sentPastes(item, session);
   const { text, chips } = extractPastedTextMarkers(userTranscriptDisplayText(item));
@@ -89,9 +80,9 @@ function userText(item: TranscriptItem, session: string): PromptText {
   for (const index of chips.keys()) {
     const pasted = pastes[index]?.text ?? '';
     if (!pasted) continue;
-    const [head, tail] = splitPreviewLines(pasted, SENT_PASTE_PREVIEW_LINES);
+    const { head, rest } = sentPastePreview(pasted);
     shown.push(head);
-    folded.push(tail);
+    folded.push(rest ?? '');
   }
   const waiting = pastes.filter((paste) => paste.text === undefined && paste.id).map((paste) => paste.id);
   return { text: { shown: foldCase(shown.join('\n')), folded: foldCase(folded.join('\n')) }, waiting };
@@ -120,7 +111,10 @@ function replyText(markdown: string): string | null {
 
 /** The text a live reply's tree shows, without what it shows as written until a parse places it (markdown-document.ts's
  *  source runs): their markup is not yet what the reply renders. */
-function collectRenderedText(node: HastNode & { tagName?: string; properties?: { className?: unknown } }, out: string[]) {
+function collectRenderedText(
+  node: HastNode & { tagName?: string; properties?: { className?: unknown } },
+  out: string[]
+) {
   if (node.type === 'text') out.push(node.value ?? '');
   const className = node.properties?.className;
   if (node.tagName === 'span' && Array.isArray(className) && className.includes('markdown-source')) return;
@@ -222,7 +216,7 @@ function rowText(row: TranscriptRowModel, sources: FindSources, needle?: string)
     prompts?.set(row, made);
     return made.text;
   }
-  const reply = row._tag === 'AssistantPart' ? ((row.live && sources.live?.(row.item.id)) || row.item) : null;
+  const reply = row._tag === 'AssistantPart' ? (row.live && sources.live?.(row.item.id)) || row.item : null;
   const source = reply ?? row;
   const held = sources.reading?.rowTexts.get(source);
   if (held) return held;

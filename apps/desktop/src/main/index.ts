@@ -202,6 +202,7 @@ import {
   normalizeRendererFollowReleaseDiagnostic,
   normalizeRendererFollowRearmDiagnostic,
   normalizeRendererLongTaskDiagnostic,
+  normalizeRendererScrollJumpDiagnostic,
   normalizeRendererWhatsNewDiagnostic,
   normalizeRendererViewChangeDiagnostic,
   normalizeRendererViewObservedDiagnostic,
@@ -2476,6 +2477,11 @@ function rendererDiagnosticListener(
     const followRearm = normalizeRendererFollowRearmDiagnostic(payload);
     if (followRearm) {
       diagnostics?.write('renderer-follow-rearm', followRearm);
+      return;
+    }
+    const scrollJump = normalizeRendererScrollJumpDiagnostic(payload);
+    if (scrollJump) {
+      diagnostics?.write('renderer-scroll-jump', scrollJump);
       return;
     }
     const whatsNew = normalizeRendererWhatsNewDiagnostic(payload);

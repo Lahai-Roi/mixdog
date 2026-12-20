@@ -832,6 +832,7 @@ mod tests {
                 notify: None,
                 review: None,
                 harness: Default::default(),
+                background: None,
             },
             gate,
             hooks: Some(Arc::new(Witness(seen.clone()))),
@@ -1170,6 +1171,7 @@ mod tests {
                 notify: None,
                 review: None,
                 harness: Default::default(),
+                background: None,
             },
             gate: Arc::new(Witness(seen.clone())),
             hooks: None,
@@ -1248,6 +1250,15 @@ mod tests {
     /// A turn's calls over the one tool `work` ([`Starts`], as `spec`), whose reports reach `sink`; with how many of its
     /// runs started, and what lets them all go.
     fn reporting(sink: Arc<MockExecutions>, spec: ToolSpec) -> (HandedCalls, tokio::sync::watch::Receiver<usize>, tokio::sync::watch::Sender<bool>) {
+        reporting_with(sink, spec, None)
+    }
+
+    /// [`reporting`] whose calls new user input may move to the background through `background`.
+    fn reporting_with(
+        sink: Arc<MockExecutions>,
+        spec: ToolSpec,
+        background: Option<crate::tools::ToolBackground>,
+    ) -> (HandedCalls, tokio::sync::watch::Receiver<usize>, tokio::sync::watch::Sender<bool>) {
         let (started, starts) = tokio::sync::watch::channel(0);
         let (release, released) = tokio::sync::watch::channel(false);
         let tokens = mixdog_rt::testing::tokens();
@@ -1267,6 +1278,7 @@ mod tests {
                 notify: None,
                 review: None,
                 harness: Default::default(),
+                background,
             },
             gate: Arc::new(crate::env::AllowAll),
             hooks: None,
@@ -1297,6 +1309,34 @@ mod tests {
             _ = running => panic!("the calls ended while their tools were held"),
             held = tokio::time::timeout(Duration::from_secs(5), starts.wait_for(|started| *started == count)) => {
                 drop(held.expect("the tools start").expect("the tool is kept"));
+            }
+        }
+    }
+
+    /// New user input moves a steerable agent's `web_fetch` to the background, and leaves the call of an agent that ignores
+    /// new user input in the foreground until it ends.
+    #[tokio::test(start_paused = true)]
+    async fn only_a_call_that_heeds_user_input_is_moved_to_the_background() {
+        for ignore_user_input_wake in [false, true] {
+            let wake = mixdog_tools::exec::WakeHub::new();
+            let board = crate::agent_tool::board::JobBoard::of_tool_calls(Arc::new(Fixed), None);
+            let background = crate::tools::ToolBackground { wake: wake.clone(), calls: board.clone() };
+            let (calls, mut starts, release) = reporting_with(Arc::new(MockExecutions::default()), spec("web_fetch"), Some(background));
+            let call = ToolCall { id: "c1".into(), name: "web_fetch".into(), arguments: json!({ "url": "https://example.com" }), native_type: None };
+            let space = mixdog_core_api::domain::computer::CoordinateSpace::FramePixels;
+            let mut running = Box::pin(calls.call_by_in_space(call, None, space, ignore_user_input_wake));
+            until_started(&mut running, &mut starts, 1).await;
+            wake.user_input(&ThreadId::from("t"));
+            if ignore_user_input_wake {
+                assert!(tokio::time::timeout(Duration::from_secs(5), &mut running).await.is_err(), "the call stays in the foreground");
+                release.send_replace(true);
+                assert_eq!(running.await.message.text(), "done");
+                assert!(board.running_of("t").is_empty());
+            } else {
+                let answer = running.await.message.text();
+                assert!(answer.starts_with("background task\n") && answer.contains("tool: web_fetch"), "{answer}");
+                assert_eq!(board.running_of("t").len(), 1);
+                release.send_replace(true);
             }
         }
     }
@@ -1394,6 +1434,7 @@ mod tests {
                 notify: None,
                 review: None,
                 harness: Default::default(),
+                background: None,
             },
             gate: Arc::new(Witness(Arc::default())),
             hooks: None,
@@ -1494,6 +1535,7 @@ mod tests {
                 notify: None,
                 review: None,
                 harness: Default::default(),
+                background: None,
             },
             gate: Arc::new(Witness(seen)),
             hooks: None,
@@ -1555,6 +1597,7 @@ mod tests {
                 notify: None,
                 review: None,
                 harness: Default::default(),
+                background: None,
             },
             gate: Arc::new(Witness(seen.clone())),
             hooks: None,
@@ -1626,6 +1669,7 @@ mod tests {
                 notify: None,
                 review: None,
                 harness: Default::default(),
+                background: None,
             },
             gate: Arc::new(Witness(seen.clone())),
             hooks: None,

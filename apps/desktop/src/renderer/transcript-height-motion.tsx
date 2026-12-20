@@ -81,10 +81,10 @@ function setOffByReader(box: HTMLElement): boolean {
   return row.contains(input);
 }
 
-/** The approved row-height motion (design/mockups/smooth-row-height, "height only"): the shell's slow clock on its
- *  emphasized curve (--mx-motion-slow, --mx-ease-emphasized). */
-export const HEIGHT_MOTION_MS = 180;
-const ease = cubicBezier(0.2, 0.8, 0.2, 1);
+/** The row-height motion ("height only"), on the composer island slot's clock and curve (composer-island-layout.ts
+ *  SLOT_MOTION): rows the dock pushes or pulls move in step with it, and the curve takes no large first step. */
+export const HEIGHT_MOTION_MS = 200;
+const ease = cubicBezier(0.2, 0, 0, 1);
 
 /** The progress a CSS `cubic-bezier(x1, y1, x2, y2)` timing function gives at `x` of its clock. */
 function cubicBezier(x1: number, y1: number, x2: number, y2: number): (x: number) => number {
@@ -320,6 +320,8 @@ export interface HeightSeatProps {
   /** Content added under a transcript row's own: mounted into a row already shown it grows from nothing; mounted with
    *  its row it is drawn as it is. */
   arrives?: boolean;
+  /** Mounted live, lands at its full height in the commit that mounts it: a prompt sent shows where it rests. */
+  leads?: boolean;
   /** The content is laid out only to be measured, before any paint: the box takes its height at once and no motion
    *  starts. The state kept after it eases from the height painted before the trial. */
   trial?: boolean;
@@ -367,7 +369,7 @@ export class HeightSeat extends Component<HeightSeatProps> {
     if (!appears) return;
     // Mounted by a trial: once kept, it grows from nothing.
     if (this.props.trial) this.beforeTrial = 0;
-    else this.ease(this.props.initialHeight ?? 0);
+    else this.ease(this.props.initialHeight ?? 0, this.props.leads);
   }
 
   /** Whether this seat, mounting now, grows from nothing: told so, come into a transcript row that arrived live, or
@@ -412,24 +414,27 @@ export class HeightSeat extends Component<HeightSeatProps> {
     return from;
   }
 
-  override componentDidUpdate(_previous: HeightSeatProps, _state: unknown, from: number | null): void {
-    if (from !== null) this.ease(from);
+  override componentDidUpdate(previous: HeightSeatProps, _state: unknown, from: number | null): void {
+    // A row a sent prompt comes to lead (the working line kept under it) lands with the prompt, as a mounted one does.
+    if (from !== null) this.ease(from, !previous.leads && Boolean(this.props.leads) && !this.props.collapsed);
   }
 
   override componentWillUnmount(): void {
     const box = this.box.current;
     if (box) stopHeight(box);
     this.releaseDisclosure?.();
+    // A seat easing shut that goes from the page (its row scrolled out of the window) has shut: its owner lets it go.
+    if (this.props.collapsed) this.props.onLanded?.();
     if (this.watchedView) unwatchReaderInput(this.watchedView);
     this.watchedView = null;
   }
 
-  private ease(from: number): void {
+  private ease(from: number, atOnce = false): void {
     const box = this.box.current;
     const content = this.content.current;
     if (!box || !content) return;
     const collapsed = Boolean(this.props.collapsed);
-    const instant = this.context?.landsAtOnce(box);
+    const instant = atOnce || this.context?.landsAtOnce(box);
     if (this.context && (readerMoved.has(box) || setOffByReader(box)) && box.closest(`[${TURN_END_MARK}]`)) {
       const previous = this.releaseDisclosure;
       this.releaseDisclosure = announceDisclosureToggle(box, content.getBoundingClientRect().height > from);

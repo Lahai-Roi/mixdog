@@ -103,7 +103,7 @@ async function mountPanel(t, props = {}) {
   return root;
 }
 
-test('collapsed: the picker trigger reads "name · N accounts" and single-account providers stay unchanged', async (t) => {
+test('collapsed: the picker trigger reads "name · N accounts", and a single-account provider names its account', async (t) => {
   await mountPanel(t);
   await waitFor(() => claudeRow().querySelector('.provider-account-picker-trigger.has-label'));
   assert.equal(text(claudeRow().querySelector('.provider-account-picker-trigger.has-label')), 'Personal · 3 accounts');
@@ -112,7 +112,15 @@ test('collapsed: the picker trigger reads "name · N accounts" and single-accoun
   assert.equal(claudeRow().querySelectorAll('.sidebar-usage-meter').length, 2);
   const codex = document.querySelector('[data-usage-provider="codex"]');
   assert.equal(codex.querySelector('.sidebar-usage-account-count'), null);
-  assert.equal(codex.querySelector('.provider-account-picker-trigger.has-label'), null);
+  await waitFor(() => codex.querySelector('.provider-account-picker-trigger.has-label'));
+  assert.equal(text(codex.querySelector('.provider-account-picker-trigger.has-label')), 'Default');
+  // The spoken name starts with the text on screen.
+  for (const [trigger, shown] of [
+    [codex.querySelector('.provider-account-picker-trigger'), 'Default'],
+    [claudeRow().querySelector('.provider-account-picker-trigger'), 'Personal · 3 accounts'],
+  ]) {
+    assert.ok(trigger.getAttribute('aria-label').startsWith(`${shown}, `), trigger.getAttribute('aria-label'));
+  }
 });
 
 test('expanded: one block per account with no index badge, name, email, in-use dot and red reset', async (t) => {
@@ -609,7 +617,10 @@ test('Show percentage on rail puts a figure under every loaded slot and is saved
   await waitFor(() => settings.usageRailPercent === true);
   const figures = [...document.querySelectorAll('.rail-usage-pin-figure')];
   assert.equal(figures.length, pinKeys().length);
-  assert.ok(figures.every((figure) => /^\d+(\.\d)?%$/.test(text(figure))), figures.map(text).join(' '));
+  assert.ok(
+    figures.every((figure) => /^\d+(\.\d)?%$/.test(text(figure))),
+    figures.map(text).join(' ')
+  );
   assert.equal(document.querySelector('.rail-usage-pin-stack').getAttribute('data-usage-figures'), 'one');
 });
 
@@ -619,7 +630,7 @@ test('the usage menu lists Expand all accounts under Pin to rail and persists it
   await press(document.querySelector('.sidebar-usage-toggle'));
   await waitFor(() => document.querySelector('.sidebar-usage-menu'));
   await press(document.querySelector('.sidebar-usage-menu'));
-  const checkboxes = [...document.querySelectorAll('.usage-menu [role="menuitemcheckbox"]')];
+  const checkboxes = [...document.querySelectorAll('.usage-menu [role="menuitemcheckbox"]:not([data-usage-row])')];
   assert.deepEqual(checkboxes.map(text), ['Pin to rail', 'Expand all accounts', 'Show percentage on rail']);
   assert.equal(checkboxes[1].getAttribute('aria-checked'), 'false');
   await press(checkboxes[1]);
@@ -686,12 +697,12 @@ test('a credit switch the provider refuses says so, and the switch goes back', a
     },
   };
   await act(async () => root.render(React.createElement(SidebarUsage, { api })));
-  const toggle = () => document.querySelector('.sidebar-usage-credit-switch');
+  const toggle = () => document.querySelector('.sidebar-usage-credit-switch input[role="switch"]');
   await waitFor(() => toggle());
   await act(async () => toggle().click());
   await waitFor(() => toasts.length > 0);
   assert.deepEqual(toasts, [['error', 'Could not save the setting.']]);
-  assert.equal(toggle().getAttribute('aria-checked'), 'false');
+  assert.equal(toggle().checked, false);
 });
 
 test('a usage read that came back with nothing says it failed instead of asking to connect a provider', async (t) => {
@@ -733,8 +744,18 @@ test('acp-antigravity loads multi-account roster in SidebarUsage (collapsed, exp
       if (args[0] === 'acp-antigravity') {
         return {
           value: roster([
-            { id: 'ag-1', label: 'Work', email: 'work@mixdog.test', usage: { windows: [{ label: '7D', usedPct: 35 }] } },
-            { id: 'ag-2', label: 'Personal', email: 'personal@mixdog.test', usage: { windows: [{ label: '7D', usedPct: 75 }] } },
+            {
+              id: 'ag-1',
+              label: 'Work',
+              email: 'work@mixdog.test',
+              usage: { windows: [{ label: '7D', usedPct: 35 }] },
+            },
+            {
+              id: 'ag-2',
+              label: 'Personal',
+              email: 'personal@mixdog.test',
+              usage: { windows: [{ label: '7D', usedPct: 75 }] },
+            },
           ]),
         };
       }
@@ -765,17 +786,19 @@ test('acp-antigravity loads multi-account roster in SidebarUsage (collapsed, exp
   await waitFor(() => acpRow()?.querySelectorAll('.sidebar-usage-account').length === 2);
   assert.equal(text(acpRow().querySelector('.sidebar-usage-account-count')), '2 accounts');
   assert.ok(acpRow().querySelector('.provider-account-picker-trigger'));
-  assert.deepEqual(
-    [...acpRow().querySelectorAll('.sidebar-usage-account-name')].map(text),
-    ['Work', 'Personal']
-  );
-  assert.deepEqual(
-    [...acpRow().querySelectorAll('.sidebar-usage-account .sidebar-usage-meter b')].map(text),
-    ['35%', '75%']
-  );
+  assert.deepEqual([...acpRow().querySelectorAll('.sidebar-usage-account-name')].map(text), ['Work', 'Personal']);
+  assert.deepEqual([...acpRow().querySelectorAll('.sidebar-usage-account .sidebar-usage-meter b')].map(text), [
+    '35%',
+    '75%',
+  ]);
 
   // ActivityRail with expanded accounts: loads acp-antigravity roster and expands both account slots.
-  const settings = { usagePinned: true, usageAccountsExpanded: true, usageRailShortLong: false, usageRailSlotsAll: true };
+  const settings = {
+    usagePinned: true,
+    usageAccountsExpanded: true,
+    usageRailShortLong: false,
+    usageRailSlotsAll: true,
+  };
   window.mixdogDesktop = {
     readActivityRailPins: async () => null,
     subscribeActivityRailPins: () => () => {},

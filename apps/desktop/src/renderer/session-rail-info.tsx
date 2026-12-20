@@ -26,7 +26,7 @@ import { ComposerRouteChoices } from './composer-route-choices';
 import { ComposerRoutineReadout } from './composer-routine-readout';
 import { compactTokens, contextMix, isAgentSession, rankContextCategories } from './ContextBody';
 import { projectContextChoice } from './composer-support';
-import { FittedReadout, liveTokensPerSecond, usageWithCostVariants } from './composer-usage-readout';
+import { FittedReadout, liveTokensPerSecond, sameLiveSample, usageWithCostVariants } from './composer-usage-readout';
 import type { Snapshot } from './desktop-types';
 import { t } from './i18n';
 import { safeLocalStorage } from './local-storage';
@@ -491,8 +491,7 @@ export function InfoSection({
   );
 }
 
-const sameLiveRate = (left: Snapshot, right: Snapshot) =>
-  liveTokensPerSecond(left.spinner) === liveTokensPerSecond(right.spinner);
+const sameLiveRate = (left: Snapshot, right: Snapshot) => sameLiveSample(left.spinner, right.spinner);
 
 function UsageMark() {
   return (
@@ -511,11 +510,12 @@ function EmptyUsageRow() {
   );
 }
 
-/** Info's Usage row: the session's totals from the panel's snapshot, and the streaming call's live rate, which only
+/** Info's Usage row: the session's totals from the panel's snapshot, and the running turn's live rate, which only
  *  this row hears (the rest of the panel reads no spinner). */
 function RailUsageRow({ snapshot, sessionId, onOpen }: { snapshot: Snapshot; sessionId: string; onOpen(): void }) {
   const lane = useSessionLane(sessionId, defaultSessionLaneStore, sameLiveRate, Boolean(sessionId));
-  const usage = usageWithCostVariants(lane ? { ...snapshot, spinner: lane.spinner } : snapshot);
+  const liveSpeed = liveTokensPerSecond(lane ? lane.spinner : snapshot.spinner);
+  const usage = usageWithCostVariants(snapshot, liveSpeed);
   if (!usage.some((items) => items.length > 0)) return <EmptyUsageRow />;
   return (
     <button type="button" className="session-rail-row session-rail-usage" title={t('Open usage')} onClick={onOpen}>
@@ -759,6 +759,24 @@ function evictBehindCompactEpoch(sessionId: string, epoch: number, excludeEntry?
   }
 }
 
+/** When the compaction a status reply was read after last changed the context. */
+function statusCompactedAt(status: unknown): number | null {
+  const compaction = status && typeof status === 'object' ? (status as Record<string, unknown>).compaction : null;
+  if (!compaction || typeof compaction !== 'object') return null;
+  const record = compaction as Record<string, unknown>;
+  return positiveFiniteOrNull(Math.max(Number(record.lastChangedAt) || 0, Number(record.lastCompactAt) || 0));
+}
+
+/** Whether the session's lane already holds a request reading taken after what a status reply states (its measurement,
+ *  else its compaction): a reply read before that request says nothing about the reading. */
+function laneReadingOutdates(sessionId: string, status: unknown, statedAt: number | null | undefined): boolean {
+  const stats = defaultSessionLaneStore.get(sessionId)?.stats as Record<string, unknown> | undefined;
+  if (stats?.currentContextSource !== 'last_api_request') return false;
+  const readAt = positiveFiniteOrNull(stats.currentContextUpdatedAt);
+  const replyAt = statedAt ?? statusCompactedAt(status);
+  return readAt !== null && replyAt !== null && readAt > replyAt;
+}
+
 function recordObservedCompactEpoch(
   sessionId: string,
   epoch: number | null,
@@ -771,7 +789,9 @@ function recordObservedCompactEpoch(
   if (!notify) return;
   const info = statusValue !== undefined ? statusMeasurementInfo(statusValue) : undefined;
   const observed =
-    info && (info.reading !== undefined || info.source !== undefined || info.updatedAt !== undefined)
+    info &&
+    (info.reading !== undefined || info.source !== undefined || info.updatedAt !== undefined) &&
+    !laneReadingOutdates(sessionId, statusValue, info.updatedAt)
       ? info
       : undefined;
   if (advanced) {

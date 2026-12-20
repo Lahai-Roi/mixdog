@@ -1,4 +1,3 @@
-import { Lock } from 'lucide-react';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import type { DesktopAgentPoolRow, DesktopSessionSummary, SessionSnapshot } from '../../shared/contract';
@@ -11,84 +10,51 @@ import { isRemoteHostRenderer } from '../remote-ui-projection';
 import { useSidebarReferences } from '../sidebar-reference-cache';
 import { useStableEvent } from '../use-stable-event';
 import { agentRosterOf, DEFAULT_AGENT_IDS } from '../workflows-agent-rows';
-import { ActionButton, CompactSwitch, Group, ListEmpty } from './capability-controls';
-import { count, sectionError, sectionLoaded, type PanelContext } from './capability-data';
+import { ActionButton, Group, ListEmpty } from './capability-controls';
+import { sectionError, sectionLoaded, type PanelContext } from './capability-data';
 import {
   type Assignment,
   type AssignmentEdits,
-  checkRuleBody,
-  type DiffLine,
-  draftSections,
   editDefault,
   editedAssignment,
   editRole,
   type HarnessActive,
-  type HarnessBlock,
   type HarnessPin,
   type HarnessPreset,
-  type HarnessRule,
   harnessPin,
   INHERITED,
-  LEAD_IDENTITY,
   LEAD_ROLE,
-  lineDiff,
   MIXDOG_PRESET,
   parseHarnessActive,
   parseHarnessListing,
-  parseHarnessPreset,
-  parseHarnessRule,
   parseRequestSnapshot,
   presetAppliesToRole,
-  presetIdFor,
   prunedRoleOverrides,
   rebaseEdits,
   type RequestSnapshotView,
-  type RuleProblem,
   revisionDrift,
-  ruleIdFor,
   savedAssignment,
   settledEdits,
 } from './harness-contract';
 import { guardedInstructionWrite, writtenOrLatest } from './instruction-editor';
 import './harness-panel.css';
 
-type EditorTab = 'default' | 'saved' | 'draft' | 'compare';
-type PreviewTab = 'live' | 'draft';
+// Settings › Harness configuration › Freedog presets: which preset each role runs on, and the request a conversation
+// sends next. The instructions themselves are edited on the Harness configuration pages beside it.
+
 type LiveState =
   | { state: 'idle' }
   | { state: 'loading' }
   | { state: 'ready'; view?: RequestSnapshotView; pin: HarnessPin }
   | { state: 'error'; error: string };
-type ReadError = { id: string; error: string };
 
 const SESSION_LIMIT = 40;
 const AGENT_REFERENCE_KEYS = ['agents'] as const;
 const INHERIT = '__inherit__';
-const NO_BLOCKS: HarnessBlock[] = [];
-const NO_BODIES: Record<string, string | null> = {};
-const NO_DIFF: DiffLine[] = [];
 
 const shortRevision = (revision?: string) => (revision ? revision.slice(0, 8) : '—');
 
-function formatBytes(bytes: number): string {
-  return bytes < 1024 ? `${count(bytes)} B` : `${(bytes / 1024).toFixed(1)} KB`;
-}
-
-function problemText(problem: RuleProblem): string {
-  if (problem.kind === 'empty') return t('The text is empty.');
-  if (problem.kind === 'nul') return t('The text contains a NUL character.');
-  if (problem.kind === 'identity') {
-    return t('LEAD.md must keep the line "{{line}}" with more text after it.', { line: LEAD_IDENTITY });
-  }
-  return t('Line {{line}}: a tool marker must read exactly "<!-- tools: name, name -->".', {
-    line: String(problem.line),
-  });
-}
-
 function refusalText(message: string): string | null {
-  if (/HARNESS_PRESET_READONLY/.test(message)) return t('Shipped presets are read-only. Clone one to edit it.');
-  if (/HARNESS_PRESET_ACTIVE/.test(message))
-    return t('The preset in use cannot be removed. Activate another one first.');
   if (/HARNESS_INVARIANT/.test(message)) {
     return t('The core refused this change: {{reason}}', {
       reason: message.replace(/^[\s\S]*?HARNESS_INVARIANT:?\s*/, '') || message,
@@ -144,109 +110,6 @@ function agentSessions(rows: readonly DesktopAgentPoolRow[]): SessionChoice[] {
 }
 
 const keyed = <T,>(items: readonly T[]) => items.map((item, position) => ({ item, key: String(position) }));
-
-function DiffView({ lines }: { lines: DiffLine[] }) {
-  if (!lines.some((line) => line.kind !== 'same')) return <p className="harness-note">{t('No differences.')}</p>;
-  return (
-    <pre className="harness-diff">
-      {keyed(lines).map(({ item: line, key }) => (
-        <span key={key} className={`harness-diff-line harness-diff-line--${line.kind}`}>
-          {line.kind === 'add' ? '+ ' : line.kind === 'del' ? '- ' : '  '}
-          {line.text}
-          {'\n'}
-        </span>
-      ))}
-    </pre>
-  );
-}
-
-function BlockTree({
-  blocks,
-  selected,
-  onSelect,
-}: {
-  blocks: readonly HarnessBlock[];
-  selected: string;
-  onSelect(id: string): void;
-}) {
-  const dirs = [...new Set(blocks.map((block) => block.dir))];
-  return (
-    <nav className="harness-tree" aria-label={t('Instruction blocks')}>
-      {dirs.map((dir) => (
-        <div key={dir} className="harness-tree-dir">
-          <div className="harness-tree-dir-name">{dir}/</div>
-          {blocks
-            .filter((block) => block.dir === dir)
-            .map((block) => (
-              <button
-                key={block.id}
-                type="button"
-                className={[
-                  'harness-tree-item',
-                  block.id === selected ? 'is-selected' : '',
-                  block.disabled ? 'is-disabled' : '',
-                ]
-                  .filter(Boolean)
-                  .join(' ')}
-                aria-current={block.id === selected ? 'true' : undefined}
-                onClick={() => onSelect(block.id)}
-              >
-                <span className="harness-tree-name">
-                  {block.modified && (
-                    <span
-                      className="harness-mark harness-mark--modified"
-                      role="img"
-                      title={t('Modified')}
-                      aria-label={t('Modified')}
-                    />
-                  )}
-                  {block.id.slice(dir.length + 1)}
-                  {block.locked && <Lock className="harness-lock" size={12} aria-label={t('Always on')} />}
-                </span>
-                <span className="harness-tree-meta">
-                  {block.disabled && <span className="harness-tag">{t('Off')}</span>}
-                  {block.tools.length > 0 && (
-                    <span title={block.tools.join(', ')}>{t('Tools: {{n}}', { n: String(block.tools.length) })}</span>
-                  )}
-                  <span>{formatBytes(block.bytes)}</span>
-                </span>
-              </button>
-            ))}
-        </div>
-      ))}
-    </nav>
-  );
-}
-
-function Tabs<T extends string>({
-  label,
-  tabs,
-  value,
-  onChange,
-}: {
-  label: string;
-  tabs: ReadonlyArray<{ id: T; text: string; disabled?: boolean }>;
-  value: T;
-  onChange(value: T): void;
-}) {
-  return (
-    <div className="harness-tabs" role="tablist" aria-label={label}>
-      {tabs.map((tab) => (
-        <button
-          key={tab.id}
-          type="button"
-          role="tab"
-          aria-selected={tab.id === value}
-          disabled={tab.disabled}
-          className={tab.id === value ? 'is-selected' : undefined}
-          onClick={() => onChange(tab.id)}
-        >
-          {tab.text}
-        </button>
-      ))}
-    </div>
-  );
-}
 
 interface SessionInfo {
   style?: unknown;
@@ -314,28 +177,17 @@ const ContextCard = memo(function ContextCard({
   );
 });
 
-function ReadFailure({ text, onRetry, label }: { text: string; onRetry(): void; label?: string }) {
-  return (
-    <div className="harness-live-error">
-      <p className="harness-note harness-note--warn">{text}</p>
-      <ActionButton onClick={onRetry}>{label ?? t('Retry')}</ActionButton>
-    </div>
-  );
-}
-
 const LivePreview = memo(function LivePreview({
   available,
   sessionId,
   live,
   presets,
-  selected,
   onRefresh,
 }: {
   available: boolean;
   sessionId: string;
   live: LiveState;
   presets: readonly HarnessPreset[];
-  selected?: HarnessPreset;
   onRefresh(): void;
 }) {
   if (!available) {
@@ -378,14 +230,6 @@ const LivePreview = memo(function LivePreview({
               ? t('This conversation uses the {{preset}} preset.', { preset: pinned?.label ?? pinnedId })
               : t('This core does not report which preset this conversation uses.')}
         </p>
-        {pinnedId && selected && selected.id !== pinnedId && (
-          <p>
-            {t(
-              'Edits to {{preset}} do not reach this conversation; switching presets applies only to new conversations.',
-              { preset: selected.label }
-            )}
-          </p>
-        )}
         {drift === 'current' && <p>{t('Up to date with this preset.')}</p>}
         {drift === 'behind' && (
           <p>
@@ -584,7 +428,7 @@ const RoleAssignment = memo(function RoleAssignment({
 });
 
 export function HarnessPanel(context: PanelContext) {
-  const { api, data, pending, run, confirm, notice } = context;
+  const { api, data, pending, notice } = context;
   const shown = context.active !== false;
   const listing = useMemo(() => parseHarnessListing(data.instructionFiles), [data.instructionFiles]);
   const loaded = sectionLoaded(data, 'instructionFiles');
@@ -594,7 +438,12 @@ export function HarnessPanel(context: PanelContext) {
   // The active item a write just answered with, until the listing current when it answered is replaced by a re-read: a
   // revision is content-derived, so a later listing can return to `from` and still be newer. `saved` holds a further
   // activation until then; a conflict answer only supplies the latest revision for the retry.
-  const [activeSeen, setActiveSeen] = useState<{ from: string; source: unknown; value: HarnessActive; saved: boolean }>();
+  const [activeSeen, setActiveSeen] = useState<{
+    from: string;
+    source: unknown;
+    value: HarnessActive;
+    saved: boolean;
+  }>();
   const listedActive = listing.active?.revision ?? '';
   const listingNow = useRef({ from: listedActive, source: data.instructionFiles as unknown });
   listingNow.current = { from: listedActive, source: data.instructionFiles };
@@ -665,137 +514,13 @@ export function HarnessPanel(context: PanelContext) {
     return rows;
   }, [roster, saved, assignment]);
 
+  // Without role overrides the preset is switched whole: the one chosen here, else the one in use.
   const [chosenPreset, setChosenPreset] = useState('');
-  const selected =
-    listing.presets.find((entry) => entry.id === chosenPreset) ?? listing.presets.find(isActive) ?? listing.presets[0];
-  const selectedId = selected?.id ?? '';
-  const [detailAttempt, setDetailAttempt] = useState(0);
-  const detailKey = selected
-    ? [selected.id, selected.revision, selected.contentRevision, detailAttempt].join('\n')
-    : '';
-
-  const [detail, setDetail] = useState<HarnessPreset>();
-  const [detailError, setDetailError] = useState<ReadError>();
-  useEffect(() => {
-    if (!detailKey) return undefined;
-    const [id, , contentRevision] = detailKey.split('\n');
-    let live = true;
-    setDetailError(undefined);
-    void run('getInstructionFile', ['harness', id], 'harness-read', false, true, 'throw').then(
-      (value) => {
-        if (!live || value === undefined) return;
-        const next = parseHarnessPreset(value);
-        if (next?.id === id && next.blocks) {
-          setDetail({ ...next, contentRevision: next.contentRevision || contentRevision });
-        } else {
-          setDetailError({ id, error: t('The core did not list the blocks of this preset.') });
-        }
-      },
-      (reason) => {
-        if (live) setDetailError({ id, error: errorMessage(reason) });
-      }
-    );
-    return () => {
-      live = false;
-    };
-  }, [run, detailKey]);
-  const activePresetId = active?.presetId;
-  const preset = useMemo(
-    () =>
-      selected
-        ? {
-            ...(detail?.id === selected.id ? detail : selected),
-            active: activePresetId === undefined ? selected.active : selected.id === activePresetId,
-          }
-        : undefined,
-    [selected, detail, activePresetId]
-  );
-  const blocksKnown = Boolean(preset?.blocks);
-  const blocks = preset?.blocks ?? NO_BLOCKS;
-  const presetError = detailError?.id === selectedId ? detailError.error : '';
-
-  const [blockId, setBlockId] = useState('');
-  const block = blocks.find((entry) => entry.id === blockId) ?? blocks[0];
-  const ruleId = preset && block ? ruleIdFor(preset.id, block.id) : '';
-  const [rule, setRule] = useState<HarnessRule>();
-  const [draft, setDraft] = useState('');
-  const [base, setBase] = useState('');
-  const [editorTab, setEditorTab] = useState<EditorTab>('draft');
-  const [compareBase, setCompareBase] = useState<'default' | 'saved'>('default');
-  // After a block switch the rule's revision changes; Save and Reset wait until the new revision is read. `latest`
-  // holds a body changed elsewhere under an unsaved draft: Save stays off until the user reloads it.
-  const [ruleRefresh, setRuleRefresh] = useState<{ id: string; error?: string; latest?: HarnessRule }>();
-  const adoptRule = useCallback((next: HarnessRule | undefined) => {
-    if (!next) return;
-    setRule(next);
-    setDraft(next.body);
-    setBase(next.revision);
-    setRuleRefresh((current) => (current?.id === next.id ? undefined : current));
-  }, []);
-  const [ruleAttempt, setRuleAttempt] = useState(0);
-  const [ruleError, setRuleError] = useState<ReadError>();
-  const ruleRequest = ruleId ? `${ruleId}\n${ruleAttempt}` : '';
-  useEffect(() => {
-    if (!ruleRequest) return undefined;
-    const [id] = ruleRequest.split('\n');
-    let live = true;
-    setRuleError(undefined);
-    void run('getInstructionFile', ['rule', id], 'harness-read', false, true, 'throw').then(
-      (value) => {
-        if (!live || value === undefined) return;
-        const next = parseHarnessRule(value);
-        if (next) adoptRule(next);
-        else setRuleError({ id, error: t('The core did not answer with this block.') });
-      },
-      (reason) => {
-        if (live) setRuleError({ id, error: errorMessage(reason) });
-      }
-    );
-    return () => {
-      live = false;
-    };
-  }, [run, ruleRequest, adoptRule]);
-  const currentRule = rule?.id === ruleId ? rule : undefined;
-  const blockError = ruleError?.id === ruleId ? ruleError.error : '';
-  const dirty = Boolean(currentRule && draft !== currentRule.body);
-  // An unsaved draft keeps its preset in the editor when the default changes here or elsewhere.
-  useEffect(() => {
-    if (dirty && !chosenPreset && selectedId) setChosenPreset(selectedId);
-  }, [dirty, chosenPreset, selectedId]);
-  const ruleRef = useRef(rule);
-  ruleRef.current = rule;
-  const draftRef = useRef(draft);
-  draftRef.current = draft;
-  // A block switch rewrites its rule's revision without touching the body: take the new revision, keep an
-  // unsaved draft. A body changed elsewhere under a draft keeps Save off until the user reloads the saved text.
-  const refreshRuleKeepingDraft = async (id: string) => {
-    setRuleRefresh({ id });
-    let value: unknown;
-    try {
-      value = await run('getInstructionFile', ['rule', id], 'harness-read', false, true, 'throw');
-    } catch (reason) {
-      setRuleRefresh((current) => (current?.id === id ? { id, error: errorMessage(reason) } : current));
-      return;
-    }
-    const next = parseHarnessRule(value);
-    if (!next) {
-      setRuleRefresh((current) =>
-        current?.id === id ? { id, error: t('The core did not answer with this block.') } : current
-      );
-      return;
-    }
-    const previous = ruleRef.current;
-    const edited = previous?.id === id && draftRef.current !== previous.body;
-    if (edited && next.body !== previous.body) {
-      setRuleRefresh((current) => (current?.id === id ? { id, latest: next } : current));
-      return;
-    }
-    setRuleRefresh((current) => (current?.id === id ? undefined : current));
-    if (previous?.id !== id) return;
-    setRule(next);
-    setBase(next.revision);
-    if (!edited) setDraft(next.body);
-  };
+  const selected = supportsRoles
+    ? listing.presets.find((entry) => entry.id === assignment.presetId)
+    : (listing.presets.find((entry) => entry.id === chosenPreset) ??
+      listing.presets.find(isActive) ??
+      listing.presets[0]);
 
   const liveAvailable = Boolean(api.invokeCapability) && !isRemoteHostRenderer() && !isSshConnectionWindow();
   const [leadSessions, setLeadSessions] = useState<SessionChoice[]>([]);
@@ -851,7 +576,6 @@ export function HarnessPanel(context: PanelContext) {
     };
   }, [api, sessionId]);
 
-  const [previewTab, setPreviewTab] = useState<PreviewTab>(liveAvailable ? 'live' : 'draft');
   const [live, setLive] = useState<LiveState>({ state: 'idle' });
   const liveRequest = useRef(0);
   const loadLive = useCallback(async () => {
@@ -872,87 +596,16 @@ export function HarnessPanel(context: PanelContext) {
     }
   }, [api, liveAvailable, sessionId]);
   useEffect(() => {
-    if (previewTab === 'live') void loadLive();
-  }, [previewTab, loadLive]);
+    if (shown) void loadLive();
+  }, [shown, loadLive]);
   const refreshLive = useCallback(() => void loadLive(), [loadLive]);
   const chooseSession = useCallback((id: string) => {
     setLive({ state: 'idle' });
     setSessionId(id);
   }, []);
 
-  // A body that could not be read is `null`: left out of the preview and named, never shown as empty text.
-  const [bodies, setBodies] = useState<{ key: string; values: Record<string, string | null> }>({
-    key: '',
-    values: {},
-  });
-  const bodiesKey = preset ? `${preset.id}\0${preset.contentRevision}` : '';
-  const loadedBodies = bodies.key === bodiesKey ? bodies.values : NO_BODIES;
-  // The edited block is loaded by the editor (and shows its draft) and a disabled one is left out, so neither is read here.
-  const editorOwnsBlock = block && !blockError ? block.id : currentRule?.blockId;
-  const missingBodies =
-    previewTab === 'draft'
-      ? blocks.filter((entry) => !entry.disabled && entry.id !== editorOwnsBlock && !(entry.id in loadedBodies))
-      : [];
-  const missingKey = missingBodies.map((entry) => entry.id).join('\n');
-  useEffect(() => {
-    if (!missingKey || !bodiesKey) return undefined;
-    let live = true;
-    const [presetId] = bodiesKey.split('\0');
-    void Promise.all(
-      missingKey.split('\n').map(async (id): Promise<[string, string | null] | undefined> => {
-        try {
-          const value = await run(
-            'getInstructionFile',
-            ['rule', ruleIdFor(presetId, id)],
-            'harness-read',
-            false,
-            true,
-            'throw'
-          );
-          if (value === undefined) return undefined;
-          return [id, parseHarnessRule(value)?.body ?? null];
-        } catch {
-          return [id, null];
-        }
-      })
-    ).then((entries) => {
-      if (!live) return;
-      const landed = entries.filter((entry): entry is [string, string | null] => Boolean(entry));
-      setBodies((previous) => ({
-        key: bodiesKey,
-        values: { ...(previous.key === bodiesKey ? previous.values : {}), ...Object.fromEntries(landed) },
-      }));
-    });
-    return () => {
-      live = false;
-    };
-  }, [run, missingKey, bodiesKey]);
-  const draftBlockId = currentRule ? block?.id : undefined;
-  const unreadBodies = blocks.filter(
-    (entry) => !entry.disabled && entry.id !== draftBlockId && loadedBodies[entry.id] === null
-  );
-  const sections = useMemo(() => {
-    if (previewTab !== 'draft') return [];
-    const readBodies: Record<string, string> = {};
-    for (const [id, body] of Object.entries(loadedBodies)) if (typeof body === 'string') readBodies[id] = body;
-    if (draftBlockId) readBodies[draftBlockId] = draft;
-    return draftSections(blocks, readBodies);
-  }, [previewTab, loadedBodies, draftBlockId, draft, blocks]);
-  const compareLines = useMemo(
-    () =>
-      editorTab === 'compare' && currentRule
-        ? lineDiff(compareBase === 'saved' ? currentRule.body : currentRule.defaultBody, draft)
-        : NO_DIFF,
-    [editorTab, compareBase, currentRule, draft]
-  );
-  const retryBodies = () =>
-    setBodies((previous) => ({
-      key: previous.key,
-      values: Object.fromEntries(Object.entries(previous.values).filter(([, body]) => body !== null)),
-    }));
-
-  const write = <T,>(item: { group: 'harness' | 'rule'; id: string }, args: unknown[], onConflict?: () => void) =>
-    guardedInstructionWrite<T>(context, item, 'saveInstructionFile', args, {
+  const write = <T,>(args: unknown[], onConflict?: () => void) =>
+    guardedInstructionWrite<T>(context, { group: 'harness', id: 'active' }, 'saveInstructionFile', args, {
       onRefused: (message) => {
         const text = refusalText(message);
         if (text) notice(text, 'warn');
@@ -960,91 +613,11 @@ export function HarnessPanel(context: PanelContext) {
       },
       onConflict,
     });
-  const adoptPreset = (value: unknown) => {
-    const next = parseHarnessPreset(value);
-    if (next?.blocks) setDetail(next);
-  };
 
-  const guardDraft = (action: () => void) => {
-    if (!dirty) {
-      action();
-      return;
-    }
-    confirm({
-      title: t('Discard the unsaved draft?'),
-      description: t('Your changes to {{block}} are not saved.', { block: currentRule?.blockId ?? '' }),
-      confirmLabel: t('Discard'),
-      danger: true,
-      onConfirm: action,
-    });
-  };
-  const selectPreset = (id: string) =>
-    guardDraft(() => {
-      setChosenPreset(id);
-      setBlockId('');
-    });
-
-  const clone = () => {
-    if (!preset) return;
-    const source = preset;
-    const discarded = dirty ? currentRule?.blockId : undefined;
-    confirm({
-      title: t('Clone preset'),
-      description: discarded
-        ? t(
-            'Your changes to {{block}} are not saved. The copy is made from the saved text and the draft is discarded.',
-            {
-              block: discarded,
-            }
-          )
-        : t('A copy of {{preset}} you can edit. It applies only after you activate it.', { preset: source.label }),
-      confirmLabel: t('Clone'),
-      danger: Boolean(discarded),
-      input: { value: t('{{preset}} copy', { preset: source.label }), label: t('Preset name'), maxLength: 60 },
-      onConfirm: async (value) => {
-        const name = (value ?? '').trim();
-        if (!name) return;
-        const id = presetIdFor(
-          name,
-          listing.presets.map((entry) => entry.id)
-        );
-        const result = await write<unknown>(
-          { group: 'harness', id },
-          [{ group: 'harness', id, cloneFrom: source.id, label: name }],
-          () => notice(t('A preset with the id {{id}} already exists. Choose another name.', { id }), 'warn')
-        );
-        if (result.status !== 'saved' || result.value === undefined) return;
-        setChosenPreset(id);
-        setBlockId('');
-        adoptPreset(result.value);
-      },
-    });
-  };
-  const rename = () => {
-    if (!preset) return;
-    const target = preset;
-    confirm({
-      title: t('Rename preset'),
-      description: t('Only the shown name changes; conversations keep using this preset.'),
-      confirmLabel: t('Rename'),
-      input: { value: target.label, label: t('Preset name'), maxLength: 60 },
-      onConfirm: async (value) => {
-        const name = (value ?? '').trim();
-        if (!name || name === target.label) return;
-        adoptPreset(
-          writtenOrLatest(
-            await write<unknown>(target, [
-              { group: 'harness', id: target.id, preset: { label: name }, expectedRevision: target.revision },
-            ])
-          )
-        );
-      },
-    });
-  };
   const activate = async () => {
-    if (!preset) return;
-    const result = await write<unknown>({ group: 'harness', id: 'active' }, [
-      { group: 'harness', id: 'active', presetId: preset.id, expectedRevision: active?.revision ?? '' },
+    if (!selected) return;
+    const result = await write<unknown>([
+      { group: 'harness', id: 'active', presetId: selected.id, expectedRevision: active?.revision ?? '' },
     ]);
     const next = parseHarnessActive(writtenOrLatest(result));
     const { from, source } = listingNow.current;
@@ -1052,10 +625,7 @@ export function HarnessPanel(context: PanelContext) {
   };
   const saveAssignment = useStableEvent(async () => {
     if (!edits) return;
-    // A new default would carry the editor to it: an implicitly shown preset stays put.
-    if (!chosenPreset && selectedId) setChosenPreset(selectedId);
     const result = await write<unknown>(
-      { group: 'harness', id: 'active' },
       [
         {
           group: 'harness',
@@ -1092,61 +662,11 @@ export function HarnessPanel(context: PanelContext) {
       'warn'
     );
   });
-  const toggleBlock = async (enabled: boolean) => {
-    if (!preset || !block) return;
-    const toggled = ruleId;
-    const disabled = enabled
-      ? preset.disabled.filter((id) => id !== block.id)
-      : [...new Set([...preset.disabled, block.id])];
-    const result = await write<unknown>(preset, [
-      { group: 'harness', id: preset.id, preset: { rules: { disabled } }, expectedRevision: preset.revision },
-    ]);
-    adoptPreset(writtenOrLatest(result));
-    if (result.status !== 'refused') await refreshRuleKeepingDraft(toggled);
-  };
-  const saveRule = async () => {
-    if (!currentRule) return;
-    adoptRule(
-      parseHarnessRule(
-        writtenOrLatest(
-          await write<unknown>(currentRule, [
-            { group: 'rule', id: currentRule.id, body: draft, expectedRevision: base },
-          ])
-        )
-      )
-    );
-  };
-  const resetRule = () => {
-    if (!currentRule) return;
-    confirm({
-      title: t('Reset to default?'),
-      description: t('{{item}} instructions return to the built-in text. Your edits are removed.', {
-        item: currentRule.blockId,
-      }),
-      confirmLabel: t('Reset'),
-      danger: true,
-      onConfirm: async () =>
-        adoptRule(
-          parseHarnessRule(
-            writtenOrLatest(
-              await guardedInstructionWrite<unknown>(context, currentRule, 'resetInstructionFile', [
-                'rule',
-                currentRule.id,
-                base,
-              ])
-            )
-          )
-        ),
-    });
-  };
 
   if (!loaded && !loadError) return <p className="settings-loading">{t('Loading…')}</p>;
   if (!listing.presets.length) {
     return (
-      <Group
-        title={t('Core instructions & harness presets')}
-        description={t('Which instruction blocks the Lead gets, saved as presets.')}
-      >
+      <Group title={t('Freedog presets')} description={t('Which instruction blocks the Lead gets, saved as presets.')}>
         <ListEmpty
           text={
             loadError
@@ -1160,21 +680,15 @@ export function HarnessPanel(context: PanelContext) {
     );
   }
 
-  const readOnly = Boolean(preset?.readOnly || currentRule?.readOnly);
-  const check = currentRule ? checkRuleBody(currentRule.blockId, draft, currentRule.defaultBody) : undefined;
-  const blocked = Boolean(check?.errors.length);
-  const refreshing = ruleRefresh?.id === ruleId ? ruleRefresh : undefined;
-  const stale = Boolean(refreshing);
-  const loadingBodies = previewTab === 'draft' && missingBodies.length > 0;
-
-  const assignedRoles =
-    supportsRoles && preset
-      ? roleRows.filter((row) => savedOverrides?.[row.id] === preset.id).map((row) => row.label)
-      : [];
-
+  const selectedActive = selected ? isActive(selected) : false;
   return (
     <div className="harness-panel">
-      {supportsRoles && (
+      <p className="harness-note">
+        {t(
+          'Freedog presets choose which preset each role runs on and show the request a conversation sends next. Edit the instructions themselves on the other Harness configuration pages.'
+        )}
+      </p>
+      {supportsRoles ? (
         <RoleAssignment
           presets={listing.presets}
           roles={roleRows}
@@ -1188,83 +702,54 @@ export function HarnessPanel(context: PanelContext) {
           onRevert={revertAssignment}
           onSave={saveAssignment}
         />
-      )}
-      <div className="harness-topbar">
-        <h4 className="harness-subtitle">{t('Preset editor')}</h4>
-        <div className="harness-topbar-row">
-          <OpenSelect
-            className="settings-select harness-preset-select"
-            ariaLabel={t('Preset')}
-            value={preset?.id ?? ''}
-            disabled={busy}
-            options={listing.presets.map((entry) => ({
-              value: entry.id,
-              label: !isActive(entry)
-                ? entry.label
-                : supportsRoles
-                  ? t('{{preset}} (default)', { preset: entry.label })
-                  : t('{{preset}} (in use)', { preset: entry.label }),
-            }))}
-            onChange={selectPreset}
-          />
-          <div className="harness-actions">
-            <ActionButton disabled={busy || !preset} onClick={clone}>
-              {t('Clone')}
-            </ActionButton>
-            <ActionButton disabled={busy || !preset || preset.readOnly} onClick={rename}>
-              {t('Rename')}
-            </ActionButton>
-            {!supportsRoles && (
+      ) : (
+        <div className="harness-topbar">
+          <div className="harness-topbar-row">
+            <OpenSelect
+              className="settings-select harness-preset-select"
+              ariaLabel={t('Preset')}
+              value={selected?.id ?? ''}
+              disabled={busy}
+              options={listing.presets.map((entry) => ({
+                value: entry.id,
+                label: isActive(entry) ? t('{{preset}} (in use)', { preset: entry.label }) : entry.label,
+              }))}
+              onChange={setChosenPreset}
+            />
+            <div className="harness-actions">
               <ActionButton
                 primary
-                disabled={busy || !preset || preset.active || preset.problem === 'missing' || savePending}
+                disabled={busy || !selected || selectedActive || selected.problem === 'missing' || savePending}
                 onClick={() => void activate()}
               >
-                {preset?.active ? t('In use') : t('Activate')}
+                {selectedActive ? t('In use') : t('Activate')}
               </ActionButton>
+            </div>
+          </div>
+          <p className="harness-badge">
+            {t(
+              'Switching presets applies from new conversations · edits to the same preset apply at the next compaction or new session'
             )}
-          </div>
+          </p>
         </div>
-        <p className="harness-badge">
-          {supportsRoles
-            ? t(
-                'Role assignment applies from new conversations and newly started agents · edits to a preset apply at the next compaction or new session'
-              )
-            : t(
-                'Switching presets applies from new conversations · edits to the same preset apply at the next compaction or new session'
-              )}
+      )}
+      {selected?.problem && (
+        <div className="harness-note harness-note--warn">
+          <p>
+            {selected.problem === 'missing'
+              ? t('This preset is missing from the installed app; it cannot be activated.')
+              : t('This preset could not be used as saved: {{problem}}', { problem: selected.problem })}
+          </p>
+          {selected.diagnostics.map((line) => (
+            <p key={line}>{line}</p>
+          ))}
+        </div>
+      )}
+      {active?.problem && (
+        <p className="harness-note harness-note--warn">
+          {t('The active preset setting could not be read: {{problem}}', { problem: active.problem })}
         </p>
-        {assignedRoles.length > 0 && (
-          <p className="harness-note">{t('Assigned to {{roles}}', { roles: assignedRoles.join(', ') })}</p>
-        )}
-        {preset?.readOnly && (
-          <p className="harness-note">{t('Shipped presets are read-only. Clone one to edit it.')}</p>
-        )}
-        {preset?.problem && (
-          <div className="harness-note harness-note--warn">
-            <p>
-              {preset.problem === 'missing'
-                ? t('This preset is missing from the installed app; it cannot be activated.')
-                : t('This preset could not be used as saved: {{problem}}', { problem: preset.problem })}
-            </p>
-            {preset.diagnostics.map((line) => (
-              <p key={line}>{line}</p>
-            ))}
-          </div>
-        )}
-        {active?.problem && (
-          <p className="harness-note harness-note--warn">
-            {t('The active preset setting could not be read: {{problem}}', { problem: active.problem })}
-          </p>
-        )}
-        {preset && preset.inertKeys.length > 0 && (
-          <p className="harness-note">
-            {t('Only instruction blocks take effect for now; {{keys}} are kept but not applied yet.', {
-              keys: preset.inertKeys.join(', '),
-            })}
-          </p>
-        )}
-      </div>
+      )}
 
       <ContextCard
         sessions={sessions}
@@ -1274,209 +759,15 @@ export function HarnessPanel(context: PanelContext) {
         onChoose={chooseSession}
       />
 
-      <div className="harness-main">
-        <section className="harness-pane harness-pane--tree" aria-label={t('Instruction blocks')}>
-          <h4 className="harness-subtitle">
-            {t('Instruction blocks')} <span>{blocks.length}</span>
-          </h4>
-          {presetError && (
-            <ReadFailure
-              text={t('Could not read this preset: {{error}}', { error: presetError })}
-              onRetry={() => setDetailAttempt((attempt) => attempt + 1)}
-            />
-          )}
-          {blocks.length ? (
-            <BlockTree blocks={blocks} selected={block?.id ?? ''} onSelect={(id) => guardDraft(() => setBlockId(id))} />
-          ) : blocksKnown ? (
-            <p className="harness-note">{t('This preset has no blocks.')}</p>
-          ) : (
-            !presetError && <p className="harness-note">{t('Loading…')}</p>
-          )}
-        </section>
-
-        <section className="harness-pane harness-pane--editor">
-          {!block || !currentRule ? (
-            block && blockError ? (
-              <ReadFailure
-                text={t('Could not read this block: {{error}}', { error: blockError })}
-                onRetry={() => setRuleAttempt((attempt) => attempt + 1)}
-              />
-            ) : (
-              <p className="harness-note">{block || !blocksKnown ? t('Loading…') : t('Choose a block.')}</p>
-            )
-          ) : (
-            <>
-              <div className="harness-editor-head">
-                <code className="harness-block-path">{currentRule.path || currentRule.blockId}</code>
-                {!block.locked && (
-                  <span className="harness-toggle">
-                    <span>{t('Block on')}</span>
-                    <CompactSwitch
-                      label={t('Block on')}
-                      checked={!block.disabled}
-                      disabled={busy || readOnly}
-                      optimistic={false}
-                      onChange={(value) => void toggleBlock(value)}
-                    />
-                  </span>
-                )}
-                {block.locked && <span className="harness-tag">{t('Always on')}</span>}
-              </div>
-              <div className="harness-editor-meta">
-                {currentRule.modified && (
-                  <span className="settings-status settings-status--warning">{t('Modified')}</span>
-                )}
-                {currentRule.problem && (
-                  <span className="settings-status settings-status--warning">{t('File ignored')}</span>
-                )}
-                {block.tools.length > 0 && <span>{t('Tools: {{names}}', { names: block.tools.join(', ') })}</span>}
-                <span>{formatBytes(block.bytes)}</span>
-              </div>
-              <Tabs<EditorTab>
-                label={t('Block text')}
-                value={editorTab}
-                onChange={setEditorTab}
-                tabs={[
-                  { id: 'default', text: t('Default') },
-                  { id: 'saved', text: t('Saved') },
-                  { id: 'draft', text: dirty ? `${t('Draft')} ●` : t('Draft') },
-                  { id: 'compare', text: t('Compare') },
-                ]}
-              />
-              {editorTab === 'default' && <pre className="harness-pre">{currentRule.defaultBody}</pre>}
-              {editorTab === 'saved' && <pre className="harness-pre">{currentRule.body}</pre>}
-              {editorTab === 'draft' && (
-                <div className="workflows-md-field instruction-editor harness-draft">
-                  <textarea
-                    name="harness-block-text"
-                    aria-label={`${currentRule.blockId} · ${t('Draft')}`}
-                    value={draft}
-                    spellCheck={false}
-                    readOnly={readOnly}
-                    disabled={busy}
-                    onChange={(event) => setDraft(event.currentTarget.value)}
-                  />
-                </div>
-              )}
-              {editorTab === 'compare' && (
-                <>
-                  <div className="harness-compare-head">
-                    <OpenSelect
-                      className="settings-select harness-compare-select"
-                      ariaLabel={t('Compare the draft with')}
-                      value={compareBase}
-                      options={[
-                        { value: 'default', label: t('Default → Draft') },
-                        { value: 'saved', label: t('Saved → Draft') },
-                      ]}
-                      onChange={(value) => setCompareBase(value === 'saved' ? 'saved' : 'default')}
-                    />
-                  </div>
-                  <DiffView lines={compareLines} />
-                </>
-              )}
-              {check?.errors.map((problem) => (
-                <p key={problemText(problem)} className="harness-note harness-note--error" role="alert">
-                  {problemText(problem)}
-                </p>
-              ))}
-              {check && check.missingTools.length > 0 && (
-                <p className="harness-note harness-note--warn">
-                  {t('The draft drops the default tool markers for {{names}}.', {
-                    names: check.missingTools.join(', '),
-                  })}
-                </p>
-              )}
-              {refreshing &&
-                (refreshing.latest ? (
-                  <ReadFailure
-                    text={t(
-                      'This block was changed elsewhere while you had a draft. Save stays off: copy your draft if you need it, then reload the saved text.'
-                    )}
-                    label={t('Reload saved text')}
-                    onRetry={() => adoptRule(refreshing.latest)}
-                  />
-                ) : refreshing.error ? (
-                  <ReadFailure
-                    text={t('Could not refresh this block after the switch; your draft is kept: {{error}}', {
-                      error: refreshing.error,
-                    })}
-                    onRetry={() => void refreshRuleKeepingDraft(refreshing.id)}
-                  />
-                ) : (
-                  <p className="harness-note">{t('Refreshing this block after the switch…')}</p>
-                ))}
-              <div className="instruction-foot harness-editor-foot">
-                <ActionButton disabled={busy || readOnly || stale || !currentRule.userOverride} onClick={resetRule}>
-                  {t('Reset to default')}
-                </ActionButton>
-                <div className="instruction-foot-actions">
-                  <ActionButton disabled={busy || !dirty} onClick={() => setDraft(currentRule.body)}>
-                    {t('Revert draft')}
-                  </ActionButton>
-                  {!readOnly && (
-                    <ActionButton primary disabled={busy || !dirty || blocked || stale} onClick={() => void saveRule()}>
-                      {t('Save')}
-                    </ActionButton>
-                  )}
-                </div>
-              </div>
-            </>
-          )}
-        </section>
-      </div>
-
-      <section className="harness-pane harness-preview" aria-label={t('Request preview')}>
-        <Tabs<PreviewTab>
-          label={t('Request preview')}
-          value={previewTab}
-          onChange={setPreviewTab}
-          tabs={[
-            { id: 'live', text: t('Actual request'), disabled: !liveAvailable },
-            { id: 'draft', text: t('Draft preview') },
-          ]}
+      <section className="harness-pane harness-preview" aria-label={t('Actual request')}>
+        <h4 className="harness-subtitle">{t('Actual request')}</h4>
+        <LivePreview
+          available={liveAvailable}
+          sessionId={sessionId}
+          live={live}
+          presets={listing.presets}
+          onRefresh={refreshLive}
         />
-        {previewTab === 'live' ? (
-          <LivePreview
-            available={liveAvailable}
-            sessionId={sessionId}
-            live={live}
-            presets={listing.presets}
-            selected={preset}
-            onRefresh={refreshLive}
-          />
-        ) : (
-          <div className="harness-draft-preview">
-            <div className="harness-strip harness-strip--draft">
-              <span>{t('Unsaved draft · enabled blocks joined, before tool-marker filtering')}</span>
-            </div>
-            {!liveAvailable && (
-              <p className="harness-note">
-                {t('The live request is read from the core on this PC only. Open Settings on the PC to see it.')}
-              </p>
-            )}
-            {unreadBodies.length > 0 && (
-              <ReadFailure
-                text={t('Could not read {{blocks}}; they are left out of this preview.', {
-                  blocks: unreadBodies.map((entry) => entry.id).join(', '),
-                })}
-                onRetry={retryBodies}
-              />
-            )}
-            {loadingBodies ? (
-              <p className="harness-note">{t('Loading…')}</p>
-            ) : (
-              sections.map((section) => (
-                <div key={section.dir} className="harness-draft-section">
-                  <h4 className="harness-subtitle">
-                    {section.dir}/ <span>{section.blockIds.length}</span>
-                  </h4>
-                  <pre className="harness-pre">{section.text}</pre>
-                </div>
-              ))
-            )}
-          </div>
-        )}
       </section>
     </div>
   );

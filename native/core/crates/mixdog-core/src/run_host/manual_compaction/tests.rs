@@ -177,12 +177,16 @@ async fn run_passes(passes: Passes) {
             None
         }
         fn run_settings(&self, _: &ThreadId, header: &Header) -> super::super::assemble::RunSettings {
+            let compaction = header.get("compaction").and_then(Value::as_object).cloned().unwrap_or_default();
+            let (precompute, idle_precompute) = mixdog_agent::compact::settings::precompute_switches(&compaction, false);
             super::super::assemble::RunSettings {
                 hidden_agent: false,
                 agent_mode: false,
                 limits: None,
                 compact: Some(CompactSettings {
                     auto: false,
+                    precompute,
+                    idle_precompute,
                     context_window: header.get("contextWindow").and_then(Value::as_u64),
                     token_calibration: 1.0,
                     ..Default::default()
@@ -239,6 +243,9 @@ async fn run_passes(passes: Passes) {
         replies: Arc<Mutex<VecDeque<String>>>,
         calls: Arc<AtomicUsize>,
         failed_room: Arc<Mutex<Option<usize>>>,
+        prep: Arc<mixdog_agent::compact::prep::SummaryPrep>,
+        /// Summaries written ahead on the warm fork.
+        prepared: Arc<AtomicUsize>,
     }
     #[async_trait]
     impl HandoffSource for TrackedHandoff {
@@ -263,6 +270,27 @@ async fn run_passes(passes: Passes) {
             let text = self.replies.lock().unwrap().pop_front().expect("scripted handoff reply");
             Ok(Handoff { text, usage: None, input_excludes_cache: false, summary_ms: 1.0, route: None })
         }
+        fn summary_prep(&self) -> Option<Arc<mixdog_agent::compact::prep::SummaryPrep>> {
+            Some(self.prep.clone())
+        }
+        fn can_prepare(&self) -> Result<(), &'static str> {
+            Ok(())
+        }
+        fn pinned(&self) -> Option<Arc<dyn HandoffSource>> {
+            Some(Arc::new(TrackedHandoff {
+                triggered: self.triggered,
+                replies: self.replies.clone(),
+                calls: self.calls.clone(),
+                failed_room: self.failed_room.clone(),
+                prep: self.prep.clone(),
+                prepared: self.prepared.clone(),
+            }))
+        }
+        async fn prepared_handoff(&self, _: &[AgentMessage], _: u64, _: Option<&SummarySpendLog>) -> Option<Result<Handoff, CompactError>> {
+            self.prepared.fetch_add(1, Ordering::SeqCst);
+            let text = self.replies.lock().unwrap().pop_front().expect("scripted prepared reply");
+            Some(Ok(Handoff { text, usage: None, input_excludes_cache: false, summary_ms: 1.0, route: None }))
+        }
     }
 
     struct Compactors {
@@ -270,6 +298,8 @@ async fn run_passes(passes: Passes) {
         replies: Arc<Mutex<VecDeque<String>>>,
         calls: Arc<AtomicUsize>,
         failed_room: Arc<Mutex<Option<usize>>>,
+        prep: Arc<mixdog_agent::compact::prep::SummaryPrep>,
+        prepared: Arc<AtomicUsize>,
     }
     #[async_trait]
     impl CompactorSource for Compactors {
@@ -295,6 +325,8 @@ async fn run_passes(passes: Passes) {
                     replies: self.replies.clone(),
                     calls: self.calls.clone(),
                     failed_room: self.failed_room.clone(),
+                    prep: self.prep.clone(),
+                    prepared: self.prepared.clone(),
                 })),
                 config: CompactorConfig { context_window: window, max_budget_tokens: window, ..CompactorConfig::default() },
             });
@@ -310,13 +342,21 @@ async fn run_passes(passes: Passes) {
     let replies = Arc::new(Mutex::new(VecDeque::new()));
     let calls = Arc::new(AtomicUsize::new(0));
     let failed_room = Arc::new(Mutex::new(None));
+    let prepared = Arc::new(AtomicUsize::new(0));
     let hook_triggers = Arc::new(Mutex::new(Vec::new()));
     let late = Arc::new(super::super::compose_parts::LateDirectory::default());
     let mut host = HostManualCompaction::new(ManualParts {
         world: Arc::new(NoMedia),
         threads: Arc::new(super::super::compose_parts::LateThreads(late.clone())),
         config: Arc::new(NoMedia),
-        compactors: Arc::new(Compactors { world: None, replies: replies.clone(), calls: calls.clone(), failed_room: failed_room.clone() }),
+        compactors: Arc::new(Compactors {
+            world: None,
+            replies: replies.clone(),
+            calls: calls.clone(),
+            failed_room: failed_room.clone(),
+            prep: Arc::default(),
+            prepared: prepared.clone(),
+        }),
         directory: late,
         hooks: Arc::new(Hooks(hook_triggers.clone())),
         gauge: Arc::new(NoMedia),
@@ -357,6 +397,7 @@ async fn run_passes(passes: Passes) {
             provider,
             model: "m".to_owned(),
             context_window: json!(1_048_576),
+            model_window: None,
             cwd: Value::Null,
             mode: Value::Null,
             messages,
@@ -416,7 +457,8 @@ async fn run_passes(passes: Passes) {
         let request = ModelRequest { model: "m".into(), messages: vec![AgentMessage::user("live").wire()], tools: vec![], options: Default::default() };
         side.tap(run).begin(&request).settle(&ModelResponse::default());
         let world = Some(Arc::new(ProcessCompactionWorld::new(services)));
-        host.parts.compactors = Arc::new(Compactors { world, replies: replies.clone(), calls, failed_room });
+        host.parts.compactors =
+            Arc::new(Compactors { world, replies: replies.clone(), calls, failed_room, prep: Arc::default(), prepared: prepared.clone() });
         let header = make_header("anthropic", true);
         let mut rows = make_rows(&base_latest);
         rows[0].1["content"] = json!("older message ".repeat(mixdog_agent::compact::summary_run::SUMMARY_OUTPUT_TOKENS as usize));
@@ -487,4 +529,23 @@ async fn run_passes(passes: Passes) {
     assert!(after_msgs.iter().any(|m| m.text().contains("OK599")));
     assert!(after_msgs.iter().all(|m| m.source != Some(Source::ActiveTurnContinuation)));
     assert!(fresh_prompt_text_bytes(&project_for_wire(&after_msgs)) <= PROMPT_TEXT_LIMIT);
+
+    // The idle thread's summary is written ahead and held: nothing is committed until the auto-clear at the next send swaps
+    // it in, with no summary request of its own, and its result says a held summary was used. Off by default: on here.
+    let mut idle_header = make_header("anthropic", true);
+    idle_header.insert("compaction".into(), json!({ "conversationThresholdTokens": 1, "idlePrecompute": true }));
+    let idle_rows = make_rows(&base_latest);
+    let idle_tx = Transcript { header: idle_header.clone(), rows: Mutex::new(idle_rows.clone()), commits: AtomicUsize::new(0) };
+    replies.lock().unwrap().push_back(CONCISE_SUMMARY.replace("OK599", "IDLE42"));
+    host.prepare_idle_on(&thread, make_snapshot(idle_header.clone(), &idle_rows), &idle_tx, &|| false).await;
+    assert_eq!(prepared.load(Ordering::SeqCst), 0, "a turn began while it was built: no fork is sent");
+    host.prepare_idle_on(&thread, make_snapshot(idle_header.clone(), &idle_rows), &idle_tx, &|| true).await;
+    assert_eq!(idle_tx.commits.load(Ordering::SeqCst), 0, "nothing is applied while the thread sits idle");
+    let summaries = calls.load(Ordering::SeqCst);
+    let idle_res = host.pass(&thread, "auto_clear", true, false, make_snapshot(idle_header, &idle_rows), &idle_tx, &cancel).await.unwrap().unwrap();
+    assert_eq!((idle_res["changed"].clone(), idle_res["preparedSummary"].clone()), (json!(true), json!(true)), "{idle_res}");
+    assert_eq!(prepared.load(Ordering::SeqCst), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), summaries, "the swap sends no summary request");
+    let swapped: Vec<_> = idle_tx.rows.lock().unwrap().iter().map(|(_, r)| message_of(r).unwrap()).collect();
+    assert!(swapped.iter().any(|m| m.text().contains("IDLE42")), "the held summary is the compaction's");
 }

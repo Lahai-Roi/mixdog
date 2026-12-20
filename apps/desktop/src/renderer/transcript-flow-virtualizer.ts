@@ -1,6 +1,7 @@
 import { carriedFrom, keptFrom } from './list-carry';
 import { ceilRowHeight } from './transcript-list-geometry';
 import type { TranscriptRowModel } from './transcript-rows';
+import { noteScrollJumpEvent } from './transcript-scroll-jump-log';
 import {
   TRANSCRIPT_BOTTOM_SPACER,
   TRANSCRIPT_MIN_ROW_PX,
@@ -8,6 +9,21 @@ import {
   TRANSCRIPT_VIRTUAL_OVERSCAN,
   type TranscriptVirtualMeasurement,
 } from './transcript-virtual-cache';
+
+/** A row's height before it is measured, by its index in the rows given with it. The model keeps the estimate it took
+ *  for a row while that row and the rows before it are the ones it was taken with; the members name what else moves one. */
+export type TranscriptRowEstimate = ((index: number) => number) & {
+  /** Moves when an estimate already taken may differ for a reason outside the rows (a width, a surface, estimates let
+   *  go): every row is estimated again. */
+  readonly epoch?: () => number;
+  /** The first row before `kept` whose estimate may differ between `prior` and `rows`, which share their first `kept`
+   *  rows (`kept` when none): what a row paints may be read from rows after it. */
+  readonly changedBefore?: (
+    rows: readonly TranscriptRowModel[],
+    prior: readonly TranscriptRowModel[],
+    kept: number
+  ) => number;
+};
 
 export interface FlowWindow {
   /** Inclusive start index of the contiguous normal-flow slice (-1 when empty). */
@@ -31,17 +47,36 @@ export const EMPTY_FLOW_WINDOW: FlowWindow = {
 };
 
 export function flowMountedWindowsEqual(a: FlowWindow, b: FlowWindow): boolean {
-  if (
-    a.start !== b.start ||
-    a.end !== b.end ||
-    a.pinnedOutside.length !== b.pinnedOutside.length
-  ) {
+  if (a.start !== b.start || a.end !== b.end || a.pinnedOutside.length !== b.pinnedOutside.length) {
     return false;
   }
   for (let i = 0; i < a.pinnedOutside.length; i += 1) {
     if (a.pinnedOutside[i] !== b.pinnedOutside[i]) return false;
   }
   return true;
+}
+
+/** The rows `win` mounts out of `count`, ascending: in-flow rows with the pinned-outside rows before and after them. */
+export function mountedFlowRows(win: FlowWindow, count: number): { index: number; pinnedOutside: boolean }[] {
+  const mounted: { index: number; pinnedOutside: boolean }[] = [];
+  const start = win.start;
+  const end = start >= 0 ? Math.min(win.end, count - 1) : -1;
+  const pinnedBefore: number[] = [];
+  const pinnedAfter: number[] = [];
+  for (const idx of win.pinnedOutside) {
+    if (idx < 0 || idx >= count) continue;
+    if (start >= 0 && idx >= start && idx <= end) continue;
+    if (start < 0 || idx < start) pinnedBefore.push(idx);
+    else pinnedAfter.push(idx);
+  }
+  for (const idx of pinnedBefore) mounted.push({ index: idx, pinnedOutside: true });
+  if (start >= 0 && end >= start) {
+    for (let i = start; i <= end; i += 1) {
+      mounted.push({ index: i, pinnedOutside: false });
+    }
+  }
+  for (const idx of pinnedAfter) mounted.push({ index: idx, pinnedOutside: true });
+  return mounted;
 }
 
 /**
@@ -54,10 +89,14 @@ export function flowMountedWindowsEqual(a: FlowWindow, b: FlowWindow): boolean {
  */
 export class TranscriptFlowModel {
   private rows: readonly TranscriptRowModel[] = [];
-  private estimateRow: (index: number) => number = () => TRANSCRIPT_ROW_ESTIMATE;
+  private estimateRow: TranscriptRowEstimate = () => TRANSCRIPT_ROW_ESTIMATE;
+  private estimateEpoch: number | undefined;
   private measured = new Map<unknown, number>();
+  /** Each row's size once whatever eases in it has landed, as taken last; rows past its length are taken again. */
   private sizes: number[] = [];
+  /** One-based Fenwick nodes over `sizes` while their sums stay safe integers. */
   private sums: number[] = [0];
+  /** Row tops, summed left to right from `sizes` through row `offsetsThrough`. */
   private offsets = new Float64Array(1);
   private offsetsThrough = 0;
   private cachedMeasurements: TranscriptVirtualMeasurement[] | null = null;
@@ -79,8 +118,9 @@ export class TranscriptFlowModel {
 
   setRows(
     rows: readonly TranscriptRowModel[],
-    estimateRow: (index: number) => number,
-    /** Visit unchanged rows above the new suffix whose estimates depend on it. */
+    estimateRow: TranscriptRowEstimate,
+    /** Visit unchanged rows above the new suffix whose estimates depend on it. When given, it stands for
+     *  `estimateRow.changedBefore`: only the rows it names are estimated again, not every row after the first. */
     revisit?: (
       before: readonly TranscriptRowModel[],
       after: readonly TranscriptRowModel[],
@@ -97,7 +137,9 @@ export class TranscriptFlowModel {
       priorBase && priorBase.prior === nextBase?.prior
         ? Math.min(priorBase.kept, nextBase.kept)
         : keptFrom(rows, prior);
-    this.truncateSizes(kept);
+    this.truncateSizes(
+      kept > 0 && !revisit ? Math.min(kept, estimateRow.changedBefore?.(rows, prior, kept) ?? kept) : kept
+    );
     if (!kept) {
       this.indexByKey.clear();
       this.previousIndex.clear();
@@ -181,6 +223,7 @@ export class TranscriptFlowModel {
     const next = ceilRowHeight(rawSize);
     const prev = this.measured.get(key);
     if (prev !== undefined && Math.abs(prev - next) < 0.01) return false;
+    if (prev !== undefined && Math.abs(prev - next) > 50) noteScrollJumpEvent('row-height', key, prev, next);
     this.measured.set(key, next);
     for (let i = this.indexByKey.get(key); i !== undefined; i = this.previousIndex.get(i)) {
       if (i < this.sizes.length) this.replaceSize(i, next);
@@ -244,7 +287,8 @@ export class TranscriptFlowModel {
   sizeAt(index: number): number {
     const row = this.rows[index];
     if (!row) return 0;
-    return (this.sizes[index] ?? this.landingSizeAt(index)) + (this.easing.get(row.key) ?? 0);
+    this.ensureSizes();
+    return this.sizes[index] + (this.easing.get(row.key) ?? 0);
   }
 
   /** Row `index`'s size once whatever eases in it has landed. */
@@ -283,6 +327,12 @@ export class TranscriptFlowModel {
 
   /** One-based Fenwick nodes cover [end - lowbit(end), end). Append from the disjoint nodes already built. */
   private ensureSizes(): void {
+    // Read before any estimate is taken: one that moves it while the rows are walked is seen on the next call.
+    const epoch = this.estimateRow.epoch?.();
+    if (epoch !== this.estimateEpoch) {
+      this.estimateEpoch = epoch;
+      this.invalidateEstimates();
+    }
     for (let i = this.sizes.length; i < this.rows.length; i += 1) {
       let sum = this.landingSizeAt(i);
       this.sizes.push(sum);
@@ -295,7 +345,7 @@ export class TranscriptFlowModel {
   }
 
   private prefix(index: number): number {
-    if (this.sizes.length !== this.rows.length) this.ensureSizes();
+    this.ensureSizes();
     if (index < this.sums.length && Number.isInteger(index)) {
       let value = 0;
       for (let at = index; at > 0; at -= at & -at) value += this.sums[at]!;
@@ -357,7 +407,7 @@ export class TranscriptFlowModel {
   private rank(y: number, inclusive: boolean): number {
     const n = this.rows.length;
     if (this.easing.size) return -1;
-    if (this.sizes.length !== n) this.ensureSizes();
+    this.ensureSizes();
     if (this.sums.length <= n) return -1;
     let index = 0;
     let value = 0;
@@ -407,17 +457,15 @@ export class TranscriptFlowModel {
   }
 
   getMeasurements(): TranscriptVirtualMeasurement[] {
-    if (this.cachedMeasurements) {
-      return this.cachedMeasurements;
-    }
     this.ensureSizes();
+    if (this.cachedMeasurements) return this.cachedMeasurements;
     const n = this.rows.length;
     const items: TranscriptVirtualMeasurement[] = new Array(n);
     let start = 0;
     for (let i = 0; i < n; i += 1) {
-      const size = this.sizeAt(i);
+      const size = this.sizes[i] + (this.easing.get(this.rows[i].key) ?? 0);
       items[i] = {
-        key: this.rows[i]!.key,
+        key: this.rows[i].key,
         index: i,
         start,
         end: start + size,
@@ -435,10 +483,10 @@ export class TranscriptFlowModel {
     const n = this.rows.length;
     const items: TranscriptVirtualMeasurement[] = [];
     for (let i = 0; i < n; i += 1) {
-      const row = this.rows[i]!;
+      const row = this.rows[i];
       const size = this.measured.get(row.key);
       if (size === undefined) continue;
-      const start = offsets[i]!;
+      const start = offsets[i];
       items.push({
         key: row.key,
         index: i,
@@ -575,7 +623,9 @@ export class TranscriptFlowModel {
       const minMargin = viewportHeight > 0 ? Math.min(viewportHeight * 0.25, 240) : 0;
       const maxMargin = viewportHeight > 0 ? Math.max(viewportHeight * 2.5, 1600) : Number.POSITIVE_INFINITY;
       const maxExtraRows =
-        viewportHeight > 0 ? Math.ceil((viewportHeight * 2.5) / TRANSCRIPT_MIN_ROW_PX) : TRANSCRIPT_VIRTUAL_OVERSCAN * 3;
+        viewportHeight > 0
+          ? Math.ceil((viewportHeight * 2.5) / TRANSCRIPT_MIN_ROW_PX)
+          : TRANSCRIPT_VIRTUAL_OVERSCAN * 3;
       const topMargin = at(visibleStart) - at(previous.start);
       const bottomMargin = at(previous.end + 1) - at(visibleEnd + 1);
       const topCovered =

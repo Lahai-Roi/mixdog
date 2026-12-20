@@ -194,6 +194,7 @@ const AgentContactRow = memo(function AgentContactRow({
       data-agent-disabled={contact.disabled ? 'true' : undefined}
       {...subtreeRowAttr(hasSubAgents && Boolean(toggleSub))}
       {...reorderProps}
+      data-reordering={dragProps['data-dragging']}
       data-name-only={contact.preview || contact.indicator || contact.at > 0 ? undefined : 'true'}
       {...contextMenuRowProps((point) =>
         onOpenMenu({ label: t('Actions for {{title}}', { title: contact.name }), ...point, items: buildItems() })
@@ -215,6 +216,7 @@ const AgentContactRow = memo(function AgentContactRow({
         aria-haspopup="menu"
         aria-label={contact.name}
         aria-describedby={`${describedBy}-preview ${describedBy}-status`}
+        data-drag-handle={dragProps.draggable ? '' : undefined}
         {...dragProps}
         aria-keyshortcuts={onReorderKey ? 'Alt+ArrowUp Alt+ArrowDown' : undefined}
         title={onReorderKey ? t('Drag or use Alt + arrow keys to reorder') : undefined}
@@ -578,8 +580,7 @@ function selectAgentPaneRows({
   // session's work stays with that session (agent-created task sessions are
   // listed with the other sessions, not under their contact).
   const visibleGroups = groups.filter(
-    (group) =>
-      isAgentChatSession(group.ownerId) && !hiddenOwnerIds.has(group.ownerId) && sessionMatches(group.session)
+    (group) => isAgentChatSession(group.ownerId) && !hiddenOwnerIds.has(group.ownerId) && sessionMatches(group.session)
   );
   const leadSessionListed = (session: DesktopSessionSummary): boolean =>
     !isAgentChatSession(session.id) && !session.archived && !hiddenOwnerIds.has(session.id) && sessionMatches(session);

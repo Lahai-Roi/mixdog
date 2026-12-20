@@ -147,6 +147,16 @@ pub struct TestCompaction {
     /// A compaction that commits its result as the host's does (`HostManualCompaction::compact` commits through the
     /// directory): `compact` answers what it answers instead of `result`.
     pub commits: Mutex<Option<CommitWith>>,
+    /// When the idle thread's summary starts (`idle_prep_at`); `None`, as for a cache that never expires.
+    pub idle_at: Mutex<Option<f64>>,
+    /// Each idle summary started (`prepare <thread>`) and each let go at a turn start (`drop <thread>`).
+    pub idle_preps: Mutex<Vec<String>>,
+    /// Wakes after an idle summary call is recorded.
+    pub idle_called: tokio::sync::Notify,
+    /// What the thread's background summaries spent, handed to the ledger recorder at its close.
+    pub closing_spends: Mutex<Vec<mixdog_agent::env::SummarySpend>>,
+    /// An idle summary waits on it before asking whether the thread is still idle, when set.
+    pub idle_hold: Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
 
 /// What [`TestCompaction::commits`] runs for a thread.
@@ -202,6 +212,34 @@ impl super::turn_ops::ManualCompaction for TestCompaction {
     async fn post_compact(&self, _: &ThreadId, trigger: &str) {
         lock(&self.calls).push(format!("post {trigger}"));
     }
+    fn idle_prep_at(&self, _: &ThreadId, _: &mixdog_store::schema::record::Header) -> Option<f64> {
+        *lock(&self.idle_at)
+    }
+    async fn prepare_idle(&self, thread: &ThreadId, still_idle: &(dyn Fn() -> bool + Send + Sync)) {
+        let hold = lock(&self.idle_hold).clone();
+        if let Some(hold) = hold {
+            lock(&self.idle_preps).push(format!("asked {}", thread.as_str()));
+            self.idle_called.notify_waiters();
+            hold.notified().await;
+        }
+        if !still_idle() {
+            lock(&self.idle_preps).push(format!("late {}", thread.as_str()));
+            self.idle_called.notify_waiters();
+            return;
+        }
+        lock(&self.idle_preps).push(format!("prepare {}", thread.as_str()));
+        self.idle_called.notify_waiters();
+    }
+    fn close_prep(&self, _: &ThreadId, record: mixdog_agent::compact::prep::SpendRecorder) {
+        let spends = std::mem::take(&mut *lock(&self.closing_spends));
+        if !spends.is_empty() {
+            record(spends);
+        }
+    }
+    fn drop_idle_prep(&self, thread: &ThreadId) {
+        lock(&self.idle_preps).push(format!("drop {}", thread.as_str()));
+        self.idle_called.notify_waiters();
+    }
     async fn offload_candidates(&self, thread: &ThreadId) -> Vec<std::path::PathBuf> {
         // Read before the gate: a test that holds the listing decides what it lists by then.
         let offloads = lock(&self.offloads).clone();
@@ -248,6 +286,7 @@ impl super::turn_ops::ManualCompaction for TestCompaction {
             images: Arc::new(TextOnly),
             native: Vec::new(),
             agent_mode: false,
+            model_window: None,
         })
     }
     async fn prepare_books(&self, _: &ThreadId, provider: &str, messages: &[mixdog_agent::message::AgentMessage]) {
@@ -1915,6 +1954,7 @@ impl RunFactory for ScriptRuns {
 pub struct RecFeed {
     inner: MockFeed,
     pub frames: Mutex<Vec<(u64, Value)>>,
+    pub batches: Mutex<Vec<Vec<(u64, Value)>>>,
     /// How many times the producer told the feed it rests ([`Feed::rest`]).
     pub rested: std::sync::atomic::AtomicUsize,
     published: Arc<tokio::sync::Notify>,
@@ -1986,6 +2026,9 @@ impl Feed for RecFeed {
                     }
                 }
             }
+        }
+        if !decoded.is_empty() {
+            lock(&self.batches).push(decoded.clone());
         }
         lock(&self.frames).extend(decoded);
         let published = self.inner.publish(frames, view);
@@ -2079,6 +2122,17 @@ impl RecFeeds {
         };
         lock(&feed.frames).iter().map(|(seq, frame)| (*seq, frame["method"].as_str().unwrap_or_default().to_owned(), frame["params"].clone())).collect()
     }
+    /// Frames of the newest feed instance of `id`, grouped by each `Feed::publish` call.
+    pub fn batches(&self, id: &str) -> Vec<Vec<(u64, String, Value)>> {
+        let feeds = lock(&self.feeds);
+        let Some(feed) = feeds.get(&FeedId::from(id)).and_then(|all| all.last()) else {
+            return Vec::new();
+        };
+        lock(&feed.batches)
+            .iter()
+            .map(|batch| batch.iter().map(|(seq, frame)| (*seq, frame["method"].as_str().unwrap_or_default().to_owned(), frame["params"].clone())).collect())
+            .collect()
+    }
 }
 
 impl FeedFactory for RecFeeds {
@@ -2090,6 +2144,7 @@ impl FeedFactory for RecFeeds {
             shown: Mutex::default(),
             inner: MockFeed::new(id.clone(), epoch, view, MockLimits::default()),
             frames: Mutex::new(Vec::new()),
+            batches: Mutex::new(Vec::new()),
             rested: Default::default(),
             published: self.published.clone(),
             gate: self.publish_gate.clone(),

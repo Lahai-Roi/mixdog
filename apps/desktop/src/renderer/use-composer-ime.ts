@@ -87,7 +87,7 @@ export function useComposerIme({
       // A composing Enter commits the IME candidate; it is not a request for a
       // line break. Electron can deliver the follow-up newline after
       // compositionend and a later task, using either browser input type.
-      // Phone keyboards are exempt: their Enter is the line-break key.
+      // Touch keyboards are exempt: their Enter is the line-break key.
       const newline = event.inputType === 'insertLineBreak' || event.inputType === 'insertParagraph';
       if (
         newline &&

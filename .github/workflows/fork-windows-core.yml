@@ -171,6 +171,9 @@ jobs:
           if has_crate mixdog-mcp; then
             feature_list+=(mixdog-mcp/test-support)
           fi
+          if has_crate mixdog-app-server-daemon; then
+            feature_list+=(mixdog-app-server-daemon/replay-controls mixdog-app-server-daemon/test-hooks)
+          fi
           extra_args=()
           if [ "${#feature_list[@]}" -gt 0 ]; then
             IFS=, ; extra_args+=(--features "${feature_list[*]}") ; unset IFS

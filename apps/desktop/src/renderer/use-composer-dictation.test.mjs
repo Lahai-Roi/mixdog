@@ -3,7 +3,7 @@ import test from 'node:test';
 import { JSDOM } from 'jsdom';
 import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
-import { useComposerDictation } from './use-composer-dictation.ts';
+import { _setDictationClockForTest, useComposerDictation } from './use-composer-dictation.ts';
 import { SurfaceActiveContext } from './surface-activity.ts';
 import { stashedComposerDraft } from './composer-draft.ts';
 import { remoteCallTimeoutError } from './remote-call-deadline.ts';
@@ -57,7 +57,7 @@ function fakeNativeHost(window, starts) {
         if (starts) host.take = args.take;
       } else if (method === 'stopDictation') {
         result = host.encodes
-          ? { data: Buffer.from(host.captured.join(' ')).toString('base64'), mimeType: 'audio/mp4' }
+          ? { data: Buffer.from(host.captured.join(' ')).toString('base64'), mimeType: 'audio/wav' }
           : null;
         host.take = undefined;
         if (host.holdStop) {
@@ -78,7 +78,10 @@ function fakeNativeHost(window, starts) {
   return host;
 }
 
-async function withDictation({ muted = false, nativeStarts, sessionId, projectScope, firstProbeFails = false } = {}, run) {
+async function withDictation(
+  { muted = false, nativeStarts, sessionId, projectScope, firstProbeFails = false } = {},
+  run
+) {
   const dom = new JSDOM("<div id='root'></div><button>Send</button><textarea></textarea>", {
     url: 'https://voice.example',
   });
@@ -112,6 +115,11 @@ async function withDictation({ muted = false, nativeStarts, sessionId, projectSc
     voiceStatus: { installed: true, enabled: true },
     emitChunks: true,
     failStart: false,
+    micConstraints: undefined,
+    recorderOptions: undefined,
+    // Each clock read moves a second on: a take lasts long enough to transcribe unless a test shortens the step.
+    clock: 0,
+    clockStep: 1_000,
     waitForNotice() {
       return new Promise((resolve) => {
         this.onNotice = resolve;
@@ -164,7 +172,8 @@ async function withDictation({ muted = false, nativeStarts, sessionId, projectSc
     }
     mimeType = 'audio/webm;codecs=opus';
     state = 'inactive';
-    constructor() {
+    constructor(_stream, options) {
+      ctx.recorderOptions = options;
       ctx.recorders.push(this);
     }
     start() {
@@ -182,7 +191,8 @@ async function withDictation({ muted = false, nativeStarts, sessionId, projectSc
   expose('document', dom.window.document);
   expose('navigator', {
     mediaDevices: {
-      getUserMedia: () => {
+      getUserMedia: (constraints) => {
+        ctx.micConstraints = constraints;
         ctx.micRequests += 1;
         return new Promise((resolve) => {
           ctx.resolveMic = resolve;
@@ -276,6 +286,7 @@ async function withDictation({ muted = false, nativeStarts, sessionId, projectSc
     });
     return event.defaultPrevented;
   };
+  _setDictationClockForTest(() => (ctx.clock += ctx.clockStep));
   try {
     await act(async () => {
       root.render(tree());
@@ -289,6 +300,7 @@ async function withDictation({ muted = false, nativeStarts, sessionId, projectSc
       root.unmount();
     });
     dom.window.close();
+    _setDictationClockForTest();
     for (const [key, descriptor] of originals) {
       if (descriptor) Object.defineProperty(globalThis, key, descriptor);
       else delete globalThis[key];
@@ -343,6 +355,52 @@ for (const submitOnStop of [false, true]) {
   });
 }
 
+// The local model heard 24 kbps Opus through the browser's noise suppressor.
+test('the browser mic records unsuppressed speech at a transparent bitrate', async () => {
+  await withDictation({}, async (ctx) => {
+    await ctx.openMic();
+    const audio = ctx.micConstraints.audio;
+    assert.equal(audio.noiseSuppression, false, 'noise is left to the model');
+    assert.equal(audio.echoCancellation, true);
+    assert.equal(audio.autoGainControl, true);
+    assert.deepEqual(audio.channelCount, { ideal: 1 });
+    assert.equal(ctx.recorderOptions.audioBitsPerSecond, 96_000);
+  });
+});
+
+for (const native of [false, true]) {
+  test(`a ${native ? 'phone' : 'browser'} take shorter than half a second is never sent`, async () => {
+    await withDictation(native ? { nativeStarts: true } : {}, async (ctx) => {
+      ctx.clockStep = 100;
+      if (native) {
+        const host = ctx.dom.window.MixdogNativeHost;
+        await act(async () => {
+          await ctx.hook.toggleDictation();
+          await tick();
+        });
+        await act(async () => {
+          host.speak('uh');
+          await tick();
+        });
+      } else {
+        await ctx.openMic();
+        await ctx.fireStart();
+      }
+      assert.equal(ctx.hook.dictationState, 'recording');
+      const notice = ctx.waitForNotice();
+      await act(async () => {
+        await ctx.hook.toggleDictation();
+        await notice;
+      });
+      assert.equal(ctx.called('transcribeAudio'), 0);
+      assert.equal(ctx.hook.dictationState, 'idle');
+      assert.equal(ctx.draft, '');
+      assert.deepEqual(ctx.notices, ['No speech was detected.']);
+      assert.deepEqual(ctx.noticeTones, ['info']);
+    });
+  });
+}
+
 // On the phone the WebView's getUserMedia took seconds to open the mic, and the
 // words said from the tap until then never reached the transcription.
 test('in the Android app, what is said from the tap reaches the transcription', async () => {
@@ -368,7 +426,7 @@ test('in the Android app, what is said from the tap reaches the transcription', 
     });
     assert.equal(ctx.micRequests, 0, 'the browser mic is never opened');
     assert.equal(Buffer.from(ctx.uploaded.data, 'base64').toString(), 'opening words');
-    assert.equal(ctx.uploaded.mimeType, 'audio/mp4');
+    assert.equal(ctx.uploaded.mimeType, 'audio/wav');
     assert.equal(ctx.draft, 'first words');
     assert.equal(ctx.hook.dictationState, 'idle');
   });

@@ -1,5 +1,5 @@
-// Settings → Core instructions & harness presets, driven from the core's
-// instructions contract (groups `harness` and `rule`) with fixture answers.
+// Settings → Harness configuration → Freedog presets, driven from the core's
+// instructions contract (group `harness`) with fixture answers.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
@@ -19,10 +19,9 @@ window.mixdogDesktop = { setTitleBarDimmed() {}, rendererDiagnostic() {} };
 
 const { createRoot } = await import('react-dom/client');
 const { CategoryPanel } = await import('./capability-panels.tsx');
-const { SETTINGS_CATEGORIES, settingsCategoriesForSurface } = await import('./settings-items.ts');
+const { SETTINGS_CATEGORIES, isHarnessCategory, settingsCategoriesForSurface } = await import('./settings-items.ts');
 const { resetSidebarReferenceCache, updateSidebarReference } = await import('../sidebar-reference-cache.ts');
 
-const LEAD_BODY = '# Lead\n\n- You are Mixdog, a coding agent.\n- Lead well.\n<!-- tools: agent -->\n- Delegate.';
 const LIST = [
   { group: 'delegation', id: 'none', label: 'Solo', body: 'Solo.', defaultBody: 'Solo.', revision: 'd-1' },
   { group: 'harness', id: 'active', presetId: 'my-lite', revision: 'act-1' },
@@ -53,56 +52,15 @@ const LIST = [
     base: 'freedog',
     mode: 'replace',
     disabled: ['shared/25-plan'],
-    inertKeys: ['tools', 'meter'],
     revision: 'ml-1',
     contentRevision: 'mlc-1',
   },
 ];
-const BLOCKS = [
-  {
-    id: 'shared/00-core',
-    dir: 'shared',
-    source: 'preset',
-    modified: true,
-    userOverride: true,
-    bytes: 2419,
-    tools: ['explore', 'apply_patch'],
-  },
-  { id: 'shared/10-boundaries', dir: 'shared', source: 'preset', locked: true, bytes: 2115, tools: [] },
-  { id: 'shared/25-plan', dir: 'shared', source: 'base', disabled: true, bytes: 900, tools: ['todo'] },
-  { id: 'lead/LEAD', dir: 'lead', source: 'preset', locked: true, bytes: 2251, tools: ['agent'] },
-];
-const RULES = {
-  'my-lite/shared/00-core': {
-    body: 'Core saved.\n<!-- tools: explore -->',
-    defaultBody: 'Core default.\n<!-- tools: explore -->',
-    userOverride: true,
-    modified: true,
-  },
-  'my-lite/shared/10-boundaries': { body: 'Boundaries.', defaultBody: 'Boundaries.' },
-  'my-lite/shared/25-plan': { body: 'Plan.', defaultBody: 'Plan.' },
-  'my-lite/lead/LEAD': { body: LEAD_BODY, defaultBody: LEAD_BODY },
-};
-const ruleAnswer = (id, extra = {}) => ({
-  group: 'rule',
-  id,
-  presetId: id.split('/')[0],
-  blockId: id.split('/').slice(1).join('/'),
-  userOverride: false,
-  modified: false,
-  disabled: false,
-  readOnly: false,
-  revision: `${id}@1`,
-  ...RULES[id],
-  ...extra,
-});
-const presetAnswer = (id) => ({ ...LIST.find((item) => item.id === id), blocks: BLOCKS });
 
 function fixtureRun(calls, overrides = {}) {
   return async (capability, args) => {
     calls.push([capability, args]);
     if (overrides[capability]) return overrides[capability](args);
-    if (capability === 'getInstructionFile') return args[0] === 'harness' ? presetAnswer(args[1]) : ruleAnswer(args[1]);
     return undefined;
   };
 }
@@ -165,12 +123,6 @@ async function mount({ run, api = {}, confirm = () => {}, notice = () => {}, lis
   return {
     host,
     click: (node) => act(async () => node.dispatchEvent(new window.MouseEvent('click', { bubbles: true }))),
-    type: (node, value) =>
-      act(async () => {
-        const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, 'value').set;
-        setter.call(node, value);
-        node.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
-      }),
     setList: async (next) => {
       current = next;
       await render(next);
@@ -185,15 +137,27 @@ async function mount({ run, api = {}, confirm = () => {}, notice = () => {}, lis
   };
 }
 const button = (host, text) => [...host.querySelectorAll('button')].find((node) => node.textContent === text);
-const treeItem = (host, name) =>
-  [...host.querySelectorAll('.harness-tree-item')].find(
-    (node) => node.querySelector('.harness-tree-name').textContent === name
-  );
 
-test('the page is registered under AI behavior on every surface', () => {
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((ok, fail) => {
+    resolve = ok;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
+}
+
+const conflict = () =>
+  Object.assign(new Error('INSTRUCTION_FILE_CONFLICT: changed since it was loaded'), {
+    code: 'INSTRUCTION_FILE_CONFLICT',
+  });
+
+test('the page is Freedog presets under Harness configuration on every surface, refreshed like the other harness pages', () => {
   const category = SETTINGS_CATEGORIES.find((entry) => entry.value === 'harness');
-  assert.equal(category.label, 'Core instructions & harness presets');
-  assert.equal(category.group, 'AI behavior');
+  assert.equal(category.label, 'Freedog presets');
+  assert.equal(category.group, 'Harness configuration');
+  assert.equal(isHarnessCategory('harness'), true);
   for (const remote of [false, true]) {
     assert.ok(settingsCategoriesForSurface(remote, false).some((entry) => entry.value === 'harness'));
   }
@@ -208,187 +172,49 @@ test('an older core that lists no harness items gets an explanation, not a crash
   await unmount();
 });
 
-test('the active preset opens with its badge, block tree marks and the first block in the editor', async () => {
+test('a core without role overrides switches the preset whole; the page reads no instruction file and edits none', async () => {
   const calls = [];
   const { host, unmount } = await mount({ run: fixtureRun(calls) });
-  assert.deepEqual(calls.slice(0, 2), [
-    ['getInstructionFile', ['harness', 'my-lite']],
-    ['getInstructionFile', ['rule', 'my-lite/shared/00-core']],
-  ]);
+  assert.deepEqual(calls, [], 'no preset or rule body is read: the instructions are edited on the other pages');
   assert.match(host.querySelector('.harness-preset-select').textContent, /My Lite \(in use\)/);
   assert.match(host.querySelector('.harness-badge').textContent, /Switching presets applies from new conversations/);
   assert.equal(host.querySelector('.harness-assign'), null, 'an older core has no role assignment');
-  assert.match(host.textContent, /tools, meter are kept but not applied yet/);
   assert.equal(button(host, 'In use').disabled, true);
-  assert.equal(button(host, 'Rename').disabled, false);
-  const core = treeItem(host, '00-core');
-  assert.ok(core.querySelector('.harness-mark--modified'));
-  assert.match(core.textContent, /Tools: 2/);
-  assert.match(core.textContent, /2\.4 KB/);
-  assert.ok(treeItem(host, '25-plan').classList.contains('is-disabled'));
-  assert.match(treeItem(host, '25-plan').textContent, /Off/);
-  assert.equal(host.querySelector('.harness-block-path').textContent, 'shared/00-core');
-  assert.equal(host.querySelector('.harness-draft textarea').value, 'Core saved.\n<!-- tools: explore -->');
-  assert.ok(host.querySelector('.harness-toggle input'), 'an unlocked block can be switched off');
+  for (const gone of ['Clone', 'Rename', 'Save', 'Reset to default', 'Draft preview']) {
+    assert.equal(button(host, gone), undefined, `${gone} belongs to the retired block editor`);
+  }
+  assert.equal(host.querySelector('textarea'), null);
+  assert.equal(host.querySelector('.harness-tree'), null);
   await unmount();
 });
 
-test('a locked block hides its switch; LEAD without the identity line cannot be saved', async () => {
+test('Activate names the active revision; a core invariant refusal is shown as a notice, not a generic error', async () => {
   const calls = [];
-  const { host, click, type, unmount } = await mount({ run: fixtureRun(calls) });
-  await click(treeItem(host, 'LEAD'));
-  assert.equal(host.querySelector('.harness-block-path').textContent, 'lead/LEAD');
-  assert.equal(host.querySelector('.harness-toggle'), null);
-  assert.match(host.querySelector('.harness-editor-head').textContent, /Always on/);
-  const textarea = host.querySelector('.harness-draft textarea');
-  await type(textarea, LEAD_BODY.replace('- You are Mixdog, a coding agent.\n', ''));
-  assert.match(
-    host.querySelector('[role="alert"]').textContent,
-    /LEAD\.md must keep the line "- You are Mixdog, a coding agent\."/
-  );
-  assert.equal(button(host, 'Save').disabled, true);
-  await type(textarea, LEAD_BODY.replace('<!-- tools: agent -->', '<!-- tools: agent'));
-  assert.match(host.querySelector('[role="alert"]').textContent, /Line 5: a tool marker/);
-  assert.match(host.textContent, /drops the default tool markers for agent/);
-  assert.equal(button(host, 'Save').disabled, true);
-  await type(textarea, `${LEAD_BODY}\n- More.`);
-  assert.equal(host.querySelector('[role="alert"]'), null);
-  assert.equal(button(host, 'Save').disabled, false);
-  await click(button(host, 'Save'));
-  assert.deepEqual(calls.at(-1), [
-    'saveInstructionFile',
-    [
-      {
-        group: 'rule',
-        id: 'my-lite/lead/LEAD',
-        body: `${LEAD_BODY}\n- More.`,
-        expectedRevision: 'my-lite/lead/LEAD@1',
-      },
-    ],
-  ]);
-  await unmount();
-});
-
-test('a save refused as stale reloads the latest rule and says so', async () => {
-  const calls = [];
-  const notices = [];
-  let reloaded = false;
-  const run = fixtureRun(calls, {
-    saveInstructionFile: () => {
-      throw Object.assign(new Error('INSTRUCTION_FILE_CONFLICT: changed'), { code: 'INSTRUCTION_FILE_CONFLICT' });
-    },
-    getInstructionFile: (args) => {
-      if (args[0] === 'harness') return presetAnswer(args[1]);
-      if (calls.some(([capability]) => capability === 'saveInstructionFile')) {
-        reloaded = true;
-        return ruleAnswer(args[1], { body: 'Phone text.', revision: 'my-lite/shared/00-core@2' });
-      }
-      return ruleAnswer(args[1]);
-    },
-  });
-  const { host, type, click, unmount } = await mount({ run, notice: (message) => notices.push(message) });
-  await type(host.querySelector('.harness-draft textarea'), 'My draft.\n<!-- tools: explore -->');
-  await click(button(host, 'Save'));
-  assert.ok(reloaded);
-  assert.equal(host.querySelector('.harness-draft textarea').value, 'Phone text.');
-  assert.match(notices[0], /changed elsewhere/);
-  await unmount();
-});
-
-test('a core invariant refusal is shown as a notice, not a generic error', async () => {
-  const calls = [];
-  const notices = [];
-  const run = fixtureRun(calls, {
-    saveInstructionFile: () => {
-      throw new Error('HARNESS_INVARIANT: unknown tool name');
-    },
-  });
-  const { host, type, click, unmount } = await mount({ run, notice: (message, tone) => notices.push([message, tone]) });
-  await type(host.querySelector('.harness-draft textarea'), 'Changed.\n<!-- tools: explore -->');
-  await click(button(host, 'Save'));
-  assert.deepEqual(notices, [['The core refused this change: unknown tool name', 'warn']]);
-  await unmount();
-});
-
-test('switching a block off, activating, cloning and renaming write through the instruction calls with revisions', async () => {
-  const calls = [];
-  const confirms = [];
-  const { host, click, unmount } = await mount({
-    run: fixtureRun(calls),
-    confirm: (options) => confirms.push(options),
-  });
-  await click(host.querySelector('.harness-toggle input'));
-  assert.deepEqual(calls.slice(-2), [
-    [
-      'saveInstructionFile',
-      [
-        {
-          group: 'harness',
-          id: 'my-lite',
-          preset: { rules: { disabled: ['shared/25-plan', 'shared/00-core'] } },
-          expectedRevision: 'ml-1',
-        },
-      ],
-    ],
-    ['getInstructionFile', ['rule', 'my-lite/shared/00-core']],
-  ]);
-  await click(button(host, 'Clone'));
-  assert.equal(confirms.at(-1).input.value, 'My Lite copy');
-  await act(async () => confirms.at(-1).onConfirm('My Lite'));
-  assert.deepEqual(calls.at(-1), [
-    'saveInstructionFile',
-    [{ group: 'harness', id: 'my-lite-2', cloneFrom: 'my-lite', label: 'My Lite' }],
-  ]);
-  await click(button(host, 'Rename'));
-  await act(async () => confirms.at(-1).onConfirm('Lighter'));
-  assert.deepEqual(calls.at(-1), [
-    'saveInstructionFile',
-    [{ group: 'harness', id: 'my-lite', preset: { label: 'Lighter' }, expectedRevision: 'ml-1' }],
-  ]);
-  await unmount();
-});
-
-test('a shipped preset is read-only: no rename, no save, a prompt to clone; Activate names the active revision', async () => {
-  const calls = [];
-  const list = LIST.map((item) => (item.id === 'active' ? { ...item, presetId: 'freedog' } : item));
-  const run = fixtureRun(calls, {
-    getInstructionFile: (args) =>
-      args[0] === 'harness'
-        ? { ...list.find((item) => item.id === args[1]), blocks: BLOCKS }
-        : ruleAnswer(args[1].replace(/^freedog/, 'my-lite'), { id: args[1], readOnly: true }),
-  });
-  const { host, unmount } = await mount({ run, list });
-  assert.equal(button(host, 'Rename').disabled, true);
-  assert.equal(button(host, 'Save'), undefined);
-  assert.match(host.textContent, /Shipped presets are read-only\. Clone one to edit it\./);
-  assert.equal(host.querySelector('.harness-draft textarea').readOnly, true);
-  assert.equal(host.querySelector('.harness-toggle input').disabled, true);
-  await unmount();
-
-  const calls2 = [];
   const elsewhere = LIST.map((item) => (item.id === 'active' ? { ...item, presetId: 'gone' } : item));
-  const second = await mount({
-    run: fixtureRun(calls2, {
-      getInstructionFile: (args) =>
-        args[0] === 'harness'
-          ? { ...elsewhere.find((item) => item.id === args[1]), blocks: BLOCKS }
-          : ruleAnswer(args[1]),
-    }),
-    list: elsewhere,
-  });
-  assert.equal(button(second.host, 'In use'), undefined);
-  await second.click(button(second.host, 'Activate'));
-  assert.deepEqual(calls2.at(-1), [
+  const first = await mount({ run: fixtureRun(calls), list: elsewhere });
+  assert.equal(button(first.host, 'In use'), undefined);
+  await first.click(button(first.host, 'Activate'));
+  assert.deepEqual(calls.at(-1), [
     'saveInstructionFile',
     [{ group: 'harness', id: 'active', presetId: 'mixdog', expectedRevision: 'act-1' }],
   ]);
+  await first.unmount();
+
+  const notices = [];
+  const run = fixtureRun([], {
+    saveInstructionFile: () => {
+      throw new Error('HARNESS_INVARIANT: unknown preset');
+    },
+  });
+  const second = await mount({ run, list: elsewhere, notice: (message, tone) => notices.push([message, tone]) });
+  await second.click(button(second.host, 'Activate'));
+  assert.deepEqual(notices, [['The core refused this change: unknown preset', 'warn']]);
   await second.unmount();
 });
 
 test('the conversation context is read-only and the live request comes from toolsStatus with the snapshot flag', async () => {
-  const calls = [];
   const invokes = [];
-  const { host, click, unmount } = await mount({ run: fixtureRun(calls), api: fixtureApi(invokes) });
+  const { host, unmount } = await mount({ run: fixtureRun([]), api: fixtureApi(invokes) });
   assert.match(host.querySelector('.harness-session-select').textContent, /Newest chat/);
   const fields = Object.fromEntries(
     [...host.querySelectorAll('.harness-context-fields > div')].map((node) => [
@@ -411,28 +237,15 @@ test('the conversation context is read-only and the live request comes from tool
   assert.match(host.querySelector('.harness-preview').textContent, /LIVE SYSTEM TEXT/);
   assert.ok(host.querySelector('.harness-drift--behind'));
   assert.match(host.querySelector('.harness-revisions').textContent, /Applied mlc-0 · current mlc-1/);
-
-  const before = calls.length;
-  await click(button(host, 'Draft preview'));
-  await act(async () => {});
-  assert.match(host.querySelector('.harness-strip--draft').textContent, /Unsaved draft/);
-  const sections = [...host.querySelectorAll('.harness-draft-section pre')].map((node) => node.textContent);
-  assert.deepEqual(sections, ['Core saved.\n<!-- tools: explore -->\n\nBoundaries.', LEAD_BODY]);
-  assert.deepEqual(
-    calls.slice(before).map(([, args]) => args[1]),
-    ['my-lite/shared/10-boundaries', 'my-lite/lead/LEAD'],
-    'neither the edited block nor a disabled one is read again for the preview'
-  );
   await unmount();
 });
 
-test('on a remote surface the live request is disabled with an explanation; the draft preview still works', async () => {
+test('on a remote surface the live request is off with an explanation and no agent session is read', async () => {
   window.mixdogRemoteServer = {};
   try {
-    const calls = [];
     const invokes = [];
     const { host, unmount } = await mount({
-      run: fixtureRun(calls),
+      run: fixtureRun([]),
       api: {
         ...fixtureApi(invokes),
         listAgentPool: async () => {
@@ -441,9 +254,7 @@ test('on a remote surface the live request is disabled with an explanation; the 
         },
       },
     });
-    assert.equal(button(host, 'Actual request').disabled, true);
-    assert.equal(button(host, 'Draft preview').getAttribute('aria-selected'), 'true');
-    assert.match(host.textContent, /read from the core on this PC only/);
+    assert.match(host.querySelector('.harness-preview').textContent, /read from the core on this PC only/);
     assert.deepEqual(
       invokes.filter((request) => ['toolsStatus', 'listAgentPool'].includes(request.capability)),
       [],
@@ -453,117 +264,6 @@ test('on a remote surface the live request is disabled with an explanation; the 
   } finally {
     delete window.mixdogRemoteServer;
   }
-});
-
-const conflict = () =>
-  Object.assign(new Error('INSTRUCTION_FILE_CONFLICT: changed since it was loaded'), {
-    code: 'INSTRUCTION_FILE_CONFLICT',
-  });
-const DRAFT = 'My draft.\n<!-- tools: explore -->';
-
-test("switching a block takes its rule's new revision and keeps the unsaved draft, so the next save is accepted", async () => {
-  const calls = [];
-  let flips = 0;
-  const run = fixtureRun(calls, {
-    saveInstructionFile: ([input]) => {
-      if (input.preset) {
-        flips += 1;
-        return { ...presetAnswer('my-lite'), revision: 'ml-2' };
-      }
-      return ruleAnswer(input.id, { body: input.body, revision: 'saved' });
-    },
-    getInstructionFile: (args) =>
-      args[0] === 'harness'
-        ? presetAnswer(args[1])
-        : ruleAnswer(args[1], { revision: `${args[1]}@${1 + flips}`, disabled: flips > 0 }),
-  });
-  const { host, click, type, unmount } = await mount({ run });
-  await type(host.querySelector('.harness-draft textarea'), DRAFT);
-  await click(host.querySelector('.harness-toggle input'));
-  assert.equal(host.querySelector('.harness-draft textarea').value, DRAFT, 'the draft survives the switch');
-  await click(button(host, 'Save'));
-  assert.deepEqual(calls.at(-1), [
-    'saveInstructionFile',
-    [{ group: 'rule', id: 'my-lite/shared/00-core', body: DRAFT, expectedRevision: 'my-lite/shared/00-core@2' }],
-  ]);
-  await unmount();
-});
-
-function deferred() {
-  let resolve;
-  let reject;
-  const promise = new Promise((ok, fail) => {
-    resolve = ok;
-    reject = fail;
-  });
-  return { promise, resolve, reject };
-}
-
-test('after a block switch, Save and Reset wait for the refreshed rule; a failed refresh offers a retry and keeps the draft', async () => {
-  const calls = [];
-  let flips = 0;
-  let gate;
-  const run = fixtureRun(calls, {
-    saveInstructionFile: ([input]) => {
-      if (input.preset) {
-        flips += 1;
-        return { ...presetAnswer('my-lite'), revision: 'ml-2' };
-      }
-      return ruleAnswer(input.id, { body: input.body, revision: 'saved' });
-    },
-    getInstructionFile: (args) => {
-      if (args[0] === 'harness') return presetAnswer(args[1]);
-      const answer = ruleAnswer(args[1], { revision: `${args[1]}@${1 + flips}` });
-      return gate ? gate.promise.then(() => answer) : answer;
-    },
-  });
-  const { host, click, type, unmount } = await mount({ run });
-  await type(host.querySelector('.harness-draft textarea'), DRAFT);
-  assert.equal(button(host, 'Save').disabled, false);
-  assert.equal(button(host, 'Reset to default').disabled, false);
-
-  gate = deferred();
-  await click(host.querySelector('.harness-toggle input'));
-  assert.match(host.textContent, /Refreshing this block after the switch/);
-  assert.equal(button(host, 'Save').disabled, true, 'no save on the old revision while the refresh is pending');
-  assert.equal(button(host, 'Reset to default').disabled, true);
-
-  const failed = gate;
-  await act(async () => failed.reject(new Error('core offline')));
-  assert.match(host.textContent, /Could not refresh this block after the switch; your draft is kept: core offline/);
-  assert.equal(button(host, 'Save').disabled, true, 'no save on the old revision after a failed refresh');
-  assert.equal(button(host, 'Reset to default').disabled, true);
-  assert.equal(host.querySelector('.harness-draft textarea').value, DRAFT);
-
-  gate = undefined;
-  await click(button(host, 'Retry'));
-  assert.doesNotMatch(host.textContent, /refresh this block|Refreshing this block/);
-  assert.equal(host.querySelector('.harness-draft textarea').value, DRAFT, 'the retry keeps the draft');
-  assert.equal(button(host, 'Save').disabled, false);
-  await click(button(host, 'Save'));
-  assert.deepEqual(calls.at(-1), [
-    'saveInstructionFile',
-    [{ group: 'rule', id: 'my-lite/shared/00-core', body: DRAFT, expectedRevision: 'my-lite/shared/00-core@2' }],
-  ]);
-  await unmount();
-});
-
-test('cloning with an unsaved draft says the draft is discarded before anything is written', async () => {
-  const calls = [];
-  const confirms = [];
-  const { host, click, type, unmount } = await mount({
-    run: fixtureRun(calls),
-    confirm: (options) => confirms.push(options),
-  });
-  await type(host.querySelector('.harness-draft textarea'), DRAFT);
-  await click(button(host, 'Clone'));
-  assert.match(confirms.at(-1).description, /shared\/00-core are not saved.*draft is discarded/);
-  assert.equal(confirms.at(-1).danger, true);
-  assert.equal(
-    calls.some(([capability]) => capability === 'saveInstructionFile'),
-    false
-  );
-  await unmount();
 });
 
 test('an activation refused as stale re-reads the settings and the retry names the latest revision', async () => {
@@ -579,9 +279,7 @@ test('an activation refused as stale re-reads the settings and the retry names t
     }
     if (capability !== 'getInstructionFile') return undefined;
     if (args[1] === 'active') return { group: 'harness', id: 'active', presetId: 'gone', revision: 'act-2' };
-    return args[0] === 'harness'
-      ? { ...elsewhere.find((item) => item.id === args[1]), blocks: BLOCKS }
-      : ruleAnswer(args[1]);
+    return elsewhere.find((item) => item.id === args[1]);
   };
   const { host, click, unmount } = await mount({ run, list: elsewhere, notice: (message) => notices.push(message) });
   await click(button(host, 'Activate'));
@@ -599,97 +297,60 @@ test('an activation refused as stale re-reads the settings and the retry names t
   await unmount();
 });
 
-test('the activation answer stands in only until the listing catches up once, so a later return to A is not shown as B', async () => {
-  const withActive = (presetId, revision) =>
-    LIST.map((item) => (item.id === 'active' ? { ...item, presetId, revision } : item));
-  const run = fixtureRun([], {
+const withActive = (presetId, revision) =>
+  LIST.map((item) => (item.id === 'active' ? { ...item, presetId, revision } : item));
+const activeAnswer = () =>
+  fixtureRun([], {
     saveInstructionFile: ([input]) => ({ group: 'harness', id: 'active', presetId: input.presetId, revision: 'act-B' }),
   });
-  const { host, click, setList, unmount } = await mount({ run, list: withActive('my-lite', 'act-A') });
-  const options = async () => {
-    await act(async () => host.querySelector('[aria-label="Preset"]').click());
-    const labels = [...document.querySelectorAll('[role="option"]')].map((node) => node.textContent.trim());
-    await act(async () => host.querySelector('[aria-label="Preset"]').click());
-    return labels;
-  };
-  assert.ok((await options()).includes('My Lite (in use)'));
-
+async function presetLabels(host) {
   await act(async () => host.querySelector('[aria-label="Preset"]').click());
-  const freedog = [...document.querySelectorAll('[role="option"]')].find((node) => node.textContent.trim() === 'Freedog');
-  await act(async () => freedog.click());
+  const labels = [...document.querySelectorAll('[role="option"]')].map((node) => node.textContent.trim());
+  await act(async () => host.querySelector('[aria-label="Preset"]').click());
+  return labels;
+}
+async function choosePreset(host, label) {
+  await act(async () => host.querySelector('[aria-label="Preset"]').click());
+  const option = [...document.querySelectorAll('[role="option"]')].find((node) =>
+    node.textContent.trim().startsWith(label)
+  );
+  await act(async () => option.click());
   await act(async () => {});
+}
+
+test('the activation answer stands in only until the listing catches up once, so a later return to A is not shown as B', async () => {
+  const { host, click, setList, unmount } = await mount({ run: activeAnswer(), list: withActive('my-lite', 'act-A') });
+  assert.ok((await presetLabels(host)).includes('My Lite (in use)'));
+
+  await choosePreset(host, 'Freedog');
   await click(button(host, 'Activate'));
-  assert.ok((await options()).includes('Freedog (in use)'), 'the write answer shows before the listing refreshes');
+  assert.ok(
+    (await presetLabels(host)).includes('Freedog (in use)'),
+    'the write answer shows before the listing refreshes'
+  );
   assert.equal(button(host, 'In use').disabled, true);
 
   await setList(withActive('freedog', 'act-B'));
-  assert.ok((await options()).includes('Freedog (in use)'));
+  assert.ok((await presetLabels(host)).includes('Freedog (in use)'));
 
   await setList(withActive('my-lite', 'act-A'));
-  const after = await options();
+  const after = await presetLabels(host);
   assert.ok(after.includes('My Lite (in use)'), 'another device activated A again');
   assert.ok(!after.includes('Freedog (in use)'), 'the old answer is not applied again');
   assert.equal(button(host, 'Activate').disabled, false);
   await unmount();
 });
 
-test('a body changed elsewhere during the post-switch refresh keeps Save off and the draft until the saved text is reloaded', async () => {
-  const calls = [];
-  let flips = 0;
-  const run = fixtureRun(calls, {
-    saveInstructionFile: ([input]) => {
-      if (input.preset) {
-        flips += 1;
-        return { ...presetAnswer('my-lite'), revision: 'ml-2' };
-      }
-      return ruleAnswer(input.id, { body: input.body, revision: 'saved' });
-    },
-    getInstructionFile: (args) =>
-      args[0] === 'harness'
-        ? presetAnswer(args[1])
-        : flips > 0
-          ? ruleAnswer(args[1], { body: 'Changed on the phone.', revision: `${args[1]}@phone` })
-          : ruleAnswer(args[1]),
-  });
-  const { host, click, type, unmount } = await mount({ run });
-  await type(host.querySelector('.harness-draft textarea'), DRAFT);
-  await click(host.querySelector('.harness-toggle input'));
-  assert.match(host.textContent, /This block was changed elsewhere while you had a draft/);
-  assert.equal(host.querySelector('.harness-draft textarea').value, DRAFT, 'the draft is kept');
-  assert.equal(button(host, 'Save').disabled, true, 'no save over a body changed elsewhere');
-  assert.equal(button(host, 'Reset to default').disabled, true);
-
-  await click(button(host, 'Reload saved text'));
-  assert.doesNotMatch(host.textContent, /changed elsewhere while you had a draft/);
-  assert.equal(host.querySelector('.harness-draft textarea').value, 'Changed on the phone.');
-  await type(host.querySelector('.harness-draft textarea'), DRAFT);
-  await click(button(host, 'Save'));
-  assert.deepEqual(calls.at(-1), [
-    'saveInstructionFile',
-    [{ group: 'rule', id: 'my-lite/shared/00-core', body: DRAFT, expectedRevision: 'my-lite/shared/00-core@phone' }],
-  ]);
-  await unmount();
-});
-
 test('a second activation waits until the listing has caught up with the first', async () => {
-  const withActive = (presetId, revision) =>
-    LIST.map((item) => (item.id === 'active' ? { ...item, presetId, revision } : item));
-  const run = fixtureRun([], {
-    saveInstructionFile: ([input]) => ({ group: 'harness', id: 'active', presetId: input.presetId, revision: 'act-B' }),
-  });
-  const { host, click, setList, unmount } = await mount({ run, list: withActive('my-lite', 'act-A') });
-  const choose = async (label) => {
-    await act(async () => host.querySelector('[aria-label="Preset"]').click());
-    const option = [...document.querySelectorAll('[role="option"]')].find((node) =>
-      node.textContent.trim().startsWith(label)
-    );
-    await act(async () => option.click());
-    await act(async () => {});
-  };
-  await choose('Freedog');
+  const { host, click, setList, unmount } = await mount({ run: activeAnswer(), list: withActive('my-lite', 'act-A') });
+  await choosePreset(host, 'Freedog');
   await click(button(host, 'Activate'));
-  await choose('Mixdog default');
-  assert.equal(button(host, 'Activate').disabled, true, 'no activation on a revision the listing has not caught up with');
+  await choosePreset(host, 'Mixdog default');
+  assert.equal(
+    button(host, 'Activate').disabled,
+    true,
+    'no activation on a revision the listing has not caught up with'
+  );
 
   await setList(withActive('freedog', 'act-B'));
   assert.equal(button(host, 'Activate').disabled, false);
@@ -697,24 +358,14 @@ test('a second activation waits until the listing has caught up with the first',
 });
 
 test('a re-read that returns the old active revision still replaces the activation answer', async () => {
-  const withActive = (presetId, revision) =>
-    LIST.map((item) => (item.id === 'active' ? { ...item, presetId, revision } : item));
-  const run = fixtureRun([], {
-    saveInstructionFile: ([input]) => ({ group: 'harness', id: 'active', presetId: input.presetId, revision: 'act-B' }),
-  });
-  const { host, click, setList, unmount } = await mount({ run, list: withActive('my-lite', 'act-A') });
-  await act(async () => host.querySelector('[aria-label="Preset"]').click());
-  const freedog = [...document.querySelectorAll('[role="option"]')].find((node) => node.textContent.trim() === 'Freedog');
-  await act(async () => freedog.click());
-  await act(async () => {});
+  const { host, click, setList, unmount } = await mount({ run: activeAnswer(), list: withActive('my-lite', 'act-A') });
+  await choosePreset(host, 'Freedog');
   await click(button(host, 'Activate'));
   assert.equal(button(host, 'In use').disabled, true);
 
   await setList(withActive('my-lite', 'act-A'));
   assert.equal(button(host, 'Activate').disabled, false, 'another device reactivated A before the re-read arrived');
-  await act(async () => host.querySelector('[aria-label="Preset"]').click());
-  const labels = [...document.querySelectorAll('[role="option"]')].map((node) => node.textContent.trim());
-  await act(async () => host.querySelector('[aria-label="Preset"]').click());
+  const labels = await presetLabels(host);
   assert.ok(labels.includes('My Lite (in use)') && !labels.includes('Freedog (in use)'));
   await unmount();
 });
@@ -724,7 +375,6 @@ test("the live drift compares the conversation's own pinned preset; no pin is mi
   const first = await mount({ run: fixtureRun([]), api: fixtureApi([], pinnedFreedog) });
   const drift = first.host.querySelector('.harness-drift');
   assert.match(drift.textContent, /This conversation uses the Freedog preset\./);
-  assert.match(drift.textContent, /Edits to My Lite do not reach this conversation/);
   assert.ok(first.host.querySelector('.harness-drift--current'));
   assert.equal(first.host.querySelector('.harness-revisions').textContent, 'Applied fc-1 · current fc-1');
   await first.unmount();
@@ -734,7 +384,6 @@ test("the live drift compares the conversation's own pinned preset; no pin is mi
   const second = await mount({ run: fixtureRun([]), api: fixtureApi([], unpinned) });
   const mixdog = second.host.querySelector('.harness-drift');
   assert.match(mixdog.textContent, /^Mixdog default · not pinned/);
-  assert.match(mixdog.textContent, /Edits to My Lite do not reach this conversation/);
   assert.doesNotMatch(mixdog.textContent, /does not report|unavailable|Up to date|earlier version/);
   assert.ok(second.host.querySelector('.harness-drift--none'));
   assert.equal(second.host.querySelector('.harness-revisions'), null, 'no revision applies');
@@ -746,86 +395,6 @@ test("the live drift compares the conversation's own pinned preset; no pin is mi
   assert.equal(third.host.querySelector('.harness-revisions').textContent, 'Revision unavailable.');
   assert.match(third.host.textContent, /The core answered without a request snapshot\./);
   await third.unmount();
-});
-
-test('failed reads show what failed with a retry: the preset, the block and a preview body', async () => {
-  const calls = [];
-  const failing = new Set(['harness:my-lite', 'rule:my-lite/shared/00-core', 'rule:my-lite/shared/10-boundaries']);
-  const run = fixtureRun(calls, {
-    getInstructionFile: (args) => {
-      const key = `${args[0]}:${args[1]}`;
-      if (failing.delete(key)) throw new Error(`boom ${key}`);
-      return args[0] === 'harness' ? presetAnswer(args[1]) : ruleAnswer(args[1]);
-    },
-  });
-  const { host, click, unmount } = await mount({ run });
-  assert.match(
-    host.querySelector('.harness-pane--tree').textContent,
-    /Could not read this preset: boom harness:my-lite/
-  );
-  await click(button(host, 'Retry'));
-  assert.ok(treeItem(host, '00-core'), 'the retry lists the blocks');
-  assert.match(host.querySelector('.harness-pane--editor').textContent, /Could not read this block: boom rule/);
-  await click(button(host.querySelector('.harness-pane--editor'), 'Retry'));
-  assert.ok(host.querySelector('.harness-draft textarea'));
-
-  await click(button(host, 'Draft preview'));
-  await act(async () => {});
-  const preview = host.querySelector('.harness-draft-preview');
-  assert.match(preview.textContent, /Could not read shared\/10-boundaries; they are left out of this preview\./);
-  assert.doesNotMatch(preview.textContent, /Boundaries\./);
-  await click(button(preview, 'Retry'));
-  await act(async () => {});
-  assert.match(host.querySelector('.harness-draft-preview').textContent, /Boundaries\./);
-  assert.doesNotMatch(host.querySelector('.harness-draft-preview').textContent, /Could not read/);
-  await unmount();
-});
-
-test('a failed read of a disabled selected block does not flag the draft preview as unread', async () => {
-  const calls = [];
-  const run = fixtureRun(calls, {
-    getInstructionFile: (args) => {
-      if (args[0] === 'rule' && args[1] === 'my-lite/shared/25-plan') {
-        throw new Error('boom disabled');
-      }
-      return args[0] === 'harness' ? presetAnswer(args[1]) : ruleAnswer(args[1]);
-    },
-  });
-  const { host, click, unmount } = await mount({ run });
-  await click(button(host, 'Draft preview'));
-  await act(async () => {});
-  await click(treeItem(host, '25-plan'));
-  await act(async () => {});
-  assert.match(host.querySelector('.harness-pane--editor').textContent, /Could not read this block: boom disabled/);
-  const preview = host.querySelector('.harness-draft-preview');
-  assert.doesNotMatch(preview.textContent, /Could not read/);
-  assert.match(preview.textContent, /Boundaries\./);
-  await unmount();
-});
-
-test('a clone whose id was taken meanwhile asks for another name and does not adopt the other preset', async () => {
-  const calls = [];
-  const notices = [];
-  const confirms = [];
-  const run = async (capability, args, _key, refresh) => {
-    calls.push([capability, args, refresh]);
-    if (capability === 'saveInstructionFile') throw conflict();
-    if (capability !== 'getInstructionFile') return undefined;
-    if (args[1] === 'my-lite-2') return { ...presetAnswer('my-lite'), id: 'my-lite-2', label: 'Phone preset' };
-    return args[0] === 'harness' ? presetAnswer(args[1]) : ruleAnswer(args[1]);
-  };
-  const { host, click, unmount } = await mount({
-    run,
-    confirm: (options) => confirms.push(options),
-    notice: (message) => notices.push(message),
-  });
-  await click(button(host, 'Clone'));
-  await act(async () => confirms.at(-1).onConfirm('My Lite'));
-  assert.deepEqual(calls.at(-1), ['getInstructionFile', ['harness', 'my-lite-2'], true], 'the listing is re-read');
-  assert.deepEqual(notices, ['A preset with the id my-lite-2 already exists. Choose another name.']);
-  assert.match(host.querySelector('.harness-preset-select').textContent, /My Lite \(in use\)/);
-  assert.doesNotMatch(host.textContent, /Phone preset/);
-  await unmount();
 });
 
 // A core with role overrides: Freedog takes the Lead and any role given it explicitly, My Lite lists the Lead and Worker.
@@ -901,11 +470,8 @@ test('role assignment lists the Lead, the workflow roles and saved unknown roles
     'gone is not installed; this role runs on Mixdog default.',
   ]);
   assert.match(host.textContent, /A preset steers only the roles and models it lists/);
-  assert.match(host.querySelector('.harness-badge').textContent, /Role assignment applies from new conversations/);
-  assert.match(host.querySelector('.harness-preset-select').textContent, /Freedog \(default\)/);
-  await choose(host, 'Preset', 'My Lite');
-  assert.match(host.querySelector('.harness-topbar').textContent, /Assigned to Reviewer/);
-  assert.equal(button(host, 'Activate'), undefined, 'the default is set in Role assignment');
+  assert.equal(host.querySelector('.harness-preset-select'), null, 'the default is chosen in Role assignment');
+  assert.equal(button(host, 'Activate'), undefined);
   assert.equal(button(host, 'In use'), undefined);
   assert.equal(button(host, 'Save assignment').disabled, true);
   await unmount();
@@ -957,7 +523,7 @@ test('one Save writes the default and the explicit overrides with the active rev
   await unmount();
 });
 
-test('an assignment refused as stale rebases onto the latest: another device\'s roles stay, a role changed on both shows the latest', async (t) => {
+test("an assignment refused as stale rebases onto the latest: another device's roles stay, a role changed on both shows the latest", async (t) => {
   withRoster(t);
   const calls = [];
   const notices = [];
@@ -972,16 +538,18 @@ test('an assignment refused as stale rebases onto the latest: another device\'s 
     },
     getInstructionFile: (args) => {
       if (args[1] === 'active') {
-        return { group: 'harness', id: 'active', presetId: 'freedog', roleOverrides: { lead: 'my-lite' }, revision: 'act-2' };
+        return {
+          group: 'harness',
+          id: 'active',
+          presetId: 'freedog',
+          roleOverrides: { lead: 'my-lite' },
+          revision: 'act-2',
+        };
       }
-      return args[0] === 'harness'
-        ? { ...ROLE_LIST.find((item) => item.id === args[1]), blocks: BLOCKS }
-        : ruleAnswer(args[1]);
+      return ROLE_LIST.find((item) => item.id === args[1]);
     },
   });
-  const { host, click, type, unmount } = await mount({ run, list: ROLE_LIST, notice: (text) => notices.push(text) });
-  await choose(host, 'Preset', 'My Lite');
-  await type(host.querySelector('.harness-draft textarea'), DRAFT);
+  const { host, click, unmount } = await mount({ run, list: ROLE_LIST, notice: (text) => notices.push(text) });
   await choose(host, 'Preset for Worker', 'Freedog');
   await choose(host, 'Preset for Lead', 'Freedog');
   await click(button(host, 'Save assignment'));
@@ -991,7 +559,6 @@ test('an assignment refused as stale rebases onto the latest: another device\'s 
   ]);
   assert.match(select(host, 'Preset for Worker').textContent, /Freedog/, 'the untouched pick is kept');
   assert.match(select(host, 'Preset for Lead').textContent, /My Lite/, 'a role changed on both shows the latest');
-  assert.equal(host.querySelector('.harness-draft textarea').value, DRAFT, 'the rule draft is kept');
   await click(button(host, 'Save assignment'));
   assert.deepEqual(calls.filter(([capability]) => capability === 'saveInstructionFile').at(-1), [
     'saveInstructionFile',
@@ -1019,11 +586,15 @@ test('a conflict with no overlapping field keeps every pick and says so; a draft
     },
     getInstructionFile: (args) => {
       if (args[1] === 'active') {
-        return { group: 'harness', id: 'active', presetId: 'freedog', roleOverrides: { lead: 'my-lite' }, revision: 'act-2' };
+        return {
+          group: 'harness',
+          id: 'active',
+          presetId: 'freedog',
+          roleOverrides: { lead: 'my-lite' },
+          revision: 'act-2',
+        };
       }
-      return args[0] === 'harness'
-        ? { ...ROLE_LIST.find((item) => item.id === args[1]), blocks: BLOCKS }
-        : ruleAnswer(args[1]);
+      return ROLE_LIST.find((item) => item.id === args[1]);
     },
   });
   const { host, click, setList, unmount } = await mount({ run, list: ROLE_LIST, notice: (text) => notices.push(text) });
@@ -1043,32 +614,6 @@ test('a conflict with no overlapping field keeps every pick and says so; a draft
   await unmount();
 });
 
-test('saving a new default keeps an implicitly shown preset and its unsaved rule draft in the editor', async (t) => {
-  withRoster(t);
-  const list = ROLE_LIST.map((item) =>
-    item.id === 'active' ? { ...item, presetId: 'my-lite', roleOverrides: {} } : item
-  );
-  const calls = [];
-  const run = fixtureRun(calls, {
-    saveInstructionFile: ([input]) => ({ ...input, revision: 'act-2' }),
-    getInstructionFile: (args) =>
-      args[0] === 'harness'
-        ? { ...list.find((item) => item.id === args[1]), blocks: BLOCKS }
-        : ruleAnswer(args[1].replace(/^freedog/, 'my-lite'), { id: args[1] }),
-  });
-  const { host, click, type, unmount } = await mount({ run, list });
-  assert.match(host.querySelector('.harness-preset-select').textContent, /My Lite \(default\)/);
-  await type(host.querySelector('.harness-draft textarea'), DRAFT);
-  await choose(host, 'Default preset', 'Freedog');
-  await click(button(host, 'Save assignment'));
-  assert.equal(calls.filter(([capability]) => capability === 'saveInstructionFile').at(-1)[1][0].presetId, 'freedog');
-  assert.match(select(host, 'Default preset').textContent, /Freedog/);
-  assert.equal(host.querySelector('.harness-preset-select .mx-select-value').textContent, 'My Lite');
-  assert.equal(host.querySelector('.harness-block-path').textContent, 'shared/00-core');
-  assert.equal(host.querySelector('.harness-draft textarea').value, DRAFT, 'the unsaved rule draft is kept');
-  await unmount();
-});
-
 test('a preset with any problem is never offered; a saved one stays shown with why it falls back', async (t) => {
   withRoster(t);
   const list = [
@@ -1084,11 +629,7 @@ test('a preset with any problem is never offered; a saved one stays shown with w
     },
     { group: 'harness', id: 'active', presetId: 'broken', roleOverrides: { worker: 'broken' }, revision: 'act-1' },
   ];
-  const run = fixtureRun([], {
-    getInstructionFile: (args) =>
-      args[0] === 'harness' ? { ...list.find((item) => item.id === args[1]), blocks: BLOCKS } : ruleAnswer(args[1]),
-  });
-  const { host, unmount } = await mount({ run, list });
+  const { host, unmount } = await mount({ run: fixtureRun([]), list });
   assert.deepEqual(await optionsOf(host, 'Default preset'), [
     'Mixdog default',
     'Freedog',
@@ -1115,6 +656,7 @@ test('a preset with any problem is never offered; a saved one stays shown with w
       'Broken cannot be used as saved; this role runs on Mixdog default until it is fixed.',
     ]
   );
+  assert.match(host.textContent, /This preset could not be used as saved: invalid/);
   await unmount();
 });
 

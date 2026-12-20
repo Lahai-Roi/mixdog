@@ -1143,6 +1143,15 @@ crate::client_request_definitions! {
         mutation: op(Agent),
         origins: [Local, Ssh, Relay],
     },
+    /// Today's session configure action `resetAgentDefinition`.
+    AgentResetAgentDefinition => "agent/resetAgentDefinition" {
+        params: AgentResetAgentDefinitionParams,
+        result: JsonValue,
+        scope: thread_or_none(thread_id),
+        class: C2,
+        mutation: op(Agent),
+        origins: [Local, Ssh, Relay],
+    },
     /// Today's session configure action `purgeAgentDefinition`.
     AgentPurgeAgentDefinition => "agent/purgeAgentDefinition" {
         params: AgentPurgeAgentDefinitionParams,
@@ -1408,6 +1417,114 @@ crate::client_request_definitions! {
     /// Today's session configure action `setInstructionFiles`.
     InstructionsSetInstructionFiles => "instructions/setInstructionFiles" {
         params: InstructionsSetInstructionFilesParams,
+        result: JsonValue,
+        scope: thread_or_none(thread_id),
+        class: C2,
+        mutation: op(Instructions),
+        origins: [Local, Ssh, Relay],
+    },
+    /// Today's session read action `getHarnessMeta`.
+    InstructionsGetHarnessMeta => "instructions/getHarnessMeta" {
+        params: InstructionsGetHarnessMetaParams,
+        result: JsonValue,
+        scope: none,
+        class: C1,
+        mutation: none,
+        origins: [Local, Ssh, Relay],
+    },
+    /// Today's session configure action `saveHarnessMeta`.
+    InstructionsSaveHarnessMeta => "instructions/saveHarnessMeta" {
+        params: InstructionsSaveHarnessMetaParams,
+        result: JsonValue,
+        scope: thread_or_none(thread_id),
+        class: C2,
+        mutation: op(Instructions),
+        origins: [Local, Ssh, Relay],
+    },
+    /// Today's session configure action `resetHarnessCategory`.
+    InstructionsResetHarnessCategory => "instructions/resetHarnessCategory" {
+        params: InstructionsResetHarnessCategoryParams,
+        result: JsonValue,
+        scope: thread_or_none(thread_id),
+        class: C2,
+        mutation: op(Instructions),
+        origins: [Local, Ssh, Relay],
+    },
+    /// Today's session configure action `saveModelRule`.
+    InstructionsSaveModelRule => "instructions/saveModelRule" {
+        params: InstructionsSaveModelRuleParams,
+        result: JsonValue,
+        scope: thread_or_none(thread_id),
+        class: C2,
+        mutation: op(Instructions),
+        origins: [Local, Ssh, Relay],
+    },
+    /// Today's session configure action `deleteModelRule`.
+    InstructionsDeleteModelRule => "instructions/deleteModelRule" {
+        params: InstructionsDeleteModelRuleParams,
+        result: JsonValue,
+        scope: thread_or_none(thread_id),
+        class: C2,
+        mutation: op(Instructions),
+        origins: [Local, Ssh, Relay],
+    },
+    /// Session configure action `saveSystemRule`: creates or edits a user's own system rule.
+    InstructionsSaveSystemRule => "instructions/saveSystemRule" {
+        params: InstructionsSaveSystemRuleParams,
+        result: JsonValue,
+        scope: thread_or_none(thread_id),
+        class: C2,
+        mutation: op(Instructions),
+        origins: [Local, Ssh, Relay],
+    },
+    /// Session configure action `deleteSystemRule`: deletes a user's own system rule.
+    InstructionsDeleteSystemRule => "instructions/deleteSystemRule" {
+        params: InstructionsDeleteSystemRuleParams,
+        result: JsonValue,
+        scope: thread_or_none(thread_id),
+        class: C2,
+        mutation: op(Instructions),
+        origins: [Local, Ssh, Relay],
+    },
+    /// Today's session read action `previewHarness`.
+    InstructionsPreviewHarness => "instructions/previewHarness" {
+        params: InstructionsPreviewHarnessParams,
+        result: JsonValue,
+        scope: none,
+        class: C1,
+        mutation: none,
+        origins: [Local, Ssh, Relay],
+    },
+    /// Session read action `previewModelRuleMatches`: the configured routes a model rule's tags reach.
+    InstructionsPreviewModelRuleMatches => "instructions/previewModelRuleMatches" {
+        params: InstructionsPreviewModelRuleMatchesParams,
+        result: InstructionsPreviewModelRuleMatchesResult,
+        scope: none,
+        class: C1,
+        mutation: none,
+        origins: [Local, Ssh, Relay],
+    },
+    /// Today's session read action `listHarnessTools`.
+    InstructionsListHarnessTools => "instructions/listHarnessTools" {
+        params: InstructionsListHarnessToolsParams,
+        result: JsonValue,
+        scope: none,
+        class: C1,
+        mutation: none,
+        origins: [Local, Ssh, Relay],
+    },
+    /// Today's session configure action `saveProjectInstruction`.
+    InstructionsSaveProjectInstruction => "instructions/saveProjectInstruction" {
+        params: InstructionsSaveProjectInstructionParams,
+        result: JsonValue,
+        scope: thread_or_none(thread_id),
+        class: C2,
+        mutation: op(Instructions),
+        origins: [Local, Ssh, Relay],
+    },
+    /// Today's session configure action `deleteProjectInstruction`.
+    InstructionsDeleteProjectInstruction => "instructions/deleteProjectInstruction" {
+        params: InstructionsDeleteProjectInstructionParams,
         result: JsonValue,
         scope: thread_or_none(thread_id),
         class: C2,

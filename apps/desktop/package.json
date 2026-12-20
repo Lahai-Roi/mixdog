@@ -1,6 +1,6 @@
 {
   "name": "@mixdog/desktop",
-  "version": "1.5.7",
+  "version": "1.5.8",
   "private": true,
   "license": "Apache-2.0",
   "description": "Mixdog desktop host for Windows, macOS, and Linux",
@@ -74,7 +74,7 @@
     "electron-updater": "^6.8.11",
     "koffi": "^3.3.8",
     "vscode-jsonrpc": "8.2.1",
-    "ws": "^8.23.1"
+    "ws": "^8.23.2"
   },
   "devDependencies": {
     "@electron/asar": "^3.4.1",

@@ -5,6 +5,69 @@ the Unreleased section is empty, and stamps it with the released version.
 
 ## Unreleased
 
+## v1.5.8 - 2026-12-20
+
+Mixdog’s improved agent harness lets you customize every harness prompt in Settings and reuses more cached text for a higher prompt cache hit rate.
+
+### New features
+
+- **System prompt** — Added Settings › Harness configuration to edit and reorder system rules, add or delete your own, set the response language, and preview the full prompt.
+- **Role instructions** — Added editors for Lead and bot rules and for sub-agent rules. You can also edit Output style and Delegation mode prompts.
+- **Model instructions** — Added rules by provider, model, role, and response language, with a preview of which models match.
+- **Tool use** — Added per-tool switches under Harness configuration. For new chats, choose which tools load immediately or on demand for each session type.
+- **Background compaction** — Added a switch under Settings › Context › Compaction. It’s on by default and prepares a summary before the conversation reaches its limit.
+- **Visible limits** — Added a menu in the sidebar’s Usage panel to hide individual limits for each provider (#644).
+
+### Changes
+
+- Changed Codex prompt caching so sub-agents with the same role in one conversation can reuse the same cached prompt prefix.
+- Changed automatic model switching to stay on a working fallback while its prompt cache is still usable, even after the primary model’s quota resets.
+- Changed compaction to reuse cached prompts for background summaries, keep recent requests and check results, and skip the extra chat notice.
+- Changed Workflows so you can edit built-in agents’ instructions and personas alongside their models. For project or home instruction files, use Settings › Work style.
+- Changed setup to offer Git installation when needed and show Checking… instead of Connected until Mixdog reads each provider’s credentials.
+- Changed dictation to use your language and Silero speech detection for short answers and background noise. Android dictation now imports WAV recordings correctly.
+- Changed next-message suggestions to hide as you type and return when you clear the message box. On phones, swipe right across it to accept.
+- Adjusted suggestions to fit one line without the `Tab` badge. Mixdog skips early, failed or interrupted turns and filters out questions, praise and lengthy guesses.
+- Changed where you’ll find “Confirm question answers” and “Suggest the next message”: Settings › General instead of Settings › Display.
+- Changed “Thinking” so running tools and other statuses hide it. Time and tokens appear after two seconds; work time excludes waits for answers or approvals.
+- Changed live token estimates to include streamed text, tool arguments and reasoning, counting retried replies once. Estimates never drop mid-turn and reset after compaction.
+- Changed Mixdog to unload most chats you aren’t viewing after about a minute instead of ten, reducing memory use with many chats open.
+- Adjusted Mixdog to reduce disk writes by skipping unchanged chat lists and cookies, batching search index updates, and avoiding repeated copies when tracking changes.
+- Adjusted Usage on desktop and phones with simpler tables, a two-by-two phone summary, and round provider icons in the sidebar.
+- Adjusted phone chats for smoother scrolling by removing background blur. Message buttons are smaller, and panels slide out from where you release them (#645).
+
+### Bug fixes
+
+- Fixed Doctor reporting a stopped memory database as healthy or unchecked Git as missing. The terminal now tells you when a check is already running.
+- Fixed Doctor opening the wrong settings page for local model repairs. It now takes you to the built-in local model.
+- Fixed the memory database failing to start on Arch Linux or systems using a Russian locale (#642, #643).
+- Fixed blank space or a disappearing Git button above the message box after a commit.
+- Fixed tool calls and later messages appearing before the preceding reply text.
+- Fixed completed background steps showing “Tool” instead of their names. Hidden tools like questions no longer show completion notices, even in existing chats.
+- Fixed conversation titles ending mid-character when generation stopped early. Mixdog now tries the next configured model.
+- Fixed phones replaying replies or losing your reading position after reconnecting or returning from the background. The conversation now updates all at once.
+- Fixed Find leaving matches offscreen in long replies. It now centers the matching text (#648).
+- Fixed screen capture continuing on the computer after you ended a remote screen share (#660).
+- Fixed phones getting stuck sending messages through the relay when the computer reconnected (#659).
+- Fixed Antigravity ACP rejecting valid tool calls after cancellation or reconnection (#615, #619, thanks @oneulddu).
+- Fixed Antigravity shutting down while a tool was still running in the background (#616).
+- Fixed Antigravity CLI storing sign-in tokens in the macOS login Keychain instead of separate files (#617).
+- Fixed a restart notice on resume that made the model think Mixdog agents and background tasks had restarted along with Antigravity (#620).
+- Fixed Undo failing to remove just the selected message from a busy agent’s queue (#579, thanks @22nsuk).
+- Fixed resumed sub-agents loading all tools at once instead of continuing to load them on demand (#581, thanks @jiisq).
+- Fixed Retry showing the automatic continuation instruction as your own message after a partial reply.
+- Fixed new questions and approval requests taking keyboard focus or scrolling you to the bottom while you were reading earlier messages.
+- Fixed bot sessions ignoring model context settings or changes to `AGENT.md` and other instructions (#638, #587).
+- Fixed the webhook list appearing empty until you opened Projects and scheduled or webhook tasks not reporting results back to the bot (#614, #629).
+- Fixed compaction timeouts appearing as context overflows (#583).
+- Fixed the status showing a random phrase instead of “Compacting conversation” while waiting for the background summary.
+- Fixed the context meter jumping back and forth after compaction.
+- Fixed turns ending in a compaction error instead of retrying without the cached summary request (#661, thanks @Lahai-Roi).
+- Fixed Windows commands running and changing files after timing out during startup (#663, thanks @Lahai-Roi).
+- Fixed merges from isolated agents failing on Windows in projects that track file symlinks (#665, thanks @Lahai-Roi).
+- Fixed pending mobile requests failing when you switched apps as the connection dropped (#667).
+- Fixed Enter sending instead of inserting a newline and Back exiting the app instead of closing the current screen on tablets and unfolded foldables (#668).
+
 ## v1.5.7 - 2026-12-17
 
 This release adds manual and automatic checkpoint cleanup, makes long Antigravity ACP conversations more reliable, and removes the extra space above the mobile message box.

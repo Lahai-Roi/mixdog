@@ -15,6 +15,8 @@ use mixdog_core_config::config::ConfigLanes;
 use mixdog_core_config::tool_modules::ToolModulesError;
 use mixdog_protocol::Origin;
 
+use super::super::HarnessPreview;
+use super::super::HarnessPreviewRequest;
 use super::super::InstructionFilesMode;
 use super::super::InstructionsChanged;
 use super::*;
@@ -45,6 +47,16 @@ struct Announced(Mutex<usize>);
 impl InstructionsChanged for Announced {
     async fn changed(&self) {
         *self.0.lock().unwrap() += 1;
+    }
+}
+
+/// No harness preview: the bundle never asks for one.
+struct NoPreview;
+
+#[async_trait]
+impl HarnessPreview for NoPreview {
+    async fn preview(&self, _request: HarnessPreviewRequest) -> Result<Value, String> {
+        Ok(Value::Null)
     }
 }
 
@@ -81,6 +93,7 @@ async fn rig(initial: Value) -> Rig {
         },
         Arc::new(modes),
         announced.clone(),
+        Arc::new(NoPreview),
         scopes(data.path(), "instructions").await,
         &tokens,
     );

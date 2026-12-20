@@ -7,7 +7,7 @@ use mixdog_agent::compact::summary_run::{SummaryFailure, SummaryResponse, Summar
 use mixdog_agent::env::Clock;
 use mixdog_agent::fork::{forked_request_stubbed, send_forked};
 use mixdog_agent::response::ModelResponse;
-use mixdog_ai::service::routes::{CacheLifetime, compaction_cache_warm, request_cache_lifetime};
+use mixdog_ai::service::routes::{CacheLifetime, compaction_cache_cold_at, compaction_cache_warm, request_cache_lifetime};
 use mixdog_core_api::domain::cache_tail::TailGateHandle;
 use mixdog_core_api::domain::provider::{ModelRequest, ProviderAdapter};
 use mixdog_core_api::ids::ThreadId;
@@ -30,6 +30,9 @@ pub struct SideMaterial {
     pub provider: Arc<dyn ProviderAdapter>,
 }
 
+/// The least time before a cache stops counting as warm that an idle session's summary starts.
+const IDLE_PREP_LEAD_MIN_MS: u64 = 30_000;
+
 struct Entry {
     request: SavedRequest,
     account_pin: Option<String>,
@@ -37,6 +40,9 @@ struct Entry {
     held: Held,
     /// The reply the request produced; `None` until its send settles with an answer.
     reply: Option<ModelResponse>,
+    /// A side question may fork it; an agent-owned session's request is kept for its compaction fork only (`/btw` is a
+    /// Lead command).
+    askable: bool,
 }
 
 /// The request a slot forks.
@@ -76,9 +82,7 @@ struct StoredFork {
 #[async_trait]
 impl ForkSender for StoredFork {
     async fn send(&self, route: &SummaryRoute) -> Result<SummaryResponse, SummaryFailure> {
-        let request = stored_request(&self.thread, &self.identity, &self.store)
-            .await
-            .ok_or_else(|| SummaryFailure::ForkUnavailable("saved compaction request is no longer stored".to_owned()))?;
+        let request = stored_request(&self.thread, &self.identity, &self.store).await.ok_or(SummaryFailure::NotSent)?;
         let fork = RequestFork {
             thread: self.thread.clone(),
             provider_name: self.provider_name.clone(),
@@ -111,19 +115,11 @@ fn lock(slot: &Slot) -> std::sync::MutexGuard<'_, Entry> {
 pub struct Capture {
     thread: String,
     slot: Slot,
-    kept: bool,
     previous: Option<Slot>,
 }
 
-impl Capture {
-    /// Whether this capture is kept in the side-question store (`false` for agent-owned sends).
-    pub fn is_kept(&self) -> bool {
-        self.kept
-    }
-}
-
-/// The cache warmer as the store tells it of the main loop's sends (`side-question-store.mjs`): every send, the kept or not
-/// (an agent-owned session keeps no request but is warmed like any other), its settled reply, and the end of its prefix.
+/// The cache warmer as the store tells it of the main loop's sends (`side-question-store.mjs`): every send, the askable or
+/// not, its settled reply, and the end of its prefix.
 pub trait SendWarmth: Send + Sync {
     /// `noteCacheWarmActivity`: a request of the main loop is going out.
     fn sending(&self, thread: &ThreadId, provider_name: &str, side: &SideMaterial, sent_at: u64);
@@ -147,6 +143,14 @@ pub trait SendWarmth: Send + Sync {
     fn rested_checked(&self, thread: &ThreadId, checked: &CheckedSend<'_>) {
         self.rested(thread, checked.stored);
     }
+    /// When the session's warm chain last read the cache `account_id` holds of a request sent on `provider_name`/`model`, the
+    /// warm repeating that request's prefix; `None` with no such chain.
+    fn touched_at(&self, _thread: &ThreadId, _provider_name: &str, _model: &str, _account_id: &str) -> Option<u64> {
+        None
+    }
+    /// A compaction fork of the request sent on `provider_name`/`model` (served by `account_id`) read its cached prefix at
+    /// `at` (epoch ms): the chain counts it as its own warm read.
+    fn forked_read(&self, _thread: &ThreadId, _provider_name: &str, _model: &str, _account_id: &str, _at: u64) {}
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -161,6 +165,8 @@ pub struct SideQuestionStore {
     acp_handoff_overflows: Mutex<HashMap<String, AcpHandoffOverflow>>,
     warm: std::sync::OnceLock<Arc<dyn SendWarmth>>,
     ended: std::sync::OnceLock<SideEndHook>,
+    /// Each session's background summary, held across its turns.
+    preps: Mutex<HashMap<String, Arc<mixdog_agent::compact::prep::SummaryPrep>>>,
 }
 type SideEndHook = Box<dyn Fn(&ThreadId, SideEnd) + Send + Sync>;
 
@@ -171,7 +177,7 @@ pub(crate) struct NoSavedRequest;
 #[async_trait]
 impl ForkSender for NoSavedRequest {
     async fn send(&self, _: &SummaryRoute) -> Result<SummaryResponse, SummaryFailure> {
-        Err(SummaryFailure::ForkUnavailable("no saved request to fork".to_owned()))
+        Err(SummaryFailure::NotSent)
     }
 }
 
@@ -182,6 +188,9 @@ struct CompactionFork {
     thread: ThreadId,
     slot: Slot,
     account_pin: Option<String>,
+    /// A compaction at the trigger forks only the session's latest request; a background summary forks the one it was
+    /// started on, whose cache stays readable after the loop sent the next.
+    current_only: bool,
 }
 
 #[async_trait]
@@ -192,18 +201,25 @@ impl ForkSender for CompactionFork {
 
     async fn send(&self, route: &SummaryRoute) -> Result<SummaryResponse, SummaryFailure> {
         let pin = route.account_pin();
-        let sender = {
+        let (sender, provider_name, model, account) = {
             let requests = self.store.requests();
             let entry = lock(&self.slot);
-            if requests.get(self.thread.as_str()).is_none_or(|current| !Arc::ptr_eq(current, &self.slot)) || !entry.request.settled || entry.request.compacted {
-                return Err(SummaryFailure::ForkUnavailable("saved compaction request is no longer current".to_owned()));
+            let superseded = requests.get(self.thread.as_str()).is_none_or(|current| !Arc::ptr_eq(current, &self.slot));
+            if (self.current_only && superseded) || !entry.request.settled || entry.request.compacted || entry.account_pin.as_deref() != pin {
+                return Err(SummaryFailure::NotSent);
             }
-            if entry.account_pin.as_deref() != pin {
-                return Err(SummaryFailure::ForkUnavailable("saved compaction request is on a different route".to_owned()));
-            }
-            entry.sender(&self.thread)
+            let account = entry.reply.as_ref().and_then(|reply| reply.account_routing.as_ref()).map(|routing| routing.account_id.clone());
+            (entry.sender(&self.thread), entry.request.provider_name.clone(), entry.request.model.clone(), account.unwrap_or_default())
         };
-        sender.send(route).await
+        let sent_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_millis() as u64);
+        let response = sender.send(route).await?;
+        // The fork read the session's cached prefix: the entry lives from this read, so the warm chain plans from it.
+        if response.usage.as_ref().is_some_and(|usage| usage.cache_read_tokens > 0)
+            && let Some(warm) = self.store.warm.get()
+        {
+            warm.forked_read(&self.thread, &provider_name, &model, &account, sent_at);
+        }
+        Ok(response)
     }
 }
 
@@ -253,19 +269,18 @@ impl SideQuestionStore {
     }
 
     /// `captureSideQuestionRequest`: records the request the loop is sending as the session's
-    /// latest. An agent-owned session keeps nothing (`/btw` is a Lead command). The request starts
-    /// unsettled and uncompacted.
+    /// latest. An agent-owned session's is kept for its compaction fork only, never for a side question (`/btw` is a Lead
+    /// command). The request starts unsettled and uncompacted.
     pub fn capture(&self, thread: &ThreadId, request: SavedRequest, sender: Arc<dyn ForkSender>, side: SideMaterial, agent_owner: bool) -> Capture {
-        let kept = !agent_owner;
         let request = SavedRequest { settled: false, compacted: false, ..request };
         if let Some(warm) = self.warm.get() {
             warm.sending(thread, &request.provider_name, &side, request.sent_at);
         }
         let account_pin = side.request.options.account_pin.clone();
         let history = side.request.options.tail_gate.clone().zip(side.request.options.tail_generation);
-        let slot: Slot = Arc::new(Mutex::new(Entry { request, account_pin, history, held: Held::Sent { sender, side }, reply: None }));
-        let previous = if kept { self.requests().insert(thread.as_str().to_owned(), slot.clone()) } else { None };
-        Capture { thread: thread.as_str().to_owned(), slot, kept, previous }
+        let slot: Slot = Arc::new(Mutex::new(Entry { request, account_pin, history, held: Held::Sent { sender, side }, reply: None, askable: !agent_owner }));
+        let previous = self.requests().insert(thread.as_str().to_owned(), slot.clone());
+        Capture { thread: thread.as_str().to_owned(), slot, previous }
     }
 
     /// `handle.settle(response)`: the reply settled with an answer (`response` truthy). It sets the
@@ -290,19 +305,6 @@ impl SideQuestionStore {
         self.arm(capture);
     }
 
-    /// Settles an unkept capture (an agent-owned send) by notifying the cache warmer with
-    /// `response` without storing the reply or measuring a summary fork.
-    pub fn settle_unkept(&self, capture: &Capture, response: &ModelResponse) {
-        debug_assert!(!capture.kept);
-        let Some(warm) = self.warm.get() else { return };
-        let (provider_name, side, sent_at) = {
-            let entry = lock(&capture.slot);
-            let Held::Sent { side, .. } = &entry.held else { return };
-            (entry.request.provider_name.clone(), side.clone(), entry.request.sent_at)
-        };
-        warm.settled(&ThreadId::from(capture.thread.as_str()), &provider_name, &side, sent_at, response);
-    }
-
     fn arm(&self, capture: &Capture) {
         let Some(warm) = self.warm.get() else { return };
         let (provider_name, side, sent_at, reply) = {
@@ -316,7 +318,7 @@ impl SideQuestionStore {
     /// The saved material and reply, together with the slot a retry may invalidate; `None` also when the store no longer
     /// gives a request it let go.
     async fn side_request(&self, thread: &ThreadId) -> Option<(Slot, SideMaterial, Option<ModelResponse>)> {
-        let slot = self.current(thread)?;
+        let slot = self.askable(thread)?;
         let (material, reply) = self.material(thread, &slot).await?;
         Some((slot, material, reply))
     }
@@ -407,9 +409,6 @@ impl SideQuestionStore {
     /// `handle.discard()`: the send failed, so the previous request is put back, if this capture's is
     /// still the session's.
     pub fn discard(&self, capture: Capture) {
-        if !capture.kept {
-            return;
-        }
         let mut requests = self.requests();
         if requests.get(&capture.thread).is_none_or(|current| !Arc::ptr_eq(current, &capture.slot)) {
             return;
@@ -424,9 +423,19 @@ impl SideQuestionStore {
         self.requests().get(thread.as_str()).cloned()
     }
 
+    /// The session's request a side question may fork: none for an agent-owned session.
+    fn askable(&self, thread: &ThreadId) -> Option<Slot> {
+        self.current(thread).filter(|slot| lock(slot).askable)
+    }
+
     /// `sideQuestionRequest(sessionId)`.
     pub fn saved_request(&self, thread: &ThreadId) -> Option<SavedRequest> {
         self.current(thread).map(|slot| lock(&slot).request.clone())
+    }
+
+    /// [`Self::saved_request`] a side question may fork.
+    fn askable_request(&self, thread: &ThreadId) -> Option<SavedRequest> {
+        self.askable(thread).map(|slot| lock(&slot).request.clone())
     }
 
     /// The sender of the session's saved request.
@@ -435,16 +444,78 @@ impl SideQuestionStore {
     }
 
     /// Only the current entry is eligible. In particular, an unsettled entry must not make
-    /// the summary silently fall back to an earlier turn's cached request.
+    /// the summary silently fall back to an earlier turn's cached request. The cache it read was last read by the later of
+    /// its own send and the warm chain's latest warm of its prefix on the account that served it (a displaced send settling
+    /// late re-arms the chain on its own account).
     pub(crate) fn compaction_fork(self: &Arc<Self>, thread: &ThreadId) -> Option<(SavedRequest, Arc<dyn ForkSender>)> {
-        let requests = self.requests();
-        let slot = requests.get(thread.as_str())?;
-        let entry = lock(slot);
-        if !entry.request.settled || entry.request.compacted {
+        self.fork_of(thread, true)
+    }
+
+    /// [`Self::compaction_fork`] for a background summary: its send goes on with the request it was started on after the
+    /// loop sent a newer one.
+    pub(crate) fn prep_fork(self: &Arc<Self>, thread: &ThreadId) -> Option<(SavedRequest, Arc<dyn ForkSender>)> {
+        self.fork_of(thread, false)
+    }
+
+    fn fork_of(self: &Arc<Self>, thread: &ThreadId, current_only: bool) -> Option<(SavedRequest, Arc<dyn ForkSender>)> {
+        let (mut saved, account_id, account_pin, slot) = {
+            let requests = self.requests();
+            let slot = requests.get(thread.as_str())?;
+            let entry = lock(slot);
+            if !entry.request.settled || entry.request.compacted {
+                return None;
+            }
+            let account_id = entry.reply.as_ref().and_then(|reply| reply.account_routing.as_ref()).map(|routing| routing.account_id.clone());
+            (entry.request.clone(), account_id.unwrap_or_default(), entry.account_pin.clone(), slot.clone())
+        };
+        if let Some(touched) = self.warm.get().and_then(|warm| warm.touched_at(thread, &saved.provider_name, &saved.model, &account_id)) {
+            saved.sent_at = saved.sent_at.max(touched);
+        }
+        let sender = CompactionFork { store: self.clone(), thread: thread.clone(), slot, account_pin, current_only };
+        Some((saved, Arc::new(sender)))
+    }
+
+    /// When the idle session's background summary starts: a twentieth of the lifetime (at least 30 s) before its last real
+    /// request's cache stops counting as warm for a fork, so the summary's own send still reads it. A warm's read does not
+    /// move it: a cache only the warmer keeps alive gets no summary. `None` for a cache that never expires, one that
+    /// caches nothing, or no forkable request.
+    pub fn idle_prep_at(&self, thread: &ThreadId) -> Option<u64> {
+        let slot = self.current(thread)?;
+        let entry = lock(&slot);
+        let request = &entry.request;
+        // An agent's session is rarely resumed and is reaped: a summary before its cache expires would go unused.
+        if !entry.askable || !request.settled || request.compacted {
             return None;
         }
-        let sender = CompactionFork { store: self.clone(), thread: thread.clone(), slot: slot.clone(), account_pin: entry.account_pin.clone() };
-        Some((entry.request.clone(), Arc::new(sender)))
+        let lifetime_ms = match request_cache_lifetime(&request.provider_name, request.cache_strategy.as_ref(), request.catalog_supports_prompt_caching) {
+            CacheLifetime::Ms(ms) => ms,
+            CacheLifetime::Forever => return None,
+        };
+        let cold_at = compaction_cache_cold_at(CacheLifetime::Ms(lifetime_ms), request.sent_at)?;
+        Some(cold_at.saturating_sub(IDLE_PREP_LEAD_MIN_MS.max(lifetime_ms / 20)))
+    }
+
+    /// The session's background summary, made on first use and kept across its turns.
+    pub fn summary_prep(&self, thread: &ThreadId) -> Arc<mixdog_agent::compact::prep::SummaryPrep> {
+        self.preps.lock().unwrap_or_else(PoisonError::into_inner).entry(thread.as_str().to_owned()).or_default().clone()
+    }
+
+    /// Stops the thread's background summary; what it spent waits for the thread's next run, or for its close
+    /// ([`Self::close_prep`]).
+    fn cancel_prep(&self, thread: &ThreadId, reason: &str) {
+        let prep = self.preps.lock().unwrap_or_else(PoisonError::into_inner).get(thread.as_str()).cloned();
+        if let Some(prep) = prep {
+            prep.cancel(thread.as_str(), reason);
+        }
+    }
+
+    /// The thread's session ended (closed, unloaded or deleted): its background summary is stopped and let go, and what
+    /// it spent goes to `record` (the usage ledger) now, or as a stopped summary ends.
+    pub fn close_prep(&self, thread: &ThreadId, record: mixdog_agent::compact::prep::SpendRecorder) {
+        let prep = self.preps.lock().unwrap_or_else(PoisonError::into_inner).remove(thread.as_str());
+        if let Some(prep) = prep {
+            prep.close(thread.as_str(), record);
+        }
     }
 
     /// `retireCompactionFork`: a compaction rewrote the transcript, so the saved request no longer
@@ -459,6 +530,7 @@ impl SideQuestionStore {
             }
             entry.request.compacted = true;
         }
+        self.cancel_prep(thread, "compacted");
         self.clear_acp_handoff_overflow(thread);
         self.warm_end(thread, SideEnd::Transcript);
         drop(requests);
@@ -467,6 +539,12 @@ impl SideQuestionStore {
     /// `forgetSideQuestion(id, { cancel })` for `end`: the saved request goes, and the session's cache warm as [`SideEnd`] says.
     pub fn end(&self, thread: &ThreadId, end: SideEnd) {
         self.requests().remove(thread.as_str());
+        // A summary of a history that was rewound, rerouted or closed is never swapped in.
+        match end {
+            SideEnd::Transcript => self.cancel_prep(thread, "prefix_changed"),
+            SideEnd::Route => self.cancel_prep(thread, "swap_unsupported"),
+            SideEnd::Detach | SideEnd::Unload | SideEnd::Tombstone => self.cancel_prep(thread, "closed"),
+        }
         // Route writes can roll back. Only a seated replacement invalidates the previous byte budget.
         if end != SideEnd::Route {
             self.clear_acp_handoff_overflow(thread);
@@ -559,6 +637,23 @@ impl Drop for RunEnd {
     }
 }
 
+/// The most tokens a background guess may send that the cache does not hold: the fork reads the last reply's fresh
+/// input, its cache writes and its own output uncached.
+const GUESS_MAX_UNCACHED_TOKENS: u64 = 10_000;
+
+/// A background guess needs a reply before the last one to read the user from, and a cheap fork.
+fn worth_a_guess(material: &SideMaterial, reply: Option<&ModelResponse>) -> bool {
+    use mixdog_core_api::domain::provider::Role;
+    let earlier_reply = mixdog_agent::kept_messages(&material.request).iter().any(|message| matches!(message.role, Role::Assistant));
+    let Some(usage) = reply.map(|reply| &reply.usage) else { return earlier_reply };
+    let fresh_input = if mixdog_ai::registry::accounted::adapter_input_excludes_cache(material.provider.as_ref()) {
+        usage.input_tokens + usage.cache_write_tokens
+    } else {
+        usage.input_tokens.saturating_sub(usage.cache_read_tokens)
+    };
+    earlier_reply && fresh_input + usage.output_tokens <= GUESS_MAX_UNCACHED_TOKENS
+}
+
 /// The session's `SideQuestions`: the loop's saved request (or the one its next turn would send),
 /// the question in flight and the fork's single provider call.
 pub struct SideQuestionService {
@@ -602,7 +697,7 @@ impl SideQuestionService {
 #[async_trait]
 impl SideQuestions for SideQuestionService {
     async fn has_request(&self, thread: &ThreadId) -> bool {
-        self.store.current(thread).is_some() || self.next.has_next(thread).await
+        self.store.askable(thread).is_some() || self.next.has_next(thread).await
     }
 
     async fn refusal(&self, thread: &ThreadId) -> Option<String> {
@@ -610,7 +705,7 @@ impl SideQuestions for SideQuestionService {
     }
 
     fn background_cache_eligible(&self, thread: &ThreadId) -> bool {
-        self.store.saved_request(thread).is_some_and(|saved| self.is_background_cache_warm(&saved))
+        self.store.askable_request(thread).is_some_and(|saved| self.is_background_cache_warm(&saved))
     }
 
     fn begin(&self, thread: &ThreadId) -> SideRun {
@@ -644,7 +739,7 @@ impl SideQuestions for SideQuestionService {
 
     async fn send_background(&self, thread: &ThreadId, prompt: &str, tool_stub: &str, cancel: &CancellationToken) -> Result<SideReply, SideFailure> {
         use mixdog_core_api::domain::cache_tail::{Purpose, TailRefusal};
-        let Some(slot) = self.store.current(thread) else {
+        let Some(slot) = self.store.askable(thread) else {
             return Ok(SideReply { content: String::new(), tool_call: false });
         };
         let saved = lock(&slot).request.clone();
@@ -654,6 +749,9 @@ impl SideQuestions for SideQuestionService {
         let Some((material, reply)) = self.store.material(thread, &slot).await else {
             return Ok(SideReply { content: String::new(), tool_call: false });
         };
+        if !worth_a_guess(&material, reply.as_ref()) {
+            return Ok(SideReply { content: String::new(), tool_call: false });
+        }
         let mut fork = forked_request_stubbed(&material.request, reply.as_ref(), prompt, tool_stub);
         fork.options.tail_purpose = Purpose::SideQuestion;
         let scope = ForkScope::new(thread, "side", &material.provider);
@@ -821,6 +919,13 @@ mod tests {
         SideMaterial { request: Arc::new(saved_model_request()), provider }
     }
 
+    /// A saved request past the conversation's first reply, which a background guess needs.
+    fn conversation_material(provider: Arc<dyn ProviderAdapter>) -> SideMaterial {
+        let mut request = saved_model_request();
+        request.messages.extend([Message::new(Role::Assistant, Content::Text("hello".into())), Message::new(Role::User, Content::Text("fix it".into()))]);
+        SideMaterial { request: Arc::new(request), provider }
+    }
+
     /// A material whose provider has nothing scripted, for tests that only keep requests.
     fn idle_material() -> SideMaterial {
         material(Recording::new([]))
@@ -936,7 +1041,7 @@ mod tests {
         use mixdog_core_session::session::turn_ops::ask_in_background;
         let store = Arc::new(SideQuestionStore::new());
         let provider = Recording::new([MockAttempt::Body(b"t: run the tests \ndone\n".to_vec()), MockAttempt::Body(b"done\n".to_vec())]);
-        let capture = store.capture(&thread(), request(1_000), Arc::new(Tagged("a")), material(provider.clone()), false);
+        let capture = store.capture(&thread(), request(1_000), Arc::new(Tagged("a")), conversation_material(provider.clone()), false);
         store.settle(&capture, Some(ModelResponse::default()));
         let side = service_at(&store, Arc::new(NoNext), TestClock::new(10_000));
         assert_eq!(ask_in_background(&side, &thread(), "  guess the next message  ").await.unwrap(), "run the tests");
@@ -947,12 +1052,34 @@ mod tests {
         let cold_store = Arc::new(SideQuestionStore::new());
         let inner = Recording::new([]);
         let cold_provider = Arc::new(ColdOnce { cold: true.into(), inner: inner.clone() });
-        let cold_capture = cold_store.capture(&thread(), request(1_000), Arc::new(Tagged("b")), material(cold_provider.clone()), false);
+        let cold_capture = cold_store.capture(&thread(), request(1_000), Arc::new(Tagged("b")), conversation_material(cold_provider.clone()), false);
         cold_store.settle(&cold_capture, Some(ModelResponse::default()));
         let next = Arc::new(Compacts(cold_provider, AtomicU64::new(0)));
         let cold = service_at(&cold_store, next.clone(), TestClock::new(10_000));
         assert_eq!(ask_in_background(&cold, &thread(), "guess").await.unwrap(), "");
+        assert!(!next.0.cold.load(Ordering::SeqCst), "the guess reached the provider, which refused the cold tail");
         assert_eq!((next.1.load(Ordering::SeqCst), inner.sent.lock().unwrap().len()), (0, 0));
+    }
+
+    /// A guess reads the user from a reply before the last one, and is not worth a fork that sends more than its limit of
+    /// tokens the cache does not hold.
+    #[tokio::test]
+    async fn a_background_question_skips_a_first_reply_and_a_costly_uncached_fork() {
+        use mixdog_core_api::domain::provider::Usage;
+        use mixdog_core_session::session::turn_ops::ask_in_background;
+        let provider = Recording::new([MockAttempt::Body(b"t:run the tests\ndone\n".to_vec())]);
+        let ask = |material: SideMaterial, usage: Usage| {
+            let store = Arc::new(SideQuestionStore::new());
+            let capture = store.capture(&thread(), request(1_000), Arc::new(Tagged("a")), material, false);
+            store.settle(&capture, Some(ModelResponse { usage, ..ModelResponse::default() }));
+            async move { ask_in_background(&service_at(&store, Arc::new(NoNext), TestClock::new(10_000)), &thread(), "guess").await.unwrap() }
+        };
+        assert_eq!(ask(material(provider.clone()), Usage::default()).await, "", "the conversation's first reply");
+        let costly = Usage { input_tokens: 20_000, cache_read_tokens: 12_000, output_tokens: 2_500, ..Usage::default() };
+        assert_eq!(ask(conversation_material(provider.clone()), costly).await, "", "10,500 uncached tokens");
+        assert!(provider.sent.lock().unwrap().is_empty(), "neither guess was sent");
+        let cheap = Usage { input_tokens: 20_000, cache_read_tokens: 12_000, output_tokens: 2_000, ..Usage::default() };
+        assert_eq!(ask(conversation_material(provider.clone()), cheap).await, "run the tests");
     }
 
     #[tokio::test]
@@ -1020,7 +1147,7 @@ mod tests {
         assert_eq!(rebuild_provider.sent.lock().unwrap().len(), 1);
 
         let snapshot_provider = Recording::new([MockAttempt::Body(b"t:run tests\ndone\n".to_vec())]);
-        let capture = store.capture(&thread(), request(1_000), Arc::new(Tagged("a")), material(snapshot_provider.clone()), false);
+        let capture = store.capture(&thread(), request(1_000), Arc::new(Tagged("a")), conversation_material(snapshot_provider.clone()), false);
         assert!(!side.background_cache_eligible(&thread()));
         assert_eq!(ask_in_background(&side, &thread(), "guess").await.unwrap(), "");
         let direct = side.send_background(&thread(), "guess", SIDE_QUESTION_TOOL_STUB, &CancellationToken::new()).await.unwrap();
@@ -1302,6 +1429,7 @@ mod tests {
             provider_name: String::new(),
             model: String::new(),
             context_window: 0,
+            model_window: 0,
             calibration: 1.0,
             fast: false,
             effort: None,
@@ -1312,7 +1440,7 @@ mod tests {
     async fn tag(store: &SideQuestionStore) -> String {
         match store.fork_sender(&thread()).send(&route()).await {
             Err(SummaryFailure::Failed(tag)) => tag,
-            Err(SummaryFailure::ForkUnavailable(text)) => format!("unavailable: {text}"),
+            Err(SummaryFailure::NotSent) => "unsent".to_owned(),
             _ => unreachable!(),
         }
     }
@@ -1327,21 +1455,18 @@ mod tests {
         let (_, fork) = store.compaction_fork(&thread()).unwrap();
         assert_eq!(fork.account_pin(), Some("A"));
         let unpinned = SummaryRoute { provider_name: "anthropic".into(), model: "m".into(), ..route() };
-        assert!(matches!(fork.send(&unpinned).await, Err(SummaryFailure::ForkUnavailable(_))));
+        assert!(matches!(fork.send(&unpinned).await, Err(SummaryFailure::NotSent)));
     }
 
-    /// A compaction fork of a request a compaction retired since reaches no provider: the route is still unasked.
+    /// A compaction fork of a request a compaction retired since is refused before it is sent: the route is still unasked.
     #[tokio::test]
-    async fn a_compaction_fork_of_a_retired_request_is_unavailable_without_a_send() {
+    async fn a_compaction_fork_of_a_retired_request_is_refused_before_it_is_sent() {
         let store = Arc::new(SideQuestionStore::new());
         let lead = store.capture(&thread(), request(1), Arc::new(Tagged("sent")), idle_material(), false);
         store.settle(&lead, Some(ModelResponse::default()));
         let (_, fork) = store.compaction_fork(&thread()).expect("the settled request is forkable");
         store.retire_compaction_fork(&thread());
-        match fork.send(&route()).await {
-            Err(SummaryFailure::ForkUnavailable(text)) => assert_eq!(text, "saved compaction request is no longer current"),
-            _ => panic!("a retired request is not sent"),
-        }
+        assert!(matches!(fork.send(&route()).await, Err(SummaryFailure::NotSent)));
     }
 
     /// `side-question-store.mjs` run in Node on these steps: a request is the session's once sent,
@@ -1350,7 +1475,7 @@ mod tests {
     async fn a_request_is_kept_unsettled_settles_and_a_failed_send_restores_the_previous() {
         let store = SideQuestionStore::new();
         assert_eq!(store.saved_request(&thread()), None);
-        assert_eq!(tag(&store).await, "unavailable: no saved request to fork");
+        assert_eq!(tag(&store).await, "unsent");
 
         let first = store.capture(&thread(), request(1), Arc::new(Tagged("first")), idle_material(), false);
         let kept = store.saved_request(&thread()).unwrap();
@@ -1370,6 +1495,55 @@ mod tests {
         let only = lone.capture(&thread(), request(3), Arc::new(Tagged("only")), idle_material(), false);
         lone.discard(only);
         assert_eq!(lone.saved_request(&thread()), None);
+    }
+
+    /// A background summary forks the request settled when it was decided on, though the loop has sent the next tool
+    /// round since; a compaction at the trigger forks only the latest, settled one.
+    #[tokio::test]
+    async fn a_background_summary_forks_the_request_it_was_decided_on() {
+        let store = Arc::new(SideQuestionStore::new());
+        let first = store.capture(&thread(), request(1), Arc::new(Tagged("first")), idle_material(), false);
+        store.settle(&first, Some(ModelResponse::default()));
+        let (pinned, sender) = store.prep_fork(&thread()).expect("the settled request");
+        store.capture(&thread(), request(2), Arc::new(Tagged("second")), idle_material(), false);
+        assert_eq!(pinned.sent_at, 1);
+        let route = SummaryRoute {
+            step: RouteStep::Session,
+            provider_name: String::new(),
+            model: String::new(),
+            context_window: 0,
+            model_window: 0,
+            calibration: 1.0,
+            fast: false,
+            effort: None,
+            sender: Arc::new(Quiet),
+        };
+        assert!(matches!(sender.send(&route).await, Err(SummaryFailure::Failed(tag)) if tag == "first"));
+        assert!(store.compaction_fork(&thread()).is_none(), "the trigger's fork waits for the newer request to settle");
+    }
+
+    /// An unloaded thread's background summary is stopped; at the session's close what it spent goes to the ledger
+    /// recorder and the thread's summary is let go.
+    #[tokio::test]
+    async fn a_closed_threads_summary_spend_goes_to_the_ledger_at_the_close() {
+        use mixdog_agent::compact::compactor::Handoff;
+        use mixdog_core_api::domain::provider::Usage;
+        let store = SideQuestionStore::new();
+        let prep = store.summary_prep(&thread());
+        let usage = Usage { input_tokens: 10, output_tokens: 2, ..Usage::default() };
+        let written = Handoff { text: "s".into(), usage: Some(usage.clone()), input_excludes_cache: false, summary_ms: 1.0, route: None };
+        assert!(prep.idle(thread().as_str(), &[], "p", "m", Ok(()), &|| true, move |_| Box::pin(async move { Ok(written) })));
+        while !prep.unbilled() {
+            tokio::task::yield_now().await;
+        }
+        store.end(&thread(), SideEnd::Unload);
+        assert!(Arc::ptr_eq(&store.summary_prep(&thread()), &prep), "stopped, its spend still held");
+        let recorded: Arc<Mutex<Vec<Usage>>> = Arc::default();
+        let into = recorded.clone();
+        store.close_prep(&thread(), Box::new(move |spends| into.lock().unwrap().extend(spends.into_iter().map(|spend| spend.usage))));
+        assert_eq!(recorded.lock().unwrap().as_slice(), [usage], "recorded at the close");
+        assert!(!prep.unbilled(), "nothing waits for a next run");
+        assert!(!Arc::ptr_eq(&store.summary_prep(&thread()), &prep), "the closed thread's summary is let go");
     }
 
     #[tokio::test]
@@ -1436,14 +1610,8 @@ mod tests {
     }
 
     #[test]
-    fn an_agent_session_keeps_nothing_and_a_compaction_or_clear_retires_the_fork() {
+    fn a_compaction_or_clear_retires_the_fork() {
         let store = SideQuestionStore::new();
-        let agent = store.capture(&thread(), request(1), Arc::new(Tagged("a")), idle_material(), true);
-        assert_eq!(store.saved_request(&thread()), None);
-        store.settle(&agent, Some(ModelResponse::default()));
-        store.discard(agent);
-        assert_eq!(store.saved_request(&thread()), None);
-
         let lead = store.capture(&thread(), request(2), Arc::new(Tagged("l")), idle_material(), false);
         store.settle(&lead, Some(ModelResponse::default()));
         store.retire_compaction_fork(&thread());
@@ -1451,6 +1619,119 @@ mod tests {
         assert!(retired.settled && retired.compacted, "settled, but a compaction rewrote the transcript since");
         store.end(&thread(), SideEnd::Transcript);
         assert_eq!(store.saved_request(&thread()), None);
+    }
+
+    /// An idle Lead session's summary starts a twentieth of the lifetime before its last real request's cache stops
+    /// counting as warm (1 h: 54 min less 3 min); never for a cache that does not expire, an unsettled request, or an
+    /// agent's session.
+    #[test]
+    fn an_idle_sessions_summary_starts_before_its_cache_stops_counting_as_warm() {
+        let one_hour = SavedRequest { cache_strategy: Some(serde_json::json!({ "messages": "1h" })), ..request(1_000) };
+        let store = SideQuestionStore::new();
+        let lead = store.capture(&thread(), one_hour.clone(), Arc::new(Tagged("l")), idle_material(), false);
+        assert_eq!(store.idle_prep_at(&thread()), None, "not settled yet");
+        store.settle(&lead, Some(ModelResponse::default()));
+        assert_eq!(store.idle_prep_at(&thread()), Some(1_000 + 54 * 60_000 - 3 * 60_000));
+
+        let five = store.capture(&thread(), request(1_000), Arc::new(Tagged("l")), idle_material(), false);
+        store.settle(&five, Some(ModelResponse::default()));
+        assert_eq!(store.idle_prep_at(&thread()), Some(1_000 + 270_000 - 30_000), "5 m: warm for 4.5 min, at least 30 s ahead");
+
+        let unlimited =
+            store.capture(&thread(), SavedRequest { provider_name: "openai-oauth".into(), ..one_hour.clone() }, Arc::new(Tagged("l")), idle_material(), false);
+        store.settle(&unlimited, Some(ModelResponse::default()));
+        assert_eq!(store.idle_prep_at(&thread()), None, "a cache that never expires");
+
+        let agent = store.capture(&thread(), one_hour, Arc::new(Tagged("a")), idle_material(), true);
+        store.settle(&agent, Some(ModelResponse::default()));
+        assert_eq!(store.idle_prep_at(&thread()), None, "an idle agent's session gets no summary");
+    }
+
+    /// An agent-owned session's send is kept for its compaction fork (a failed send puts the previous one back, a close or
+    /// an unload lets it go), while no side question sees it: `/btw` stays a Lead command.
+    #[tokio::test]
+    async fn an_agent_sessions_request_is_kept_for_its_compaction_fork_only() {
+        use mixdog_core_session::session::turn_ops::ask_in_background;
+        let store = Arc::new(SideQuestionStore::new());
+        let provider = Recording::new([]);
+        let first = store.capture(&thread(), request(1), Arc::new(Tagged("a")), material(provider.clone()), true);
+        assert!(store.compaction_fork(&thread()).is_none(), "an unsettled request is not forked");
+        store.settle(&first, Some(ModelResponse::default()));
+        let (saved, _) = store.compaction_fork(&thread()).expect("the agent's settled request is forkable");
+        assert_eq!(saved.sent_at, 1);
+        assert_eq!(tag(&store).await, "a", "the fork goes out on the agent's own request");
+
+        let failed = store.capture(&thread(), request(2), Arc::new(Tagged("b")), material(provider.clone()), true);
+        store.discard(failed);
+        assert_eq!(store.compaction_fork(&thread()).map(|(saved, _)| saved.sent_at), Some(1), "a failed send restores the previous");
+
+        let side = service_at(&store, Arc::new(NoNext), TestClock::new(10));
+        assert!(!side.has_request(&thread()).await, "no side question forks an agent's request");
+        assert!(!side.background_cache_eligible(&thread()));
+        assert_eq!(ask_in_background(&side, &thread(), "guess").await.unwrap(), "");
+        let asked = format!("{:?}", ask_side_question(&side, &thread(), "x", true).await.unwrap_err());
+        assert!(asked.contains(SIDE_QUESTION_NO_REQUEST), "{asked}");
+        assert!(provider.sent.lock().unwrap().is_empty(), "nothing was sent for a side question");
+
+        store.end(&thread(), SideEnd::Detach);
+        assert_eq!(store.saved_request(&thread()), None, "the agent's close lets it go");
+        let again = store.capture(&thread(), request(3), Arc::new(Tagged("c")), idle_material(), true);
+        store.settle(&again, Some(ModelResponse::default()));
+        store.end(&thread(), SideEnd::Unload);
+        assert_eq!(store.saved_request(&thread()), None, "the agent's unload lets it go");
+    }
+
+    /// Smart summaries fork an agent-owned session's request while its cache is warm, and go to the routes' own requests once
+    /// it is cold; a warm of the same prefix by the session's chain keeps it warm.
+    #[test]
+    fn a_warm_agent_session_forks_its_compaction_and_a_cold_one_falls_back() {
+        use mixdog_agent::compact::summary_run::{ForkSource, SummaryMode, plan};
+
+        use super::super::summary_routes::SessionFork;
+
+        struct Touched(u64);
+        impl SendWarmth for Touched {
+            fn sending(&self, _: &ThreadId, _: &str, _: &SideMaterial, _: u64) {}
+            fn settled(&self, _: &ThreadId, _: &str, _: &SideMaterial, _: u64, _: &ModelResponse) {}
+            fn forget(&self, _: &ThreadId) {}
+            fn cancel(&self, _: &ThreadId) {}
+            fn touched_at(&self, _: &ThreadId, provider_name: &str, model: &str, account_id: &str) -> Option<u64> {
+                (provider_name == "anthropic" && model == "m" && account_id == "acct-a").then_some(self.0)
+            }
+        }
+
+        let fork_at = |store: &Arc<SideQuestionStore>, now: i64| {
+            let (saved, sender) = store.compaction_fork(&thread()).expect("forkable");
+            SessionFork::new(Some(saved), TestClock::new(now), sender)
+        };
+        let store = Arc::new(SideQuestionStore::new());
+        let agent = store.capture(&thread(), request(1_000), Arc::new(Tagged("a")), idle_material(), true);
+        store.settle(&agent, Some(ModelResponse::default()));
+        // `request` writes its tail at 5m: warm until 30 s before the lifetime ends.
+        let warm = fork_at(&store, 1_000 + 200_000);
+        assert!(warm.warm() && warm.request().is_some());
+        assert!(plan(SummaryMode::Smart, warm.warm()).fork_first, "a warm agent session forks first");
+        let cold = fork_at(&store, 1_000 + 280_000);
+        assert!(!cold.warm());
+        assert!(!plan(SummaryMode::Smart, cold.warm()).fork_first, "a cold one goes to the summary routes");
+
+        let served_by = |account: &str| ModelResponse {
+            account_routing: Some(mixdog_core_api::domain::provider::AccountRouting {
+                provider: "anthropic".into(),
+                account_id: account.into(),
+                session_account_id: None,
+            }),
+            ..ModelResponse::default()
+        };
+        let touched = Arc::new(SideQuestionStore::new());
+        touched.bind_warm(Arc::new(Touched(250_000)));
+        let agent = touched.capture(&thread(), request(1_000), Arc::new(Tagged("a")), idle_material(), true);
+        touched.settle(&agent, Some(served_by("acct-a")));
+        assert!(fork_at(&touched, 1_000 + 280_000).warm(), "the chain's warm read the prefix since");
+
+        let elsewhere = touched.capture(&thread(), request(1_000), Arc::new(Tagged("b")), idle_material(), true);
+        touched.settle(&elsewhere, Some(served_by("acct-b")));
+        assert!(!fork_at(&touched, 1_000 + 280_000).warm(), "a warm read on another account leaves this request's cache cold");
     }
 
     #[tokio::test]

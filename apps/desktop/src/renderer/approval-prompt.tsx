@@ -22,7 +22,7 @@ import { ErrorNotice, type ScreenNotice, screenNoticeProps } from './ErrorNotice
 import { t } from './i18n';
 import { formatCompactElapsed, formatElapsedOrZero } from './text-format';
 import { ImageLightbox } from './image-lightbox';
-import { bindCardKeys, isTypingTarget } from './question-card-keys';
+import { bindCardKeys, cardScrolledAway, isTypingTarget } from './question-card-keys';
 import { useSurfaceActive } from './surface-activity';
 import { touchPrimaryPointer } from './surface-input-focus';
 import { isComposerComposing } from './use-composer-ime';
@@ -333,6 +333,10 @@ function useApprovalInitialFocus(
   useEffect(() => {
     const node = ref.current;
     if (!node || decided) return;
+    if (cardScrolledAway(node)) {
+      armed.current = false;
+      return;
+    }
     const composer = arrivalComposer(node.closest('.conversation'), arrival);
     const typing = Boolean(composer && composerTyping(composer));
     if (composer && !typing && document.activeElement === composer) composer.blur();
@@ -348,7 +352,6 @@ function useApprovalInitialFocus(
     if (!idle() && !node.contains(document.activeElement)) return;
     const target = node.querySelector<HTMLElement>('[data-initial]') ?? node;
     target.focus({ preventScroll: true });
-    node.scrollIntoView?.({ block: 'nearest' });
     return giveBack;
   }, [ref, decided, arrival, armed]);
 }

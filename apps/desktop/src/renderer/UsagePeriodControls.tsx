@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ReactNode, type RefObject } from 'rea
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { DateRangePicker, type DayRange } from './DateRangePicker';
 import { t } from './i18n';
+import { OpenSelect } from './OpenSelect';
 import { localDayKey, shiftCustomRange, type Row } from './usage-stats-model';
 
 type PeriodOption = { key: string; label: string };
@@ -68,8 +69,8 @@ export function UsagePeriodControls({
   /** Controls at the end of the chip row in place of the served period
    *  (the request log's filters). */
   trailing?: ReactNode;
-  /** What the period applies to. It takes the served period's row, and the
-   *  chips move to a row of their own below it. */
+  /** What the period applies to. It leads the row, and the period dropdown
+   *  names the served period between the arrows at its end. */
   leading?: ReactNode;
   views: ReadonlyArray<PeriodOption>;
   /** The view the served period belongs to. */
@@ -146,99 +147,79 @@ export function UsagePeriodControls({
     ...(customStartTime ? { startTime: customStartTime } : {}),
     ...(customEndTime ? { endTime: customEndTime } : {}),
   };
+  // Beside a leading control (the subscription tab) the period dropdown names
+  // the served period itself and sits between the arrows: one row, one control.
+  const merged = Boolean(leading);
+  const viewLabel = views.find((option) => option.key === activeView)?.label || '';
   const chips = (
-    // biome-ignore lint/a11y/useSemanticElements: chip group is a div styled by .stats-ranges; a fieldset would change the DOM
-    <div className="stats-ranges" role="group" aria-label={t('Period')}>
-      {views.map((option) => {
-        const chip = (
-          <button
-            key={option.key}
-            type="button"
-            className={`stats-range ${option.key === activeView ? 'is-active' : ''}`}
-            aria-pressed={option.key === activeView}
-            disabled={waiting}
-            aria-expanded={option.key === 'custom' ? customOpen : undefined}
-            onClick={() => {
-              if (option.key === 'custom') {
-                if (customOpen) setCustomOpen(false);
-                else openCustom();
-              } else {
-                setCustomOpen(false);
-                if (option.key !== view) onLoad(option.key);
-              }
-            }}
-          >
-            {option.label}
+    <div className="stats-ranges stats-custom" ref={customHost}>
+      <OpenSelect
+        className="stats-period-select"
+        ariaLabel={t('Period')}
+        value={activeView}
+        options={views.map((option) => ({ value: option.key, label: option.label }))}
+        displayValue={merged && periodText ? `${viewLabel} · ${periodText}` : undefined}
+        disabled={waiting}
+        onChange={(next) => {
+          if (next === 'custom') {
+            if (!customOpen) openCustom();
+          } else {
+            setCustomOpen(false);
+            if (next !== view) onLoad(next);
+          }
+        }}
+      />
+      {customOpen && (
+        <form
+          className="stats-custom-range"
+          aria-label={t('Custom')}
+          onSubmit={(event) => {
+            event.preventDefault();
+            applyCustom(customRange);
+          }}
+        >
+          <DateRangePicker value={customRange} maxDay={today} disabled={waiting} onChange={seedCustomRange} />
+          <button className="mx-button is-sm" type="submit" disabled={waiting || customInvalid}>
+            {t('Apply')}
           </button>
-        );
-        if (option.key !== 'custom') return chip;
-        return (
-          <div className="stats-custom" key={option.key} ref={customHost}>
-            {chip}
-            {customOpen && (
-              <form
-                className="stats-custom-range"
-                aria-label={t('Custom')}
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  applyCustom(customRange);
-                }}
-              >
-                <DateRangePicker value={customRange} maxDay={today} disabled={waiting} onChange={seedCustomRange} />
-                <button className="stats-range" type="submit" disabled={waiting || customInvalid}>
-                  {t('Apply')}
-                </button>
-              </form>
-            )}
-          </div>
-        );
-      })}
-    </div>
-  );
-  const pager = (
-    <div className="stats-period">
-      {paged && (
-        <button
-          type="button"
-          className="stats-period-arrow"
-          aria-label={t('Previous period')}
-          title={t('Previous period')}
-          disabled={waiting || !canPrevious}
-          onClick={() => page(-1)}
-        >
-          <ChevronLeft aria-hidden="true" />
-        </button>
-      )}
-      <span className="stats-period-label">{periodText}</span>
-      {paged && (
-        <button
-          type="button"
-          className="stats-period-arrow"
-          aria-label={t('Next period')}
-          title={t('Next period')}
-          disabled={waiting || !canNext}
-          onClick={() => page(1)}
-        >
-          <ChevronRight aria-hidden="true" />
-        </button>
+        </form>
       )}
     </div>
   );
-  if (!leading) {
+  const arrow = (direction: 1 | -1) => (
+    <button
+      type="button"
+      className="mx-icon-button stats-period-arrow"
+      aria-label={direction === -1 ? t('Previous period') : t('Next period')}
+      title={direction === -1 ? t('Previous period') : t('Next period')}
+      disabled={waiting || !(direction === -1 ? canPrevious : canNext)}
+      onClick={() => page(direction)}
+    >
+      {direction === -1 ? <ChevronLeft aria-hidden="true" /> : <ChevronRight aria-hidden="true" />}
+    </button>
+  );
+  if (!merged) {
     return (
       <div className="stats-controls">
         {chips}
-        {trailing ?? pager}
+        {trailing ?? (
+          <div className="stats-period">
+            {paged && arrow(-1)}
+            <span className="stats-period-label">{periodText}</span>
+            {paged && arrow(1)}
+          </div>
+        )}
       </div>
     );
   }
   return (
-    <>
-      <div className="stats-controls">
-        {leading}
-        {pager}
+    <div className="stats-controls">
+      {leading}
+      <div className="stats-period" data-merged="true">
+        {paged && arrow(-1)}
+        {chips}
+        {paged && arrow(1)}
       </div>
-      <div className="stats-controls">{chips}</div>
-    </>
+    </div>
   );
 }

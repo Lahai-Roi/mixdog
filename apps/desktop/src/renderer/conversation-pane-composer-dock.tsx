@@ -23,7 +23,7 @@ import { syncTranscriptWidths } from './transcript-list-resize-patch';
 import type { RecordValue, Snapshot, TranscriptItem } from './desktop-types';
 import type { ConversationIsland } from './use-conversation-island';
 import type { ConversationSubmission } from './use-conversation-submission';
-import type { PendingPromptItem } from './conversation-prompt-items';
+import { itemPlacesById, type PendingPromptItem } from './conversation-prompt-items';
 import { PaneHandOverContext, sessionRailPlace, useSessionRailSlot } from './session-rail-layout';
 import { PanePresentationContext } from './pane-presentation';
 import { SurfaceActiveContext, useSurfaceActive } from './surface-activity';
@@ -288,6 +288,38 @@ function useDockInsetResync(onScreen: boolean, railShown: boolean): void {
   }, [onScreen, railShown]);
 }
 
+/** Advances when a held prompt leaves `heldItems` by moving into the transcript
+ *  (settled or steering), so the queue tray snaps instead of easing over 200ms. */
+function useHeldPromotionSnap(
+  scope: string,
+  heldItems: readonly PendingPromptItem[],
+  steerItems: readonly PendingPromptItem[],
+  settledItems: readonly TranscriptItem[]
+): number {
+  const previous = useRef<{ scope: string; items: readonly PendingPromptItem[]; snap: number }>({
+    scope,
+    items: heldItems,
+    snap: 0,
+  });
+  const prev = previous.current;
+  let snap = prev.snap;
+  if (prev.scope === scope && prev.items !== heldItems && prev.items.length > 0) {
+    const current = new Set(heldItems.map((item) => String(item.id)));
+    const removed = prev.items.map((item) => String(item.id)).filter((id) => !current.has(id));
+    if (removed.length > 0) {
+      const settled = itemPlacesById(settledItems);
+      const promoted = removed.some(
+        (id) => settled.has(id) || steerItems.some((item) => String(item.id) === id && item.steer !== 'held')
+      );
+      if (promoted) snap += 1;
+    }
+  }
+  useLayoutEffect(() => {
+    previous.current = { scope, items: heldItems, snap };
+  }, [scope, heldItems, snap]);
+  return snap;
+}
+
 /** The dock below the viewport: the island, the context bar, the review bar
  *  and the composer. */
 export function ConversationComposerDock(props: ConversationComposerDockProps) {
@@ -462,6 +494,15 @@ export function ConversationComposerDock(props: ConversationComposerDockProps) {
   const railHeld = useRailHeld(panelShown);
   useDockInsetResync(onScreen, panelShown);
   const gitSegments = useIslandGitSegments();
+  const identityScope = draftMode ? `draft:${draftId || 'default'}` : selectedSessionId || sessionAddress || routeScope;
+  const visibleSteerItems = held ? NOTHING_LOADED : submission.steerItems;
+  const visibleHeldItems = held ? NOTHING_LOADED : (props.heldItems ?? NOTHING_LOADED);
+  const heldTraySnap = useHeldPromotionSnap(
+    held ? '' : identityScope,
+    visibleHeldItems,
+    visibleSteerItems,
+    props.settledItems
+  );
   let projectScope = routeProject;
   if (draftMode) projectScope = activeProjectPath;
   else if (held) projectScope = '';
@@ -589,9 +630,7 @@ export function ConversationComposerDock(props: ConversationComposerDockProps) {
           laneUnavailable={held && props.selectedUnavailable === true}
           focusRequest={composerFocusRequest}
           historyScope={draftMode ? `new-task:${activeProjectPath || 'local'}` : heldSessionId || routeScope}
-          identityScope={
-            draftMode ? `draft:${draftId || 'default'}` : selectedSessionId || sessionAddress || routeScope
-          }
+          identityScope={identityScope}
           recoveryScope={held ? transcriptRowNamespace(heldSessionId) : props.recoveryScope}
           projectScope={projectScope}
           sessionId={heldSessionId || routeSessionId}
@@ -613,8 +652,9 @@ export function ConversationComposerDock(props: ConversationComposerDockProps) {
           sessionContext={sessionContext}
           usageReadout={draftMode || held ? undefined : usageReadout}
           agentMode={held ? heldAgentMode : agentMode}
-          steerItems={held ? NOTHING_LOADED : submission.steerItems}
-          heldItems={held ? NOTHING_LOADED : props.heldItems}
+          steerItems={visibleSteerItems}
+          heldItems={visibleHeldItems}
+          heldTraySnap={heldTraySnap}
           pendingSubmissionIds={held ? NOTHING_LOADED : submission.pendingPromptIds}
           onQueuedRestored={actions.composerQueuedRestored}
           onSlashHeld={submission.holdSlashCommand}

@@ -39,6 +39,7 @@ import {
 import { useLocalProviderActions } from './local-provider-actions';
 import type { LocalProviderActions } from './local-provider-actions';
 import { GitPanel } from './git-panel';
+import { installGitCli } from './git-panel-info';
 import {
   type DesktopStatus,
   getCachedDesktopStatus,
@@ -77,17 +78,18 @@ type FeatureAction = {
 const reason = (error: unknown): string =>
   String((error as Error)?.message || error || '') || t('Something went wrong');
 
-function localGitUnavailableMessage(code: unknown, fallbackReason: unknown, enabled: boolean): string {
-  switch (code) {
+/** The reason Git is unavailable: a look that did not run (`localGitChecked: false`, no code) before the code. */
+function localGitUnavailableMessage(entry: Record<string, unknown>, enabled: boolean): string {
+  if (entry.localGitChecked === false)
+    return t('Whether Git is on PATH could not be checked. It is checked again at the next refresh.');
+  switch (entry.localGitUnavailableCode) {
     case 'notFound':
       // A card that is off already reads Disabled.
-      return enabled
-        ? t('Git was not found on PATH. Local Git and worktrees are unavailable.')
-        : '';
+      return enabled ? t('Git was not found on PATH. Local Git and worktrees are unavailable.') : '';
     case 'envDisabled':
       return t('Disabled by {{name}}.', { name: 'MIXDOG_FEATURE_GIT' });
     default:
-      return typeof fallbackReason === 'string' ? fallbackReason : '';
+      return typeof entry.localGitUnavailableReason === 'string' ? entry.localGitUnavailableReason : '';
   }
 }
 
@@ -195,6 +197,13 @@ type FeatureState = {
   statusError?: ScreenNotice;
   /** Code Tidy only: installed, but a core engine it should have is missing. */
   enginesMissing?: boolean;
+};
+
+type FeatureDependency = {
+  name: string;
+  status: DesktopGitCliStatus | DesktopLibreOfficeStatus | null;
+  installable: boolean;
+  unavailable: string;
 };
 
 /** Short list tag for noteworthy states (not installed, installing, failed, disabled). */
@@ -357,22 +366,22 @@ function FeatureDetailDialog({
   const { feature, action, ready, installed } = state;
   const repairing = action?.status === 'repairing';
   // A program the installed feature runs on, installed on its own while the feature's switch stays as it is.
-  const dependency =
-    feature.id === 'git'
-      ? {
-          name: 'Git CLI',
-          status: gitStatus,
-          installable: Boolean(api.installGitCli),
-          unavailable: t('Git installation is unavailable on this host.'),
-        }
-      : feature.id === 'office'
-        ? {
-            name: 'LibreOffice',
-            status: officeDependency,
-            installable: Boolean(api.installLibreOffice),
-            unavailable: t('LibreOffice installation is unavailable on this host.'),
-          }
-        : null;
+  let dependency: FeatureDependency | null = null;
+  if (feature.id === 'git') {
+    dependency = {
+      name: 'Git CLI',
+      status: gitStatus,
+      installable: Boolean(api.installGitCli),
+      unavailable: t('Git installation is unavailable on this host.'),
+    };
+  } else if (feature.id === 'office') {
+    dependency = {
+      name: 'LibreOffice',
+      status: officeDependency,
+      installable: Boolean(api.installLibreOffice),
+      unavailable: t('LibreOffice installation is unavailable on this host.'),
+    };
+  }
   const title = t(feature.title);
   const requirement = featureRequirement(feature.id);
   return (
@@ -399,11 +408,7 @@ function FeatureDetailDialog({
       ) : null}
       {ready && feature.id === 'git' && state.info.localGitAvailable === false
         ? (() => {
-            const message = localGitUnavailableMessage(
-              state.info.localGitUnavailableCode,
-              state.info.localGitUnavailableReason,
-              state.enabled
-            );
+            const message = localGitUnavailableMessage(state.info, state.enabled);
             return message ? <ExtensionNote>{message}</ExtensionNote> : null;
           })()
         : null}
@@ -703,11 +708,7 @@ export function BuiltInFeaturesPanel({
       if (id === 'autoEffort') publishAutoEffort(result);
       const entry = record(result[id]);
       if (entry.enabled !== next) {
-        const message = localGitUnavailableMessage(
-          entry.localGitUnavailableCode,
-          entry.localGitUnavailableReason,
-          entry.enabled === true
-        );
+        const message = localGitUnavailableMessage(entry, entry.enabled === true);
         if (message) throw new Error(message);
       }
       return entry.enabled === next;
@@ -732,9 +733,7 @@ export function BuiltInFeaturesPanel({
       .finally(() => setOptimistic(null));
   };
   const installGitDependency = async () => {
-    const next = await api.installGitCli?.();
-    if (!next?.installed) throw new Error(t('Git installation did not complete.'));
-    setGitStatus(recordDesktopStatus(api, 'gitCli', next));
+    setGitStatus(await installGitCli(api));
   };
   const installOfficeDependency = async () => {
     const dependency = await api.installLibreOffice?.();
@@ -877,6 +876,36 @@ export function BuiltInFeaturesPanel({
     } else if (feature.id === 'tidy') {
       progressPercent = tidy.installStatus?.percent ?? null;
     }
+    // Boot and chat installs have no panel action but still report progress.
+    const backgroundInstall =
+      (feature.id === 'autoEffort' && autoEffort.installing === true) ||
+      (feature.id === 'localProvider' && installationActive(localRuntimeInstall));
+    let shownAction: FeatureAction | null = null;
+    if (action?.id === feature.id) shownAction = action;
+    else if (backgroundInstall) shownAction = { id: feature.id, status: 'installing' };
+    let info: RecordValue;
+    switch (feature.id) {
+      case 'media':
+        info = { generators: mediaGeneratorNames(media.lanes) };
+        break;
+      case 'git':
+        info = {
+          ...record(module.info),
+          localGitAvailable: module.localGitAvailable,
+          localGitUnavailableCode: module.localGitUnavailableCode,
+          localGitUnavailableReason: module.localGitUnavailableReason,
+          localGitChecked: module.localGitChecked,
+        };
+        break;
+      case 'memory':
+        info = { ...record(module.info), supported: module.semanticSearchSupported ?? record(module.info).supported };
+        break;
+      case 'voice':
+        info = record(voice.info);
+        break;
+      default:
+        info = record(module.info);
+    }
     return {
       feature,
       installed: installed[feature.id],
@@ -886,29 +915,10 @@ export function BuiltInFeaturesPanel({
       available,
       statusError,
       busy,
-      // Boot and chat installs have no panel action but still report progress.
-      action:
-        action?.id === feature.id
-          ? action
-          : (feature.id === 'autoEffort' && autoEffort.installing === true) ||
-              (feature.id === 'localProvider' && installationActive(localRuntimeInstall))
-            ? { id: feature.id, status: 'installing' }
-            : null,
+      action: shownAction,
       progressPercent,
       localProvider,
-      info:
-        feature.id === 'media'
-          ? { generators: mediaGeneratorNames(media.lanes) }
-          : feature.id === 'git'
-            ? {
-                ...record(module.info),
-                localGitAvailable: module.localGitAvailable,
-                localGitUnavailableCode: module.localGitUnavailableCode,
-                localGitUnavailableReason: module.localGitUnavailableReason,
-              }
-            : feature.id === 'memory'
-              ? { ...record(module.info), supported: module.semanticSearchSupported ?? record(module.info).supported }
-              : record(feature.id === 'voice' ? voice.info : module.info),
+      info,
       readinessBlocking: feature.id === 'computer' && computerReadinessBlocking(computerReadiness.rows),
       enginesMissing:
         feature.id === 'tidy' &&

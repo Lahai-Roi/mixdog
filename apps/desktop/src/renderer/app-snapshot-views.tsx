@@ -34,6 +34,7 @@ import { SessionUnavailableCover } from './session-unavailable-cover';
 import { usePanePresentation } from './pane-presentation';
 import { defaultSessionLaneStore, useSessionLane, useSessionLaneSelector } from './session-lane-store';
 import { useSessionLaneRead } from './use-session-lane-read';
+import { useReturnHold } from './conversation-return-hold';
 import { useSessionEntryTrace } from './use-session-entry-trace';
 import { requestSessionRead } from './session-read-request';
 export { requestSessionRead } from './session-read-request';
@@ -51,7 +52,7 @@ import { contextMetrics, ContextUsageIndicator } from './transcript-status';
 import { agentIdOfHomeSession } from '../shared/core-src/runtime/agent/orchestrator/session/agent-home.mjs';
 import { roomIdOfSession } from '../shared/core-src/runtime/agent/orchestrator/session/agent-room.mjs';
 import { ComposerRoutineReadout } from './composer-routine-readout';
-import { ComposerUsageReadout, liveTokensPerSecond } from './composer-usage-readout';
+import { ComposerUsageReadout, sameLiveSample } from './composer-usage-readout';
 import {
   ContextPrefetchOwnerContext,
   contextRouteKey,
@@ -470,6 +471,9 @@ export const PaneConversation = memo(function PaneConversation({
     desktopConversationShellSnapshotsEqual,
     !hidden && !heldSnapshot
   );
+  // The transcript's rows keep what the page left until its return is ready (conversation-return-hold.ts); the store,
+  // the composer and every control read the live lane.
+  const returnHold = useReturnHold(heldSnapshot ? '' : sessionId, liveLane);
   const presentation = usePanePresentation();
   // The visit this conversation took its pane in by a switch (below): presented over the session's current state.
   const [coveredVisit, setCoveredVisit] = useState(-1);
@@ -577,6 +581,8 @@ export const PaneConversation = memo(function PaneConversation({
   // is told under that name, which is the one the cover waits for.
   const routeSnapshot = usePresentedRouteSnapshot(laneView, presentedSessionId);
   const paneSnapshot = hidden ? EMPTY_SNAPSHOT : routeSnapshot;
+  const rowsHeld = returnHold.held && !hidden && presentedSessionId === sessionId;
+  const transcriptSnapshot = rowsHeld && returnHold.lane ? paneConversationView(returnHold.lane) : undefined;
   const paintGate = conversationSwitchPaintGate(heldPaintId, incomingPaintId, {
     hidden,
     promotingFromDraft,
@@ -670,8 +676,10 @@ export const PaneConversation = memo(function PaneConversation({
     [presentedSessionId, hidden]
   );
   const renderAssistantRow = useCallback(
-    (row: TranscriptAssistantRowProps) => <PaneAssistantRow {...row} sessionId={sessionId} hidden={hidden} />,
-    [sessionId, hidden]
+    (row: TranscriptAssistantRowProps) => (
+      <PaneAssistantRow {...row} sessionId={sessionId} hidden={hidden || rowsHeld} />
+    ),
+    [sessionId, hidden, rowsHeld]
   );
   // A lane the core ended is known gone as it ends: the pane says so without waiting out a read of it.
   const ended = useSyncExternalStore(
@@ -745,6 +753,8 @@ export const PaneConversation = memo(function PaneConversation({
         usageReadout={usageReadout}
         transcriptCover={unavailable ? undefined : surfaceCover}
         transcriptListHeld={listHeld && showingIncoming}
+        transcriptSnapshot={transcriptSnapshot}
+        restoreRevision={returnHold.restoreRevision}
       />
       {/* Until the session's lane is in hand its composer can only be drawn for no session, or for the one the pane
           leaves: the conversation is covered whole, composer included, and its own composer shows with its lane. */}
@@ -865,13 +875,10 @@ function PaneCodingUsageReadout({
   onOpenUsage(): void;
 }) {
   const snapshot = usePaneIslandSnapshot(sessionId, hidden);
-  const spinner = usePaneSpinner(hidden ? '' : sessionId, undefined, sameLiveRate);
+  const spinner = usePaneSpinner(hidden ? '' : sessionId, undefined, sameLiveSample);
   const live = useMemo(() => (spinner === undefined ? snapshot : { ...snapshot, spinner }), [snapshot, spinner]);
   return <ComposerUsageReadout snapshot={live} onOpenUsage={onOpenUsage} />;
 }
-
-const sameLiveRate = (left: Snapshot['spinner'], right: Snapshot['spinner']) =>
-  liveTokensPerSecond(left) === liveTokensPerSecond(right);
 
 type SnapshotUtilityDockProps = Omit<
   React.ComponentProps<typeof import('./UtilityDock')['UtilityDock']>,
@@ -880,6 +887,21 @@ type SnapshotUtilityDockProps = Omit<
   snapshotStore: DesktopSnapshotStore;
   hidden: boolean;
 };
+
+/** The dock's snapshot, followed only while shown. Hidden, the dock keeps only the project it showed, not the snapshot:
+ *  its tree and git state are keyed by it, so a return presents them as they were in its first commit. A hook of its own
+ *  so the dock's long-lived callbacks share no closure context with the snapshot. */
+function useUtilityDockSnapshot(store: DesktopSnapshotStore, hidden: boolean): Snapshot {
+  const hostSnapshot = useDesktopSnapshotSelector(store, selectDesktopSnapshot, desktopDockSnapshotsEqual, !hidden);
+  const shownProjectRef = useRef<Snapshot>(EMPTY_SNAPSHOT);
+  useLayoutEffect(() => {
+    if (hidden) return;
+    const held = shownProjectRef.current;
+    if (held.currentProject === hostSnapshot.currentProject && held.project === hostSnapshot.project) return;
+    shownProjectRef.current = { currentProject: hostSnapshot.currentProject, project: hostSnapshot.project };
+  }, [hidden, hostSnapshot]);
+  return hidden ? shownProjectRef.current : hostSnapshot;
+}
 
 export const SnapshotUtilityDock = memo(function SnapshotUtilityDock({
   snapshotStore,
@@ -893,12 +915,7 @@ export const SnapshotUtilityDock = memo(function SnapshotUtilityDock({
   useEffect(() => {
     if ((!hidden || prewarm) && !activated) setActivated(true);
   }, [activated, hidden, prewarm]);
-  const hostSnapshot = useDesktopSnapshotSelector(
-    snapshotStore,
-    selectDesktopSnapshot,
-    desktopDockSnapshotsEqual,
-    !hidden
-  );
+  const snapshot = useUtilityDockSnapshot(snapshotStore, hidden);
   // Read at the moment of use: the dock's snapshot slice skips model changes.
   const readComposerModel = useCallback(
     // A focused session owns the engine snapshot's model; a draft composer
@@ -910,12 +927,5 @@ export const SnapshotUtilityDock = memo(function SnapshotUtilityDock({
   if (!activated && hidden) return null;
   if (!dockModule) return <InitialSurface />;
   const UtilityDock = dockModule.UtilityDock;
-  return (
-    <UtilityDock
-      {...props}
-      prewarm={prewarm}
-      snapshot={hidden ? EMPTY_SNAPSHOT : hostSnapshot}
-      readComposerModel={readComposerModel}
-    />
-  );
+  return <UtilityDock {...props} prewarm={prewarm} snapshot={snapshot} readComposerModel={readComposerModel} />;
 });

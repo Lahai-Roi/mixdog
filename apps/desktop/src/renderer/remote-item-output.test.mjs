@@ -15,7 +15,7 @@ const wireItem = {
   meta: { status: 'completed', at: 1 },
 };
 
-test('only a row the core cut says so: the phone\'s own cut of a whole fold is not one', () => {
+test("only a row the core cut says so: the phone's own cut of a whole fold is not one", () => {
   const cutRow = { kind: 'tool', id: 'i1', result: 'a line', remoteOutputTruncated: whole.length };
   const wholeRow = { kind: 'tool', id: 'i2', result: whole };
   const state = { items: [cutRow, wholeRow] };
@@ -28,7 +28,14 @@ test('the whole output is fetched from the core by item id, and a stored large f
   const reader = {
     call: async (method, params) => {
       calls.push([method, params]);
-      return { items: [{ ...wireItem, run: { ...wireItem.run, rawResult: { blob: { digest: 'd1', bytes: 8, mediaType: 'text/plain' } } } }] };
+      return {
+        items: [
+          {
+            ...wireItem,
+            run: { ...wireItem.run, rawResult: { blob: { digest: 'd1', bytes: 8, mediaType: 'text/plain' } } },
+          },
+        ],
+      };
     },
     readBlob: async (ref) => {
       assert.equal(ref.blob.digest, 'd1', 'the client reads a BlobRef: the stub with its descriptor');
@@ -41,6 +48,31 @@ test('the whole output is fetched from the core by item id, and a stored large f
   assert.equal(output.result, whole);
   assert.equal(output.rawResult, 'raw body');
 });
+
+for (const [what, rawDigest, reads] of [
+  ['the same stored text', 'd1', 1],
+  ['different stored texts', 'd2', 2],
+]) {
+  test(`result and rawResult stored as ${what} take ${reads} blob read(s)`, async () => {
+    const stub = (digest) => ({ blob: { digest, bytes: 8, mediaType: 'text/plain' } });
+    let count = 0;
+    const reader = {
+      call: async () => ({
+        items: [
+          { ...wireItem, output: stub('d1'), run: { ...wireItem.run, result: stub('d1'), rawResult: stub(rawDigest) } },
+        ],
+      }),
+      readBlob: async (ref) => {
+        count += 1;
+        return new TextEncoder().encode(`body ${ref.blob.digest}`);
+      },
+    };
+    const output = await readWholeToolOutput(reader, 't1', 'i1');
+    assert.equal(count, reads);
+    assert.equal(output.result, 'body d1');
+    assert.equal(output.rawResult, `body ${rawDigest}`);
+  });
+}
 
 test('a row the core no longer has reads as nothing', async () => {
   assert.equal(await readWholeToolOutput({ call: async () => ({ items: [] }) }, 't1', 'i1'), null);

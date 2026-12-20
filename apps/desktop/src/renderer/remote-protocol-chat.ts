@@ -42,6 +42,7 @@ import {
 } from './remote-chat-host';
 import { phoneCapabilityLane } from './remote-capability-lane';
 import { followSessionStates, type SessionStateFollower } from './remote-session-states';
+import { remoteCatchUpChanged, setRemoteCatchUpSource } from './remote-catch-up';
 import { phoneTransferCall } from './remote-transfer-call';
 import { remoteSessionIdOf, withRemoteSession } from '../shared/blank-snapshot.ts';
 import { pageLanded, pageWindow, remoteSession } from '../shared/core-lanes/session-page';
@@ -586,7 +587,7 @@ export function createChatAdapter(options: {
    *  states (session-lane-store.ts). A page whose host hands it no client (`onClient`) has none. */
   const followers = new WeakMap<object, SessionStateFollower>();
   const followerOf = (host: PhoneProtocolHost): SessionStateFollower | undefined => followers.get(host.ctx);
-  const deleteSession = calls.deleteSession!;
+  const deleteSession = calls.deleteSession;
   // A deleted thread is gone for the page too (Node's host ended its lane with `laneEnd: 'gone'`). The answer is the client's that
   // sent the delete: it ends that client's lane, and nothing if that client was replaced meanwhile (its follower is stopped).
   calls.deleteSession = async (params, host) => {
@@ -638,11 +639,14 @@ export function createChatAdapter(options: {
     calls,
     install(host) {
       let off: (() => void) | undefined;
+      let offCatchUpSource: (() => void) | undefined;
       let stopped = false;
       // The roster is one client's: a client that replaces it (a re-pairing in the same page) starts from nothing.
       const retire = (): void => {
         off?.();
         off = undefined;
+        offCatchUpSource?.();
+        offCatchUpSource = undefined;
         feeds.get(host.ctx)?.retire();
         feeds.delete(host.ctx);
         followers.get(host.ctx)?.stop();
@@ -652,6 +656,7 @@ export function createChatAdapter(options: {
         shells.delete(host.ctx);
       };
       const offReset = host.onPairingReset?.(retire);
+      const offCatchUp = host.onCatchUp?.((holding, id) => followerOf(host)?.catchUp(holding, id));
       if (!host.onClient) {
         void host.ctx.phone.start().then(() => {
           if (!stopped) off = feedFor(host).attach(host.client());
@@ -670,8 +675,10 @@ export function createChatAdapter(options: {
           },
           decorate: (state) => decorated(chat, state),
           stateOf: (threadId) => sessionStateOf(client, threadId),
+          onPendingChange: remoteCatchUpChanged,
         });
         followers.set(host.ctx, follower);
+        offCatchUpSource = setRemoteCatchUpSource((threadId) => follower.pending(threadId));
       });
       // The page's view settled (remote-shim-api.ts `setVisibleSessions`): the threads it let go of end as unloaded. Only a page
       // that is handed its clients has a follower, and a view.
@@ -681,6 +688,7 @@ export function createChatAdapter(options: {
         stopped = true;
         retire();
         offReset?.();
+        offCatchUp?.();
         offClients?.();
         if (offClients) host.ctx.viewSettledListeners.delete(sweep);
         followers.get(host.ctx)?.stop();

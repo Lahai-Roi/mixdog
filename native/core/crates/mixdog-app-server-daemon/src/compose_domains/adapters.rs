@@ -302,6 +302,10 @@ pub trait DoctorHost: Send + Sync {
     async fn automation_active(&self) -> Result<bool, ProbeFailed>;
     async fn hooks_status(&self) -> Probe;
     async fn session_log_migration(&self) -> Probe;
+    /// The memory database's state, read without opening it (`DoctorSources::memory_runtime`); `Ok(None)` without a memory runtime.
+    async fn memory_runtime(&self) -> Probe {
+        Ok(None)
+    }
     /// Whether the `browser` or `computer` feature is switched on and its bridge served, looked at now.
     async fn bridge(&self, id: &str) -> BridgeState;
     /// The text report as a notice of `thread`.
@@ -356,6 +360,10 @@ impl DoctorSources for ServiceDoctor {
 
     async fn recap_settings(&self) -> Probe {
         self.status("config/getRecapSettings", json!({})).await
+    }
+
+    async fn memory_runtime(&self) -> Probe {
+        self.host.memory_runtime().await
     }
 
     async fn voice_status(&self) -> Probe {
@@ -486,5 +494,303 @@ impl ExtensionConfig for ConfigExtensions {
                 flush(&config, &pending).await;
             }
         });
+    }
+}
+
+/// Live tool catalog and preview-surface inputs for `instructions/listHarnessTools` and `instructions/previewHarness`.
+#[async_trait]
+pub trait HarnessToolSource: Send + Sync {
+    /// Returns `(registered_pool_ids, connected_mcp_ids)` without filtering by `harness.json`.
+    async fn tool_ids(&self) -> (Vec<String>, Vec<String>);
+    /// The pool's file-writing tools (`file_write_tool_names`): what the read-only agent class is locked out of.
+    fn file_write_ids(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Returns feature-only denials excluding `harness.json` `disabledTools` and `noFileEdits`.
+    async fn feature_blocked(&self) -> Result<Vec<String>, String>;
+    /// The active default `(provider, model)` route when a preview omits both.
+    fn default_route(&self) -> Option<(String, String)> {
+        None
+    }
+    /// The session a new thread of `role` on `(provider, model)` is seeded with, never stored, and the tool definitions its
+    /// first request sends, grouped immediate vs deferred; `project` names the project whose instructions it carries.
+    async fn preview_session(
+        &self,
+        _role: &str,
+        _provider: &str,
+        _model: &str,
+        _project: Option<&str>,
+    ) -> Result<mixdog_core::run_host::rules::HarnessPreviewSession, String> {
+        Ok(Default::default())
+    }
+    /// Refreshes the in-memory harness metadata cache on the interactive-io lane.
+    async fn refresh_harness(&self) {}
+}
+
+/// [`HarnessToolSource`] backed by the composed tool pool, [`mixdog_mcp::hub::McpHub`], [`mixdog_core::run_host::workflow_surface::RunWorkflowSurface`], and [`mixdog_core::run_host::surface_host::LeadSurfaceHost`].
+pub struct DaemonHarnessTools {
+    pool_ids: Vec<String>,
+    file_write_ids: Vec<String>,
+    hub: Arc<mixdog_mcp::hub::McpHub>,
+    surface: Arc<mixdog_core::run_host::workflow_surface::RunWorkflowSurface>,
+    surface_host: Arc<mixdog_core::run_host::surface_host::LeadSurfaceHost>,
+}
+
+impl DaemonHarnessTools {
+    pub fn new(
+        pool: &[Arc<dyn mixdog_core_api::domain::tool::Tool>],
+        hub: Arc<mixdog_mcp::hub::McpHub>,
+        surface: Arc<mixdog_core::run_host::workflow_surface::RunWorkflowSurface>,
+        surface_host: Arc<mixdog_core::run_host::surface_host::LeadSurfaceHost>,
+    ) -> Self {
+        Self {
+            pool_ids: mixdog_core::run_host::workflow_surface::denials::collect_pool_tool_ids(pool),
+            file_write_ids: mixdog_tools::policy::surface::file_write_tool_names(pool),
+            hub,
+            surface,
+            surface_host,
+        }
+    }
+}
+
+#[async_trait]
+impl HarnessToolSource for DaemonHarnessTools {
+    async fn tool_ids(&self) -> (Vec<String>, Vec<String>) {
+        let mcp_ids = self.hub.tools().into_iter().map(|tool| tool.spec().name.clone()).collect();
+        (self.pool_ids.clone(), mcp_ids)
+    }
+
+    fn file_write_ids(&self) -> Vec<String> {
+        self.file_write_ids.clone()
+    }
+
+    async fn feature_blocked(&self) -> Result<Vec<String>, String> {
+        self.surface.feature_only_denied().await.map_err(String::from)
+    }
+
+    fn default_route(&self) -> Option<(String, String)> {
+        Some(self.surface_host.default_preview_route())
+    }
+
+    async fn preview_session(
+        &self,
+        role: &str,
+        provider: &str,
+        model: &str,
+        project: Option<&str>,
+    ) -> Result<mixdog_core::run_host::rules::HarnessPreviewSession, String> {
+        self.surface_host.preview_harness(role, provider, model, project).await
+    }
+
+    async fn refresh_harness(&self) {
+        if let Err(error) = self.surface.harness_meta_async().await {
+            let message = String::from(error);
+            tracing::warn!(error = %message, "could not refresh harness metadata cache");
+        }
+    }
+}
+
+/// Refreshes the in-memory harness metadata cache on `instructions` mutations before forwarding
+/// the change notification.
+pub(super) struct RefreshingInstructionsChanged {
+    inner: Arc<dyn mixdog_core_domains::domains::instructions::InstructionsChanged>,
+    tools: Arc<dyn HarnessToolSource>,
+}
+
+impl RefreshingInstructionsChanged {
+    pub(super) fn new(inner: Arc<dyn mixdog_core_domains::domains::instructions::InstructionsChanged>, tools: Arc<dyn HarnessToolSource>) -> Self {
+        Self { inner, tools }
+    }
+}
+
+#[async_trait]
+impl mixdog_core_domains::domains::instructions::InstructionsChanged for RefreshingInstructionsChanged {
+    async fn changed(&self) {
+        self.tools.refresh_harness().await;
+        self.inner.changed().await;
+    }
+}
+
+/// `instructions/previewHarness`, `instructions/listHarnessTools` and `instructions/previewModelRuleMatches`: composes the
+/// real harness rules, sections, tail reminders, tool catalog and configured routes on the interactive-io lane.
+pub(super) struct DaemonHarnessPreview {
+    plugin_root: std::path::PathBuf,
+    data_dir: std::path::PathBuf,
+    config: Config,
+    tools: Arc<dyn HarnessToolSource>,
+    catalog: Arc<mixdog_ai::catalog::CatalogService>,
+    doctor: Arc<dyn DoctorHost>,
+    interactive: mixdog_rt::InteractiveIo,
+}
+
+impl DaemonHarnessPreview {
+    pub(super) fn new(
+        plugin_root: std::path::PathBuf,
+        data_dir: std::path::PathBuf,
+        config: Config,
+        tools: Arc<dyn HarnessToolSource>,
+        catalog: Arc<mixdog_ai::catalog::CatalogService>,
+        doctor: Arc<dyn DoctorHost>,
+        interactive: mixdog_rt::InteractiveIo,
+    ) -> Self {
+        Self { plugin_root, data_dir, config, tools, catalog, doctor, interactive }
+    }
+}
+
+#[async_trait]
+impl mixdog_core_domains::domains::instructions::HarnessPreview for DaemonHarnessPreview {
+    async fn preview(&self, request: mixdog_core_domains::domains::instructions::HarnessPreviewRequest) -> Result<Value, String> {
+        let plugin_root = self.plugin_root.clone();
+        let data_dir = self.data_dir.clone();
+        let role = request.role.as_deref().map(str::trim).filter(|role| !role.is_empty()).unwrap_or("lead").to_owned();
+        let mut provider = request.provider.as_deref().map(str::trim).unwrap_or_default().to_owned();
+        let mut model = request.model.as_deref().map(str::trim).unwrap_or_default().to_owned();
+        if provider.is_empty()
+            && model.is_empty()
+            && let Some((default_provider, default_model)) = self.tools.default_route()
+        {
+            provider = default_provider;
+            model = default_model;
+        }
+        let project_id = request.project_id;
+        let session = if mixdog_core::run_host::rules::is_valid_preview_role(&role) {
+            let project = mixdog_core::run_host::rules::preview_project_slug(project_id.as_deref())?;
+            Some(self.tools.preview_session(&role, &provider, &model, project.as_deref()).await?)
+        } else {
+            None
+        };
+        mixdog_core_base::support::on_lane(self.interactive, &mixdog_rt::CancellationToken::new(), move |_| {
+            let files = mixdog_core_prompt::prompt::source_files::LiveFiles;
+            let options = mixdog_core::run_host::rules::HarnessPreviewOptions {
+                role: &role,
+                provider: &provider,
+                model: &model,
+                project_id: project_id.as_deref(),
+                session: session.as_ref().and_then(|session| session.header.as_ref()),
+                tools: session.as_ref().map(|session| &session.tools),
+            };
+            mixdog_core::run_host::rules::preview_harness_prompt(&files, &plugin_root, &data_dir, &options)
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+
+    async fn list_tools(&self) -> Result<Value, String> {
+        let (pool_ids, mcp_ids) = self.tools.tool_ids().await;
+        let feature_blocked = self.tools.feature_blocked().await?;
+        let data_dir = self.data_dir.clone();
+        let meta = mixdog_core_base::support::on_lane(self.interactive, &mixdog_rt::CancellationToken::new(), move |_| {
+            mixdog_core_config::config::harness::read_harness_meta(&data_dir)
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(Value::Array(mixdog_core::run_host::workflow_surface::denials::harness_tool_catalog(
+            &pool_ids,
+            &mcp_ids,
+            &meta,
+            &feature_blocked,
+            &self.tools.file_write_ids(),
+        )))
+    }
+
+    async fn model_rule_matches(&self, query: mixdog_app_protocol::v2::params::InstructionsPreviewModelRuleMatchesParams) -> Result<Value, String> {
+        let agent = self.config.agent();
+        let whole = Value::Object((*self.config.full()).clone());
+        let locale = mixdog_js::default_locale_tag();
+        let setup = self.doctor.provider_setup().await.ok().flatten();
+        let mut providers = std::collections::BTreeSet::new();
+        let mut active_providers = std::collections::BTreeSet::new();
+        let mut local_usable: Option<bool> = None;
+        if let Some(setup) = &setup {
+            for bucket in ["api", "oauth", "local"] {
+                for entry in setup.get(bucket).and_then(Value::as_array).into_iter().flatten() {
+                    let Some(id) =
+                        entry.get("id").or_else(|| entry.get("provider")).and_then(Value::as_str).map(mixdog_js::js_trim).filter(|id| !id.is_empty())
+                    else {
+                        continue;
+                    };
+                    providers.insert(id.to_owned());
+                    let active = if bucket == "local" {
+                        let usable = entry.get("usable") == Some(&Value::Bool(true));
+                        if id == "mixdog-local" {
+                            local_usable = Some(usable);
+                        }
+                        usable
+                    } else {
+                        ["enabled", "authenticated", "usable"].iter().any(|key| entry.get(*key) == Some(&Value::Bool(true)))
+                    };
+                    if active {
+                        active_providers.insert(id.to_owned());
+                    }
+                }
+            }
+        }
+        if let Some(configured) = agent.get("providers").and_then(Value::as_object) {
+            for (id, entry) in configured {
+                providers.insert(id.clone());
+                let enabled = entry.get("enabled") != Some(&Value::Bool(false));
+                if enabled && (id != "mixdog-local" || local_usable.unwrap_or(true)) {
+                    active_providers.insert(id.clone());
+                }
+            }
+        }
+        for source in self.catalog.sources().iter() {
+            let id = source.provider().as_str().to_owned();
+            providers.insert(id.clone());
+            active_providers.insert(id);
+        }
+        let snapshot = self.catalog.snapshot();
+        let mut listed_providers = std::collections::BTreeSet::new();
+        let mut unlisted_providers = std::collections::BTreeSet::new();
+        for (provider, status) in &snapshot.status {
+            let id = provider.as_str().to_owned();
+            providers.insert(id.clone());
+            if matches!(status, mixdog_ai::catalog::ProviderStatus::Ok) {
+                listed_providers.insert(id);
+            } else {
+                unlisted_providers.insert(id);
+            }
+        }
+        let mut models = Vec::new();
+        let mut seen_models = std::collections::BTreeSet::new();
+        for (provider, records) in &snapshot.models {
+            let provider_id = provider.as_str();
+            providers.insert(provider_id.to_owned());
+            for record in records {
+                if !record.id.is_empty() && !record.hidden && seen_models.insert((provider_id.to_owned(), record.id.clone())) {
+                    models.push((provider_id.to_owned(), record.id.clone()));
+                }
+            }
+        }
+        for provider in &providers {
+            for row in self.catalog.cached_models(provider) {
+                if let Some(id) = row.get("id").and_then(Value::as_str).filter(|id| !id.is_empty())
+                    && seen_models.insert((provider.clone(), id.to_owned()))
+                {
+                    models.push((provider.clone(), id.to_owned()));
+                }
+            }
+        }
+        for provider in active_providers {
+            if !listed_providers.iter().any(|listed| listed.eq_ignore_ascii_case(&provider)) {
+                unlisted_providers.insert(provider);
+            }
+        }
+        let plugin_root = self.plugin_root.clone();
+        let data_dir = self.data_dir.clone();
+        let routes = mixdog_core_base::support::on_lane(self.interactive, &mixdog_rt::CancellationToken::new(), move |lane| {
+            let profile_language = mixdog_core::run_host::tail::profile_response_language(&plugin_root, &data_dir, &whole, &locale);
+            mixdog_core::run_host::tail::configured_rule_routes(lane, &agent, &data_dir, profile_language.as_deref())
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+        let known = mixdog_core::run_host::tail::KnownCatalog {
+            providers: providers.into_iter().collect(),
+            models,
+            listed_providers: listed_providers.into_iter().collect(),
+            unlisted_providers: unlisted_providers.into_iter().collect(),
+        };
+        let query = mixdog_core::run_host::tail::ModelRuleQuery { provider: query.provider, model: query.model, role: query.role, language: query.language };
+        Ok(mixdog_core::run_host::tail::model_rule_matches(&query, &routes, &known))
     }
 }

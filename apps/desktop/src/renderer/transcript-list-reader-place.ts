@@ -34,6 +34,8 @@ export interface ReaderPlace {
   /** The row's top from the viewport's scroll origin, in pixels: negative for a row that begins above the view, and
    *  then how far into the row the view begins. 'center': the row is put mid-view (a record opened from outside). */
   readonly top: number | 'center';
+  /** With 'center': the text a find matched in the row. A row taller than the view puts its first match mid-view. */
+  readonly find?: string;
   /** The record the row under it shows: where the reader is put when the place's own record is no longer held. */
   readonly next?: string;
   /** The row's measured height and the viewport's width and height when the place was told: a list of another width
@@ -199,12 +201,21 @@ export function sessionHasTab(session: string): boolean | null {
 
 /** The conversation of a pane comes to show `session`: it enters it at its end, so the place a list of the session left
  *  in the pane is let go in the render that enters it, before anything below reads it. */
-export function useSessionEntry(session: string): void {
+export function useSessionEntry(session: string, waitingForLane = false): void {
   const pane = useReaderPane();
   const entered = useRef<string | null>(null);
-  if (entered.current === session) return;
-  entered.current = session;
-  keep(pane, session, null);
+  if (entered.current !== session) {
+    entered.current = session;
+    keep(pane, session, null);
+  } else if (waitingForLane) {
+    // A new tail can start at the next record. That doesn't mean the reader's record is gone: ask for it
+    // rather than applying its offset to the next row.
+    const place = pendingReaderPlace(pane, session);
+    if (place?.next !== undefined) {
+      const { next: _next, ...exact } = place;
+      keep(pane, session, { place: exact, pending: true });
+    }
+  }
 }
 
 /** Re-renders the caller when a place is opened or voided from outside its list. */
@@ -337,9 +348,10 @@ export interface FlowReaderHost {
   getRowSize(index: number): number;
   findRowEndingAfter(y: number): number;
   /** Places the reader on `index` at viewport-relative `top` (or `'center'` within the
-   *  dock-visible viewport), returning the resolved numeric `top` once mounted and landed,
+   *  dock-visible viewport, on the first match of `find` when the row is taller than it),
+   *  returning the resolved numeric `top` once mounted and landed,
    *  or `null` when the row must be mounted first. */
-  landReaderPlace(index: number, key: unknown, top: number | 'center'): number | null;
+  landReaderPlace(index: number, key: unknown, top: number | 'center', find?: string): number | null;
   /** Whether the place last landed was out of the rows' reach, and is still owed. */
   owesReaderPlace?(): boolean;
 }
@@ -504,7 +516,7 @@ export function useFlowReaderPlace({
     const row = rows[index];
     if (!row) return false;
     syncDockInset();
-    const landedTop = host.landReaderPlace(index, row.key, place.top);
+    const landedTop = host.landReaderPlace(index, row.key, place.top, place.find);
     if (landedTop !== null) {
       noteReaderPlaced(hostRef, row.key);
       keep(pane, sessionKey, {
