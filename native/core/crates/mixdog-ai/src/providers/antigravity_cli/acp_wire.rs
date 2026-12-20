@@ -2185,7 +2185,7 @@ pub(super) fn classify_load_error(code: i64, message: &str, data: &Value) -> Acp
             secondary.message = if primary.message.is_empty() {
                 "Antigravity load_session failed".to_owned()
             } else {
-                primary.message
+                primary.message.clone()
             };
             return AcpSessionError::Provider(secondary);
         }
