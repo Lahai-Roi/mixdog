@@ -229,7 +229,6 @@ pub(crate) fn stream_delta_cleared_fields() -> Vec<(&'static str, Value)> {
     vec![("lastStreamDeltaAt", Value::Null), ("lastStreamDeltaAgeMs", Value::Null)]
 }
 
-/// Whether the spinner holds a stream-delta stamp to end.
 pub(crate) fn holds_stream_delta(spinner: Option<&Value>) -> bool {
     spinner.and_then(|spinner| spinner.get("lastStreamDeltaAt")).is_some_and(|held| !held.is_null())
 }

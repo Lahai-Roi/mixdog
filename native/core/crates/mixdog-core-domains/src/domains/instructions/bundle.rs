@@ -81,8 +81,6 @@ type Files = BTreeMap<String, String>;
 type Selection = (String, BTreeMap<String, String>);
 type Doc = Map<String, Value>;
 
-// the disk
-
 /// `None` when there is no file, else its text or why it cannot serve.
 fn read_text<P: ReadProof>(lane: &P, path: &Path) -> Option<Result<String, &'static str>> {
     match mixdog_fsio::read(lane, path) {
@@ -244,8 +242,6 @@ fn build_bundle<P: ReadProof>(lane: &P, paths: &InstructionPaths, doc: &Doc, app
     (bundle, revision, warnings)
 }
 
-// reading a bundle
-
 fn refused(why: impl std::fmt::Display) -> CoreError {
     coded(DOMAIN, REFUSED, format!("{REFUSED}: {why}"))
 }
@@ -397,8 +393,6 @@ fn file_items(id: &str, section: &Map<String, Value>, total_bytes: &mut usize) -
     }
     Ok(items)
 }
-
-// planning
 
 #[derive(Clone)]
 struct FileWrite {
@@ -619,8 +613,6 @@ fn preview_json(plans: &[Plan], parsed: &Parsed) -> Value {
     let skipped: Vec<&String> = parsed.sections.keys().filter(|key| !cfg::SECTION_IDS.contains(&key.as_str()) && key.as_str() != CLIENT_SECTION).collect();
     json!({ "sections": sections, "skipped": skipped, "warnings": warnings })
 }
-
-// writing
 
 fn text_of(error: &CoreError) -> String {
     match error {
@@ -1067,8 +1059,6 @@ fn apply_files(
         lkg_backups: state.lkg_backups,
     })
 }
-
-// the service
 
 fn arguments(input: &Value) -> &Value {
     if input.get("bundle").is_some() { input } else { input.get("input").filter(|nested| nested.is_object()).unwrap_or(input) }

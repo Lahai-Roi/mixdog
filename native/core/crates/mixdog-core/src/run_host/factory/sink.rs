@@ -104,10 +104,8 @@ async fn settle_held(segments: &[(ItemId, String)]) {
     }
 }
 
-/// Streamed text is drafted at most this often; every other change of the draft is written at once, with the text that
-/// waits (`checkpoint.schedule(true)`). Each write is an fsync of the draft file: Node's 150 ms
-/// (`TURN_CHECKPOINT_THROTTLE_MS`, `ask-turn-state.mjs:14`) cost about seven a second for as long as a reply streamed; a kill
-/// now loses at most the last second of streamed text that no row holds yet.
+/// Streamed text is drafted at most this often (each write is an fsync); every other change of the draft is written at
+/// once with the text that waits (`checkpoint.schedule(true)`).
 pub(super) const DRAFT_THROTTLE: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// When the draft was last written, and whether a throttled write is armed.
@@ -766,7 +764,7 @@ mod draft_cadence_tests {
 
     use super::*;
 
-    /// Node's checkpoint throttle (`TURN_CHECKPOINT_THROTTLE_MS`), the cadence drafts were written at before.
+    /// Node's checkpoint throttle (`TURN_CHECKPOINT_THROTTLE_MS`).
     const NODE_THROTTLE: Duration = Duration::from_millis(150);
 
     struct Streamed {

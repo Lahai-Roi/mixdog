@@ -623,7 +623,6 @@ impl LeadSurfaceHost {
         };
         // `reconcileSession`: a surface already brought to these gates and these prompt settings stays.
         let key = Applied { gates, settings };
-        // A composition that settles the pin always lands.
         if self.applied_to(thread).as_ref() == Some(&key) && !recheck && !pin.settles() {
             return Ok((connectors_only, None));
         }

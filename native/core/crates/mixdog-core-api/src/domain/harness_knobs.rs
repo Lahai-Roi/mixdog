@@ -1,4 +1,4 @@
-//! The runtime knobs of a pinned harness preset (Phase 2b, Freedog). They are resolved once from the preset when a Lead
+//! The runtime knobs of a pinned harness preset. They are resolved once from the preset when a Lead
 //! conversation is pinned and frozen into its thread header under [`HEADER_KNOBS`], so an open conversation never changes
 //! shape when a preset is edited, switched or broken (new conversations only).
 //!

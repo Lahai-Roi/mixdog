@@ -326,15 +326,12 @@ mod tests {
         let default = at(6_000.0);
         assert_ne!(default, body);
         assert!(utf16_len(&default) < 3_500 && default.contains("lines, "));
-        // A share of the cap scales the ends: half the base keeps half of each end.
         let half = fit_pieces(&[shell_text_piece(&body, "/log")], 3_000.0, 6_000.0).remove(0);
         assert!(utf16_len(&half) < utf16_len(&default));
     }
 
     #[test]
     fn the_default_cap_delivers_what_the_unparameterised_function_did() {
-        // `fit_pieces(pieces, budget)` was `fit_pieces_at(pieces, budget, delivery_full_chars())`, which is
-        // this call with the default `full` of 6000: an unpinned conversation passes `delivery_full_chars(None)`.
         if std::env::var_os("MIXDOG_SHELL_DELIVERY_MAX_CHARS").is_some() {
             return;
         }
@@ -361,7 +358,6 @@ mod tests {
         let combined: usize = two.iter().map(|part| utf16_len(part)).sum();
         assert!(combined <= 1_024, "combined {combined} exceeded 1024: {two:?}");
 
-        // Explicit preset caps below 6000 clamp the scale base at 6000, while default (`None`) keeps exact env scaling.
         assert_eq!(delivery_scale_base(None), delivery_full_chars(None));
         assert_eq!(delivery_scale_base(Some(0)), delivery_full_chars(None));
         assert_eq!(delivery_scale_base(Some(24_000)), 24_000.0);

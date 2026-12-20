@@ -60,7 +60,6 @@ pub fn snapshot(header: &Header, provider: &dyn ProviderAdapter, request: &Model
         "disallowedTools": docs(header, "disallowedTools"),
         "body": body,
     });
-    // The harness pin of the thread; an unpinned or `mixdog` thread's snapshot stays as it was before presets.
     let pinned = header.get(HEADER_PRESET).and_then(Value::as_str).is_some_and(|preset| preset != MIXDOG);
     if let (true, Some(out)) = (pinned, snapshot.as_object_mut()) {
         for key in [HEADER_PRESET, HEADER_REVISION, HEADER_APPLIED_REVISION] {

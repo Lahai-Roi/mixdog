@@ -418,7 +418,7 @@ impl ModelTime {
 }
 
 /// `TURN_CHECKPOINT_THROTTLE_MS`: streamed text is recorded at most this often, as the loop's run records its own. Not the
-/// loop's 1 s (#573): an assistant row here drops the text held since the last record instead of writing it first, so this
+/// loop's 1 s: an assistant row here drops the text held since the last record instead of writing it first, so this
 /// bounds what a kill before that row lands takes from the recovered reply.
 const DRAFT_THROTTLE: std::time::Duration = std::time::Duration::from_millis(150);
 

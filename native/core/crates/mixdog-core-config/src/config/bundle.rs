@@ -58,8 +58,6 @@ pub fn defaults_version() -> i64 {
     separation::DEFAULTS_VERSION_INT
 }
 
-// the allowlist
-
 #[derive(Clone, Copy)]
 enum Shape {
     Bool,
@@ -232,8 +230,6 @@ fn relay_allows(entry: &Entry) -> bool {
         Relay::Desk => false,
     }
 }
-
-// validation
 
 /// A text that names a place on this machine.
 fn looks_like_path(text: &str) -> bool {
@@ -459,8 +455,6 @@ fn unknown_key(node: &Map<String, Value>, prefix: &str, entries: &[&Entry]) -> O
     None
 }
 
-// projection
-
 /// The entry as the stored document holds it, projected (an invalid or unlisted part dropped).
 fn stored_clean(doc: &Doc, entry: &Entry) -> Option<Value> {
     let found = if matches!(entry.shape, Shape::Pins) { get_in(doc, &["desktop", "activityRailPins", "pins"]) } else { get_in(doc, &parts_of(entry.path)) };
@@ -512,8 +506,6 @@ pub fn export_sections(doc: &Doc) -> Map<String, Value> {
     }
     sections
 }
-
-// planning
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -647,8 +639,6 @@ pub fn plan_section(id: &str, doc: &Doc, incoming: Option<&Value>, relay: bool, 
     }
     plan
 }
-
-// applying
 
 /// The entries whose members outside the allowlist (an `account`, say) stay with the entry this machine already holds, and
 /// whose entries the bundle does not name stay too.

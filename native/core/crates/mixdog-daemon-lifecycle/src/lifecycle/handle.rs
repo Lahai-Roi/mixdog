@@ -85,7 +85,6 @@ pub struct Lifecycle {
     handoff_timer: Mutex<Option<Box<dyn Send>>>,
     /// The watch on the current owner's exit, by its generation: a newer owner's watch cancels it, so handoffs leave no waiting threads.
     owner_watch: Mutex<Option<(u64, Arc<ArmedExit>)>>,
-    /// Owner-watch threads running.
     #[cfg(test)]
     pub(super) owner_watches: Arc<AtomicU64>,
 }

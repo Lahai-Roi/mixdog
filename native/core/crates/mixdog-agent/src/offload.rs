@@ -631,7 +631,6 @@ mod tests {
         assert!(wide.starts_with("[tool output offloaded: list → /art/x.txt"));
         let tail = wide.split("] ...\n").nth(1).and_then(|t| t.strip_suffix("\n[preview truncated; full output preserved at the artifact path above]"));
         assert!(tail.is_some_and(|tail| u16_len(tail) <= mixdog_tools::fs::PREVIEW_TAIL), "{wide}");
-        // The tools whose results carry a view tag, and git, keep the preview they had.
         for tool in ["grep", "code_graph", "edit"] {
             let (a, b) = (
                 offload_result(&store, tool, &Content::Text(text.clone().into()), true, &shipped).await,
@@ -672,10 +671,8 @@ mod tests {
         let total: usize = entries.iter().map(|e| inline_len(&e.content)).sum();
         assert!(total <= MESSAGE_MAX, "total {total} exceeded MESSAGE_MAX");
         let lengths: Vec<usize> = entries.iter().map(|e| inline_len(&e.content)).collect();
-        // Latest entry narrowed to compact preview; the earlier four keep their wide previews.
         assert!(lengths[4] < 1_000, "latest entry should be compact: {:?}", lengths);
         assert!(lengths[..4].iter().all(|&len| len > 40_000), "{lengths:?}");
-        // Single persist per entry (no duplicate store writes during narrowing).
         assert_eq!(store.0.lock().unwrap().len(), 5);
     }
 
