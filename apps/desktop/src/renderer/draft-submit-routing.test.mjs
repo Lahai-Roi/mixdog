@@ -13,7 +13,17 @@ installTestDom(null, {
   expose: ['navigator'],
 });
 
-const { useAppSubmitRouting } = await import('./use-app-submit-routing.ts');
+const { useAppSubmitRouting, COMMITTED_FALLBACK_MASK_MS, committedMaskTimer, fallbackTitlesFor } = await import(
+  './use-app-submit-routing.ts'
+);
+const maskTimers = [];
+const clearedMaskTimers = [];
+committedMaskTimer.set = (callback, ms) => maskTimers.push([callback, ms]);
+committedMaskTimer.clear = (handle) => clearedMaskTimers.push(handle);
+test.beforeEach(() => {
+  maskTimers.length = 0;
+  clearedMaskTimers.length = 0;
+});
 const { useSessionCatalog } = await import('./app-session-catalog.ts');
 const { draftTitle, retainDraftTitles, setDraftTitle } = await import('./draft-title-store.ts');
 
@@ -409,6 +419,230 @@ test('a named draft holds pendingRenames through commit and reconciles stale fal
     await act(async () => root.unmount());
     container.remove();
     retainDraftTitles(() => false);
+  }
+});
+
+async function mountCatalogRouting(sessionId, listedTitle) {
+  let pushSessions = () => {};
+  const state = {
+    listedRows: [{ id: sessionId, title: listedTitle, updatedAt: 1, messageCount: 1 }],
+    failRefresh: false,
+    renames: 0,
+  };
+  const handles = { routing: null, catalog: null };
+  window.mixdogDesktop = {
+    async submitNewTask() {
+      return { accepted: true, sessionId, snapshot: { sessionId } };
+    },
+    async submitToSession() {
+      return true;
+    },
+    async renameSession() {
+      state.renames += 1;
+    },
+    async listSessions() {
+      if (state.failRefresh) throw new Error('offline');
+      return state.listedRows;
+    },
+    subscribeSessions(listener) {
+      pushSessions = listener;
+      return () => {};
+    },
+    subscribeSessionDeleted() {
+      return () => {};
+    },
+  };
+  function Harness() {
+    const selectionRef = useRef(DRAFT);
+    const focusedLeafIdRef = useRef('leaf-1');
+    const paneLeavesRef = useRef([{ type: 'leaf', id: 'leaf-1', tabs: [DRAFT], activeKey: 'new:d1' }]);
+    const navigationEpoch = useRef(0);
+    handles.catalog = useSessionCatalog(() => {});
+    handles.routing = useAppSubmitRouting({
+      selectionRef,
+      focusedLeafIdRef,
+      paneLeavesRef,
+      navigationEpoch,
+      resolvedDraftPrefsFor: () => ({ projectPath: '', modelSelection: null, workflow: null, orchestrationMode: undefined }),
+      effectiveDraftProjectPath: (candidate) => String(candidate || ''),
+      clearNewTaskPreferences: () => {},
+      setNewTaskDeferred: () => {},
+      stageCreatedSession: handles.catalog.stageCreatedSession,
+      pendingRenames: handles.catalog.pendingRenames,
+      refreshSessions: handles.catalog.refreshSessions,
+      activateSelection: () => {},
+      promoteSelectionInLeaf: () => {},
+      registerWorkspaceSelection: () => {},
+      seedCreatedSessionLane: () => {},
+    });
+    return null;
+  }
+  const container = document.createElement('main');
+  document.body.append(container);
+  const root = createRoot(container);
+  await act(async () => root.render(React.createElement(Harness, null)));
+  return {
+    handles,
+    state,
+    push: (rows) => act(async () => pushSessions(rows)),
+    title: () => handles.catalog.sessions.find((s) => s.id === sessionId)?.title,
+    async unmount() {
+      await act(async () => root.unmount());
+      container.remove();
+      retainDraftTitles(() => false);
+    },
+  };
+}
+
+const PARITY_CASES = [
+  ['이름바꾸기 테스트.', undefined, '이름바꾸기 테스트'],
+  ['Fix the bug\nDetails below.', undefined, 'Fix the bug Details below'],
+  ['# Release notes\nFirst item', undefined, 'Release notes First item'],
+  ['[Image #1] # hello', undefined, 'hello'],
+  ['hello. [Pasted text #1]', undefined, 'hello'],
+  ['Skill: "pdf"\n\nMake a report.', '[PDF] Make a report.', 'Skill: "pdf" Make a report'],
+  ['aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa🎉end', undefined, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa…'],
+  ['???', undefined, 'Untitled session'],
+  ['[2026-12-20 12:00] Fix the bug.', undefined, '[2026-12-20 12:00] Fix the bug'],
+  ['[2026-12-20 12:00] Fix the bug.', undefined, 'Fix the bug'],
+  ['Explain <image경로>.', undefined, 'Explain <image경로>'],
+];
+
+test('fallbackTitlesFor mirrors the core fallback title', () => {
+  for (const [prompt, displayText, coreFallback] of PARITY_CASES) {
+    assert.ok(
+      fallbackTitlesFor(prompt, displayText || '').includes(coreFallback),
+      `${JSON.stringify(prompt)} -> ${JSON.stringify(fallbackTitlesFor(prompt, displayText || ''))}`
+    );
+  }
+});
+
+for (const [prompt, displayText, coreFallback] of PARITY_CASES) {
+  test(`a named draft masks the core fallback ${JSON.stringify(coreFallback)} for prompt ${JSON.stringify(prompt)} until the user title echoes`, async () => {
+    const view = await mountCatalogRouting('sf', coreFallback);
+    try {
+      setDraftTitle('new:d1', '가나다');
+      await act(async () => {
+        assert.equal(
+          await view.handles.routing.paneDraftSubmitFor(DRAFT, 'leaf-1')(prompt, { id: 'submit-sf', displayText }),
+          true
+        );
+        await settle();
+      });
+      assert.equal(view.handles.catalog.pendingRenames.current.get('sf')?.committed, true);
+      assert.equal(view.title(), '가나다');
+      await view.push([{ id: 'sf', title: coreFallback, updatedAt: 2, messageCount: 1 }]);
+      assert.equal(view.title(), '가나다');
+      assert.equal(view.handles.catalog.pendingRenames.current.has('sf'), true);
+      await view.push([{ id: 'sf', title: '가나다', updatedAt: 3, messageCount: 1 }]);
+      assert.equal(view.title(), '가나다');
+      assert.equal(view.handles.catalog.pendingRenames.current.has('sf'), false);
+      assert.equal(view.state.renames, 1);
+    } finally {
+      await view.unmount();
+    }
+  });
+}
+
+test('a distinct remote rename after commit unmasks immediately', async () => {
+  const view = await mountCatalogRouting('sd', 'Fix the bug');
+  try {
+    setDraftTitle('new:d1', '가나다');
+    await act(async () => {
+      await view.handles.routing.paneDraftSubmitFor(DRAFT, 'leaf-1')('Fix the bug.', { id: 'submit-sd' });
+      await settle();
+    });
+    assert.equal(view.title(), '가나다');
+    await view.push([{ id: 'sd', title: '다른기기 제목', updatedAt: 2, messageCount: 1 }]);
+    assert.equal(view.title(), '다른기기 제목');
+    assert.equal(view.handles.catalog.pendingRenames.current.has('sd'), false);
+  } finally {
+    await view.unmount();
+  }
+});
+
+test('after a missed confirmation the committed mask expires and a remote rename back to the prompt is adopted', async () => {
+  const realNow = Date.now;
+  let now = realNow();
+  Date.now = () => now;
+  const view = await mountCatalogRouting('se', 'Fix the bug');
+  try {
+    view.state.failRefresh = true;
+    setDraftTitle('new:d1', '가나다');
+    await act(async () => {
+      await view.handles.routing.paneDraftSubmitFor(DRAFT, 'leaf-1')('Fix the bug', { id: 'submit-se' });
+      await settle();
+    });
+    assert.equal(view.handles.catalog.pendingRenames.current.get('se')?.committed, true);
+    await view.push([{ id: 'se', title: 'Fix the bug', updatedAt: 2, messageCount: 1 }]);
+    assert.equal(view.title(), '가나다', 'stale fallback inside the window stays masked');
+    now += COMMITTED_FALLBACK_MASK_MS;
+    await view.push([{ id: 'se', title: 'Fix the bug', updatedAt: 9, messageCount: 1 }]);
+    assert.equal(view.title(), 'Fix the bug');
+    assert.equal(view.handles.catalog.pendingRenames.current.has('se'), false);
+  } finally {
+    Date.now = realNow;
+    await view.unmount();
+  }
+});
+
+test('a stale fallback after commit stays masked and sends no second rename', async () => {
+  const view = await mountCatalogRouting('sh', '마지막 기회다');
+  try {
+    setDraftTitle('new:d1', '가나다');
+    await act(async () => {
+      await view.handles.routing.paneDraftSubmitFor(DRAFT, 'leaf-1')('마지막 기회다', { id: 'submit-sh' });
+      await settle();
+    });
+    await view.push([{ id: 'sh', title: '마지막 기회다', updatedAt: 3, messageCount: 1 }]);
+    await act(async () => settle());
+    assert.equal(view.state.renames, 1);
+    assert.equal(view.title(), '가나다');
+  } finally {
+    await view.unmount();
+  }
+});
+
+test('an immediate echo of the user title graduates with a single rename', async () => {
+  const view = await mountCatalogRouting('si', '가나다');
+  try {
+    setDraftTitle('new:d1', '가나다');
+    await act(async () => {
+      await view.handles.routing.paneDraftSubmitFor(DRAFT, 'leaf-1')('Fix the bug', { id: 'submit-si' });
+      await settle();
+    });
+    await act(async () => settle());
+    assert.equal(view.state.renames, 1);
+    assert.equal(view.handles.catalog.pendingRenames.current.has('si'), false);
+    assert.deepEqual(clearedMaskTimers, [1], 'the graduated entry cancels its expiry timer');
+    assert.equal(view.title(), '가나다');
+  } finally {
+    await view.unmount();
+  }
+});
+
+test('an idle committed mask expires on its timer and reconciles to the core title without another push', async () => {
+  const view = await mountCatalogRouting('sj', 'Fix the bug');
+  try {
+    setDraftTitle('new:d1', '가나다');
+    await act(async () => {
+      await view.handles.routing.paneDraftSubmitFor(DRAFT, 'leaf-1')('Fix the bug', { id: 'submit-sj' });
+      await settle();
+    });
+    assert.equal(view.title(), '가나다');
+    assert.deepEqual(
+      maskTimers.map(([, ms]) => ms),
+      [COMMITTED_FALLBACK_MASK_MS]
+    );
+    await act(async () => {
+      maskTimers[0][0]();
+      await settle();
+    });
+    assert.equal(view.handles.catalog.pendingRenames.current.has('sj'), false);
+    assert.equal(view.title(), 'Fix the bug');
+    assert.equal(view.state.renames, 1);
+  } finally {
+    await view.unmount();
   }
 });
 

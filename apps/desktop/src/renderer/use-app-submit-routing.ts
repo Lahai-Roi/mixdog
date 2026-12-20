@@ -5,8 +5,14 @@ import type {
   DesktopSubmitOptions,
   SessionSnapshot,
 } from '../shared/contract';
-import { promptTitle } from '../shared/session-title.mjs';
+import { normalizeSessionTitle, promptTitle } from '../shared/session-title.mjs';
+import {
+  cleanSessionPreview,
+  isSessionPreviewNoise,
+  sessionMessageText,
+} from '../shared/core-src/runtime/agent/orchestrator/runtime-core/session-text.mjs';
 import type { PendingSessionRename } from './app-session-catalog';
+import { STORE_REFRESH_MIN_GAP_MS } from './remote-roster-feed';
 import { displaySessionTitle } from './session-display-title';
 import type { NavigationSelection } from './navigation';
 import type { PaneLeaf } from './pane-layout';
@@ -18,6 +24,87 @@ import type { ResolvedDraftPrefs } from './use-draft-pane-preferences';
 import { sendDraftWithWorktreeIntent } from './worktree-branch-model';
 
 const MAX_CACHED_SUBMIT_ENTRIES = 32;
+
+/** Covers the catalog refresh debounce, min-gap throttle and the post-commit refresh round-trip. */
+export const COMMITTED_FALLBACK_MASK_MS = STORE_REFRESH_MIN_GAP_MS * 5;
+
+const DEFAULT_FALLBACK_TITLE = 'Untitled session';
+const CORE_TITLE_MAX = 32;
+const ATTACHMENT_TAGS = 'file|attachment|document|image|video|pdf';
+// The core's `\b` is Unicode-aware: a tag name followed by any letter is not the tag.
+const TAG_END = '(?![\\p{L}\\p{N}_])';
+const ATTACHMENT_BLOCK = new RegExp(`<(${ATTACHMENT_TAGS})${TAG_END}[^>]*>[\\s\\S]*?<\\/\\1\\s*>`, 'giu');
+const ATTACHMENT_SELF_CLOSING = new RegExp(`<(?:${ATTACHMENT_TAGS})${TAG_END}[^>]*\\/>`, 'giu');
+const ATTACHMENT_UNTERMINATED = new RegExp(`<(?:${ATTACHMENT_TAGS})${TAG_END}[^>]*>[\\s\\S]*$`, 'iu');
+const MEDIA_MARKER = /\[(?:Image|Video|File)(?:\s*#?\d+)?(?::[^\]\r\n]*)?\]/gi;
+const REFERENCE_FILES = /^\s*reference files:/i;
+const UNUSABLE_TITLE = /^(?:untitled(?:\s+session)?|\[(?:image|video|file)\])$/i;
+const THINK_BLOCK = /<think>[\s\S]*?<\/think>\s*/gi;
+const TITLE_EDGES = /^["'`#*\s]+|["'`\s.]+$/g;
+const MEANINGFUL = /[\p{L}\p{N}]/u;
+const graphemeSegmenter =
+  typeof Intl !== 'undefined' && 'Segmenter' in Intl ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : null;
+
+function graphemes(text: string): string[] {
+  return graphemeSegmenter ? Array.from(graphemeSegmenter.segment(text), (part) => part.segment) : Array.from(text);
+}
+
+/** Mirror of the core's `prefix_within`: whole graphemes within `limit` UTF-16 units. */
+function prefixWithin(text: string, limit: number): string {
+  let head = '';
+  for (const piece of graphemes(text)) {
+    if (head.length + piece.length > limit) break;
+    head += piece;
+  }
+  return head;
+}
+
+/** Mirror of the core's `compact_with(value, 32)`. */
+function coreCompactTitle(value: string): string {
+  const line =
+    value
+      .replace(THINK_BLOCK, '')
+      .split('\n')
+      .map((entry) => entry.replace(/\r$/, '').trim().replace(TITLE_EDGES, ''))
+      .find((entry) => entry) || '';
+  const text = cleanSessionPreview(line, Math.max(CORE_TITLE_MAX * 4, 128));
+  if (!MEANINGFUL.test(text)) return '';
+  if (text.length <= CORE_TITLE_MAX) return text;
+  const clipped = prefixWithin(text, CORE_TITLE_MAX - 1);
+  const boundary = clipped.lastIndexOf(' ');
+  const head = boundary >= Math.floor(CORE_TITLE_MAX * 0.6) ? clipped.slice(0, boundary) : clipped;
+  return `${head.trimEnd()}…`;
+}
+
+/** Mirror of the core's `fallback_title_from_text`. */
+function coreFallbackTitle(raw: string): string {
+  if (!raw || REFERENCE_FILES.test(raw)) return '';
+  const prose = raw
+    .replace(ATTACHMENT_BLOCK, ' ')
+    .replace(ATTACHMENT_SELF_CLOSING, ' ')
+    .replace(ATTACHMENT_UNTERMINATED, ' ')
+    .replace(MEDIA_MARKER, ' ');
+  if (isSessionPreviewNoise(prose)) return '';
+  const title = coreCompactTitle(cleanSessionPreview(prose, 4_000));
+  return title.trim() && !UNUSABLE_TITLE.test(title.trim()) ? title : '';
+}
+
+/** Every title the core or this renderer may give the session from its first prompt, also as the catalog shows it. */
+export function fallbackTitlesFor(content: DesktopPromptContent, displayText = ''): string[] {
+  const core = [coreFallbackTitle(sessionMessageText(content)), coreFallbackTitle(displayText)].filter(Boolean);
+  const titles = [
+    promptTitle(content, displayText),
+    ...core.flatMap((title) => [title, normalizeSessionTitle(title, '')]),
+    DEFAULT_FALLBACK_TITLE,
+  ];
+  return [...new Set(titles.filter(Boolean))];
+}
+
+/** The expiry timer of a committed draft title; tests replace it. */
+export const committedMaskTimer = {
+  set: (callback: () => void, ms: number): unknown => setTimeout(callback, ms),
+  clear: (handle: unknown): void => clearTimeout(handle as ReturnType<typeof setTimeout>),
+};
 
 /** Drops insertion-oldest entries beyond the cap; `keep` is never evicted. */
 function evictOldest(map: Map<string, unknown>, keep?: string): void {
@@ -51,11 +138,11 @@ function lockCreatedSessionTitle(
   host: NonNullable<Window['mixdogDesktop']>,
   sessionId: string,
   title: string,
-  fallbackTitle: string,
+  fallbackTitles: readonly string[],
   pendingRenames?: MutableRefObject<Map<string, PendingSessionRename>>,
   refreshSessions?: () => Promise<unknown>
 ): void {
-  const pending: PendingSessionRename = { title, fallbackTitle };
+  const pending: PendingSessionRename = { title, fallbackTitle: fallbackTitles[0], fallbackTitles };
   pendingRenames?.current.set(sessionId, pending);
   void Promise.resolve()
     .then(async () => {
@@ -74,6 +161,13 @@ function lockCreatedSessionTitle(
       }
       if (!pendingRenames || pendingRenames.current.get(sessionId) === pending) {
         pending.committed = true;
+        pending.committedUntil = Date.now() + COMMITTED_FALLBACK_MASK_MS;
+        const expiry = committedMaskTimer.set(() => {
+          if (pendingRenames?.current.get(sessionId) !== pending) return;
+          pendingRenames.current.delete(sessionId);
+          void refreshSessions?.().catch(() => undefined);
+        }, COMMITTED_FALLBACK_MASK_MS);
+        pending.cancelExpiry = () => committedMaskTimer.clear(expiry);
         try {
           await refreshSessions?.();
         } catch {
@@ -215,12 +309,11 @@ export function useAppSubmitRouting({
             draftTitle = takeDraftTitle(draftKey);
             // A user title locks the session's name: the core's auto-titling never replaces it.
             if (draftTitle) {
-              const fallbackTitle = promptTitle(content, options?.displayText || '');
               lockCreatedSessionTitle(
                 host,
                 startedSessionId,
                 draftTitle,
-                fallbackTitle,
+                fallbackTitlesFor(content, options?.displayText || ''),
                 pendingRenames,
                 refreshSessions
               );

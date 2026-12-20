@@ -3616,6 +3616,75 @@ async fn a_compaction_of_an_agents_session_is_applied_and_leaves_the_agents_sess
 }
 
 #[tokio::test(start_paused = true)]
+async fn fallback_title_save_header_does_not_overwrite_concurrent_locked_user_title() {
+    let rig = Rig::new();
+    let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+    let gate = Arc::new(tokio::sync::Mutex::new(Some(gate_rx)));
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let entered = Arc::new(tokio::sync::Mutex::new(Some(entered_tx)));
+    rig.set_script(Arc::new(move |run| {
+        let gate = Arc::clone(&gate);
+        let entered = Arc::clone(&entered);
+        Box::pin(async move {
+            run.port.input_durable().await.expect("input durable");
+            if let Some(tx) = entered.lock().await.take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = gate.lock().await.take() {
+                let _ = rx.await;
+            }
+            let prompt = json!({ "role": "user", "content": "first fallback prompt" });
+            let change = super::session_title::fallback_title_change(&run.header, &[], Some(&prompt), 99_999)
+                .expect("stale turn header had no title yet");
+            run.port.save_header(change).await.expect("guarded save_header succeeds as no-op");
+            RunOutcome::Completed(Default::default())
+        })
+    }));
+    let directory = SessionDirectory::new(rig.deps());
+    let handle = start_thread(&directory).await;
+    turn(&handle, "first fallback prompt", "op-1").await;
+    entered_rx.await.expect("turn entered script with stale header");
+
+    handle
+        .request(request("thread/name/set", json!({ "threadId": handle.id, "title": "MDNote 2.9.0 2", "opId": "op-name" }), "op-name"))
+        .await
+        .expect("user title locked");
+    let locked_at = handle.live_header().header().get("titleUpdatedAt").cloned();
+
+    let _ = gate_tx.send(());
+    eventually_on!(&[&handle.cell.stepped], || idle(&handle).then_some(())).await;
+
+    let live = handle.live_header().header().clone();
+    assert_eq!(live.get("title"), Some(&json!("MDNote 2.9.0 2")));
+    assert_eq!(live.get("titleLocked"), Some(&json!(true)));
+    assert_eq!(live.get("titleSource"), Some(&json!("user")));
+    assert_eq!(live.get("titleUpdatedAt"), locked_at.as_ref());
+}
+
+#[tokio::test(start_paused = true)]
+async fn fallback_title_save_header_still_names_unlocked_titleless_session() {
+    let rig = Rig::new();
+    rig.set_script(Arc::new(move |run| {
+        Box::pin(async move {
+            run.port.input_durable().await.expect("input durable");
+            let prompt = json!({ "role": "user", "content": "plain first prompt" });
+            let change = super::session_title::fallback_title_change(&run.header, &[], Some(&prompt), 55_555)
+                .expect("titleless session gets fallback");
+            run.port.save_header(change).await.expect("fallback saved");
+            RunOutcome::Completed(Default::default())
+        })
+    }));
+    let directory = SessionDirectory::new(rig.deps());
+    let handle = start_thread(&directory).await;
+    turn(&handle, "plain first prompt", "op-1").await;
+    eventually_on!(&[&handle.cell.stepped], || idle(&handle).then_some(())).await;
+
+    let live = handle.live_header().header().clone();
+    assert_eq!(live.get("title"), Some(&json!("plain first prompt")));
+    assert_eq!(live.get("titleUpdatedAt"), Some(&json!(55_555)));
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_external_agents_session_stays_out_of_a_fork_a_rewind_and_a_clear() {
     const KEY: &str = crate::session::turn_ops::AGENT_SESSION;
     let rig = Rig::new();

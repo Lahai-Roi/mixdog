@@ -351,7 +351,12 @@ impl SessionActor {
                     return;
                 }
                 let header = &self.projected.header;
-                let set: serde_json::Map<String, Value> = change.set.into_iter().filter(|(key, value)| header.get(key) != Some(value)).collect();
+                let writes_title = change.set.contains_key("title");
+                let mut set: serde_json::Map<String, Value> = change.set.into_iter().filter(|(key, value)| header.get(key) != Some(value)).collect();
+                if writes_title && !super::super::session_title::can_apply_fallback_title(header) {
+                    set.remove("title");
+                    set.remove("titleUpdatedAt");
+                }
                 let unset: Vec<String> = change.unset.into_iter().filter(|key| header.contains_key(key)).collect();
                 if set.is_empty() && unset.is_empty() {
                     drop(ack.send(Ok(())));

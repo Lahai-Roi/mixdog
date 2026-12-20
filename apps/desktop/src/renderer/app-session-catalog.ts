@@ -100,6 +100,12 @@ export interface PendingSessionRename {
   committed?: boolean;
   /** Prompt-derived fallback title to keep masking after commit until the core echoes the user title. */
   fallbackTitle?: string;
+  /** Every fallback title the core or renderer may push for the prompt before the rename lands. */
+  fallbackTitles?: readonly string[];
+  /** `Date.now()` after which a committed entry no longer masks fallback rows. */
+  committedUntil?: number;
+  /** Cancels the timer that ends the committed mask. */
+  cancelExpiry?: () => void;
 }
 
 interface SessionCatalog {
@@ -159,14 +165,14 @@ export function useSessionCatalog(
 
   // Engine rows carry no knowledge of a local mutation still in flight, so the
   // optimistic title/archive/removal is re-applied on top of every catalog.
-  const projectSessionRows = useCallback((next: DesktopSessionSummary[] | null | undefined) => {
+  const projectSessionRows = useCallback((next: DesktopSessionSummary[] | null | undefined, settle = true) => {
     const rows = (Array.isArray(next) ? next : [])
       .filter((session) => !pendingDeletes.current.has(session.id))
       .map((session) => {
         // The first durable sighting takes over the already-mounted optimistic
         // row by id. Until then, an early watcher scan that still omits the
         // just-created file may not blink the row back out.
-        pendingCreates.current.delete(session.id);
+        if (settle) pendingCreates.current.delete(session.id);
         const rename = pendingRenames.current.get(session.id);
         const archive = pendingArchives.current.get(session.id);
         let effectiveRename = rename;
@@ -174,9 +180,15 @@ export function useSessionCatalog(
           const incomingTitle = sessionSummaryTitle(session, '');
           const expectedTitle = normalizeSessionTitle(rename.title, '');
           const staleFallback =
-            !incomingTitle || (Boolean(rename.fallbackTitle) && incomingTitle === rename.fallbackTitle);
-          if (incomingTitle === expectedTitle || !staleFallback) {
-            pendingRenames.current.delete(session.id);
+            !incomingTitle ||
+            (Boolean(rename.fallbackTitle) && incomingTitle === rename.fallbackTitle) ||
+            Boolean(rename.fallbackTitles?.includes(incomingTitle));
+          const expired = rename.committedUntil !== undefined && Date.now() >= rename.committedUntil;
+          if (incomingTitle === expectedTitle || !staleFallback || expired) {
+            if (settle) {
+              pendingRenames.current.delete(session.id);
+              rename.cancelExpiry?.();
+            }
             effectiveRename = undefined;
           }
         }
@@ -306,8 +318,9 @@ export function useSessionCatalog(
         }
         if (isPartialCatalog(next)) throw new IncompleteCatalogError();
       }
-      const rows = projectSessionRows(next);
-      const answered = version === refreshVersion.current ? commitProjectedRows(rows, lowPriority) : rows;
+      const current = version === refreshVersion.current;
+      const rows = projectSessionRows(next, current);
+      const answered = current ? commitProjectedRows(rows, lowPriority) : rows;
       // A push may already hold this list in a transition that has not rendered (a late subscriber's replay, one
       // that superseded this read): whatever the caller renders on this answer, it renders with that list and its
       // matching unread revision in the same commit.
