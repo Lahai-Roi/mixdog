@@ -11,6 +11,16 @@ on:
         required: false
         type: string
         default: ""
+      test_crates:
+        description: "Space-separated crate names to test instead of the full fork crate list (empty = full suite)"
+        required: false
+        type: string
+        default: ""
+      test_filter:
+        description: "Optional nextest -E filter expression for the core crate test step (empty = all tests in selected crates)"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -88,6 +98,7 @@ jobs:
 
       # #573: prints the draft write/fsync counts before and after the 1 s text cadence (`#573-measure` lines).
       - name: Measure the draft write cadence (#573)
+        if: ${{ inputs.test_crates == '' }}
         run: |
           set -euo pipefail
           source "$RUNNER_TEMP/test-env.sh"
@@ -100,41 +111,84 @@ jobs:
             -E 'test(/draft_cadence/)'
 
       - name: Test the fork-touched core crates
+        env:
+          TEST_CRATES: ${{ inputs.test_crates }}
+          TEST_FILTER: ${{ inputs.test_filter }}
         run: |
           set -euo pipefail
           source "$RUNNER_TEMP/test-env.sh"
+          crates=()
+          if [ -n "$TEST_CRATES" ]; then
+            read -r -a crates <<< "$TEST_CRATES"
+          else
+            crates=(
+              mixdog-acp
+              mixdog-agent
+              mixdog-ai
+              mixdog-app-protocol
+              mixdog-app-protocol-params
+              mixdog-app-server-daemon
+              mixdog-browser-engine
+              mixdog-core
+              mixdog-core-agents
+              mixdog-core-api
+              mixdog-core-config
+              mixdog-core-domains
+              mixdog-core-goal
+              mixdog-core-review
+              mixdog-core-rooms
+              mixdog-core-run
+              mixdog-core-session
+              mixdog-daemon-lifecycle
+              mixdog-mcp
+              mixdog-remote
+              mixdog-secrets
+              mixdog-skill-scripts
+              mixdog-store
+            )
+          fi
+          pkg_args=()
+          for crate in "${crates[@]}"; do
+            pkg_args+=(-p "$crate")
+          done
+          has_crate() {
+            local target="$1"
+            for item in "${crates[@]}"; do
+              if [ "$item" = "$target" ]; then return 0; fi
+            done
+            return 1
+          }
+          feature_list=()
+          if has_crate mixdog-core; then
+            feature_list+=(mixdog-core/count-work mixdog-core/replay-bytes mixdog-core/test-support)
+          fi
+          if has_crate mixdog-ai; then
+            feature_list+=(mixdog-ai/count-work mixdog-ai/replay-bytes mixdog-ai/test-support mixdog-ai/virtual-clock)
+          fi
+          if has_crate mixdog-core-session; then
+            feature_list+=(mixdog-core-session/crash-gates mixdog-core-session/replay-settled mixdog-core-session/test-support mixdog-core-session/virtual-clock)
+          fi
+          if has_crate mixdog-mcp; then
+            feature_list+=(mixdog-mcp/test-support)
+          fi
+          extra_args=()
+          if [ "${#feature_list[@]}" -gt 0 ]; then
+            IFS=, ; extra_args+=(--features "${feature_list[*]}") ; unset IFS
+          fi
+          if [ -n "$TEST_FILTER" ]; then
+            extra_args+=(-E "$TEST_FILTER")
+          fi
           cargo nextest run --locked \
             --manifest-path native/core/Cargo.toml \
             --config-file native/core/.config/nextest.toml --profile ci \
             --retries 2 \
             --no-tests=fail \
-            --features mixdog-core/count-work,mixdog-core/replay-bytes,mixdog-core/test-support,mixdog-ai/count-work,mixdog-ai/replay-bytes,mixdog-ai/test-support,mixdog-ai/virtual-clock,mixdog-core-session/crash-gates,mixdog-core-session/replay-settled,mixdog-core-session/test-support,mixdog-core-session/virtual-clock,mixdog-mcp/test-support \
-            -p mixdog-acp \
-            -p mixdog-agent \
-            -p mixdog-ai \
-            -p mixdog-app-protocol \
-            -p mixdog-app-protocol-params \
-            -p mixdog-app-server-daemon \
-            -p mixdog-browser-engine \
-            -p mixdog-core \
-            -p mixdog-core-agents \
-            -p mixdog-core-api \
-            -p mixdog-core-config \
-            -p mixdog-core-domains \
-            -p mixdog-core-goal \
-            -p mixdog-core-review \
-            -p mixdog-core-rooms \
-            -p mixdog-core-run \
-            -p mixdog-core-session \
-            -p mixdog-daemon-lifecycle \
-            -p mixdog-mcp \
-            -p mixdog-remote \
-            -p mixdog-secrets \
-            -p mixdog-skill-scripts \
-            -p mixdog-store
+            "${extra_args[@]}" \
+            "${pkg_args[@]}"
 
       # The shell delivery cap, the shell file-read note and grep's inline limit take the Freedog knobs (Phase 2b).
       - name: Test mixdog-tools
+        if: ${{ inputs.test_crates == '' }}
         run: |
           set -euo pipefail
           source "$RUNNER_TEMP/test-env.sh"
@@ -146,6 +200,7 @@ jobs:
 
       # Verify atomic job membership and suspended-until-resumed spawn semantics directly in mixdog-spawn.
       - name: Test mixdog-spawn (winspawn + atomic_job)
+        if: ${{ inputs.test_crates == '' }}
         run: |
           set -euo pipefail
           source "$RUNNER_TEMP/test-env.sh"
@@ -159,6 +214,7 @@ jobs:
       # mixdog-scm carries one Windows link fix the mixdog-core-session tests above exercise; its own suite has never run on a
       # hosted Windows runner, so it reports here without holding the build.
       - name: Test mixdog-scm (advisory)
+        if: ${{ inputs.test_crates == '' }}
         continue-on-error: true
         run: |
           set -euo pipefail

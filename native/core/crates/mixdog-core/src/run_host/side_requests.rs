@@ -11,7 +11,7 @@ use mixdog_agent::one_shot::on_own_task;
 use mixdog_agent::response::ModelResponse;
 use mixdog_ai::service::model_proxy_inline::AttachmentReader;
 use mixdog_core_api::domain::ext::DocumentText;
-use mixdog_core_api::domain::provider::{ModelRequest, ProviderAdapter, Usage};
+use mixdog_core_api::domain::provider::{DeliveryState, ErrorKind, ModelRequest, ProviderAdapter, Usage};
 use mixdog_core_api::ids::ThreadId;
 use mixdog_protocol::ProviderId;
 use mixdog_rt::CancellationToken;
@@ -192,7 +192,12 @@ impl RequestFork {
                 })
             }
             Ok(None) => Err(SummaryFailure::Aborted),
-            Err(error) if error.tail_refusal.is_some() => Err(SummaryFailure::ForkUnavailable(error.into_message())),
+            Err(error)
+                if error.tail_refusal.is_some()
+                    || (error.delivery == DeliveryState::NotSent && error.kind == ErrorKind::ContextOverflow) =>
+            {
+                Err(SummaryFailure::ForkUnavailable(error.into_message()))
+            }
             Err(error) => {
                 mixdog_ai::service::error_text::trace_compaction_error(self.thread.as_str(), &self.provider_name, &self.request.model, "fork", &error);
                 Err(SummaryFailure::Failed(mixdog_ai::service::error_text::provider_cause_text(&error)))
@@ -388,6 +393,60 @@ mod tests {
             };
             assert!(matches!(fork.send_fork().await, Err(SummaryFailure::ForkUnavailable(_))), "{refusal:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_fork_rejected_before_send_for_context_overflow_is_unavailable() {
+        use mixdog_core_api::domain::keepalive::KeepaliveSchedule;
+        use mixdog_core_api::domain::provider::{ModelStream, ProviderError, WireCodec};
+        use mixdog_core_api::domain::retry::RetryPolicy;
+
+        let _ = mixdog_rt::testing::tokens();
+
+        struct Failing(MockProvider, ErrorKind, DeliveryState);
+        #[async_trait]
+        impl ProviderAdapter for Failing {
+            fn release_send(&self, _group: &str) {}
+            fn id(&self) -> &ProviderId {
+                self.0.id()
+            }
+            fn codec(&self) -> &dyn WireCodec {
+                self.0.codec()
+            }
+            fn retry_policy(&self) -> &RetryPolicy {
+                self.0.retry_policy()
+            }
+            fn keepalive(&self) -> &KeepaliveSchedule {
+                self.0.keepalive()
+            }
+            async fn attempt(&self, _: Arc<ModelRequest>) -> Result<Box<dyn ModelStream>, ProviderError> {
+                let mut err = ProviderError::new(self.1, self.2);
+                err.should_retry = Some(false);
+                err.message = "prompt exceeds pre-send limit".into();
+                Err(err)
+            }
+        }
+
+        let make = |kind, delivery| RequestFork {
+            thread: ThreadId::from("t"),
+            provider_name: "mock".into(),
+            provider: Arc::new(Failing(MockProvider::new([]), kind, delivery)),
+            request: Arc::new(request("hi")),
+            reply: Arc::new(Mutex::new(Some(reply("ok")))),
+        };
+
+        assert!(
+            matches!(make(ErrorKind::ContextOverflow, DeliveryState::NotSent).send_fork().await, Err(SummaryFailure::ForkUnavailable(_))),
+            "unsent pre-send overflow leaves the route unasked for isolated folding"
+        );
+        assert!(
+            matches!(make(ErrorKind::ContextOverflow, DeliveryState::Accepted).send_fork().await, Err(SummaryFailure::Failed(_))),
+            "overflow after send reached the provider"
+        );
+        assert!(
+            matches!(make(ErrorKind::Transient, DeliveryState::NotSent).send_fork().await, Err(SummaryFailure::Failed(_))),
+            "other unsent transport errors still fail the fork"
+        );
     }
 
     /// After a model fallback the run's next send is captured on the destination: its saved request names the destination's
