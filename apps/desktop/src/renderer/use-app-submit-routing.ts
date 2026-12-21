@@ -242,8 +242,8 @@ export function useAppSubmitRouting({
       endedDrafts.current.delete(draftKey);
       draftSubmissions.current.delete(draftKey);
     }
-    // A closed draft takes the title it was given with it.
-    retainDraftTitles(draftOpen);
+    // A closed draft takes its title with it once no creation is still in flight for it.
+    retainDraftTitles((draftKey) => draftOpen(draftKey) || draftSubmissions.current.has(draftKey));
   });
   // biome-ignore lint/correctness/useExhaustiveDependencies: refs and stable setters are read at call time; the listed callbacks are the only inputs that change the identity
   const submitFromRoute = useCallback(
@@ -325,6 +325,7 @@ export function useAppSubmitRouting({
           }
         } finally {
           settleDraftSession(startedSessionId);
+          if (!startedSessionId && !draftRouteStillExists()) takeDraftTitle(draftKey);
         }
       } else if (routeSelection.kind === 'session') {
         accepted = await host.submitToSession(routeSelection.id, content, options);

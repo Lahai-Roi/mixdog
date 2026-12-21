@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from 'react';
+import { normalizeSessionTitle } from '../shared/session-title.mjs';
 import { t } from './i18n';
-
 /** Titles the user gave New task drafts before their first prompt, by the
  *  draft tab's key (`new:<draftId>`). In memory only: a draft keeps its title
  *  until it promotes to a session or its tab leaves every pane. */
@@ -21,7 +21,7 @@ export function draftTitle(draftKey: string): string {
  *  drops it so the draft reads as a plain New task again. */
 export function setDraftTitle(draftKey: string, title: string): void {
   if (!draftKey) return;
-  const next = title.trim();
+  const next = normalizeSessionTitle(title, '');
   const custom = next && next !== t('New task') ? next : '';
   if (draftTitle(draftKey) === custom) return;
   if (custom) titles.set(draftKey, custom);

@@ -311,6 +311,71 @@ test('a draft whose tab left every pane drops its title; an open draft keeps it'
   }
 });
 
+test('closing the draft tab while session creation is in flight keeps its latest edit or clear and drops it on failure', async () => {
+  let resolveSubmit = () => {};
+  let submitGate = new Promise((resolve) => {
+    resolveSubmit = resolve;
+  });
+  const renamed = [];
+  const mounted = mountRouting({
+    async submitNewTask() {
+      return await submitGate;
+    },
+    async submitToSession() {
+      return true;
+    },
+    async renameSession(id, title) {
+      renamed.push([id, title]);
+    },
+  });
+  try {
+    await mounted.render();
+    setDraftTitle('new:d1', 'Initial');
+    const pendingRename = mounted.submitDraft('First prompt');
+    setDraftTitle('new:d1', 'Updated mid-submit');
+    mounted.refs.paneLeavesRef.current = [{ type: 'leaf', id: 'leaf-1', tabs: [], activeKey: '' }];
+    await mounted.render();
+    assert.equal(draftTitle('new:d1'), 'Updated mid-submit', 'in-flight submission retains the latest title');
+
+    resolveSubmit({ accepted: true, sessionId: 's-closed', snapshot: { sessionId: 's-closed' } });
+    assert.equal(await pendingRename, true);
+    await settle();
+    assert.deepEqual(renamed, [['s-closed', 'Updated mid-submit']]);
+    assert.equal(draftTitle('new:d1'), '', 'title is consumed once the session is created');
+
+    mounted.refs.paneLeavesRef.current = [{ type: 'leaf', id: 'leaf-1', tabs: [DRAFT], activeKey: 'new:d1' }];
+    await mounted.render();
+    submitGate = new Promise((resolve) => {
+      resolveSubmit = resolve;
+    });
+    setDraftTitle('new:d1', 'Will clear');
+    const pendingClear = mounted.submitDraft('Second prompt');
+    setDraftTitle('new:d1', '');
+    mounted.refs.paneLeavesRef.current = [{ type: 'leaf', id: 'leaf-1', tabs: [], activeKey: '' }];
+    await mounted.render();
+    resolveSubmit({ accepted: true, sessionId: 's-cleared', snapshot: { sessionId: 's-cleared' } });
+    assert.equal(await pendingClear, true);
+    await settle();
+    assert.deepEqual(renamed, [['s-closed', 'Updated mid-submit']], 'cleared title is not reapplied');
+
+    mounted.refs.paneLeavesRef.current = [{ type: 'leaf', id: 'leaf-1', tabs: [DRAFT], activeKey: 'new:d1' }];
+    await mounted.render();
+    submitGate = new Promise((resolve) => {
+      resolveSubmit = resolve;
+    });
+    setDraftTitle('new:d1', 'Dropped on fail');
+    const pendingFail = mounted.submitDraft('Third prompt');
+    mounted.refs.paneLeavesRef.current = [{ type: 'leaf', id: 'leaf-1', tabs: [], activeKey: '' }];
+    await mounted.render();
+    resolveSubmit({ accepted: false, sessionId: '', snapshot: null });
+    assert.equal(await pendingFail, false);
+    assert.equal(draftTitle('new:d1'), '', 'failed creation clears title for a closed draft tab');
+  } finally {
+    await mounted.cleanup();
+    retainDraftTitles(() => false);
+  }
+});
+
 test('a named draft holds pendingRenames through commit and reconciles stale fallback vs committed/remote titles in useSessionCatalog', async () => {
   let releaseRename = () => {};
   const renameGate = new Promise((resolve) => {

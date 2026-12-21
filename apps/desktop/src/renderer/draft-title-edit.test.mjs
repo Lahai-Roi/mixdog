@@ -32,6 +32,8 @@ test('the draft title store trims, drops an empty or default title, and hands a 
   setDraftTitle(DRAFT_KEY, 'Release plan');
   setDraftTitle(DRAFT_KEY, 'New task');
   assert.equal(draftTitle(DRAFT_KEY), '', 'the default label is no title of its own');
+  setDraftTitle(DRAFT_KEY, '[Image #1]');
+  assert.equal(draftTitle(DRAFT_KEY), '', 'attachment-only placeholders normalize to empty and are not stored');
 
   setDraftTitle(DRAFT_KEY, 'Release plan');
   assert.equal(takeDraftTitle(DRAFT_KEY), 'Release plan');
