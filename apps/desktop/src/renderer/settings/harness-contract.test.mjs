@@ -17,6 +17,7 @@ const {
   parseHarnessRule,
   parseRequestSnapshot,
   presetAppliesToRole,
+  presetCarriesLeadIdentity,
   presetIdFor,
   prunedRoleOverrides,
   rebaseEdits,
@@ -233,6 +234,31 @@ test('the client checks mirror the core: marker detection, identity on the trimm
     'recall',
     'visualize',
   ]);
+});
+
+// harness.rs `composes_lead_identity`: an enabled `lead/identity` block with text carries the identity for the whole
+// composition, as Mixdog default's clones do in v1.5.8; then `lead/LEAD` need not repeat the line.
+test('an enabled lead/identity block lifts the identity line from LEAD; without one the line is still required', () => {
+  const lead = '# Lead\n\n- Delegate.';
+  assert.deepEqual(checkRuleBody('lead/LEAD', lead, lead, { leadIdentityProvided: true }).errors, []);
+  assert.deepEqual(checkRuleBody('lead/LEAD', lead, lead, { leadIdentityProvided: false }).errors, [
+    { kind: 'identity' },
+  ]);
+  assert.deepEqual(checkRuleBody('lead/LEAD', lead, lead).errors, [{ kind: 'identity' }], 'off by default');
+  assert.deepEqual(
+    checkRuleBody('lead/LEAD', '  \n', lead, { leadIdentityProvided: true }).errors,
+    [{ kind: 'empty' }],
+    'the other checks still apply'
+  );
+  assert.deepEqual(checkRuleBody('lead/LEAD', 'a\n<!-- tools: agent', lead, { leadIdentityProvided: true }).errors, [
+    { kind: 'marker', line: 2, text: '<!-- tools: agent' },
+  ]);
+
+  const block = (id, extra = {}) => ({ id, dir: id.split('/')[0], disabled: false, bytes: 40, ...extra });
+  assert.equal(presetCarriesLeadIdentity([block('lead/identity'), block('lead/LEAD')]), true);
+  assert.equal(presetCarriesLeadIdentity([block('lead/identity', { disabled: true }), block('lead/LEAD')]), false);
+  assert.equal(presetCarriesLeadIdentity([block('lead/identity', { bytes: 0 })]), false, 'an empty file carries none');
+  assert.equal(presetCarriesLeadIdentity([block('lead/LEAD'), block('shared/00-core')]), false);
 });
 
 test('the draft preview joins enabled bodies per directory in file-name order with a blank line', () => {

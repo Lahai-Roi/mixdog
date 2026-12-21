@@ -360,12 +360,29 @@ export interface RuleCheck {
   missingTools: string[];
 }
 
-function bodyProblems(blockId: string, body: string): RuleProblem[] {
+export const LEAD_BLOCK = 'lead/LEAD';
+export const LEAD_IDENTITY_BLOCK = 'lead/identity';
+
+/** Whether an enabled `lead/identity` block with text carries the Lead identity, so `lead/LEAD` need not
+ *  (harness.rs `composes_lead_identity`). */
+export const presetCarriesLeadIdentity = (blocks: readonly HarnessBlock[]): boolean =>
+  blocks.some((block) => block.id === LEAD_IDENTITY_BLOCK && !block.disabled && block.bytes > 0);
+
+export interface RuleCheckOptions {
+  /** The preset's own `lead/identity` block carries the identity line. */
+  leadIdentityProvided?: boolean;
+}
+
+function bodyProblems(blockId: string, body: string, options: RuleCheckOptions): RuleProblem[] {
   const trimmed = body.trim();
   if (!trimmed) return [{ kind: 'empty' }];
   if (body.includes('\0')) return [{ kind: 'nul' }];
   const errors: RuleProblem[] = [];
-  if (blockId === 'lead/LEAD' && !LEAD_IDENTITY_LINE.test(trimmed.replaceAll('\r\n', '\n'))) {
+  if (
+    blockId === LEAD_BLOCK &&
+    !options.leadIdentityProvided &&
+    !LEAD_IDENTITY_LINE.test(trimmed.replaceAll('\r\n', '\n'))
+  ) {
     errors.push({ kind: 'identity' });
   }
   coreLines(body).forEach((line, index) => {
@@ -376,10 +393,15 @@ function bodyProblems(blockId: string, body: string): RuleProblem[] {
 }
 
 /** The core's checks of a rule body (harness.rs `rule_body_problems`), run before saving. */
-export function checkRuleBody(blockId: string, body: string, defaultBody: string): RuleCheck {
+export function checkRuleBody(
+  blockId: string,
+  body: string,
+  defaultBody: string,
+  options: RuleCheckOptions = {}
+): RuleCheck {
   const kept = markedTools(body);
   const missingTools = [...markedTools(defaultBody)].filter((name) => !kept.has(name));
-  return { errors: bodyProblems(blockId, body), missingTools };
+  return { errors: bodyProblems(blockId, body, options), missingTools };
 }
 
 const DIR_ORDER = ['shared', 'routes', 'lead'];

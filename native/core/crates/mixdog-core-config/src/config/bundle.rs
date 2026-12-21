@@ -575,6 +575,8 @@ pub struct SectionPlan {
     /// A phone's import left keys unchanged that only the desktop may change.
     pub blocked: bool,
     writes: Vec<Write>,
+    /// Unwritten `summaryRoute` value a `custom` summaryMode write relied on during preview.
+    summary_route_guard: Option<Option<Value>>,
 }
 
 impl SectionPlan {
@@ -590,7 +592,7 @@ impl SectionPlan {
     }
 
     fn of(status: Status, reason: Option<String>) -> Self {
-        Self { status, reason, changes: Vec::new(), warnings: Vec::new(), blocked: false, writes: Vec::new() }
+        Self { status, reason, changes: Vec::new(), warnings: Vec::new(), blocked: false, writes: Vec::new(), summary_route_guard: None }
     }
 }
 
@@ -654,10 +656,15 @@ pub fn plan_section(id: &str, doc: &Doc, incoming: Option<&Value>, relay: bool, 
         let index = ENTRIES.iter().position(|known| known.path == entry.path).unwrap_or_default();
         plan.writes.push(Write { entry: index, incoming, before });
     }
-    if id == "general"
-        && let Err(reason) = check_summary_route(doc, section)
-    {
-        return invalid(reason);
+    if id == "general" {
+        if let Err(reason) = check_summary_route(doc, section) {
+            return invalid(reason);
+        }
+        let writes_custom_mode = plan.writes.iter().any(|write| ENTRIES[write.entry].path == "agent.compaction.summaryMode" && write.incoming.as_str() == Some("custom"));
+        let writes_route = plan.writes.iter().any(|write| ENTRIES[write.entry].path == "agent.compaction.summaryRoute");
+        if writes_custom_mode && !writes_route && let Some(route_entry) = ENTRIES.iter().find(|entry| entry.path == "agent.compaction.summaryRoute") {
+            plan.summary_route_guard = Some(effective(doc, route_entry));
+        }
     }
     if !plan.changes.is_empty() {
         plan.status = Status::Change;
@@ -839,7 +846,7 @@ impl Config {
         let touches = |prefix: &str| plans.iter().flat_map(|plan| plan.writes.iter()).any(|write| ENTRIES[write.entry].path.starts_with(prefix));
         let announced: Vec<&'static str> = if touches("desktop.") { vec!["desktop"] } else { Vec::new() };
         let agent_write = touches("agent.");
-        let checks_summary_route = touches("agent.compaction.summary");
+        let checks_summary_route = plans.iter().flat_map(|plan| plan.writes.iter()).any(|write| matches!(ENTRIES[write.entry].path, "agent.compaction.summaryMode" | "agent.compaction.summaryRoute"));
         let failed_section = std::sync::Arc::new(std::sync::Mutex::new(None::<&'static str>));
         let failed_in_lane = failed_section.clone();
         let outcome = on_lane(self.lanes.write, move |lane| {
@@ -849,10 +856,19 @@ impl Config {
                 false,
                 move |doc| {
                     let fresh = super::canonical::canonicalize(doc.clone());
-                    for write in plans.iter().flat_map(|plan| plan.writes.iter()) {
-                        if effective(&fresh, &ENTRIES[write.entry]) != write.before {
-                            *failed_in_lane.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ENTRIES[write.entry].section);
-                            return Err(conflict(ENTRIES[write.entry].path));
+                    for plan in &plans {
+                        for write in &plan.writes {
+                            if effective(&fresh, &ENTRIES[write.entry]) != write.before {
+                                *failed_in_lane.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ENTRIES[write.entry].section);
+                                return Err(conflict(ENTRIES[write.entry].path));
+                            }
+                        }
+                        if let Some(expected_route) = &plan.summary_route_guard
+                            && let Some(route_entry) = ENTRIES.iter().find(|entry| entry.path == "agent.compaction.summaryRoute")
+                            && effective(&fresh, route_entry) != *expected_route
+                        {
+                            *failed_in_lane.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some("general");
+                            return Err(conflict("agent.compaction.summaryRoute"));
                         }
                     }
                     let seed = if agent_write { builtins_seed(doc, origin) } else { None };

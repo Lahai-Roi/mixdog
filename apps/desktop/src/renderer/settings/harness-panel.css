@@ -1,4 +1,4 @@
-/* Settings → Harness configuration → Freedog presets. Rows stack when the page
+/* Settings → Harness configuration → Freedog presets. Panes stack when the page
    is narrower than the two-column layout needs (phone, narrow window). */
 .harness-panel {
   container-type: inline-size;
@@ -117,6 +117,7 @@
   font-family: var(--mx-font-mono, monospace);
   font-size: var(--mx-font-meta);
 }
+.harness-topbar .harness-subtitle,
 .harness-assign .harness-subtitle {
   margin: 0;
 }
@@ -161,6 +162,12 @@
 .harness-assign-foot {
   margin-top: 0;
 }
+.harness-main {
+  display: grid;
+  grid-template-columns: minmax(180px, 220px) minmax(0, 1fr);
+  gap: 12px;
+  min-width: 0;
+}
 .harness-subtitle {
   display: flex;
   align-items: baseline;
@@ -174,7 +181,155 @@
   font-size: var(--mx-font-meta);
   font-weight: var(--mx-weight-regular);
 }
-.harness-pre {
+.harness-tree {
+  display: grid;
+  gap: 10px;
+}
+.harness-tree-dir {
+  display: grid;
+  gap: 2px;
+}
+.harness-tree-dir-name {
+  padding: 0 6px 2px;
+  color: var(--mx-text-muted);
+  font-family: var(--mx-font-mono, monospace);
+  font-size: var(--mx-font-meta);
+}
+.harness-tree-item {
+  display: grid;
+  gap: 2px;
+  width: 100%;
+  min-width: 0;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: var(--mx-radius-md);
+  color: var(--mx-text-soft, var(--mx-text));
+  background: transparent;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.harness-tree-item:hover {
+  background: var(--mx-hover);
+}
+.harness-tree-item.is-selected {
+  color: var(--mx-text);
+  background: var(--mx-pressed);
+}
+.harness-tree-item:focus-visible {
+  outline: 2px solid var(--mx-focus);
+  outline-offset: -2px;
+}
+.harness-tree-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-family: var(--mx-font-mono, monospace);
+  font-size: var(--mx-font-meta);
+}
+.harness-tree-item.is-disabled .harness-tree-name {
+  color: var(--mx-text-muted);
+  text-decoration: line-through;
+}
+.harness-tree-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+}
+.harness-mark--modified {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--mx-accent);
+}
+.harness-lock {
+  flex: none;
+  color: var(--mx-text-muted);
+}
+.harness-pane--editor {
+  display: grid;
+  align-content: start;
+  gap: 10px;
+}
+.harness-editor-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.harness-block-path {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-family: var(--mx-font-mono, monospace);
+  font-size: var(--mx-font-ui);
+  font-weight: var(--mx-weight-semibold);
+}
+.harness-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+}
+.harness-editor-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+}
+.harness-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  padding: 2px;
+  justify-self: start;
+  max-width: 100%;
+  border-radius: var(--mx-radius-md);
+  background: var(--mx-bg-deep);
+  box-shadow: var(--mx-card-outline);
+}
+.harness-tabs button {
+  min-height: 28px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--mx-radius-sm, 4px);
+  color: var(--mx-text-muted);
+  background: transparent;
+  font: inherit;
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-semibold);
+  cursor: pointer;
+}
+.harness-tabs button.is-selected {
+  color: var(--mx-text);
+  background: var(--mx-bg-layer-1);
+  box-shadow: var(--mx-card-outline);
+}
+.harness-tabs button:disabled {
+  opacity: var(--mx-op-disabled, 0.4);
+  cursor: default;
+}
+.harness-tabs button:focus-visible {
+  outline: 2px solid var(--mx-focus);
+  outline-offset: -2px;
+}
+.harness-tab-panel {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+.harness-pre,
+.harness-diff {
   max-height: 420px;
   margin: 0;
   padding: 10px 12px;
@@ -187,11 +342,35 @@
   overflow-wrap: anywhere;
   user-select: text;
 }
+.harness-diff-line {
+  display: block;
+}
+.harness-diff-line--add {
+  background: color-mix(in srgb, var(--mx-success) 16%, transparent);
+}
+.harness-diff-line--del {
+  background: color-mix(in srgb, var(--mx-danger) 16%, transparent);
+}
+.harness-draft textarea {
+  min-height: 320px;
+}
+.harness-compare-head {
+  display: flex;
+  min-width: 0;
+}
+.harness-panel .harness-compare-select.mx-select-root {
+  min-width: 0;
+  max-width: 260px;
+}
+.harness-editor-foot {
+  margin-top: 0;
+}
 .harness-preview {
   display: grid;
   gap: 10px;
 }
-.harness-live {
+.harness-live,
+.harness-draft-preview {
   display: grid;
   gap: 10px;
   min-width: 0;
@@ -210,6 +389,10 @@
 .harness-strip--live {
   color: var(--mx-success);
   background: color-mix(in srgb, var(--mx-success) 12%, transparent);
+}
+.harness-strip--draft {
+  color: var(--mx-warning);
+  background: color-mix(in srgb, var(--mx-warning) 12%, transparent);
 }
 .harness-drift {
   display: grid;
@@ -261,6 +444,7 @@
 }
 
 @container (max-width: 560px) {
+  .harness-main,
   .harness-assign-row {
     grid-template-columns: minmax(0, 1fr);
   }

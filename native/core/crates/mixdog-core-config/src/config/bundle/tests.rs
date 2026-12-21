@@ -222,6 +222,21 @@ fn a_custom_summary_mode_travels_with_its_route() {
     // A route held here already serves a custom mode the bundle brings alone.
     let with_route = plan_section("general", &held, Some(&json!({ "agent": { "compaction": { "summaryMode": "custom" } } })), false, None);
     assert_ne!(with_route.status, Status::Invalid, "{:?}", with_route.reason);
+
+    // If a concurrent edit swaps the stored route between preview and apply when route was unchanged, apply must conflict.
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = open(&dir, json!({ "agent": { "compaction": { "summaryMode": "self", "summaryRoute": route } } }));
+    let plan = plan_section("general", &cfg.full(), Some(&json!({ "agent": { "compaction": { "summaryMode": "custom", "summaryRoute": route } } })), false, None);
+    assert_eq!(plan.status, Status::Change);
+    assert_eq!(plan.writes.len(), 1);
+    let other_route = json!({ "provider": "anthropic", "model": "claude-y" });
+    let swap = plan_section("general", &cfg.full(), Some(&json!({ "agent": { "compaction": { "summaryRoute": other_route } } })), false, None);
+    block_on(cfg.apply_bundle(vec![swap])).unwrap();
+    let (section, err) = block_on(cfg.apply_bundle_section(vec![plan])).unwrap_err();
+    assert_eq!(section, Some("general"));
+    assert!(matches!(&err, ConfigError::Rejected(CoreError::DomainError { code: Some(code), .. }) if code.to_string() == "INSTRUCTION_FILE_CONFLICT"), "{err}");
+    assert_eq!(cfg.get("agent.compaction.summaryMode"), Some(json!("self")));
+    assert_eq!(cfg.get("agent.compaction.summaryRoute"), Some(other_route));
 }
 
 #[test]
