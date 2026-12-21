@@ -47,7 +47,7 @@ public class MixdogMessagingService extends FirebaseMessagingService {
     } catch (Exception e) {
       // Undecryptable (stale key after reinstall, tampering): say so without content.
       MixdogNotifications.show(
-          this, "Mixdog", "Open Mixdog to see new activity.", "mixdog-generic", "", "", false, "");
+          this, "Freedog", "Open Freedog to see new activity.", "mixdog-generic", "", "", false, "");
     }
   }
 }

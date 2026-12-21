@@ -769,21 +769,25 @@ export function HarnessPanel(context: PanelContext) {
   const editorTabsId = useId();
   const [compareBase, setCompareBase] = useState<'default' | 'saved'>('default');
   // After a block switch the rule's revision changes; Save and Reset wait until the new revision is read. `latest`
-  // holds a body changed elsewhere under an unsaved draft: Save stays off until the user reloads it.
+  // holds a body changed elsewhere under an unsaved draft, read under the preset content `readAt`: Save stays off
+  // until the user reloads it.
   const [ruleRefresh, setRuleRefresh] = useState<{
     id: string;
     cause: RefreshCause;
     error?: string;
     latest?: HarnessRule;
+    readAt?: string;
   }>();
   const contentRevision = preset?.contentRevision ?? '';
   const contentRevisionRef = useRef(contentRevision);
   contentRevisionRef.current = contentRevision;
-  // The preset content the loaded rule was last read under: a change made elsewhere reads it again.
+  // The preset content the loaded rule was last read under: a change made elsewhere reads it again. A read is stamped
+  // with the content current when it was asked for, never when it answers, so a change landing meanwhile is read too.
   const ruleReadAt = useRef({ id: '', contentRevision: '' });
-  const adoptRule = useCallback((next: HarnessRule | undefined) => {
+  const adoptRule = useCallback((next: HarnessRule | undefined, readAt: string = contentRevisionRef.current) => {
     if (!next) return;
-    ruleReadAt.current = { id: next.id, contentRevision: contentRevisionRef.current };
+    refreshRequest.current += 1;
+    ruleReadAt.current = { id: next.id, contentRevision: readAt };
     setRule(next);
     setDraft(next.body);
     setBase(next.revision);
@@ -793,27 +797,50 @@ export function HarnessPanel(context: PanelContext) {
   const [ruleError, setRuleError] = useState<ReadError>();
   const ruleRequest = ruleId ? `${ruleId}\n${ruleAttempt}` : '';
   useEffect(() => {
+    refreshRequest.current += 1;
+    setRuleRefresh(undefined);
     if (!ruleRequest) return undefined;
     const [id] = ruleRequest.split('\n');
+    const readAt = contentRevisionRef.current;
     let live = true;
     setRuleError(undefined);
+    // Another block's rule is dropped, so choosing it again never shows its earlier text or discarded draft.
+    setRule((current) => (current?.id === id ? current : undefined));
     void run('getInstructionFile', ['rule', id], 'harness-read', false, true, 'throw').then(
       (value) => {
         if (!live || value === undefined) return;
         const next = parseHarnessRule(value);
-        if (next) adoptRule(next);
-        else setRuleError({ id, error: t('The core did not answer with this block.') });
+        if (next) adoptRule(next, readAt);
+        else {
+          setRuleError({ id, error: t('The core did not answer with this block.') });
+          setBodies((previous) => {
+            const [, blockPart] = id.split(/\/(.+)/);
+            if (!blockPart || !(blockPart in previous.values)) return previous;
+            const values = { ...previous.values };
+            delete values[blockPart];
+            return { key: previous.key, values };
+          });
+        }
       },
       (reason) => {
-        if (live) setRuleError({ id, error: errorMessage(reason) });
+        if (!live) return;
+        setRuleError({ id, error: errorMessage(reason) });
+        setBodies((previous) => {
+          const [, blockPart] = id.split(/\/(.+)/);
+          if (!blockPart || !(blockPart in previous.values)) return previous;
+          const values = { ...previous.values };
+          delete values[blockPart];
+          return { key: previous.key, values };
+        });
       }
     );
     return () => {
       live = false;
     };
   }, [run, ruleRequest, adoptRule]);
-  const currentRule = rule?.id === ruleId ? rule : undefined;
   const blockError = ruleError?.id === ruleId ? ruleError.error : '';
+  // A block whose read failed has no rule in the editor: neither the editor nor the draft preview shows older text.
+  const currentRule = rule?.id === ruleId && !blockError ? rule : undefined;
   const dirty = Boolean(currentRule && draft !== currentRule.body);
   // An unsaved draft keeps its preset in the editor when the default changes here or elsewhere.
   useEffect(() => {
@@ -823,48 +850,56 @@ export function HarnessPanel(context: PanelContext) {
   ruleRef.current = rule;
   const draftRef = useRef(draft);
   draftRef.current = draft;
+  const refreshRequest = useRef(0);
   // A block switch rewrites its rule's revision without touching the body: take the new revision, keep an
   // unsaved draft. A body changed elsewhere under a draft keeps Save off until the user reloads the saved text.
-  const refreshRuleKeepingDraft = useStableEvent(async (id: string, cause: RefreshCause) => {
-    setRuleRefresh({ id, cause });
-    let value: unknown;
-    try {
-      value = await run('getInstructionFile', ['rule', id], 'harness-read', false, true, 'throw');
-    } catch (reason) {
-      setRuleRefresh((current) => (current?.id === id ? { id, cause, error: errorMessage(reason) } : current));
-      return;
+  // Only the last refresh asked for lands, so an older answer never replaces a newer one.
+  const refreshRuleKeepingDraft = useStableEvent(
+    async (id: string, cause: RefreshCause, readAt: string = contentRevisionRef.current) => {
+      const request = ++refreshRequest.current;
+      setRuleRefresh({ id, cause });
+      let value: unknown;
+      try {
+        value = await run('getInstructionFile', ['rule', id], 'harness-read', false, true, 'throw');
+      } catch (reason) {
+        if (request !== refreshRequest.current) return;
+        setRuleRefresh((current) => (current?.id === id ? { id, cause, error: errorMessage(reason) } : current));
+        return;
+      }
+      if (request !== refreshRequest.current) return;
+      const next = parseHarnessRule(value);
+      if (!next) {
+        setRuleRefresh((current) =>
+          current?.id === id ? { id, cause, error: t('The core did not answer with this block.') } : current
+        );
+        return;
+      }
+      const previous = ruleRef.current;
+      if (previous?.id === id) ruleReadAt.current = { id, contentRevision: readAt };
+      const edited = previous?.id === id && draftRef.current !== previous.body;
+      if (edited && next.body !== previous.body) {
+        setRuleRefresh((current) => (current?.id === id ? { id, cause, latest: next, readAt } : current));
+        return;
+      }
+      setRuleRefresh((current) => (current?.id === id ? undefined : current));
+      if (previous?.id !== id) return;
+      setRule(next);
+      setBase(next.revision);
+      if (!edited) setDraft(next.body);
     }
-    const next = parseHarnessRule(value);
-    if (!next) {
-      setRuleRefresh((current) =>
-        current?.id === id ? { id, cause, error: t('The core did not answer with this block.') } : current
-      );
-      return;
-    }
-    const previous = ruleRef.current;
-    if (previous?.id === id) ruleReadAt.current = { id, contentRevision: contentRevisionRef.current };
-    const edited = previous?.id === id && draftRef.current !== previous.body;
-    if (edited && next.body !== previous.body) {
-      setRuleRefresh((current) => (current?.id === id ? { id, cause, latest: next } : current));
-      return;
-    }
-    setRuleRefresh((current) => (current?.id === id ? undefined : current));
-    if (previous?.id !== id) return;
-    setRule(next);
-    setBase(next.revision);
-    if (!edited) setDraft(next.body);
-  });
+  );
   // The preset's content changed after its rule was read (another window, device or a save of another block): read
-  // the rule again, so a clean editor shows the latest text and a draft gets the reload prompt.
+  // the rule again, so a clean editor shows the latest text and a draft gets the reload prompt. Only a read under way
+  // waits; a shown reload prompt or failure is read again, so it always offers the newest text.
   const ruleLoaded = Boolean(currentRule);
-  const refreshPending = ruleRefresh?.id === ruleId;
+  const refreshInFlight = Boolean(ruleRefresh?.id === ruleId && !ruleRefresh.latest && !ruleRefresh.error);
   useEffect(() => {
-    if (!ruleLoaded || refreshPending) return;
+    if (!ruleLoaded || refreshInFlight) return;
     const seen = ruleReadAt.current;
     if (seen.id !== ruleId || seen.contentRevision === contentRevision) return;
     ruleReadAt.current = { id: ruleId, contentRevision };
-    void refreshRuleKeepingDraft(ruleId, 'change');
-  }, [ruleId, contentRevision, ruleLoaded, refreshPending, refreshRuleKeepingDraft]);
+    void refreshRuleKeepingDraft(ruleId, 'change', contentRevision);
+  }, [ruleId, contentRevision, ruleLoaded, refreshInFlight, refreshRuleKeepingDraft]);
 
   const liveAvailable = Boolean(api.invokeCapability) && !isRemoteHostRenderer() && !isSshConnectionWindow();
   const [leadSessions, setLeadSessions] = useState<SessionChoice[]>([]);
@@ -957,8 +992,9 @@ export function HarnessPanel(context: PanelContext) {
   });
   const bodiesKey = preset ? `${preset.id}\0${preset.contentRevision}` : '';
   const loadedBodies = bodies.key === bodiesKey ? bodies.values : NO_BODIES;
-  // The edited block is loaded by the editor (and shows its draft) and a disabled one is left out, so neither is read here.
-  const editorOwnsBlock = block && !blockError ? block.id : currentRule?.blockId;
+  // The edited block is owned by the editor (shows its draft or its read error), and disabled blocks are omitted.
+  const failedBlockId = blockError && block ? block.id : undefined;
+  const editorOwnsBlock = block?.id;
   const missingBodies =
     previewTab === 'draft'
       ? blocks.filter((entry) => !entry.disabled && entry.id !== editorOwnsBlock && !(entry.id in loadedBodies))
@@ -999,15 +1035,18 @@ export function HarnessPanel(context: PanelContext) {
   }, [run, missingKey, bodiesKey]);
   const draftBlockId = currentRule ? block?.id : undefined;
   const unreadBodies = blocks.filter(
-    (entry) => !entry.disabled && entry.id !== draftBlockId && loadedBodies[entry.id] === null
+    (entry) =>
+      !entry.disabled && entry.id !== draftBlockId && (entry.id === failedBlockId || loadedBodies[entry.id] === null)
   );
   const sections = useMemo(() => {
     if (previewTab !== 'draft') return [];
     const readBodies: Record<string, string> = {};
-    for (const [id, body] of Object.entries(loadedBodies)) if (typeof body === 'string') readBodies[id] = body;
+    for (const [id, body] of Object.entries(loadedBodies)) {
+      if (id !== failedBlockId && typeof body === 'string') readBodies[id] = body;
+    }
     if (draftBlockId) readBodies[draftBlockId] = draft;
     return draftSections(blocks, readBodies);
-  }, [previewTab, loadedBodies, draftBlockId, draft, blocks]);
+  }, [previewTab, loadedBodies, failedBlockId, draftBlockId, draft, blocks]);
   const compareLines = useMemo(
     () =>
       editorTab === 'compare' && currentRule
@@ -1015,11 +1054,13 @@ export function HarnessPanel(context: PanelContext) {
         : NO_DIFF,
     [editorTab, compareBase, currentRule, draft]
   );
-  const retryBodies = () =>
+  const retryBodies = () => {
+    if (failedBlockId) setRuleAttempt((attempt) => attempt + 1);
     setBodies((previous) => ({
       key: previous.key,
       values: Object.fromEntries(Object.entries(previous.values).filter(([, body]) => body !== null)),
     }));
+  };
 
   const refused = (message: string) => {
     const text = refusalText(message, supportsRoles);
@@ -1030,7 +1071,9 @@ export function HarnessPanel(context: PanelContext) {
     guardedInstructionWrite<T>(context, item, 'saveInstructionFile', args, { onRefused: refused, onConflict });
   const adoptPreset = (value: unknown) => {
     const next = parseHarnessPreset(value);
-    if (next?.blocks) setDetail(next);
+    if (!next?.blocks) return undefined;
+    setDetail(next);
+    return next;
   };
 
   const guardDraft = (action: () => void) => {
@@ -1200,14 +1243,19 @@ export function HarnessPanel(context: PanelContext) {
     const result = await write<unknown>(preset, [
       { group: 'harness', id: preset.id, preset: { rules: { disabled } }, expectedRevision: preset.revision },
     ]);
-    adoptPreset(writtenOrLatest(result));
-    if (result.status !== 'refused') await refreshRuleKeepingDraft(toggled, 'switch');
+    const adopted = adoptPreset(writtenOrLatest(result));
+    // The rule is read after the write answered, so it reflects at least the content that answer names.
+    if (result.status !== 'refused' && ruleRef.current?.id === toggled) {
+      await refreshRuleKeepingDraft(toggled, 'switch', adopted?.contentRevision || undefined);
+    }
   };
   // A write refused as stale keeps the draft: the latest text waits behind the reload prompt, Save off until then.
   const holdDraftOnConflict = (id: string, latest: unknown) => {
     const next = parseHarnessRule(latest);
-    if (next?.id === id) setRuleRefresh({ id, cause: 'change', latest: next });
-    else void refreshRuleKeepingDraft(id, 'change');
+    if (next?.id === id) {
+      refreshRequest.current += 1;
+      setRuleRefresh({ id, cause: 'change', latest: next, readAt: contentRevisionRef.current });
+    } else void refreshRuleKeepingDraft(id, 'change');
   };
   const saveRule = async () => {
     if (!currentRule) return;
@@ -1521,7 +1569,7 @@ export function HarnessPanel(context: PanelContext) {
                       'This block was changed elsewhere while you had a draft. Save stays off: copy your draft if you need it, then reload the saved text.'
                     )}
                     label={t('Reload saved text')}
-                    onRetry={() => adoptRule(refreshing.latest)}
+                    onRetry={() => adoptRule(refreshing.latest, refreshing.readAt)}
                   />
                 ) : refreshing.error ? (
                   <ReadFailure

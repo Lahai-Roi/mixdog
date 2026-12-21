@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const cases = JSON.parse(readFileSync(join(root, 'test-vectors', 'origin-policy.json'), 'utf8'));
+const versions = JSON.parse(readFileSync(join(root, 'test-vectors', 'app-update-version.json'), 'utf8'));
 const j = (value) => (value === null ? 'null' : JSON.stringify(value));
 
 const source = `package io.mixdog.app;
@@ -447,6 +448,49 @@ public class ReconnectCheck {
 }
 `;
 
+const P = 'https://github.com/Lahai-Roi/mixdog/releases/download/';
+const appUpdateSource = `package io.mixdog.app;
+import java.util.*;
+public class AppUpdateVersionCheck {
+  static int failures = 0;
+  static void eq(Object actual, Object expected, String label) {
+    if (!Objects.equals(actual, expected)) { failures++; System.out.println("FAIL " + label + ": " + actual + " != " + expected); }
+  }
+  public static void main(String[] args) {
+${versions.valid.map((c) => `    eq(AppUpdateVersion.isValid(${j(c.version)}), true, "valid " + ${j(c.version)});
+    eq(AppUpdateVersion.versionCode(${j(c.version)}), ${c.code}L, "code " + ${j(c.version)});`).join('\n')}
+${versions.invalid.map((v) => `    eq(AppUpdateVersion.isValid(${j(v)}), false, "invalid " + ${j(v)});
+    eq(AppUpdateVersion.versionCode(${j(v)}), -1L, "invalid code " + ${j(v)});`).join('\n')}
+    String[] order = {${versions.order.map(j).join(', ')}};
+    for (int i = 0; i < order.length; i++) {
+      eq(AppUpdateVersion.compare(order[i], order[i]), 0, "equal " + order[i]);
+      for (int k = i + 1; k < order.length; k++) {
+        eq(AppUpdateVersion.compare(order[i], order[k]) < 0, true, order[i] + " < " + order[k]);
+        eq(AppUpdateVersion.compare(order[k], order[i]) > 0, true, order[k] + " > " + order[i]);
+        eq(AppUpdateVersion.versionCode(order[i]) < AppUpdateVersion.versionCode(order[k]), true, "code order " + order[i]);
+      }
+    }
+    eq(AppUpdateVersion.versionCode("20.999.999z") <= Integer.MAX_VALUE, true, "max code fits int");
+    eq(AppUpdateVersion.compare("1.5.8", "1.5.7.1") > 0, true, "legacy fallback compare");
+    eq(AppUpdateVersion.compare(null, "1.5.8") < 0, true, "null is oldest");
+    eq(AppUpdateVersion.compare("", ""), 0, "empty equal");
+    eq(AppUpdateVersion.compare("garbage", null), 0, "garbage vs null");
+    eq(AppUpdateVersion.compare("99999999999999999999999.1", "1") != 0, true, "huge legacy does not throw");
+    String p = ${j(P)};
+    eq(AppUpdateVersion.isMatchingAssetUrl(p, "mobile-v", "1.5.8a", "Freedog-1.5.8a.apk", p + "mobile-v1.5.8a/Freedog-1.5.8a.apk"), true, "exact url");
+    eq(AppUpdateVersion.isMatchingAssetUrl(p, "mobile-v", "1.5.8a", "Freedog-1.5.8a.apk", p + "mobile-v1.5.8/Freedog-1.5.8a.apk"), false, "other tag");
+    eq(AppUpdateVersion.isMatchingAssetUrl(p, "mobile-v", "1.5.8", "Freedog.apk", "https://evil.example/mobile-v1.5.8/Freedog.apk"), false, "other host");
+    eq(AppUpdateVersion.isMatchingAssetUrl(p, "mobile-v", "1.5.8", "a b.apk", p + "mobile-v1.5.8/a b.apk"), false, "unsafe name");
+    eq(AppUpdateVersion.isMatchingAssetUrl(p, "mobile-v", "1.5.8", "../x.apk", p + "mobile-v1.5.8/../x.apk"), false, "path name");
+    eq(AppUpdateVersion.isMatchingAssetUrl(p, "mobile-v", "1.5.8", "x.zip", p + "mobile-v1.5.8/x.zip"), false, "not an apk");
+    eq(AppUpdateVersion.isMatchingAssetUrl(p, "mobile-v", "1.5.8", "x.apk", p + "mobile-v1.5.8/x.apk?y"), false, "query");
+    eq(AppUpdateVersion.isMatchingAssetUrl(p, "mobile-v", "1.05.8", "x.apk", p + "mobile-v1.05.8/x.apk"), false, "bad version");
+    eq(AppUpdateVersion.isMatchingAssetUrl(p, "mobile-v", null, null, null), false, "nulls");
+    if (failures > 0) System.exit(1);
+    System.out.println("app update version (java): ok");
+  }
+}
+`;
 const dir = mkdtempSync(join(tmpdir(), 'mixdog-origin-'));
 try {
   const pkg = join(dir, 'io', 'mixdog', 'app');
@@ -468,6 +512,8 @@ try {
     join(pkg, 'NetworkSwitchTracker.java')
   );
   writeFileSync(join(pkg, 'ReconnectCheck.java'), reconnectSource);
+  cpSync(join(root, 'android/app/src/main/java/io/mixdog/app/AppUpdateVersion.java'), join(pkg, 'AppUpdateVersion.java'));
+  writeFileSync(join(pkg, 'AppUpdateVersionCheck.java'), appUpdateSource);
   execFileSync(
     'javac',
     [
@@ -485,6 +531,8 @@ try {
         'QueueCheck',
         'FileSaveCheck',
         'ReconnectCheck',
+        'AppUpdateVersion',
+        'AppUpdateVersionCheck',
       ].map((n) => join(pkg, `${n}.java`)),
     ],
     { stdio: 'inherit' }
@@ -493,6 +541,7 @@ try {
   execFileSync('java', ['-cp', dir, 'io.mixdog.app.QueueCheck'], { stdio: 'inherit' });
   execFileSync('java', ['-cp', dir, 'io.mixdog.app.FileSaveCheck'], { stdio: 'inherit' });
   execFileSync('java', ['-cp', dir, 'io.mixdog.app.ReconnectCheck'], { stdio: 'inherit' });
+  execFileSync('java', ['-cp', dir, 'io.mixdog.app.AppUpdateVersionCheck'], { stdio: 'inherit' });
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }

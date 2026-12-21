@@ -261,7 +261,10 @@ export function installPageRelayOrigin(text: unknown): string | null {
 }
 
 /** Ordered, deduplicated relay origins to try when redeeming a 6-digit code:
- *  a just-scanned relay hint first, then the build default, then saved PC relays (most recent first). */
+ *  a just-scanned relay hint first, then saved PC relays (most recent first).
+ *  The upstream default relay is only tried when neither exists (fresh phone),
+ *  so a failing own relay never sends the code to it; a build-time injected
+ *  relay is the user's own and stays as a last fallback. */
 export function codeRelayOrigins(book: HostBook, hintOrigin?: string | null): string[] {
   const out: string[] = [];
   const add = (candidate: unknown): void => {
@@ -270,8 +273,9 @@ export function codeRelayOrigins(book: HostBook, hintOrigin?: string | null): st
     if (origin && !out.includes(origin)) out.push(origin);
   };
   add(hintOrigin);
-  add(DEFAULT_RELAY_ORIGIN);
   for (const host of book.hosts) add(host.url);
+  const injected = typeof __MIXDOG_RELAY_ORIGIN__ === 'string' && __MIXDOG_RELAY_ORIGIN__ !== '';
+  if (out.length === 0 || injected) add(DEFAULT_RELAY_ORIGIN);
   return out;
 }
 

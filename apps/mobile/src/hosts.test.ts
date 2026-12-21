@@ -188,15 +188,18 @@ test('installPageRelayOrigin accepts https and loopback /app or /connect URLs on
   assert.equal(installPageRelayOrigin('https://custom.relay.example/other'), null);
 });
 
-test('codeRelayOrigins prioritizes hint, default relay, and saved hosts up to max 3', () => {
+test('codeRelayOrigins tries the hint, then saved hosts, never the upstream default when a trusted relay exists', () => {
   let book = rememberHost(emptyHostBook(), { url: `https://old.example/d/${DEVICE}/`, deviceId: DEVICE }, 1, 'Old');
   book = rememberHost(book, { url: `https://new.example/d/${OTHER}/`, deviceId: OTHER }, 2, 'New');
   assert.deepEqual(codeRelayOrigins(book, 'https://hint.example'), [
     'https://hint.example',
-    DEFAULT_RELAY_ORIGIN,
     'https://new.example',
+    'https://old.example',
   ]);
-  assert.deepEqual(codeRelayOrigins(book, null), [DEFAULT_RELAY_ORIGIN, 'https://new.example', 'https://old.example']);
+  assert.deepEqual(codeRelayOrigins(book, null), ['https://new.example', 'https://old.example']);
+  assert.deepEqual(codeRelayOrigins(emptyHostBook(), 'https://hint.example'), ['https://hint.example']);
+  assert.deepEqual(codeRelayOrigins(emptyHostBook(), null), [DEFAULT_RELAY_ORIGIN]);
+  assert.deepEqual(codeRelayOrigins(emptyHostBook(), 'http://not-allowed.example'), [DEFAULT_RELAY_ORIGIN]);
 });
 
 test('redeemCodeAt falls back to secondary relay and ranks failure reasons', async () => {

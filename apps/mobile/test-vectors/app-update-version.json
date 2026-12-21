@@ -1,0 +1,41 @@
+{
+  "valid": [
+    { "version": "0.0.1", "code": 100 },
+    { "version": "1.5.7", "code": 100500700 },
+    { "version": "1.5.8", "code": 100500800 },
+    { "version": "1.5.8a", "code": 100500801 },
+    { "version": "1.5.8b", "code": 100500802 },
+    { "version": "1.5.8z", "code": 100500826 },
+    { "version": "1.5.9", "code": 100500900 },
+    { "version": "1.5.9a", "code": 100500901 },
+    { "version": "1.10.0", "code": 101000000 },
+    { "version": "0.1.0", "code": 100000 },
+    { "version": "20.999.999", "code": 2099999900 },
+    { "version": "20.999.999z", "code": 2099999926 }
+  ],
+  "invalid": [
+    "01.0.0", "1.05.8", "1.5.08", "00.1.0", "1.5.8A", "1.5.8aa", "1.5", "1.5.8.1", "21.0.0", "1.1000.0", "1.5.1000",
+    "0.0.0", "0.0.0a", "", " ", " 1.5.8", "1.5.8 ", "v1.5.8", "1.5.8-a", "1..8", "a.b.c", "1.5.8\n", "１.5.8", null
+  ],
+  "order": ["0.0.1", "1.5.7", "1.5.8", "1.5.8a", "1.5.8b", "1.5.8z", "1.5.9", "1.5.9a", "1.10.0", "20.999.999z"],
+  "resolve": [
+    { "base": "1.5.8", "existing": [], "expected": "1.5.8" },
+    { "base": "1.5.8", "existing": ["1.5.7"], "expected": "1.5.8" },
+    { "base": "1.5.8", "existing": ["1.5.7", "1.5.8"], "expected": "1.5.8a" },
+    { "base": "1.5.8", "existing": ["1.5.8", "1.5.8a"], "expected": "1.5.8b" },
+    { "base": "1.5.8", "existing": ["1.5.8", "1.5.8a", "1.5.8c"], "expected": "1.5.8d" },
+    { "base": "1.5.8", "existing": ["1.5.8z"], "expected": null },
+    { "base": "1.5.8", "existing": ["1.5.9"], "expected": null },
+    { "base": "1.5.8", "existing": ["1.5.7", "legacy", "1.5"], "expected": "1.5.8" },
+    { "base": "1.5.8a", "existing": [], "expected": null },
+    { "base": "bad", "existing": [], "expected": null }
+  ],
+  "requested": [
+    { "version": "1.5.8", "existing": ["1.5.7"], "ok": true },
+    { "version": "1.5.8b", "existing": ["1.5.8"], "ok": true },
+    { "version": "1.5.8", "existing": ["1.5.8"], "ok": false },
+    { "version": "1.5.8a", "existing": ["1.5.8b"], "ok": false },
+    { "version": "1.5.7", "existing": ["1.5.8"], "ok": false },
+    { "version": "1.5.8A", "existing": [], "ok": false }
+  ]
+}

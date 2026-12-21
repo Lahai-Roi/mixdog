@@ -1503,6 +1503,163 @@ test('choosing a block again shows its failed read, not the text cached from bef
   await unmount();
 });
 
+test('a further change elsewhere while the reload prompt is open offers the newest text, and the save names it', async () => {
+  const calls = [];
+  const state = { contentRevision: 'mlc-1', body: 'Core saved.' };
+  const { host, type, click, setList, unmount } = await mount({
+    run: changingRun(calls, state),
+    list: withContent('mlc-1'),
+  });
+  await type(host.querySelector('.harness-draft textarea'), DRAFT);
+  Object.assign(state, { contentRevision: 'mlc-2', body: 'Second change.' });
+  await setList(withContent('mlc-2'));
+  await settle();
+  assert.match(host.textContent, /This block was changed elsewhere while you had a draft/);
+
+  Object.assign(state, { contentRevision: 'mlc-3', body: 'Third change.' });
+  await setList(withContent('mlc-3'));
+  await settle();
+  assert.equal(ruleReads(calls, 'my-lite/shared/00-core'), 3, 'the newer content is read under the open prompt');
+  assert.match(host.textContent, /This block was changed elsewhere while you had a draft/);
+  assert.equal(host.querySelector('.harness-draft textarea').value, DRAFT, 'the draft is kept');
+  assert.equal(button(host, 'Save').disabled, true);
+
+  await click(button(host, 'Reload saved text'));
+  await settle();
+  assert.equal(host.querySelector('.harness-draft textarea').value, 'Third change.');
+  assert.equal(ruleReads(calls, 'my-lite/shared/00-core'), 3, 'the reloaded text is known to be the latest');
+  await type(host.querySelector('.harness-draft textarea'), DRAFT);
+  await click(button(host, 'Save'));
+  assert.deepEqual(calls.at(-1), [
+    'saveInstructionFile',
+    [{ group: 'rule', id: 'my-lite/shared/00-core', body: DRAFT, expectedRevision: 'my-lite/shared/00-core@mlc-3' }],
+  ]);
+  await unmount();
+});
+
+test('a change landing while the re-read for an earlier one is under way is read again, never taken as read', async () => {
+  const calls = [];
+  const state = { contentRevision: 'mlc-1', body: 'Core saved.' };
+  let gate;
+  const read = changingRun(calls, state);
+  const run = async (capability, args) => {
+    if (capability !== 'getInstructionFile' || args[0] !== 'rule' || !gate) return read(capability, args);
+    const answer = await read(capability, args);
+    return gate.promise.then(() => answer);
+  };
+  const { host, type, click, setList, unmount } = await mount({ run, list: withContent('mlc-1') });
+  await type(host.querySelector('.harness-draft textarea'), DRAFT);
+  gate = deferred();
+  Object.assign(state, { contentRevision: 'mlc-2', body: 'Second change.' });
+  await setList(withContent('mlc-2'));
+  assert.match(host.textContent, /Refreshing…/);
+
+  Object.assign(state, { contentRevision: 'mlc-3', body: 'Third change.' });
+  await setList(withContent('mlc-3'));
+  const second = gate;
+  gate = undefined;
+  await act(async () => second.resolve());
+  await settle();
+  assert.equal(ruleReads(calls, 'my-lite/shared/00-core'), 3, 'the answer read under mlc-2 does not stand for mlc-3');
+  await click(button(host, 'Reload saved text'));
+  assert.equal(host.querySelector('.harness-draft textarea').value, 'Third change.');
+  await unmount();
+});
+
+test('choosing a block again after a failed read shows neither its discarded draft nor its earlier text', async () => {
+  const confirms = [];
+  const failing = new Set();
+  let gate;
+  const run = fixtureRun([], {
+    getInstructionFile: (args) => {
+      if (args[0] === 'harness') return presetAnswer(args[1]);
+      if (failing.has(args[1])) throw new Error(`boom ${args[1]}`);
+      if (gate && args[1] === 'my-lite/shared/00-core') return gate.promise;
+      return ruleAnswer(args[1]);
+    },
+  });
+  const { host, click, type, unmount } = await mount({
+    run,
+    confirm: (options) => {
+      confirms.push(options);
+      return options.onConfirm();
+    },
+  });
+  const preview = () => host.querySelector('.harness-draft-preview').textContent;
+  await type(host.querySelector('.harness-draft textarea'), DRAFT);
+  assert.match(preview(), /My draft\./);
+
+  failing.add('my-lite/shared/10-boundaries');
+  failing.add('my-lite/shared/00-core');
+  await click(treeItem(host, '10-boundaries'));
+  await settle();
+  assert.equal(confirms.length, 1, 'the draft is discarded on leaving the block');
+  assert.match(host.querySelector('.harness-pane--editor').textContent, /Could not read this block: boom/);
+  assert.doesNotMatch(preview(), /My draft\./);
+
+  failing.delete('my-lite/shared/00-core');
+  gate = deferred();
+  await click(treeItem(host, '00-core'));
+  assert.equal(confirms.length, 1, 'no unsaved draft is left to discard');
+  assert.equal(host.querySelector('.harness-pane--editor textarea'), null, 'the discarded draft does not come back');
+  assert.doesNotMatch(preview(), /My draft\./);
+
+  const failed = gate;
+  gate = undefined;
+  await act(async () => failed.reject(new Error('boom again')));
+  await settle();
+  assert.match(host.querySelector('.harness-pane--editor').textContent, /Could not read this block: boom again/);
+  assert.doesNotMatch(preview(), /My draft\.|Core saved\./, 'no text from before the failed read is previewed');
+  assert.match(preview(), /Could not read shared\/00-core/);
+
+  await click(button(host.querySelector('.harness-pane--editor'), 'Retry'));
+  await settle();
+  assert.equal(host.querySelector('.harness-draft textarea').value, 'Core saved.\n<!-- tools: explore -->');
+  assert.match(preview(), /Core saved\./);
+  assert.doesNotMatch(preview(), /My draft\.|Could not read shared\/00-core/);
+  await unmount();
+});
+
+test('a failed editor read hides a previously cached draft-preview body for that block until retry succeeds', async () => {
+  const failing = new Set();
+  const run = fixtureRun([], {
+    getInstructionFile: (args) => {
+      if (args[0] === 'harness') return presetAnswer(args[1]);
+      if (failing.has(args[1])) throw new Error(`boom ${args[1]}`);
+      return ruleAnswer(args[1]);
+    },
+  });
+  const { host, click, type, unmount } = await mount({
+    run,
+    confirm: (options) => options.onConfirm(),
+  });
+  const preview = () => host.querySelector('.harness-draft-preview').textContent;
+  await type(host.querySelector('.harness-draft textarea'), DRAFT);
+  assert.match(preview(), /My draft\./);
+
+  // Switch to another block while 00-core is still readable so the Draft preview caches 00-core's saved body.
+  await click(treeItem(host, '10-boundaries'));
+  await settle();
+  assert.match(preview(), /Core saved\./, '00-core saved body is cached by the draft preview');
+  assert.doesNotMatch(preview(), /My draft\./);
+
+  // Returning to 00-core when its editor read fails must drop that cached body and report it unread.
+  failing.add('my-lite/shared/00-core');
+  await click(treeItem(host, '00-core'));
+  await settle();
+  assert.match(host.querySelector('.harness-pane--editor').textContent, /Could not read this block: boom/);
+  assert.doesNotMatch(preview(), /My draft\.|Core saved\./, 'cached saved text is not shown after a failed read');
+  assert.match(preview(), /Could not read shared\/00-core/);
+
+  // Retrying from the preview recovers the failed selected block too.
+  failing.delete('my-lite/shared/00-core');
+  await click(button(host.querySelector('.harness-draft-preview'), 'Retry'));
+  await settle();
+  assert.equal(host.querySelector('.harness-draft textarea').value, 'Core saved.\n<!-- tools: explore -->');
+  assert.match(preview(), /Core saved\./);
+  assert.doesNotMatch(preview(), /Could not read shared\/00-core/);
+  await unmount();
+});
 test('a reset refused by the core is explained; the built-in text is named for an overridden block', async () => {
   const confirms = [];
   const notices = [];

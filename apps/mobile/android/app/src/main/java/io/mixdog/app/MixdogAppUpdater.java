@@ -34,7 +34,6 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.regex.Pattern;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -44,8 +43,9 @@ import org.json.JSONObject;
  * asset on `mobile-v*` tags. This class looks the release up (same selection as
  * the old JS check), downloads it with the system DownloadManager into the
  * app-specific `updates/` folder, verifies it (size, SHA-256 when GitHub
- * published one, package name, higher versionCode, same signing certificates)
- * and hands it to the system package installer. The download URL only ever
+ * published one, package name, versionName/versionCode equal to the tag's,
+ * higher versionCode, same signing certificates) and hands it to the system
+ * package installer. The download URL only ever
  * comes from the release lookup here, never from the web page. State is
  * persisted, so a download survives process death; every change calls
  * `onChange` (the web app listens for `mixdognativeupdate`).
@@ -67,13 +67,12 @@ final class MixdogAppUpdater {
   private static final String DOWNLOAD_PREFIX = "https://github.com/Lahai-Roi/mixdog/releases/download/";
   private static final String TAG_PREFIX = "mobile-v";
   private static final String UPDATES_DIR = "updates";
-  // The relay (same default origin as the desktop) names the newest published
-  // version; GitHub's 60/h anonymous limit is only touched when that is newer
-  // than the installed app, or as a once-an-hour fallback if the relay is down.
-  private static final String RELAY_LATEST = "https://192-255-139-161.sslip.io/app/latest.json";
-  private static final String GITHUB_CHECK = "github_check";
+  // GitHub asked to back off (rate limit): no GitHub call before this time.
+  private static final String RATE_LIMIT_UNTIL = "rate_limit_until";
+  // A stored backoff further away than this is a clock jump and is ignored.
+  private static final long MAX_BACKOFF_MS = 60L * 60 * 1000;
+  private static final long MIN_BACKOFF_MS = 60L * 1000;
   private static final long CHECK_INTERVAL_MS = 10L * 60 * 1000;
-  private static final long GITHUB_FALLBACK_MS = 60L * 60 * 1000;
   // Progress reaches the web app at most ~4 times a second.
   private static final long POLL_MS = 250;
   private static final int MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
@@ -109,13 +108,23 @@ final class MixdogAppUpdater {
       return new JSONObject().put("version", version).put("url", url).put("size", size).put("digest", digest);
     }
 
+    /** The persisted release, or null when missing or not a canonical version. */
     static Release fromJson(String json) {
       try {
         JSONObject o = new JSONObject(json);
-        return new Release(o.getString("version"), o.getString("url"), o.optLong("size", 0), o.optString("digest", ""));
+        String version = o.getString("version");
+        if (!AppUpdateVersion.isValid(version)) return null;
+        return new Release(version, o.getString("url"), o.optLong("size", 0), o.optString("digest", ""));
       } catch (JSONException e) {
         return null;
       }
+    }
+  }
+
+  /** GitHub refused for rate limiting; a background check skips quietly. */
+  static final class RateLimited extends IOException {
+    RateLimited() {
+      super("rate limited");
     }
   }
 
@@ -151,14 +160,19 @@ final class MixdogAppUpdater {
     this.installed = installedVersionName();
     SharedPreferences prefs = prefs();
     available = Release.fromJson(prefs.getString(AVAILABLE, ""));
-    if (available != null && compareVersions(available.version, installed) <= 0) {
+    if (available == null || AppUpdateVersion.compare(available.version, installed) <= 0) {
       available = null;
       prefs.edit().remove(AVAILABLE).apply();
     }
     target = Release.fromJson(prefs.getString(TARGET, ""));
     downloadId = prefs.getLong(DOWNLOAD_ID, -1);
-    // The update was installed (or a newer build sideloaded): nothing to resume.
-    if (target != null && (downloadId < 0 || compareVersions(target.version, installed) <= 0)) dropDownload();
+    // The update was installed (or a newer build sideloaded), or the stored
+    // target is unreadable: nothing to resume.
+    if (target == null
+        ? downloadId >= 0 || prefs.contains(TARGET)
+        : downloadId < 0 || AppUpdateVersion.compare(target.version, installed) <= 0) {
+      dropDownload();
+    }
     if (target != null) {
       auto = prefs.getBoolean(AUTO, false);
       status = "downloading";
@@ -221,7 +235,7 @@ final class MixdogAppUpdater {
     try {
       DownloadManager.Request request =
           new DownloadManager.Request(Uri.parse(available.url))
-              .setTitle("Mixdog " + available.version)
+              .setTitle("Freedog " + available.version)
               .setMimeType(FileSaveSessions.APK_MIME)
               .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE)
               .setDestinationInExternalFilesDir(context, null, UPDATES_DIR + "/" + fileName(available.version));
@@ -421,24 +435,31 @@ final class MixdogAppUpdater {
     WORK.execute(
         () -> {
           Release found = null;
-          boolean ok = true;
+          int result = LOOKUP_OK;
           try {
             found = lookup();
+          } catch (RateLimited e) {
+            result = LOOKUP_RATE_LIMITED;
           } catch (Exception e) {
-            ok = false;
+            result = LOOKUP_FAILED;
           }
           LOOKUP_RUNNING.set(false);
           MixdogAppUpdater latest = ACTIVE.get();
-          if (latest != null) latest.finishLookup(found, ok);
+          if (latest != null) latest.finishLookup(found, result);
         });
   }
 
-  private synchronized void finishLookup(Release found, boolean ok) {
+  private static final int LOOKUP_OK = 0;
+  private static final int LOOKUP_FAILED = 1;
+  private static final int LOOKUP_RATE_LIMITED = 2;
+
+  private synchronized void finishLookup(Release found, int result) {
     if (closed) return;
     if (target != null || "ready".equals(status) || "installing".equals(status) || "needs-permission".equals(status)) {
       return; // a download took over meanwhile
     }
-    if (!ok) {
+    if (result == LOOKUP_RATE_LIMITED && !"checking".equals(status)) return;
+    if (result != LOOKUP_OK) {
       // A background lookup that fails keeps the status (a manual one reports
       // it) but is recorded for `state()`.
       lastCheckError = "network";
@@ -478,99 +499,64 @@ final class MixdogAppUpdater {
     }
   }
 
-  /**
-   * The relay is asked every interval (it is not rate limited); GitHub only when
-   * the relay reports a newer version, or, with the relay unreachable, at most
-   * once per GITHUB_FALLBACK_MS. The relay answer is only a hint: the release
-   * itself still comes from the GitHub lookup and is verified as before.
-   */
+  /** GitHub directly (the foreground throttle and manual checks bound the call rate), unless GitHub asked to back off. */
   private Release lookup() throws Exception {
-    String relayVersion = null; // null = relay unavailable
-    try {
-      relayVersion = relayLatestVersion();
-    } catch (Exception e) {
-      // Unreachable, 404 (old relay or no release known), any non-200 or a bad body.
-    }
-    switch (planLookup(relayVersion, installed, System.currentTimeMillis(), prefs().getLong(GITHUB_CHECK, 0))) {
-      case PLAN_GITHUB:
-        return githubLookup();
-      case PLAN_UP_TO_DATE:
-        return null;
-      default:
-        throw new IOException("relay unavailable, GitHub fallback not due");
-    }
-  }
-
-  private static final int PLAN_UP_TO_DATE = 0;
-  private static final int PLAN_GITHUB = 1;
-  private static final int PLAN_SKIP = 2;
-
-  /**
-   * What a lookup does. relayVersion is the version from a valid 200 relay
-   * answer, or null when the relay is unavailable (unreachable, 404, any other
-   * non-200, malformed body).
-   *  - valid answer, not newer than installed -> PLAN_UP_TO_DATE (no GitHub call)
-   *  - valid answer, newer                    -> PLAN_GITHUB
-   *  - unavailable, last GitHub call >= 1 h ago (or clock went back) -> PLAN_GITHUB
-   *  - unavailable, last GitHub call < 1 h ago -> PLAN_SKIP (counts as a failed check)
-   */
-  static int planLookup(String relayVersion, String installedVersion, long now, long lastGithubCheck) {
-    if (relayVersion != null) {
-      return compareVersions(relayVersion, installedVersion) > 0 ? PLAN_GITHUB : PLAN_UP_TO_DATE;
-    }
-    boolean recent = now >= lastGithubCheck && now - lastGithubCheck < GITHUB_FALLBACK_MS;
-    return recent ? PLAN_SKIP : PLAN_GITHUB;
-  }
-
-  /** The version from a valid 200 relay answer; throws on anything else (404 included) so the caller treats the relay as unavailable. */
-  private String relayLatestVersion() throws Exception {
-    HttpURLConnection connection = (HttpURLConnection) new URL(RELAY_LATEST).openConnection();
-    try {
-      connection.setInstanceFollowRedirects(false);
-      connection.setConnectTimeout(10_000);
-      connection.setReadTimeout(15_000);
-      connection.setRequestProperty("Accept", "application/json");
-      connection.setRequestProperty("User-Agent", "MixdogApp/" + installed);
-      int code = connection.getResponseCode();
-      if (code != 200) throw new IOException("HTTP " + code);
-      String version = parseRelayLatest(readBody(connection));
-      if (version == null) throw new IOException("bad relay answer");
-      return version;
-    } finally {
-      connection.disconnect();
-    }
-  }
-
-  /** The version of a well-formed relay answer (version matches the strict APK url), else null. */
-  static String parseRelayLatest(String json) {
-    try {
-      JSONObject o = new JSONObject(json);
-      String version = o.optString("version", "");
-      String url = o.optString("url", "");
-      if (!version.matches("\\d+\\.\\d+\\.\\d+")) return null;
-      if (!url.matches(
-          Pattern.quote(DOWNLOAD_PREFIX + TAG_PREFIX + version + "/") + "[A-Za-z0-9_.-]+\\.apk")) {
-        return null;
-      }
-      return version;
-    } catch (JSONException e) {
-      return null;
-    }
-  }
-
-  private Release githubLookup() throws Exception {
-    prefs().edit().putLong(GITHUB_CHECK, System.currentTimeMillis()).commit();
+    long now = System.currentTimeMillis();
+    if (backoffActive(prefs().getLong(RATE_LIMIT_UNTIL, 0), now)) throw new RateLimited();
     HttpURLConnection connection = (HttpURLConnection) new URL(RELEASES_API).openConnection();
     try {
       connection.setConnectTimeout(10_000);
       connection.setReadTimeout(15_000);
       connection.setRequestProperty("Accept", "application/vnd.github+json");
-      connection.setRequestProperty("User-Agent", "MixdogApp/" + installed);
-      if (connection.getResponseCode() != 200) throw new IOException("HTTP " + connection.getResponseCode());
+      connection.setRequestProperty("User-Agent", "FreedogApp/" + installed);
+      int code = connection.getResponseCode();
+      long until =
+          backoffUntil(
+              code,
+              connection.getHeaderField("Retry-After"),
+              connection.getHeaderField("X-RateLimit-Remaining"),
+              connection.getHeaderField("X-RateLimit-Reset"),
+              System.currentTimeMillis());
+      if (until > 0) prefs().edit().putLong(RATE_LIMIT_UNTIL, until).apply();
+      if (code != 200) {
+        if (until > 0) throw new RateLimited();
+        throw new IOException("HTTP " + code);
+      }
       return pick(new JSONArray(readBody(connection)), installed);
     } finally {
       connection.disconnect();
     }
+  }
+
+  /** A stored backoff applies while it is in the future and not implausibly far (clock moved back). */
+  static boolean backoffActive(long until, long now) {
+    return until > now && until - now <= MAX_BACKOFF_MS;
+  }
+
+  /**
+   * When GitHub said to stop: `Retry-After` seconds (on 403/429), or the
+   * `X-RateLimit-Reset` epoch when `X-RateLimit-Remaining` is 0; bounded to
+   * [MIN_BACKOFF_MS, MAX_BACKOFF_MS] from now. 0 = no backoff.
+   */
+  static long backoffUntil(int code, String retryAfter, String remaining, String reset, long now) {
+    long wait = -1;
+    if ((code == 403 || code == 429) && retryAfter != null) {
+      try {
+        wait = Long.parseLong(retryAfter.trim()) * 1000;
+      } catch (NumberFormatException e) {
+        wait = -1;
+      }
+    }
+    if (wait < 0 && remaining != null && "0".equals(remaining.trim())) {
+      try {
+        wait = Long.parseLong(reset == null ? "" : reset.trim()) * 1000 - now;
+      } catch (NumberFormatException e) {
+        wait = MAX_BACKOFF_MS;
+      }
+    }
+    if (wait < 0 && (code == 403 || code == 429)) wait = MIN_BACKOFF_MS;
+    if (wait < 0) return 0;
+    return now + Math.max(MIN_BACKOFF_MS, Math.min(MAX_BACKOFF_MS, wait));
   }
 
   private static String readBody(HttpURLConnection connection) throws IOException {
@@ -586,7 +572,7 @@ final class MixdogAppUpdater {
     }
   }
 
-  /** The newest published `mobile-v*` release with a GitHub-hosted APK that is newer than the installed version. */
+  /** The newest published canonical `mobile-v*` release with an exactly named GitHub-hosted APK that is newer than the installed version. */
   static Release pick(JSONArray releases, String installedVersion) {
     Release best = null;
     for (int i = 0; i < releases.length(); i++) {
@@ -595,20 +581,24 @@ final class MixdogAppUpdater {
       String tag = release.optString("tag_name", "");
       if (!tag.startsWith(TAG_PREFIX)) continue;
       String version = tag.substring(TAG_PREFIX.length());
-      if (!version.matches("\\d+(\\.\\d+)*")) continue;
+      if (!AppUpdateVersion.isValid(version)) continue;
       JSONObject apk = null;
       JSONArray assets = release.optJSONArray("assets");
       for (int j = 0; assets != null && j < assets.length() && apk == null; j++) {
         JSONObject asset = assets.optJSONObject(j);
         if (asset != null
-            && asset.optString("name", "").endsWith(".apk")
-            && asset.optString("browser_download_url", "").startsWith(DOWNLOAD_PREFIX)) {
+            && AppUpdateVersion.isMatchingAssetUrl(
+                DOWNLOAD_PREFIX,
+                TAG_PREFIX,
+                version,
+                asset.optString("name", ""),
+                asset.optString("browser_download_url", ""))) {
           apk = asset;
         }
       }
       if (apk == null) continue;
-      if (compareVersions(version, installedVersion) <= 0) continue;
-      if (best != null && compareVersions(version, best.version) <= 0) continue;
+      if (AppUpdateVersion.compare(version, installedVersion) <= 0) continue;
+      if (best != null && AppUpdateVersion.compare(version, best.version) <= 0) continue;
       String digest = apk.optString("digest", "");
       best =
           new Release(
@@ -620,28 +610,23 @@ final class MixdogAppUpdater {
     return best;
   }
 
-  /** Numeric dotted compare; a non-numeric or missing part counts as 0. */
-  static int compareVersions(String left, String right) {
-    String[] a = left.split("\\.");
-    String[] b = right.split("\\.");
-    for (int i = 0; i < Math.max(a.length, b.length); i++) {
-      long x = i < a.length ? leadingNumber(a[i]) : 0;
-      long y = i < b.length ? leadingNumber(b[i]) : 0;
-      if (x != y) return x < y ? -1 : 1;
-    }
-    return 0;
-  }
-
-  private static long leadingNumber(String part) {
-    int end = 0;
-    while (end < part.length() && end < 18 && part.charAt(end) >= '0' && part.charAt(end) <= '9') end++;
-    return end == 0 ? 0 : Long.parseLong(part.substring(0, end));
-  }
-
   // ---- download ----
 
   private static String fileName(String version) {
+    return "freedog-" + version + ".apk";
+  }
+
+  /** Name of an APK enqueued before the Freedog rename; only already-persisted downloads can still use it. */
+  private static String legacyFileName(String version) {
     return "mixdog-" + version + ".apk";
+  }
+
+  /** The downloaded APK for `version`: the current name, or a pre-rename download still on disk. */
+  private static File downloadedFile(File dir, String version) {
+    File file = new File(dir, fileName(version));
+    if (file.isFile()) return file;
+    File legacy = new File(dir, legacyFileName(version));
+    return legacy.isFile() ? legacy : file;
   }
 
   private File updatesDir() {
@@ -676,7 +661,10 @@ final class MixdogAppUpdater {
     File[] files = dir == null ? null : dir.listFiles();
     if (files == null) return;
     for (File file : files) {
-      if (keepVersion == null || !file.getName().equals(fileName(keepVersion))) file.delete();
+      boolean keep =
+          keepVersion != null
+              && (file.getName().equals(fileName(keepVersion)) || file.getName().equals(legacyFileName(keepVersion)));
+      if (!keep) file.delete();
     }
   }
 
@@ -750,7 +738,8 @@ final class MixdogAppUpdater {
       if (closed || generation != pollGeneration) return;
       release = target;
     }
-    boolean ok = release != null && verify(release, new File(updatesDir(), fileName(release.version)));
+    File dir = updatesDir();
+    boolean ok = release != null && dir != null && verify(release, downloadedFile(dir, release.version));
     synchronized (this) {
       if (closed || generation != pollGeneration || !"downloading".equals(status)) return;
       if (ok) {
@@ -770,7 +759,7 @@ final class MixdogAppUpdater {
 
   private void installNow(Release release) {
     File dir = updatesDir();
-    File file = release == null || dir == null ? null : new File(dir, fileName(release.version));
+    File file = release == null || dir == null ? null : downloadedFile(dir, release.version);
     // Checked again right before install: the file sits in storage other apps
     // may write to on older releases.
     boolean ok = file != null && verify(release, file);
@@ -826,8 +815,12 @@ final class MixdogAppUpdater {
               : PackageManager.GET_SIGNATURES;
       PackageInfo archive = packages.getPackageArchiveInfo(file.getAbsolutePath(), flags);
       if (archive == null || !context.getPackageName().equals(archive.packageName)) return false;
+      if (!release.version.equals(archive.versionName)) return false;
+      long expectedCode = AppUpdateVersion.versionCode(release.version);
+      long archiveCode = PackageInfoCompat.getLongVersionCode(archive);
+      if (expectedCode <= 0 || archiveCode != expectedCode) return false;
       PackageInfo current = packages.getPackageInfo(context.getPackageName(), flags);
-      if (PackageInfoCompat.getLongVersionCode(archive) <= PackageInfoCompat.getLongVersionCode(current)) {
+      if (archiveCode <= PackageInfoCompat.getLongVersionCode(current)) {
         return false;
       }
       Set<Signature> signers = signers(archive);
