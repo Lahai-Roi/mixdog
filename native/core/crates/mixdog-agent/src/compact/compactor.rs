@@ -516,11 +516,16 @@ impl Compactor for FreshCompactor {
     }
 
     fn can_prepare_summary(&self) -> Result<(), &'static str> {
+        let summary = self.summary.as_ref().map_or(Err(crate::env::SWAP_UNSUPPORTED), |summary| summary.can_prepare());
+        // A custom mode is told first: it refuses a held summary however the replay is planned.
+        if summary == Err(crate::env::CUSTOM_MODE) {
+            return summary;
+        }
         // A byte-limited replay is planned whole: a held summary could not be swapped in.
         if antigravity_fresh_replay_limit(self.parts.replay_meter(&CompactTrigger::Auto).replay_owner.as_str()).is_some() {
             return Err(crate::env::SWAP_UNSUPPORTED);
         }
-        self.summary.as_ref().map_or(Err(crate::env::SWAP_UNSUPPORTED), |summary| summary.can_prepare())
+        summary
     }
 
     fn pin_summary(&self) -> Option<Arc<dyn Compactor>> {
@@ -536,6 +541,10 @@ impl Compactor for FreshCompactor {
     /// The held summary over the conversation before its anchor, laid out as a compaction then would have been, with the
     /// messages since kept verbatim after it. A byte-limited replay is planned whole, so compacts as usual.
     async fn compact_prepared(&self, request: CompactRequest<'_>, prepared: &super::prep::PreparedSummary) -> Result<CompactOutput, CompactError> {
+        // A custom mode's summary is its route's own: one held was written by another model.
+        if !crate::env::adopts_prepared(self) {
+            return Err(CompactError::Failed(crate::env::CUSTOM_MODE.to_owned()));
+        }
         let meter = self.parts.replay_meter(&request.trigger);
         if antigravity_fresh_replay_limit(meter.replay_owner.as_str()).is_some() || prepared.anchor > request.messages.len() {
             return Err(CompactError::Failed(crate::env::SWAP_UNSUPPORTED.to_owned()));
@@ -688,6 +697,11 @@ impl HandoffSource for PlannedHandoff {
     fn can_prepare(&self) -> Result<(), &'static str> {
         if self.config.mode == SummaryMode::Maintainer {
             return Err("maintainer_mode");
+        }
+        // A background summary forks the conversation's own cached request, so its own model would write it, not the route
+        // a custom mode names.
+        if self.config.mode == SummaryMode::Custom {
+            return Err(crate::env::CUSTOM_MODE);
         }
         // A route whose requests leave no forkable cached request.
         if self.fork.request().is_none() {

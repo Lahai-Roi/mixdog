@@ -711,6 +711,15 @@ impl Run {
             boundary_tokens: policy.boundary_tokens,
             target_budget_tokens: budget,
         };
+        // A pass with no held summary writes its own: a background one still being written ends first (an overflow or media
+        // pass takes none, and one switched off may still be ending), so the session never has two summary requests in
+        // flight. A held summary's swap already waited for every one stopped.
+        if prepared.is_none()
+            && let Some(prep) = compactor.summary_prep()
+        {
+            or_cancelled(&self.cancel, prep.stop_writing(self.config.thread_id.as_str(), "foreground_compaction")).await.ok_or(AgentError::Aborted)?;
+            self.bill_prepared(&prep);
+        }
         let spent = SummarySpendLog::default();
         let request = || CompactRequest {
             messages: &self.messages,
@@ -737,7 +746,10 @@ impl Run {
         }
         let outcome = match outcome {
             Some(outcome) => outcome,
-            None => or_cancelled(&self.cancel, compactor.compact(request())).await,
+            None => match compactor.summary_prep() {
+                Some(prep) => or_cancelled(&self.cancel, prep.run_exclusive(compactor.compact(request()))).await,
+                None => or_cancelled(&self.cancel, compactor.compact(request())).await,
+            },
         };
         self.summaries.extend(summary_spends(&spent, &outcome));
         let output = match outcome.ok_or(AgentError::Aborted)? {
@@ -941,6 +953,12 @@ impl Run {
     async fn take_prepared(&mut self, compactor: &dyn Compactor, budget: u64) -> Result<Option<crate::compact::prep::PreparedSummary>, AgentError> {
         let Some(prep) = compactor.summary_prep() else { return Ok(None) };
         if !self.precompute_on(&prep) {
+            return Ok(None);
+        }
+        // A custom mode takes no summary another model wrote: a held one is let go, and one being written ends first.
+        if !crate::env::adopts_prepared(compactor) {
+            or_cancelled(&self.cancel, prep.stop_all(self.config.thread_id.as_str(), crate::env::CUSTOM_MODE)).await.ok_or(AgentError::Aborted)?;
+            self.bill_prepared(&prep);
             return Ok(None);
         }
         let provider = self.provider.id().as_str().to_owned();

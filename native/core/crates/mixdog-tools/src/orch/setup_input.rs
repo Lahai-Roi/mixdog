@@ -243,6 +243,22 @@ mod tests {
         assert!(validate(&json!({"action": "set_route", "route": {"account": 3}}), &def["inputSchema"]).is_err());
     }
 
+    /// The custom summary mode and its route are compaction settings the tool takes; a route is cleared with null.
+    #[test]
+    fn a_custom_summary_mode_and_its_route_are_accepted() {
+        let def: Value = serde_json::from_str(include_str!("defs/setup.json")).unwrap();
+        for compaction in [
+            json!({"summaryMode": "custom", "summaryRoute": {"provider": "gemini", "model": "gemini-helium", "effort": "high"}}),
+            json!({"summaryRoute": {"provider": "gemini", "model": "gemini-helium", "effort": null}}),
+            json!({"summaryMode": "smart", "summaryRoute": null}),
+        ] {
+            assert!(validate(&json!({"action": "set_compaction", "compaction": compaction}), &def["inputSchema"]).is_ok(), "{compaction}");
+        }
+        for compaction in [json!({"summaryRoute": {"provider": "gemini"}}), json!({"summaryRoute": {"provider": "p", "model": "m", "fast": true}})] {
+            assert!(validate(&json!({"action": "set_compaction", "compaction": compaction}), &def["inputSchema"]).is_err(), "{compaction}");
+        }
+    }
+
     #[test]
     fn every_action_in_setup_fields_validates_with_minimal_arguments_against_reduced_schema() {
         let def: Value = serde_json::from_str(include_str!("defs/setup.json")).unwrap();

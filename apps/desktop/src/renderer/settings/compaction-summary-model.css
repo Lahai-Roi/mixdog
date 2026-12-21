@@ -1,0 +1,51 @@
+/* The custom compaction model picker reads as the settings select above it:
+   the same 32px plate across the value column, label clipped, chevron right. */
+.compaction-summary-route-row .settings-row-control > .route-editor {
+  width: 100%;
+  min-width: 0;
+}
+.compaction-summary-route-row .route-editor > .model-trigger {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
+  height: 32px;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 6px 6px 12px;
+  border-radius: var(--mx-radius-md);
+  outline: 1px solid transparent;
+  outline-offset: 0;
+  color: var(--mx-text);
+  background: var(--mx-bg-base);
+  box-shadow: var(--mx-button);
+}
+.compaction-summary-route-row .route-editor > .model-trigger > .route-trigger-copy {
+  flex: 1 1 auto;
+  overflow: hidden;
+}
+.compaction-summary-route-row .route-editor > .model-trigger > svg {
+  color: var(--mx-icon-muted);
+}
+.compaction-summary-route-row .route-editor > .model-trigger:hover:not(:disabled),
+.compaction-summary-route-row .route-editor > .model-trigger[aria-expanded="true"] {
+  background: var(--mx-bg-layer-1);
+  box-shadow: var(--mx-button);
+}
+.compaction-summary-route-row .route-editor > .model-trigger:focus-visible {
+  outline: 1px solid var(--mx-focus);
+  box-shadow: var(--mx-button);
+}
+.compaction-summary-route-row .route-editor > .model-trigger:disabled {
+  opacity: var(--mx-op-disabled);
+  cursor: not-allowed;
+}
+/* A phone gives the picker its own line under the label, like the select rows. */
+@media (max-width: 640px) {
+  html[data-mixdog-mobile-tabs] .mixdog-settings-v2 .mixdog-settings__row.compaction-summary-route-row {
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: 8px;
+  }
+  html[data-mixdog-mobile-tabs] .mixdog-settings-v2 .compaction-summary-route-row > .settings-row-control {
+    justify-content: flex-start;
+  }
+}

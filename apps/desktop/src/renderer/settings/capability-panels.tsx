@@ -42,6 +42,7 @@ import { setScrollJumpLogEnabled, useScrollJumpLogEnabled } from '../transcript-
 import { durationTextInput, rows, type CapabilityCategory, type PanelContext } from './capability-data';
 import { formatElapsed } from '../text-format';
 import { McpPanel, PluginExtensionsPanel, SkillsPanel } from './extension-panels';
+import { CompactionSummaryModelRows } from './compaction-summary-model';
 import { ConnectorsPanel } from './connectors-panel';
 import { PhoneUpdatePanel } from './phone-app-update-group';
 import { ProvidersPanel } from './provider-panel';
@@ -288,7 +289,7 @@ function CacheWarmingGroup({ enabled, busy, run }: { enabled: boolean; busy: boo
 
 // Context management: ONE page owns how a session's context
 // evolves — auto-compact, idle auto-clear, and the memory that carries over.
-function ContextPanel({ data, pending, run }: PanelContext) {
+function ContextPanel({ data, pending, run, openCategory }: PanelContext) {
   const autoClear = record(data.autoClear);
   const compaction = record(data.compaction);
   const sessionTitles = record(data.sessionTitles);
@@ -335,20 +336,7 @@ function ContextPanel({ data, pending, run }: PanelContext) {
           optimistic={false}
           onChange={(enabled) => void run('setCompactionSettings', [{ onModelChange: enabled }])}
         />
-        <SelectRow
-          title={t('Compaction summary model')}
-          description={t(
-            'Smart reuses the conversation’s cache while it is warm, otherwise the Maintainer or a lighter model.'
-          )}
-          value={String(compaction.summaryMode || 'smart')}
-          disabled={busy}
-          options={[
-            { value: 'smart', label: t('Smart') },
-            { value: 'maintainer', label: t('Maintainer') },
-            { value: 'self', label: t('Conversation model') },
-          ]}
-          onChange={(summaryMode) => void run('setCompactionSettings', [{ summaryMode }])}
-        />
+        <CompactionSummaryModelRows data={data} busy={busy} run={run} openCategory={openCategory} />
         <AutoSaveRow
           title={t('Compaction summary timeout (seconds)')}
           name="compactionTimeoutSeconds"

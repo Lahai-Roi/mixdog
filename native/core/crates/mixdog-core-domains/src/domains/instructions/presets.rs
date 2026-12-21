@@ -305,6 +305,13 @@ pub(super) fn after_reset<P: ReadProof>(lane: &P, paths: &InstructionPaths, grou
     if group == "harness" && id != ACTIVE_ID {
         return Ok(json!({ "group": "harness", "id": id, "archived": true }));
     }
+    if group == "rule" {
+        // A user-only block has no inherited counterpart to read back once its copy is archived.
+        let (preset, block_id) = parse_rule_id(id)?;
+        if harness::load(&Disk(lane), &layout(paths), preset).is_ok_and(|loaded| loaded.block(block_id).is_none()) {
+            return Ok(json!({ "group": "rule", "id": id, "archived": true }));
+        }
+    }
     get(lane, paths, group, id)
 }
 
@@ -840,7 +847,7 @@ pub(super) fn reset(lane: &InLane<DurabilityIo>, paths: &InstructionPaths, group
         let Some(dir) = harness::user_preset_dir(&files, &paths.data_dir, id) else {
             return Err(bad_argument(format!("harness preset \"{id}\" does not exist")));
         };
-        let active = harness::read_active(&files, &paths.data_dir);
+        let active = read_active_strict(lane, &files, paths)?;
         if active.referenced_presets().contains(id) {
             let why = if active.preset_id == id { "active".to_owned() } else { "named by a role override".to_owned() };
             return Err(refused(ACTIVE, format!("preset \"{id}\" is {why}; activate another preset or clear the override first")));
@@ -853,6 +860,21 @@ pub(super) fn reset(lane: &InLane<DurabilityIo>, paths: &InstructionPaths, group
         }
         archive.finish()
     })
+}
+
+/// `active.json` for a destructive guard: a missing file is `mixdog`, but one that cannot be read or parsed refuses
+/// rather than being taken for a selection it may not be.
+fn read_active_strict(lane: &InLane<DurabilityIo>, files: &dyn HarnessFiles, paths: &InstructionPaths) -> Result<harness::Active, CoreError> {
+    let path = harness::active_file(&paths.data_dir);
+    let active = match mixdog_fsio::read(lane, &path) {
+        Ok(raw) => harness::active_from(files, &paths.data_dir, raw),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => harness::no_active(),
+        Err(error) => return Err(refused(INVARIANT, format!("{} cannot be read: {error}; the active preset is unknown", path.display()))),
+    };
+    if let Some(failure) = &active.failure {
+        return Err(refused(INVARIANT, format!("{} is unreadable ({}); the active preset is unknown", path.display(), failure.diagnostics.join("; "))));
+    }
+    Ok(active)
 }
 
 /// The user's copy of a rule archived. It is a way back to the base, so it is not refused when the preset is invalid.

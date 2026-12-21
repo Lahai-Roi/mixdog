@@ -550,6 +550,43 @@ async fn a_context_overflow_compacts_reactively_and_replays_once() {
     assert_eq!(wire_dump(&h.provider.requests()[1]), ["User:[summary]", "User:c"]);
 }
 
+/// An overflow's reactive pass takes no held summary, and writes its own only once the background summary still being
+/// written for the session has ended: the session never has two summary requests in flight.
+#[tokio::test]
+async fn a_reactive_pass_writes_its_summary_only_after_the_background_one_has_ended() {
+    /// The background summary being written: when its request goes, it notes how many passes had asked for a summary.
+    struct Writing(Arc<Compactor100>, Arc<Mutex<Option<usize>>>);
+    impl Drop for Writing {
+        fn drop(&mut self) {
+            *self.1.lock().unwrap() = Some(self.0.requests.lock().unwrap().len());
+        }
+    }
+    let mut h = Harness::new(vec![
+        Attempt::Reject(ProviderError::new(ErrorKind::ContextOverflow, DeliveryState::Accepted)),
+        turn(vec![text("ok"), done(StopReason::EndTurn)]),
+    ]);
+    let prep = Arc::new(mixdog_agent::compact::prep::SummaryPrep::new());
+    let compactor = Arc::new(Compactor100 { prep: Some(prep.clone()), ..Default::default() });
+    let ended_after = Arc::new(Mutex::new(None));
+    let writing = Writing(compactor.clone(), ended_after.clone());
+    let messages = vec![AgentMessage::user("a"), AgentMessage::assistant("b", Vec::new()), AgentMessage::user("c")];
+    let provider = h.provider.id().as_str().to_owned();
+    assert!(prep.idle("t", &messages, &provider, "m", Ok(()), &|| true, move |_| {
+        Box::pin(async move {
+            let _writing = writing;
+            std::future::pending().await
+        })
+    }));
+    h.compactor = Some(compactor);
+    let mut cfg = config();
+    cfg.compact = Some(CompactSettings { auto: true, precompute: true, context_window: Some(100_000), token_calibration: 1.0, ..CompactSettings::default() });
+    let output = finish(h.run(cfg, vec![], messages)).await;
+    assert_eq!(output.response.content, "ok");
+    assert_eq!(*h.compactor.as_ref().unwrap().requests.lock().unwrap(), [(3, CompactTrigger::Reactive)]);
+    assert_eq!(*ended_after.lock().unwrap(), Some(0), "the background summary ended before the reactive pass asked for its own");
+    assert!(!prep.holds());
+}
+
 #[tokio::test]
 async fn non_acp_agent_keeps_its_quiet_retry_after_a_reactive_summary_failure() {
     let mut h = Harness::new(vec![

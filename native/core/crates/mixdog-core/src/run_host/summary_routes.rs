@@ -25,6 +25,27 @@ pub struct SessionRoute {
 
 pub use mixdog_services::bots::beat::maintainer::MaintainerRoute;
 
+/// `compaction.summaryRoute`: the route a `custom` summary mode writes every summary on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CustomSummaryRoute {
+    pub provider: String,
+    pub model: String,
+    /// The effort its summary calls ask for; `None`: the compaction call's own.
+    pub effort: Option<String>,
+}
+
+impl CustomSummaryRoute {
+    /// The saved `compaction` section's `summaryRoute`; `None` when it names no provider and model.
+    pub fn of_compaction(compaction: Option<&Value>) -> Option<Self> {
+        let route = mixdog_agent::compact::settings::normalize_summary_route(compaction?.get(mixdog_agent::compact::settings::SUMMARY_ROUTE_KEY))?;
+        let text = |key: &str| route.get(key).and_then(Value::as_str).map(str::to_owned);
+        Some(Self { provider: text("provider")?, model: text("model")?, effort: text("effort") })
+    }
+}
+
+/// A custom mode's summary with no route configured.
+pub const CUSTOM_ROUTE_MISSING: &str = "compact custom summary route not configured";
+
 /// `String(route.effort || '').trim() || 'low'`: the effort a Maintainer route carries.
 pub fn maintainer_effort(effort: Option<&serde_json::Value>) -> String {
     let trimmed = super::summary_host::trimmed(effort);
@@ -39,6 +60,10 @@ pub trait SummaryHost: Send + Sync {
     /// names a model and `config.providers[provider].enabled !== false`; an unrelated global
     /// default is never borrowed.
     fn maintainer_routes(&self) -> Vec<MaintainerRoute>;
+    /// The saved `compaction.summaryRoute`, which a `custom` summary mode writes on; `None` when none is configured.
+    fn custom_route(&self) -> Option<CustomSummaryRoute> {
+        None
+    }
     /// `getProvider(provider)` can send, after `initProviders(...)` when `init`. An abort
     /// propagates as [`SummaryFailure::Aborted`]; a provider that is not there is `Ok(false)`.
     async fn provider_ready(&self, provider: &str, init: bool) -> Result<bool, SummaryFailure>;
@@ -67,10 +92,11 @@ impl SummaryRoutes {
     }
 
     /// The provider can send `model`: a route without both names, or whose provider is not there, is unavailable. Only the
-    /// Maintainer's step initializes providers (`resolveMaintainerRoute`); the session and lighter steps run on the
-    /// conversation's own provider, which is already there.
+    /// Maintainer's and the custom step initialize providers (`resolveMaintainerRoute`); the session and lighter steps run on
+    /// the conversation's own provider, which is already there.
     async fn ensure_ready(&self, step: RouteStep, provider: &str, model: &str) -> Result<(), SummaryFailure> {
-        let ready = !provider.is_empty() && !model.is_empty() && self.host.provider_ready(provider, step == RouteStep::Maintainer).await?;
+        let init = matches!(step, RouteStep::Maintainer | RouteStep::Custom);
+        let ready = !provider.is_empty() && !model.is_empty() && self.host.provider_ready(provider, init).await?;
         if !ready {
             let shown = |text: &str| if text.is_empty() { "unknown".to_owned() } else { text.to_owned() };
             let message = format!("compact summary route unavailable: {}/{}", shown(provider), shown(model));
@@ -124,6 +150,21 @@ impl SummaryRoutes {
     async fn maintainer(&self, route: MaintainerRoute) -> Result<Option<SummaryRoute>, SummaryFailure> {
         self.route(RouteStep::Maintainer, &route.provider, &route.model, Some(&route), route.account.as_deref()).await.map(Some)
     }
+
+    /// The configured custom route, its provider initialized as the Maintainer's is (it may be another provider than the
+    /// conversation's). It has no next route: missing or unavailable, it fails the summary rather than another model
+    /// writing it. On the conversation's own provider it sends through the conversation's account pin.
+    async fn custom(&self) -> Result<SummaryRoute, SummaryFailure> {
+        let Some(custom) = self.host.custom_route() else { return Err(SummaryFailure::Failed(CUSTOM_ROUTE_MISSING.to_owned())) };
+        let session = self.host.session();
+        let pin = session.account.as_deref().filter(|_| custom.provider == session.provider);
+        let mut route = self.route(RouteStep::Custom, &custom.provider, &custom.model, None, pin).await.map_err(|failure| match failure {
+            SummaryFailure::NextRoute(message) => SummaryFailure::Failed(message),
+            other => other,
+        })?;
+        route.effort = custom.effort;
+        Ok(route)
+    }
 }
 
 #[async_trait]
@@ -162,6 +203,7 @@ impl RouteResolver for SummaryRoutes {
                     _ => Ok(None),
                 }
             }
+            RouteStep::Custom => self.custom().await.map(Some),
         }
     }
 }
@@ -258,9 +300,14 @@ mod tests {
     struct Host {
         session: SessionRoute,
         maintainer: Option<MaintainerRoute>,
+        custom: Option<CustomSummaryRoute>,
         missing: &'static [&'static str],
+        /// Providers whose initialization fails as a provider's does when it cannot be reached (`NextRoute`).
+        init_fails: &'static [&'static str],
         catalog: Option<Vec<Value>>,
         pins: std::sync::Mutex<Vec<(String, Option<String>)>>,
+        /// Each readiness check: the provider and whether it was initialized.
+        readied: std::sync::Mutex<Vec<(String, bool)>>,
     }
 
     #[async_trait]
@@ -271,14 +318,25 @@ mod tests {
         fn maintainer_routes(&self) -> Vec<MaintainerRoute> {
             self.maintainer.clone().into_iter().collect()
         }
-        async fn provider_ready(&self, provider: &str, _: bool) -> Result<bool, SummaryFailure> {
+        fn custom_route(&self) -> Option<CustomSummaryRoute> {
+            self.custom.clone()
+        }
+        async fn provider_ready(&self, provider: &str, init: bool) -> Result<bool, SummaryFailure> {
+            self.readied.lock().unwrap().push((provider.to_owned(), init));
+            if init && self.init_fails.contains(&provider) {
+                return Err(SummaryFailure::NextRoute(format!("{provider} could not be reached")));
+            }
             Ok(!self.missing.contains(&provider))
         }
         fn whole_window(&self, _: &str, model: &str) -> u64 {
-            if model == "claude-haiku-4-5" { 200_000 } else { 400_000 }
+            match model {
+                "claude-haiku-4-5" => 200_000,
+                "gemini-helium" => 1_048_576,
+                _ => 400_000,
+            }
         }
-        fn calibration(&self, _: &str, _: &str) -> f64 {
-            1.25
+        fn calibration(&self, provider: &str, _: &str) -> f64 {
+            if provider == "acp-antigravity" { 1.1 } else { 1.25 }
         }
         fn sender(&self, provider: &str, account_pin: Option<&str>, _: Option<Value>) -> Arc<dyn SummarySender> {
             self.pins.lock().unwrap().push((provider.to_owned(), account_pin.map(str::to_owned)));
@@ -293,10 +351,88 @@ mod tests {
         Host {
             session: SessionRoute { provider: provider.into(), model: model.into(), context_window: Some(272_000), summary_model: None, account: None },
             maintainer: None,
+            custom: None,
             missing: &[],
+            init_fails: &[],
             catalog: None,
             pins: Default::default(),
+            readied: Default::default(),
         }
+    }
+
+    fn helium(effort: Option<&str>) -> CustomSummaryRoute {
+        CustomSummaryRoute { provider: "acp-antigravity".into(), model: "gemini-helium".into(), effort: effort.map(str::to_owned) }
+    }
+
+    /// A custom route on another provider than the conversation's: that provider is initialized, the route carries its own
+    /// window, calibration and effort, and sends through no pin of the conversation's.
+    #[tokio::test]
+    async fn a_custom_route_on_another_provider_is_initialized_and_sized_by_its_own_model() {
+        let mut h = host("anthropic-oauth", "claude-sonnet-4");
+        h.session.account = Some("acct-a".into());
+        h.custom = Some(helium(Some("high")));
+        let h = Arc::new(h);
+        let route = SummaryRoutes::new(h.clone()).resolve(RouteStep::Custom).await.unwrap().expect("the custom route");
+        assert_eq!(
+            (route.step, route.provider_name.as_str(), route.model.as_str(), route.context_window, route.model_window, route.calibration),
+            (RouteStep::Custom, "acp-antigravity", "gemini-helium", 1_048_576, 1_048_576, 1.1)
+        );
+        assert_eq!((route.effort.as_deref(), route.fast), (Some("high"), false));
+        assert_eq!(*h.readied.lock().unwrap(), [("acp-antigravity".to_owned(), true)], "its provider is initialized");
+        assert_eq!(*h.pins.lock().unwrap(), [("acp-antigravity".to_owned(), None)]);
+
+        // On the conversation's own provider it sends through the conversation's pin; with no effort it names none.
+        let mut same = host("acp-antigravity", "gemini-neon");
+        same.session.account = Some("acct-g".into());
+        same.custom = Some(helium(None));
+        let same = Arc::new(same);
+        let route = SummaryRoutes::new(same.clone()).resolve(RouteStep::Custom).await.unwrap().unwrap();
+        assert_eq!(route.effort, None);
+        assert_eq!(*same.pins.lock().unwrap(), [("acp-antigravity".to_owned(), Some("acct-g".to_owned()))]);
+    }
+
+    /// A custom route missing, on a provider that is not there, or whose provider cannot be initialized fails the summary:
+    /// never `NextRoute` and never no route, so nothing falls to another model.
+    #[tokio::test]
+    async fn a_missing_or_unavailable_custom_route_fails_and_never_falls_to_another_route() {
+        let routes = SummaryRoutes::new(Arc::new(host("anthropic-oauth", "claude-sonnet-4")));
+        let Err(SummaryFailure::Failed(text)) = routes.resolve(RouteStep::Custom).await else { panic!("no custom route fails") };
+        assert_eq!(text, "compact custom summary route not configured");
+        assert_eq!(routes.candidates(RouteStep::Custom).len(), 1);
+
+        let mut missing = host("anthropic-oauth", "claude-sonnet-4");
+        missing.custom = Some(helium(None));
+        missing.missing = &["acp-antigravity"];
+        let Err(SummaryFailure::Failed(text)) = SummaryRoutes::new(Arc::new(missing)).resolve(RouteStep::Custom).await else { panic!("fails") };
+        assert_eq!(text, "compact summary route unavailable: acp-antigravity/gemini-helium");
+
+        let mut unreachable = host("anthropic-oauth", "claude-sonnet-4");
+        unreachable.custom = Some(helium(None));
+        unreachable.init_fails = &["acp-antigravity"];
+        let Err(SummaryFailure::Failed(text)) = SummaryRoutes::new(Arc::new(unreachable)).resolve(RouteStep::Custom).await else { panic!("fails") };
+        assert_eq!(text, "acp-antigravity could not be reached");
+
+        // The Maintainer's step still falls on to the next route as it did.
+        let mut maintainer = host("anthropic-oauth", "claude-sonnet-4");
+        maintainer.maintainer = Some(MaintainerRoute { provider: "acp-antigravity".into(), model: "m".into(), effort: "low".into(), ..Default::default() });
+        maintainer.missing = &["acp-antigravity"];
+        assert!(matches!(SummaryRoutes::new(Arc::new(maintainer)).resolve(RouteStep::Maintainer).await, Err(SummaryFailure::NextRoute(_))));
+    }
+
+    /// The saved `compaction.summaryRoute` as the custom route: only a provider and a model make one.
+    #[test]
+    fn the_custom_route_is_read_from_the_saved_compaction_section() {
+        use serde_json::json;
+        let read = |compaction: Value| CustomSummaryRoute::of_compaction(Some(&compaction));
+        assert_eq!(
+            read(json!({ "summaryMode": "custom", "summaryRoute": { "provider": " acp-antigravity ", "model": "gemini-helium", "effort": "high" } })),
+            Some(helium(Some("high")))
+        );
+        assert_eq!(read(json!({ "summaryRoute": { "provider": "acp-antigravity", "model": "gemini-helium", "effort": " " } })), Some(helium(None)));
+        for none in [json!({}), json!({ "summaryRoute": null }), json!({ "summaryRoute": { "provider": "p" } }), json!({ "summaryRoute": "p/m" })] {
+            assert_eq!(read(none.clone()), None, "{none}");
+        }
+        assert_eq!(CustomSummaryRoute::of_compaction(None), None);
     }
 
     /// A summary sends through the pin of the route it runs on: the Maintainer's own, else the conversation's.

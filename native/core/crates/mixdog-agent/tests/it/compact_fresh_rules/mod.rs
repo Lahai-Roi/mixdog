@@ -248,6 +248,7 @@ fn input<'a>(sender: &'a dyn SummarySender, input_budget_tokens: u64) -> Handoff
         input_budget_tokens,
         max_output_tokens: Some(4_096),
         fast: false,
+        effort: None,
         active_request: None,
         call_timeout: None,
     }
@@ -372,7 +373,7 @@ impl summary_run::RouteResolver for TwoRoutes {
         let (model, sender) = match step {
             RouteStep::Session => ("m", self.own.clone()),
             RouteStep::Maintainer => ("light", self.maintainer.clone()),
-            RouteStep::Lighter => return Ok(None),
+            RouteStep::Lighter | RouteStep::Custom => return Ok(None),
         };
         Ok(Some(summary_run::SummaryRoute {
             step,

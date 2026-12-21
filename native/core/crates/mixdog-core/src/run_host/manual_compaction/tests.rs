@@ -73,9 +73,32 @@ async fn a_moved_idle_clear_and_a_failed_manual_write_keep_the_live_fork_until_a
     run_passes(Passes::Retirement).await;
 }
 
+/// A manual pass writes its own summary only once the background summary being written for the session has ended: the two
+/// never run at once.
+#[tokio::test]
+async fn a_manual_pass_ends_the_background_summary_in_flight_before_it_writes_its_own() {
+    run_passes(Passes::ForegroundStopsPrep).await;
+}
+
+/// A custom summary mode takes no summary written ahead by the conversation's own model, even one held for the idle
+/// auto-clear: it lets that one go and writes its own on its route. Another mode swaps the held one in.
+#[tokio::test]
+async fn a_custom_mode_writes_its_own_summary_over_one_held_from_another_model() {
+    run_passes(Passes::CustomRefusesPrepared).await;
+}
+
+/// The heir's carry is summarized only once the source session's background summary being written has ended.
+#[tokio::test]
+async fn the_heirs_pass_ends_the_background_summary_in_flight_before_it_writes_its_own() {
+    run_passes(Passes::HeirStopsPrep).await;
+}
+
 enum Passes {
     PreSwitch,
     Retirement,
+    ForegroundStopsPrep,
+    CustomRefusesPrepared,
+    HeirStopsPrep,
 }
 
 async fn run_passes(passes: Passes) {
@@ -246,6 +269,8 @@ async fn run_passes(passes: Passes) {
         prep: Arc<mixdog_agent::compact::prep::SummaryPrep>,
         /// Summaries written ahead on the warm fork.
         prepared: Arc<AtomicUsize>,
+        /// The summary mode names a route of its own (`custom`): no summary written ahead is taken.
+        custom: bool,
     }
     #[async_trait]
     impl HandoffSource for TrackedHandoff {
@@ -274,7 +299,7 @@ async fn run_passes(passes: Passes) {
             Some(self.prep.clone())
         }
         fn can_prepare(&self) -> Result<(), &'static str> {
-            Ok(())
+            if self.custom { Err(mixdog_agent::env::CUSTOM_MODE) } else { Ok(()) }
         }
         fn pinned(&self) -> Option<Arc<dyn HandoffSource>> {
             Some(Arc::new(TrackedHandoff {
@@ -284,6 +309,7 @@ async fn run_passes(passes: Passes) {
                 failed_room: self.failed_room.clone(),
                 prep: self.prep.clone(),
                 prepared: self.prepared.clone(),
+                custom: self.custom,
             }))
         }
         async fn prepared_handoff(&self, _: &[AgentMessage], _: u64, _: Option<&SummarySpendLog>) -> Option<Result<Handoff, CompactError>> {
@@ -300,6 +326,7 @@ async fn run_passes(passes: Passes) {
         failed_room: Arc<Mutex<Option<usize>>>,
         prep: Arc<mixdog_agent::compact::prep::SummaryPrep>,
         prepared: Arc<AtomicUsize>,
+        custom: bool,
     }
     #[async_trait]
     impl CompactorSource for Compactors {
@@ -327,6 +354,7 @@ async fn run_passes(passes: Passes) {
                     failed_room: self.failed_room.clone(),
                     prep: self.prep.clone(),
                     prepared: self.prepared.clone(),
+                    custom: self.custom,
                 })),
                 config: CompactorConfig { context_window: window, max_budget_tokens: window, ..CompactorConfig::default() },
             });
@@ -356,6 +384,7 @@ async fn run_passes(passes: Passes) {
             failed_room: failed_room.clone(),
             prep: Arc::default(),
             prepared: prepared.clone(),
+            custom: false,
         }),
         directory: late,
         hooks: Arc::new(Hooks(hook_triggers.clone())),
@@ -458,7 +487,7 @@ async fn run_passes(passes: Passes) {
         side.tap(run).begin(&request).settle(&ModelResponse::default());
         let world = Some(Arc::new(ProcessCompactionWorld::new(services)));
         host.parts.compactors =
-            Arc::new(Compactors { world, replies: replies.clone(), calls, failed_room, prep: Arc::default(), prepared: prepared.clone() });
+            Arc::new(Compactors { world, replies: replies.clone(), calls, failed_room, prep: Arc::default(), prepared: prepared.clone(), custom: false });
         let header = make_header("anthropic", true);
         let mut rows = make_rows(&base_latest);
         rows[0].1["content"] = json!("older message ".repeat(mixdog_agent::compact::summary_run::SUMMARY_OUTPUT_TOKENS as usize));
@@ -474,6 +503,170 @@ async fn run_passes(passes: Passes) {
             assert_eq!(store.compaction_fork(&thread).is_some(), i != 2);
             assert_eq!(warm.0.load(Ordering::SeqCst), usize::from(i == 2));
         }
+        return;
+    }
+
+    if let Passes::ForegroundStopsPrep = passes {
+        /// The background summary being written: when its request goes, it notes how many foreground summaries had been asked.
+        struct Writing(Arc<AtomicUsize>, Arc<Mutex<Option<usize>>>);
+        impl Drop for Writing {
+            fn drop(&mut self) {
+                *self.1.lock().unwrap() = Some(self.0.load(Ordering::SeqCst));
+            }
+        }
+        let prep = Arc::new(mixdog_agent::compact::prep::SummaryPrep::new());
+        host.parts.compactors = Arc::new(Compactors {
+            world: None,
+            replies: replies.clone(),
+            calls: calls.clone(),
+            failed_room: failed_room.clone(),
+            prep: prep.clone(),
+            prepared: prepared.clone(),
+            custom: false,
+        });
+        let ended_after = Arc::new(Mutex::new(None));
+        let writing = Writing(calls.clone(), ended_after.clone());
+        assert!(prep.idle(thread.as_str(), &[], "anthropic", "m", Ok(()), &|| true, move |_| {
+            Box::pin(async move {
+                let _writing = writing;
+                std::future::pending().await
+            })
+        }));
+        let header = make_header("anthropic", true);
+        let rows = make_rows(&base_latest);
+        let tx = Transcript { header: header.clone(), rows: Mutex::new(rows.clone()), commits: AtomicUsize::new(0) };
+        replies.lock().unwrap().push_back(CONCISE_SUMMARY.to_owned());
+        let result = host.pass(&thread, "manual", false, true, make_snapshot(header, &rows), &tx, &cancel).await.unwrap().unwrap();
+        assert_eq!(result["changed"], json!(true), "{result}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the pass wrote its own summary");
+        assert_eq!(*ended_after.lock().unwrap(), Some(0), "the background summary ended before the pass asked for its own");
+        assert!(!prep.holds());
+        return;
+    }
+
+    if let Passes::CustomRefusesPrepared = passes {
+        let header = make_header("anthropic", true);
+        let mut rows = make_rows(&base_latest);
+        rows[0].1["content"] = json!("older message ".repeat(mixdog_agent::compact::summary_run::SUMMARY_OUTPUT_TOKENS as usize));
+        let messages: Vec<AgentMessage> = rows.iter().map(|(_, row)| message_of(row).unwrap()).collect();
+        // The idle auto-clear's pass over a summary held for it: written ahead by the conversation's own model.
+        for custom in [false, true] {
+            let prep = Arc::new(mixdog_agent::compact::prep::SummaryPrep::new());
+            host.parts.compactors = Arc::new(Compactors {
+                world: None,
+                replies: replies.clone(),
+                calls: calls.clone(),
+                failed_room: failed_room.clone(),
+                prep: prep.clone(),
+                prepared: prepared.clone(),
+                custom,
+            });
+            let written = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let wrote = written.clone();
+            assert!(prep.idle(thread.as_str(), &messages, "anthropic", "m", Ok(()), &|| true, move |_| {
+                Box::pin(async move {
+                    wrote.store(true, Ordering::SeqCst);
+                    Ok(Handoff { text: CONCISE_SUMMARY.to_owned(), usage: None, input_excludes_cache: false, summary_ms: 1.0, route: None })
+                })
+            }));
+            while !written.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+            assert!(prep.holds(), "the summary written ahead is held");
+            calls.store(0, Ordering::SeqCst);
+            replies.lock().unwrap().clear();
+            replies.lock().unwrap().push_back(CONCISE_SUMMARY.to_owned());
+            let tx = Transcript { header: header.clone(), rows: Mutex::new(rows.clone()), commits: AtomicUsize::new(0) };
+            let result = host.pass(&thread, "auto_clear", true, false, make_snapshot(header.clone(), &rows), &tx, &cancel).await.unwrap().unwrap();
+            assert_eq!(result["changed"], json!(true), "{result}");
+            assert_eq!(result.get("preparedSummary") == Some(&json!(true)), !custom, "custom={custom}: {result}");
+            assert_eq!(calls.load(Ordering::SeqCst), usize::from(custom), "custom={custom}: a custom mode writes its own summary");
+            assert!(!prep.holds(), "custom={custom}: the held summary is let go either way");
+        }
+        return;
+    }
+
+    if let Passes::HeirStopsPrep = passes {
+        /// The background summary being written: when its request goes, it notes how many foreground summaries had been asked.
+        struct Writing(Arc<AtomicUsize>, Arc<Mutex<Option<usize>>>);
+        impl Drop for Writing {
+            fn drop(&mut self) {
+                *self.1.lock().unwrap() = Some(self.0.load(Ordering::SeqCst));
+            }
+        }
+        /// The source thread's stored header, all the heir's pass reads of it.
+        struct Stored(Header);
+        #[async_trait]
+        impl ThreadState for Stored {
+            async fn header(&self, _: &ThreadId) -> Result<Header, mixdog_tools::orch::util::PortError> {
+                Ok(self.0.clone())
+            }
+            async fn held_fields(
+                &self,
+                _: &ThreadId,
+                _: &'static [&'static str],
+            ) -> Result<serde_json::Map<String, Value>, mixdog_tools::orch::util::PortError> {
+                unreachable!("the heir's pass writes nothing")
+            }
+            async fn patch_header(&self, _: &ThreadId, _: serde_json::Map<String, Value>, _: Vec<String>) -> Result<(), mixdog_tools::orch::util::PortError> {
+                unreachable!("the heir's pass writes nothing")
+            }
+            async fn patch_header_if(
+                &self,
+                _: &ThreadId,
+                _: serde_json::Map<String, Value>,
+                _: serde_json::Map<String, Value>,
+                _: Vec<String>,
+            ) -> Result<Option<serde_json::Map<String, Value>>, mixdog_tools::orch::util::PortError> {
+                unreachable!("the heir's pass writes nothing")
+            }
+            async fn patch_header_at(
+                &self,
+                _: &ThreadId,
+                _: &mixdog_core_ports::ports::threads::RunFence,
+                _: serde_json::Map<String, Value>,
+                _: serde_json::Map<String, Value>,
+                _: Vec<String>,
+            ) -> Result<mixdog_core_ports::ports::threads::FencedPatch, mixdog_tools::orch::util::PortError> {
+                unreachable!("the heir's pass writes nothing")
+            }
+            async fn publish(&self, _: &ThreadId, _: mixdog_core_ports::ports::threads::Section) -> Result<(), mixdog_tools::orch::util::PortError> {
+                unreachable!("the heir's pass publishes nothing")
+            }
+            async fn store_header(&self, _: &ThreadId, _: mixdog_core_ports::ports::threads::HeaderWrite) -> mixdog_core_ports::ports::threads::HeaderStored {
+                unreachable!("the heir's pass writes nothing")
+            }
+            fn log_identity(&self, _: &ThreadId) -> Option<String> {
+                None
+            }
+        }
+        let prep = Arc::new(mixdog_agent::compact::prep::SummaryPrep::new());
+        host.parts.compactors = Arc::new(Compactors {
+            world: None,
+            replies: replies.clone(),
+            calls: calls.clone(),
+            failed_room: failed_room.clone(),
+            prep: prep.clone(),
+            prepared: prepared.clone(),
+            custom: false,
+        });
+        let header = make_header("anthropic", false);
+        host.parts.threads = Arc::new(Stored(header));
+        let ended_after = Arc::new(Mutex::new(None));
+        let writing = Writing(calls.clone(), ended_after.clone());
+        assert!(prep.idle(thread.as_str(), &[], "anthropic", "m", Ok(()), &|| true, move |_| {
+            Box::pin(async move {
+                let _writing = writing;
+                std::future::pending().await
+            })
+        }));
+        let rows: Vec<Value> = make_rows(&base_latest).into_iter().map(|(_, row)| row).collect();
+        replies.lock().unwrap().push_back(CONCISE_SUMMARY.to_owned());
+        let carried = host.compact_for_heir(&thread, &rows, 100_000, true, None).await.unwrap().expect("the carry is compacted");
+        assert!(!carried.is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the heir's pass wrote its own summary");
+        assert_eq!(*ended_after.lock().unwrap(), Some(0), "the background summary ended before the heir's pass asked for its own");
+        assert!(!prep.holds());
         return;
     }
 

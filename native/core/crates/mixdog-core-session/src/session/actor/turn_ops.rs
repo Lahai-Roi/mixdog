@@ -26,8 +26,8 @@ const NOTHING_TO_COMPACT_CODE: &str = "compact-nothing-to-compact";
 /// The reason a compaction asked while another owns the session is skipped with.
 const COMPACTION_RUNNING: &str = "compact skipped: compaction in progress";
 
-/// What a given-up idle clear's compaction is aborted with when the next compaction starts.
-const CLEAR_SUPERSEDED: &str = "auto-clear given up: another compaction started";
+/// What an idle clear's compaction is aborted with when its wait gives up at the bound: the turn goes on without it.
+const CLEAR_TIMED_OUT: &str = "auto-clear given up: compaction timed out";
 
 /// A manual compaction's answer to its actor. A session closed, deleted or shut down under the compaction has no actor
 /// left to take it: the compaction's result (Node returns it after the close) goes straight to the request waiting for it.
@@ -348,20 +348,16 @@ impl SessionActor {
         // A side question's compaction of an idle session is decided here, under the exclusion a turn's start takes: a turn
         // that started (or is starting, or queued) after the question looked, or another compaction, keeps the history.
         let idle_only = options.as_ref().and_then(|options| options.get("idleOnly")) == Some(&Value::Bool(true));
-        if idle_only && (self.turn_busy() || self.compacting()) {
+        if idle_only && (self.turn_busy() || self.compactions > 0) {
             self.replied(op, tx, Ok(super::super::turn_ops::compact_in_turn()));
             return None;
         }
         // One compaction at a time: a second ask (a double trigger, another device) would commit over a history the first
-        // moved, and take the cancel a Stop, a close or a delete reaches the first by.
-        if self.compacting() {
+        // moved, and take the cancel a Stop, a close or a delete reaches the first by. One given up and aborted still counts
+        // until it has ended (`CompactionEnded`): its summary request may still be in flight.
+        if self.compactions > 0 {
             self.replied(op, tx, Ok(json!({ "changed": false, "reason": COMPACTION_RUNNING })));
             return None;
-        }
-        // A given-up clear's compaction holds the cancel this one takes: it is aborted first, so none runs out of reach.
-        if self.compactions > 0 {
-            self.cell
-                .abort_compaction(&mixdog_agent::cancel::Abort { message: CLEAR_SUPERSEDED.into(), reason: mixdog_agent::interrupt::AbortReason::Unnamed });
         }
         self.compactions += 1;
         self.compaction_seq += 1;
@@ -390,7 +386,10 @@ impl SessionActor {
                     return answer(&jobs, JobDone::Replied { op, tx, result: Err(error) });
                 }
             };
-            if mixdog_core_goal::goal::js::truthy(result.get("skipped")) {
+            // A pass that was skipped, failed or stopped compacted nothing: no PostCompact and no after-compaction work. A
+            // history it changed before the abort reached it is still adopted as compacted.
+            let changed = result.get("changed") == Some(&Value::Bool(true));
+            if mixdog_core_goal::goal::js::truthy(result.get("skipped")) || (!changed && (result.get("error").is_some() || cancel.is_aborted())) {
                 ending.report();
                 return answer(&jobs, JobDone::Replied { op, tx, result: Ok(result) });
             }
@@ -444,7 +443,7 @@ impl SessionActor {
         }
         let synced = self.deps.compaction.synced_compaction(header, false);
         let settings = synced.as_ref().or_else(|| header.get("compaction"));
-        if settings.and_then(|settings| settings.get("onModelChange")) == Some(&Value::Bool(false)) || self.compacting() || self.compaction_blocked() {
+        if settings.and_then(|settings| settings.get("onModelChange")) == Some(&Value::Bool(false)) || self.compactions > 0 || self.compaction_blocked() {
             return RouteSwitchCompaction::NotNeeded;
         }
         RouteSwitchCompaction::Compact
@@ -524,8 +523,10 @@ impl SessionActor {
         self.idle_prep_armed = false;
     }
 
+    /// No idle summary is written while any compaction's task is alive, a given-up one still ending included: a session never
+    /// has two summaries in flight.
     fn idle_prep_blocked(&self, generation: u64) -> bool {
-        generation != self.idle_prep.load(SeqCst) || self.turn_held() || self.compacting() || self.idle_clearing
+        generation != self.idle_prep.load(SeqCst) || self.turn_held() || self.compactions > 0 || self.idle_clearing
     }
 
     /// The idle summary's time came: the context meter decides whether the context is worth one (`minContextPercent` of the
@@ -578,8 +579,9 @@ impl SessionActor {
     /// does (trigger `auto_clear`); otherwise the turn goes on.
     pub(super) fn idle_clear_checked(&mut self, due: bool) {
         // A compaction already running (a manual one admitted while the meter was read) is the clear: `commandBusy` kept 1.4.5's
-        // drain from reaching `autoClearBeforeSubmit` meanwhile, so two commands never own the status at once.
-        if !due || self.compaction_blocked() || self.compacting() {
+        // drain from reaching `autoClearBeforeSubmit` meanwhile, so two commands never own the status at once. A given-up
+        // clear's aborted compaction still ending counts too: no second summary starts beside it.
+        if !due || self.compaction_blocked() || self.compactions > 0 {
             self.idle_clearing = false;
             self.idle_cleared = true;
             return;
@@ -588,8 +590,8 @@ impl SessionActor {
         self.after_compaction = Some(AfterCompaction { waiting: Vec::new(), goal_active: false });
         self.idle_clear_compaction = self.compact_start(None, tx, Some(json!({ "requireReduction": true })), false);
         let jobs = self.jobs_tx.clone();
-        // `compactWithinTimeout`: the wait is bounded, not the compaction. One that outlasts it keeps running; its result is
-        // applied only if no turn has begun by then (`compaction_rows`), and the turn does not wait for it.
+        // `compactWithinTimeout`: the wait is bounded. One that outlasts it is aborted when the wait gives up
+        // ([`Self::idle_clear_ended`]), and the turn does not wait for it.
         tokio::spawn(async move {
             let bound = Duration::from_millis(super::super::idle_auto_clear::AUTO_CLEAR_COMPACT_TIMEOUT_MS);
             let skipped = match mixdog_rt::time::timeout(bound, rx).await {
@@ -606,12 +608,16 @@ impl SessionActor {
     /// transcript notice), and the turn that waited goes on once what was asked meanwhile ran.
     pub(super) fn idle_clear_ended(&mut self, skipped: Option<String>) {
         self.idle_cleared = true;
-        // Still running, its wait gave up: it holds nothing back from here, though a Stop, a close or a delete still reaches it.
+        // Still running, its wait gave up: it is aborted, so it sends no further summary request beside the turn that goes on
+        // (whose result `compaction_rows` would refuse anyway). Until its task ends it holds back no turn ([`Self::compacting`]),
+        // but every other compaction (`compactions`). No other compaction can have started since it did (`compact_start`
+        // refuses while one has not ended), so the cancel the cell holds is its own.
         if let Some(id) = self.idle_clear_compaction.take() {
             self.given_up.push(id);
+            self.cell.abort_compaction(&mixdog_agent::cancel::Abort { message: CLEAR_TIMED_OUT.into(), reason: mixdog_agent::interrupt::AbortReason::Unnamed });
         }
-        // `performAutoClear`'s `finally`: the wait that blocked the turn ended (the compaction did, or the wait gave up and a
-        // slow compaction runs on), and the command's status ends with it.
+        // `performAutoClear`'s `finally`: the wait that blocked the turn ended (the compaction did, or the wait gave up and the
+        // aborted compaction is ending), and the command's status ends with it.
         self.end_command_status();
         if let Some(reason) = skipped {
             tracing::warn!(session = self.id.as_str(), reason = %reason, "auto-clear skipped");

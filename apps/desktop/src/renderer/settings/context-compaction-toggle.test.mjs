@@ -2,22 +2,27 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import React, { act } from 'react';
-import { createRoot } from 'react-dom/client';
 import { installTestDom } from '../test-support/test-dom.mjs';
 
 const { dom } = installTestDom(null, {
   html: '<!doctype html><html><body></body></html>',
   jsdom: { url: 'https://mixdog.test/' },
-  expose: ['HTMLElement', 'Event'],
+  expose: ['Node', 'HTMLElement', 'Event', 'KeyboardEvent'],
   actEnvironment: false,
 });
 globalThis.React = React;
 Object.defineProperty(globalThis, 'navigator', { configurable: true, value: dom.window.navigator });
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+window.requestAnimationFrame = (callback) => window.setTimeout(callback, 0);
+window.cancelAnimationFrame = (handle) => window.clearTimeout(handle);
+window.HTMLElement.prototype.scrollIntoView = () => {};
 window.mixdogDesktop = { setTitleBarDimmed() {}, rendererDiagnostic() {} };
 
+// After the DOM: react-dom reads the document's event support when it loads.
+const { createRoot } = await import('react-dom/client');
 const { CategoryPanel } = await import('./capability-panels.tsx');
+const { modelDisplayName } = await import('../provider-display.tsx');
 
 const LABEL = 'Compaction summary model';
 
@@ -25,22 +30,25 @@ async function renderContext(compaction, run, extraData = {}) {
   const host = document.createElement('main');
   document.body.append(host);
   const root = createRoot(host);
-  await act(async () => {
-    root.render(
-      React.createElement(CategoryPanel, {
-        category: 'context',
-        context: {
-          api: {},
-          data: { compaction, autoClear: {}, sessionTitles: {}, ...extraData },
-          snapshot: null,
-          pending: '',
-          run,
-        },
-      })
-    );
-  });
+  const paint = (nextCompaction) =>
+    act(async () => {
+      root.render(
+        React.createElement(CategoryPanel, {
+          category: 'context',
+          context: {
+            api: {},
+            data: { compaction: nextCompaction, autoClear: {}, sessionTitles: {}, ...extraData },
+            snapshot: null,
+            pending: '',
+            run,
+          },
+        })
+      );
+    });
+  await paint(compaction);
   return {
     select: () => document.querySelector(`button[role="combobox"][aria-label="${LABEL}"]`),
+    rerender: paint,
     async cleanup() {
       await act(async () => root.unmount());
       host.remove();
@@ -63,7 +71,7 @@ test('compaction summary select renders the saved mode, Smart by default, and sa
     const options = [...document.querySelectorAll('[role="option"]')];
     assert.deepEqual(
       options.map((option) => option.textContent),
-      ['Smart', 'Maintainer', 'Conversation model']
+      ['Smart', 'Maintainer', 'Conversation model', 'Custom model']
     );
     await act(async () => options[2].click());
     assert.deepEqual(calls, [['setCompactionSettings', [{ summaryMode: 'self' }]]]);
@@ -226,6 +234,7 @@ test('compaction summary select shows each saved mode', async () => {
     ['smart', 'Smart'],
     ['maintainer', 'Maintainer'],
     ['self', 'Conversation model'],
+    ['custom', 'Custom model'],
   ]) {
     const view = await renderContext({ summaryMode }, async () => ({}));
     try {
@@ -233,5 +242,162 @@ test('compaction summary select shows each saved mode', async () => {
     } finally {
       await view.cleanup();
     }
+  }
+});
+
+const ROUTE_LABEL = 'Custom compaction model';
+const routeTrigger = () => document.querySelector(`.model-trigger[aria-label="${ROUTE_LABEL}"]`);
+const modelOption = (provider, model, display, extra = {}) => ({
+  provider,
+  model,
+  display,
+  effortOptions: [],
+  fastCapable: false,
+  fastPreferred: false,
+  ...extra,
+});
+const summaryModels = {
+  models: [
+    modelOption('openai', 'gpt-x', 'GPT X', {
+      effortOptions: ['low', 'high'].map((value) => ({ value, label: value })),
+      savedEffort: 'high',
+      resolvedEffort: 'high',
+    }),
+    modelOption('anthropic', 'claude-x', 'Claude X'),
+    modelOption('acp-agent', 'agent-x', 'Agent X', { runner: 'acp', agent: 'agent-x' }),
+  ],
+  providerSetup: {
+    api: [
+      { id: 'openai', authenticated: true },
+      { id: 'anthropic', authenticated: false },
+    ],
+    oauth: [],
+    local: [],
+  },
+};
+const GPT = modelDisplayName('gpt-x', 'openai', 'GPT X');
+const CLAUDE = modelDisplayName('claude-x', 'anthropic', 'Claude X');
+const AGENT = modelDisplayName('agent-x', 'acp-agent', 'Agent X');
+const pickSummaryMode = async (view, label) => {
+  await act(async () => view.select().click());
+  const option = [...document.querySelectorAll('[role="option"]')].find((node) => node.textContent === label);
+  await act(async () => option.click());
+};
+const sheetRow = (label) =>
+  [...document.querySelectorAll('.route-sheet-row[role="menuitem"]')].find((node) =>
+    node.textContent.startsWith(label)
+  );
+
+test('custom summary model with no saved route: the picker shows first, one save carries mode and route', async () => {
+  const calls = [];
+  const run = async (capability, args) => {
+    calls.push([capability, args]);
+    return {};
+  };
+  const view = await renderContext({ summaryMode: 'smart' }, run, summaryModels);
+  try {
+    assert.equal(routeTrigger(), null, 'no model row outside Custom');
+    await pickSummaryMode(view, 'Custom model');
+    assert.deepEqual(calls, [], 'Custom alone is never sent');
+    assert.equal(view.select().querySelector('.mx-select-value').textContent, 'Custom model');
+    assert.ok(routeTrigger(), 'the model row shows at once');
+    assert.match(routeTrigger().textContent, /Select model/);
+    assert.match(document.body.textContent, /Summaries always use this model, with no fallback\./);
+
+    await act(async () => routeTrigger().click());
+    await act(async () => sheetRow('Model').click());
+    const rows = [...document.querySelectorAll('.model-option-row')].map((node) => node.textContent);
+    assert.ok(
+      rows.some((text) => text.includes(GPT)),
+      'a connected provider model is offered'
+    );
+    assert.ok(!rows.some((text) => text.includes(CLAUDE)), 'an unconnected provider is not');
+    assert.ok(!rows.some((text) => text.includes(AGENT)), 'an external agent is not');
+    const gpt = [...document.querySelectorAll('.model-option-row')].find((node) => node.textContent.includes(GPT));
+    await act(async () => gpt.click());
+    assert.deepEqual(
+      calls,
+      [['setCompactionSettings', [{ summaryMode: 'custom', summaryRoute: { provider: 'openai', model: 'gpt-x' } }]]],
+      'the main route’s saved effort does not travel with the pick'
+    );
+
+    // Saved: the draft gives way to the saved mode, and a later outside change is not overridden.
+    await view.rerender({ summaryMode: 'custom', summaryRoute: { provider: 'openai', model: 'gpt-x' } });
+    assert.ok(routeTrigger().textContent.includes(GPT));
+    await view.rerender({ summaryMode: 'smart', summaryRoute: { provider: 'openai', model: 'gpt-x' } });
+    assert.equal(view.select().querySelector('.mx-select-value').textContent, 'Smart');
+    assert.equal(routeTrigger(), null);
+  } finally {
+    await view.cleanup();
+  }
+});
+
+test('leaving an unsaved Custom draft clears it; only a different mode is saved', async () => {
+  const calls = [];
+  const run = async (capability, args) => {
+    calls.push([capability, args]);
+    return {};
+  };
+  const view = await renderContext({ summaryMode: 'self' }, run, summaryModels);
+  try {
+    await pickSummaryMode(view, 'Custom model');
+    assert.ok(routeTrigger());
+    await pickSummaryMode(view, 'Conversation model');
+    assert.deepEqual(calls, [], 'back to the saved mode: nothing to save');
+    assert.equal(routeTrigger(), null, 'the draft is gone');
+    assert.equal(view.select().querySelector('.mx-select-value').textContent, 'Conversation model');
+    await pickSummaryMode(view, 'Custom model');
+    await pickSummaryMode(view, 'Maintainer');
+    assert.deepEqual(calls, [['setCompactionSettings', [{ summaryMode: 'maintainer' }]]]);
+    assert.equal(routeTrigger(), null, 'the draft is gone');
+  } finally {
+    await view.cleanup();
+  }
+});
+
+test('Custom with a saved route saves at once; effort and switching away save immediately', async () => {
+  const calls = [];
+  const run = async (capability, args) => {
+    calls.push([capability, args]);
+    return {};
+  };
+  const summaryRoute = { provider: 'openai', model: 'gpt-x' };
+  let view = await renderContext({ summaryMode: 'smart', summaryRoute }, run, summaryModels);
+  try {
+    assert.equal(routeTrigger(), null);
+    await pickSummaryMode(view, 'Custom model');
+    assert.deepEqual(calls, [['setCompactionSettings', [{ summaryMode: 'custom', summaryRoute }]]]);
+  } finally {
+    await view.cleanup();
+  }
+  calls.length = 0;
+  view = await renderContext({ summaryMode: 'custom', summaryRoute }, run, summaryModels);
+  try {
+    assert.ok(routeTrigger().textContent.includes(GPT));
+    assert.match(routeTrigger().textContent, /low/i, 'no saved effort reads as the compaction call’s low');
+    assert.doesNotMatch(routeTrigger().textContent, /high/i, 'not the model’s general default');
+    await act(async () => routeTrigger().click());
+    await act(async () => sheetRow('Reasoning effort').click());
+    const low = [...document.querySelectorAll('.route-sheet-option')].find((node) => node.textContent === 'low');
+    assert.equal(low.getAttribute('aria-checked'), 'true');
+    await act(async () => low.click());
+    assert.deepEqual(calls, [
+      ['setCompactionSettings', [{ summaryMode: 'custom', summaryRoute: { ...summaryRoute, effort: 'low' } }]],
+    ]);
+    calls.length = 0;
+    await pickSummaryMode(view, 'Smart');
+    assert.deepEqual(calls, [['setCompactionSettings', [{ summaryMode: 'smart' }]]]);
+  } finally {
+    await view.cleanup();
+  }
+  view = await renderContext(
+    { summaryMode: 'custom', summaryRoute: { ...summaryRoute, effort: 'high' } },
+    run,
+    summaryModels
+  );
+  try {
+    assert.match(routeTrigger().textContent, /high/i, 'a saved effort shows as saved');
+  } finally {
+    await view.cleanup();
   }
 });

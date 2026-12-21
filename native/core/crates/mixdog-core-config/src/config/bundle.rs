@@ -195,7 +195,13 @@ const ENTRIES: &[Entry] = &[
     entry("general", "agent.compaction.auto", Shape::Bool, Relay::Setting),
     entry("general", "agent.compaction.onModelChange", Shape::Bool, Relay::Desk),
     entry("general", "agent.compaction.useMaintainer", Shape::Bool, Relay::Desk),
-    entry("general", "agent.compaction.summaryMode", Shape::OneOf(&["smart", "maintainer", "self"]), Relay::Desk),
+    entry("general", "agent.compaction.summaryMode", Shape::OneOf(&["smart", "maintainer", "self", "custom"]), Relay::Desk),
+    entry(
+        "general",
+        "agent.compaction.summaryRoute",
+        Shape::Obj(&[("provider", Shape::Text(MAX_NAME_CHARS)), ("model", Shape::Text(MAX_NAME_CHARS)), ("effort", Shape::Text(MAX_NAME_CHARS))]),
+        Relay::Desk,
+    ),
     entry("general", "agent.compaction.summaryModel", Shape::Text(MAX_NAME_CHARS), Relay::Desk),
     entry("general", "agent.compaction.timeoutMs", Shape::Int(1, 3_600_000), Relay::Desk),
     entry("general", "agent.compaction.memoryTimeoutMs", Shape::Int(0, 1 << 40), Relay::Desk),
@@ -504,6 +510,20 @@ pub fn export_sections(doc: &Doc) -> Map<String, Value> {
             set_in(section, &parts_of(entry.path), value);
         }
     }
+    // Never export a half-stripped summaryRoute (or a custom mode whose route was dropped by path/length filters).
+    if let Some(Value::Object(general)) = sections.get_mut("general") {
+        let complete = get_in(general, &["agent", "compaction", "summaryRoute"]).is_some_and(|route| {
+            ["provider", "model"]
+                .iter()
+                .all(|key| route.get(*key).and_then(Value::as_str).is_some_and(|text| !text.trim().is_empty()))
+        });
+        if get_in(general, &["agent", "compaction", "summaryRoute"]).is_some() && !complete {
+            remove_in(general, &["agent", "compaction", "summaryRoute"]);
+        }
+        if !complete && get_in(general, &["agent", "compaction", "summaryMode"]).and_then(Value::as_str) == Some("custom") {
+            remove_in(general, &["agent", "compaction", "summaryMode"]);
+        }
+    }
     sections
 }
 
@@ -634,15 +654,36 @@ pub fn plan_section(id: &str, doc: &Doc, incoming: Option<&Value>, relay: bool, 
         let index = ENTRIES.iter().position(|known| known.path == entry.path).unwrap_or_default();
         plan.writes.push(Write { entry: index, incoming, before });
     }
+    if id == "general"
+        && let Err(reason) = check_summary_route(doc, section)
+    {
+        return invalid(reason);
+    }
     if !plan.changes.is_empty() {
         plan.status = Status::Change;
     }
     plan
 }
 
+/// A summary route names its provider and model, and the `custom` summary mode has one, from the bundle or held here.
+fn check_summary_route(doc: &Doc, section: &Doc) -> Result<(), String> {
+    let complete = |route: &Value| ["provider", "model"].iter().all(|key| route.get(*key).and_then(Value::as_str).is_some_and(|text| !text.trim().is_empty()));
+    let present = |from: &Doc, path: &str| get_in(from, &parts_of(path)).filter(|value| !value.is_null()).cloned();
+    let incoming_route = present(section, "agent.compaction.summaryRoute");
+    if incoming_route.as_ref().is_some_and(|route| !complete(route)) {
+        return Err("agent.compaction.summaryRoute: provider and model are required".into());
+    }
+    let mode = present(section, "agent.compaction.summaryMode").or_else(|| present(doc, "agent.compaction.summaryMode"));
+    let route = incoming_route.or_else(|| present(doc, "agent.compaction.summaryRoute"));
+    if mode.as_ref().and_then(Value::as_str) == Some("custom") && !route.as_ref().is_some_and(complete) {
+        return Err("agent.compaction.summaryMode: custom needs a summaryRoute with a provider and a model".into());
+    }
+    Ok(())
+}
+
 /// The entries whose members outside the allowlist (an `account`, say) stay with the entry this machine already holds, and
 /// whose entries the bundle does not name stay too.
-const OVERLAID: [&str; 6] = ["agent.agents", "agent.presets", "agent.maintenance", "agent.webSearchRoute", "agent.modelSettings", "agent.workflow"];
+const OVERLAID: [&str; 7] = ["agent.agents", "agent.presets", "agent.maintenance", "agent.webSearchRoute", "agent.modelSettings", "agent.workflow", "agent.compaction.summaryRoute"];
 
 /// `incoming` laid over `existing`. An object entry keeps the members of the existing one outside the shape and takes the
 /// shape's members from `incoming` alone, unless its provider changes: a pin or extra of the old provider means nothing to
@@ -798,6 +839,7 @@ impl Config {
         let touches = |prefix: &str| plans.iter().flat_map(|plan| plan.writes.iter()).any(|write| ENTRIES[write.entry].path.starts_with(prefix));
         let announced: Vec<&'static str> = if touches("desktop.") { vec!["desktop"] } else { Vec::new() };
         let agent_write = touches("agent.");
+        let checks_summary_route = touches("agent.compaction.summary");
         let failed_section = std::sync::Arc::new(std::sync::Mutex::new(None::<&'static str>));
         let failed_in_lane = failed_section.clone();
         let outcome = on_lane(self.lanes.write, move |lane| {
@@ -819,6 +861,12 @@ impl Config {
                             *failed_in_lane.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ENTRIES[write.entry].section);
                             return Err(error);
                         }
+                    }
+                    if checks_summary_route
+                        && check_summary_route(doc, &Doc::new()).is_err()
+                    {
+                        *failed_in_lane.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some("general");
+                        return Err(conflict("agent.compaction.summaryRoute"));
                     }
                     if let Some(seed) = seed {
                         set_in(doc, &["agent", "builtins"], seed);

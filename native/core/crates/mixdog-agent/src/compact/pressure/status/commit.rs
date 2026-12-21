@@ -11,10 +11,11 @@ pub const TRANSCRIPT_MOVED_ERROR: &str = "compact: the conversation changed whil
 
 /// Fields of `session.compaction` the saved configuration owns (`COMPACTION_CONFIG_KEYS`): a commit
 /// writes them back from the live record, never from the plan it started with.
-pub const CONFIG_KEYS: [&str; 40] = [
+pub const CONFIG_KEYS: [&str; 41] = [
     "auto",
     "onModelChange",
     "summaryMode",
+    "summaryRoute",
     "precompute",
     "idlePrecompute",
     "type",

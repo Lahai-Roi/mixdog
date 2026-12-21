@@ -904,6 +904,7 @@ fn the_saved_summary_mode_is_kept_when_it_names_one_else_the_retired_switch_deci
         Some(json!("smart")),
         Some(json!("maintainer")),
         Some(json!("self")),
+        Some(json!("custom")),
         None,
         Some(json!("unknown")),
         Some(json!("Smart")),
@@ -920,7 +921,7 @@ fn the_saved_summary_mode_is_kept_when_it_names_one_else_the_retired_switch_deci
             if let Some(switch) = switch {
                 saved.insert("useMaintainer".into(), switch.clone());
             }
-            let named = mode.as_ref().and_then(|m| m.as_str()).filter(|m| ["smart", "maintainer", "self"].contains(m));
+            let named = mode.as_ref().and_then(|m| m.as_str()).filter(|m| ["smart", "maintainer", "self", "custom"].contains(m));
             // A valid mode is itself; anything else follows the retired boolean, where only `false` means the conversation's own model.
             let want = match named {
                 Some(named) => named,
@@ -937,6 +938,7 @@ fn the_saved_summary_mode_is_kept_when_it_names_one_else_the_retired_switch_deci
                     SummaryMode::Smart => "smart",
                     SummaryMode::Maintainer => "maintainer",
                     SummaryMode::Session => "self",
+                    SummaryMode::Custom => "custom",
                 },
                 want,
                 "{saved:?}"

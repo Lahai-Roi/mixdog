@@ -40,7 +40,11 @@ const BUILT_IN: [(&str, f64); 10] = [
     ("default", DEFAULT_IDLE_MS),
 ];
 
-pub const SUMMARY_MODES: [&str; 3] = ["smart", "maintainer", "self"];
+pub const SUMMARY_MODES: [&str; 4] = ["smart", "maintainer", "self", "custom"];
+/// The route a `custom` summary mode writes summaries on: `{ provider, model, effort? }`.
+pub const SUMMARY_ROUTE_KEY: &str = "summaryRoute";
+const SUMMARY_ROUTE_USAGE: &str = "usage: summaryRoute { provider, model, effort? } | null";
+const CUSTOM_ROUTE_REQUIRED: &str = "usage: summaryRoute { provider, model } required when summaryMode is custom";
 
 /// The longest summary deadline a user may set.
 pub const COMPACTION_TIMEOUT_MAX_MS: f64 = HOUR;
@@ -75,7 +79,7 @@ const RETIRED_FIELDS: [&str; 16] = [
 
 /// `COMPACTION_CONFIG_KEYS`: the fields of `session.compaction` the saved config owns.
 pub fn compaction_config_keys() -> Vec<&'static str> {
-    let mut keys = vec!["auto", "onModelChange", "summaryMode", PRECOMPUTE_KEY, IDLE_PRECOMPUTE_KEY];
+    let mut keys = vec!["auto", "onModelChange", "summaryMode", SUMMARY_ROUTE_KEY, PRECOMPUTE_KEY, IDLE_PRECOMPUTE_KEY];
     keys.extend(RETIRED_FIELDS);
     keys.extend([
         "enabled",
@@ -143,6 +147,31 @@ pub fn precompute_switches(compaction: &Doc, agent_owner: bool) -> (bool, bool) 
     (switch(PRECOMPUTE_KEY).unwrap_or(!agent_owner), switch(IDLE_PRECOMPUTE_KEY).unwrap_or(false))
 }
 
+/// A text field of a summary route, trimmed; `None` when absent, null or empty, `Err` when not a text.
+fn route_text(route: &Doc, key: &str) -> Result<Option<String>, ()> {
+    match route.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(js_trim(text).to_owned()).filter(|text| !text.is_empty())),
+        Some(_) => Err(()),
+    }
+}
+
+/// `value` as a summary route: an object with a non-empty `provider` and `model` text and an optional `effort` text, each
+/// trimmed, an empty `effort` left out. `None` when `value` is not one.
+pub fn normalize_summary_route(value: Option<&Value>) -> Option<Doc> {
+    let route = value?.as_object()?;
+    let provider = route_text(route, "provider").ok()??;
+    let model = route_text(route, "model").ok()??;
+    let effort = route_text(route, "effort").ok()?;
+    let mut out = Doc::new();
+    out.insert("provider".into(), Value::String(provider));
+    out.insert("model".into(), Value::String(model));
+    if let Some(effort) = effort {
+        out.insert("effort".into(), Value::String(effort));
+    }
+    Some(out)
+}
+
 /// `normalizeCompactionConfig`.
 pub fn normalize_compaction(value: Option<&Value>) -> Doc {
     let raw = object_of(value);
@@ -188,6 +217,13 @@ pub fn normalize_compaction(value: Option<&Value>) -> Doc {
         _ => "smart",
     };
     next.insert("summaryMode".into(), Value::String(mode.into()));
+    // A summary route is kept in its normalized shape and dropped when it is none; a custom mode is kept without one, so its
+    // summary fails naming the missing route rather than moving to another model.
+    if let Some(route) = normalize_summary_route(raw.get(SUMMARY_ROUTE_KEY)) {
+        next.insert(SUMMARY_ROUTE_KEY.into(), Value::Object(route));
+    } else {
+        next.shift_remove(SUMMARY_ROUTE_KEY);
+    }
     // Switches only: anything but a boolean is unset, which takes the default.
     for key in [PRECOMPUTE_KEY, IDLE_PRECOMPUTE_KEY] {
         if next.get(key).is_some_and(|value| !value.is_boolean()) {
@@ -222,6 +258,22 @@ pub fn set_compaction_settings(agent: &Doc, input: &Doc) -> Result<Doc, Settings
             }
             _ => return Err(SettingsError(format!("usage: summaryMode {}", SUMMARY_MODES.join(" | ")))),
         }
+    }
+    // Set, or with null removed; kept whatever mode is chosen.
+    match input.get(SUMMARY_ROUTE_KEY) {
+        None => {}
+        Some(Value::Null) => {
+            next.shift_remove(SUMMARY_ROUTE_KEY);
+        }
+        Some(route) => match normalize_summary_route(Some(route)) {
+            Some(route) => {
+                next.insert(SUMMARY_ROUTE_KEY.into(), Value::Object(route));
+            }
+            None => return Err(SettingsError(SUMMARY_ROUTE_USAGE.into())),
+        },
+    }
+    if next.get("summaryMode").and_then(Value::as_str) == Some("custom") && normalize_summary_route(next.get(SUMMARY_ROUTE_KEY)).is_none() {
+        return Err(SettingsError(CUSTOM_ROUTE_REQUIRED.into()));
     }
     if let Some(timeout) = input.get("timeoutMs") {
         if timeout.is_null() {
@@ -642,5 +694,73 @@ mod tests {
             assert!(err.0.contains("timeoutMs"), "unexpected message: {}", err.0);
         }
         assert!(set_compaction_settings(&stored, &doc(json!({ "timeoutMs": COMPACTION_TIMEOUT_MAX_MS }))).is_ok());
+    }
+
+    #[test]
+    fn a_summary_route_is_stored_trimmed_with_an_optional_effort_and_cleared_with_null() {
+        let agent = doc(json!({ "compaction": { "summaryMode": "smart" } }));
+        let route = json!({ "provider": " acp-antigravity ", "model": " gemini-helium ", "effort": " high ", "extra": 1 });
+        let set = set_compaction_settings(&agent, &doc(json!({ "summaryMode": "custom", "summaryRoute": route }))).expect("custom with a route");
+        assert_eq!(set.get("summaryMode"), Some(&json!("custom")));
+        assert_eq!(set.get("summaryRoute"), Some(&json!({ "provider": "acp-antigravity", "model": "gemini-helium", "effort": "high" })));
+
+        for effortless in [json!(null), json!("  ")] {
+            let route = json!({ "provider": "p", "model": "m", "effort": effortless });
+            let set = set_compaction_settings(&agent, &doc(json!({ "summaryRoute": route }))).expect("no effort");
+            assert_eq!(set.get("summaryRoute"), Some(&json!({ "provider": "p", "model": "m" })), "{effortless}");
+        }
+
+        // Kept when another mode is chosen, removed only by an explicit null.
+        let stored = doc(json!({ "compaction": set }));
+        for mode in ["smart", "maintainer", "self"] {
+            let switched = set_compaction_settings(&stored, &doc(json!({ "summaryMode": mode }))).expect("another mode");
+            assert_eq!(switched.get("summaryMode"), Some(&json!(mode)));
+            assert_eq!(switched.get("summaryRoute"), Some(&json!({ "provider": "acp-antigravity", "model": "gemini-helium", "effort": "high" })));
+        }
+        let smart = doc(json!({ "compaction": set_compaction_settings(&stored, &doc(json!({ "summaryMode": "smart" }))).unwrap() }));
+        let cleared = set_compaction_settings(&smart, &doc(json!({ "summaryRoute": null }))).expect("cleared");
+        assert!(!cleared.contains_key("summaryRoute"));
+        assert!(compaction_config_keys().contains(&SUMMARY_ROUTE_KEY), "the saved config owns the route");
+    }
+
+    #[test]
+    fn a_custom_mode_needs_a_valid_route_and_a_malformed_route_is_refused() {
+        let agent = doc(json!({ "compaction": { "summaryMode": "smart" } }));
+        let err = set_compaction_settings(&agent, &doc(json!({ "summaryMode": "custom" }))).expect_err("no route");
+        assert_eq!(err.0, CUSTOM_ROUTE_REQUIRED);
+        for bad in [
+            json!("p/m"),
+            json!([]),
+            json!({ "provider": "p" }),
+            json!({ "model": "m" }),
+            json!({ "provider": " ", "model": "m" }),
+            json!({ "provider": "p", "model": 5 }),
+            json!({ "provider": "p", "model": "m", "effort": 3 }),
+        ] {
+            let err = set_compaction_settings(&agent, &doc(json!({ "summaryMode": "custom", "summaryRoute": bad }))).expect_err("malformed");
+            assert_eq!(err.0, SUMMARY_ROUTE_USAGE, "{bad}");
+        }
+        let custom = doc(json!({ "compaction": { "summaryMode": "custom", "summaryRoute": { "provider": "p", "model": "m" } } }));
+        let err = set_compaction_settings(&custom, &doc(json!({ "summaryRoute": null }))).expect_err("custom keeps its route");
+        assert_eq!(err.0, CUSTOM_ROUTE_REQUIRED);
+        let err = set_compaction_settings(&agent, &doc(json!({ "summaryMode": "fast" }))).expect_err("unknown mode");
+        assert_eq!(err.0, "usage: summaryMode smart | maintainer | self | custom");
+    }
+
+    /// A stored custom mode whose route is missing or malformed stays custom, so its summary fails naming the missing route
+    /// rather than another model writing it; a malformed route is dropped.
+    #[test]
+    fn a_stored_custom_mode_without_a_valid_route_stays_custom() {
+        for route in [None, Some(json!({ "provider": "p" })), Some(json!("p/m"))] {
+            let mut compaction = json!({ "summaryMode": "custom" });
+            if let Some(route) = route.clone() {
+                compaction["summaryRoute"] = route;
+            }
+            let normalized = normalize_compaction(Some(&compaction));
+            assert_eq!(normalized.get("summaryMode"), Some(&json!("custom")), "{route:?}");
+            assert!(!normalized.contains_key("summaryRoute"), "{route:?}");
+        }
+        let kept = normalize_compaction(Some(&json!({ "summaryMode": "self", "summaryRoute": { "provider": " p ", "model": "m", "effort": "" } })));
+        assert_eq!(kept.get("summaryRoute"), Some(&json!({ "provider": "p", "model": "m" })));
     }
 }

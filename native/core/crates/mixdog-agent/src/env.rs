@@ -708,6 +708,16 @@ pub trait TranscriptSink: Send + Sync {
 /// Why a held summary was not swapped in: the compactor, or the route's replay, cannot lay one out.
 pub const SWAP_UNSUPPORTED: &str = "swap_unsupported";
 
+/// Why no background summary is written or swapped in: the summary mode names its own route, and a background summary
+/// is written by the conversation's own model.
+pub const CUSTOM_MODE: &str = "custom_mode";
+
+/// Whether a held summary may stand in for `compactor`'s own: not when its summary mode names a route of its own
+/// ([`CUSTOM_MODE`]), since any summary held was written by another model.
+pub fn adopts_prepared(compactor: &dyn Compactor) -> bool {
+    compactor.can_prepare_summary() != Err(CUSTOM_MODE)
+}
+
 pub struct CompactRequest<'a> {
     pub messages: &'a [AgentMessage],
     pub budget_tokens: u64,

@@ -308,12 +308,14 @@ impl OneShot {
 /// build's 2 MiB worker stack. The task runs under what the send path reads from the caller's task (its task-locals and
 /// span, `mixdog_ai::task_context`). Dropping the wait aborts the task and retires what of it counted for the caller's turn,
 /// so a dropped caller leaves nothing running; a panic in it is the caller's. `None`: the task was cancelled without its
-/// caller (its runtime shutting down).
+/// caller (its runtime shutting down). The task holds the lease of a background summary its caller writes for, so that
+/// summary counts as ended only once the task has dropped its work, not when the abort was asked for.
 pub async fn on_own_task<F>(name: &'static str, work: F) -> Option<F::Output>
 where
     F: std::future::Future + Send + 'static,
     F::Output: Send + 'static,
 {
+    let work = crate::compact::prep::SummaryLease::held(crate::compact::prep::SummaryLease::current(), work);
     let (work, _caller) = mixdog_ai::task_context::carry(work);
     let handle = mixdog_rt::spawn(name, mixdog_rt::TaskClass::Work, work);
     let _abort = crate::tools::AbortOnDrop::new(handle.abort_handle());

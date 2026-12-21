@@ -6,6 +6,7 @@
 //! Each shipped text has a same-named user file in the data dir that replaces it; saving text
 //! equal to the shipped copy removes the user file so shipped updates keep flowing.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
@@ -1131,7 +1132,7 @@ impl InstructionsService {
         expected: Option<&Value>,
         lane: &mixdog_rt::InLane<mixdog_rt::DurabilityIo>,
     ) -> Result<(), CoreError> {
-        locked(&item.user, || {
+        locked(&item.data_dir, || locked(&item.user, || {
             let before = item.state();
             let shipped_found = read_instruction_file(&item.shipped);
             let exists = before["userOverride"] == true || !matches!(shipped_found, Found::Absent);
@@ -1153,7 +1154,7 @@ impl InstructionsService {
                 return Err(bad_argument(format!("model rule text cannot be saved ({problem})")));
             }
             write_atomic(lane, &item.user, &bytes, true).map_err(|e| io_failure(DOMAIN, &e))
-        })
+        }))
     }
 
     /// Runs `write` on the durability lane, waits for the change to be announced and answers the item's state; a
@@ -1414,7 +1415,7 @@ impl InstructionsService {
 
     #[allow(clippy::disallowed_methods, reason = "body of a durability-io lane job")]
     fn remove_model_rule(item: &Item, expected: Option<&Value>) -> Result<(), CoreError> {
-        locked(&item.user, || {
+        locked(&item.data_dir, || locked(&item.user, || {
             if item.shipped.exists() {
                 return Err(bad_argument(format!("built-in model rule \"{}\" cannot be deleted; reset it instead", item.id)));
             }
@@ -1423,7 +1424,7 @@ impl InstructionsService {
             }
             Self::assert_current(expected, &item.state(), &item.id)?;
             archive_user_files(&item.data_dir, "model-rule-delete", &[&item.user])
-        })
+        }))
     }
 
     async fn save_system_rule(&self, req: &CoreRequest) -> Result<Value, CoreError> {
@@ -1481,13 +1482,13 @@ impl InstructionsService {
 
     #[allow(clippy::disallowed_methods, reason = "body of a durability-io lane job")]
     fn write_system_rule(item: &Item, bytes: &[u8], expected: Option<&Value>, lane: &mixdog_rt::InLane<mixdog_rt::DurabilityIo>) -> Result<(), CoreError> {
-        locked(&item.user, || {
+        locked(&item.data_dir, || locked(&item.user, || {
             if !item.user.exists() {
                 return Err(bad_argument(format!("custom system rule \"{}\" not found", item.id)));
             }
             Self::assert_current(expected, &item.state(), &item.id)?;
             write_atomic(lane, &item.user, bytes, true).map_err(|e| io_failure(DOMAIN, &e))
-        })
+        }))
     }
 
     async fn delete_system_rule(&self, req: &CoreRequest) -> Result<Value, CoreError> {
@@ -1552,7 +1553,7 @@ impl InstructionsService {
         new_marker: Option<&Path>,
         lane: &mixdog_rt::InLane<mixdog_rt::DurabilityIo>,
     ) -> Result<(), CoreError> {
-        locked(&item.user, || {
+        locked(&item.data_dir, || locked(&item.user, || {
             let before = item.state();
             let exists = before["userOverride"].as_bool().unwrap_or(false);
             Self::assert_current_for_upsert(expected, exists, &before, &item.id)?;
@@ -1572,7 +1573,7 @@ impl InstructionsService {
                 }
             }
             write_atomic(lane, &item.user, &bytes, true).map_err(|e| io_failure(DOMAIN, &e))
-        })
+        }))
     }
 
     async fn delete_project_instruction(&self, req: &CoreRequest) -> Result<Value, CoreError> {
@@ -1600,7 +1601,7 @@ impl InstructionsService {
 
     #[allow(clippy::disallowed_methods, reason = "body of a durability-io lane job")]
     fn remove_project_instruction(item: &Item, expected: Option<&Value>) -> Result<bool, CoreError> {
-        locked(&item.user, || {
+        locked(&item.data_dir, || locked(&item.user, || {
             let existed = item.user.exists();
             if item.id != COMMON_PROJECT_ID && !existed {
                 return Err(bad_argument(format!("project instruction \"{}\" not found", item.id)));
@@ -1609,7 +1610,7 @@ impl InstructionsService {
             let had_bak = backup_path(&item.user).exists();
             archive_user_files(&item.data_dir, "project-instruction-delete", &[&item.user])?;
             Ok(existed || had_bak)
-        })
+        }))
     }
 
     async fn list_harness_tools(&self, req: &CoreRequest) -> Result<Value, CoreError> {
@@ -1678,93 +1679,82 @@ fn create_system_rule(
     op: &str,
     bytes: &[u8],
 ) -> Result<Item, CoreError> {
-    let shipped = shipped_shared_ids(&paths.shipped_rules);
-    let (_, _, item) = update_harness_meta_with(
-        lane,
-        &paths.data_dir,
-        |meta| {
-            let id = new_custom_system_rule_id(label, op, |id| {
-                let path = user_system_rule_path(&paths.data_dir, id);
-                shipped.iter().any(|shipped| shipped == id) || path.exists() || backup_path(&path).exists()
-            });
-            let item = shared_item(paths, id);
-            locked(&item.user, || write_atomic(lane, &item.user, bytes, true)).map_err(|e| io_failure(DOMAIN, &e))?;
-            let mut order = meta.order.get("shared").cloned().unwrap_or_default();
-            for id in shipped.iter().cloned().chain(list_custom_system_rule_ids(&paths.data_dir)) {
-                if id != item.id && !order.contains(&id) {
-                    order.push(id);
+    locked(&paths.data_dir, || {
+        let shipped = shipped_shared_ids(&paths.shipped_rules);
+        let (_, _, item) = update_harness_meta_with(
+            lane,
+            &paths.data_dir,
+            |meta| {
+                let id = new_custom_system_rule_id(label, op, |id| {
+                    let path = user_system_rule_path(&paths.data_dir, id);
+                    shipped.iter().any(|shipped| shipped == id) || path.exists() || backup_path(&path).exists()
+                });
+                let item = shared_item(paths, id);
+                locked(&item.user, || write_atomic(lane, &item.user, bytes, true)).map_err(|e| io_failure(DOMAIN, &e))?;
+                let mut order = meta.order.get("shared").cloned().unwrap_or_default();
+                for id in shipped.iter().cloned().chain(list_custom_system_rule_ids(&paths.data_dir)) {
+                    if id != item.id && !order.contains(&id) {
+                        order.push(id);
+                    }
                 }
-            }
-            order.push(item.id.clone());
-            meta.order.insert("shared".into(), order);
-            Ok(item)
-        },
-        |item: &Item| {
-            let _ = locked(&item.user, || remove_with_backup(&item.user));
-        },
-        bad_argument,
-    )?;
-    Ok(item)
+                order.push(item.id.clone());
+                meta.order.insert("shared".into(), order);
+                Ok(item)
+            },
+            |item: &Item| {
+                let _ = locked(&item.user, || remove_with_backup(&item.user));
+            },
+            bad_argument,
+        )?;
+        Ok(item)
+    })
 }
 
 /// Deletes a custom system rule (at `expected` revision when given) with its place in the order and its switch, as one
-/// change under the meta's lock: an unreadable `harness.json` deletes nothing. The file and its backup are first renamed
-/// aside, which takes no space, so a `harness.json` that cannot be written gets them back by renaming again; once the
-/// meta is written they move into the harness archive.
+/// change under the data folder's and the meta's locks: an unreadable `harness.json` deletes nothing. The file and its
+/// backup move into the harness archive while the meta is changed, and go back when the meta cannot be written.
 #[allow(clippy::disallowed_methods, reason = "body of a durability-io lane job")]
 fn remove_system_rule(lane: &mixdog_rt::InLane<mixdog_rt::DurabilityIo>, item: &Item, data_dir: &Path, expected: Option<&Value>) -> Result<(), CoreError> {
     let key = format!("shared/{}", item.id);
-    let moves = [item.user.clone(), backup_path(&item.user)].map(|path| {
-        let mut aside = path.as_os_str().to_owned();
-        aside.push(".deleting");
-        (path, PathBuf::from(aside))
-    });
-    let (_, _, moved) = update_harness_meta_with(
-        lane,
-        data_dir,
-        |meta| {
-            let moved = locked(&item.user, || {
-                if !item.user.exists() {
-                    return Err(bad_argument(format!("custom system rule \"{}\" not found", item.id)));
-                }
-                InstructionsService::assert_current(expected, &item.state(), &item.id)?;
-                let mut moved = Vec::new();
-                for (path, aside) in &moves {
-                    if !path.exists() {
-                        continue;
+    locked(&item.data_dir, || {
+        let archive = RefCell::new(UserFileArchive::new(data_dir, "system-rule-delete"));
+        let mut restore_failure = None;
+        let updated = update_harness_meta_with(
+            lane,
+            data_dir,
+            |meta| {
+                locked(&item.user, || {
+                    if !item.user.exists() {
+                        return Err(bad_argument(format!("custom system rule \"{}\" not found", item.id)));
                     }
-                    if let Err(error) = std::fs::rename(path, aside) {
-                        put_back(&moved);
-                        return Err(failed(DOMAIN, error.to_string()));
+                    InstructionsService::assert_current(expected, &item.state(), &item.id)?;
+                    let mut archive = archive.borrow_mut();
+                    if let Err(error) = archive.take_with_backup(&item.user) {
+                        return Err(match archive.restore() {
+                            Ok(()) => failed(DOMAIN, error),
+                            Err(restore) => failed(DOMAIN, format!("{error}; {restore}")),
+                        });
                     }
-                    moved.push((path.clone(), aside.clone()));
+                    Ok(())
+                })?;
+                if let Some(order) = meta.order.get_mut("shared") {
+                    order.retain(|id| *id != item.id);
                 }
-                Ok(moved)
-            })?;
-            if let Some(order) = meta.order.get_mut("shared") {
-                order.retain(|id| *id != item.id);
-            }
-            meta.disabled_blocks.retain(|block| *block != key);
-            Ok(moved)
-        },
-        |moved: &Vec<(PathBuf, PathBuf)>| locked(&item.user, || put_back(moved)),
-        bad_argument,
-    )?;
-    let mut archive = UserFileArchive::new(data_dir, "system-rule-delete");
-    for (path, aside) in &moved {
-        // An aside that cannot move stays where it is, under its `.deleting` name.
-        let _ = archive.take_as(aside, path);
-    }
-    let _ = archive.finish();
-    Ok(())
-}
-
-/// Renames files set aside by [`remove_system_rule`] back, last first.
-#[allow(clippy::disallowed_methods, reason = "body of a durability-io lane job")]
-fn put_back(moved: &[(PathBuf, PathBuf)]) {
-    for (path, aside) in moved.iter().rev() {
-        let _ = std::fs::rename(aside, path);
-    }
+                meta.disabled_blocks.retain(|block| *block != key);
+                Ok(())
+            },
+            |()| {
+                restore_failure = locked(&item.user, || archive.borrow_mut().restore()).err();
+            },
+            bad_argument,
+        );
+        // The archive's own listing is a record, not the deletion.
+        let _ = archive.into_inner().finish();
+        match (updated, restore_failure) {
+            (Err(error), Some(restore)) => Err(failed(DOMAIN, format!("{error}; {restore}"))),
+            (updated, _) => updated.map(|_| ()),
+        }
+    })
 }
 
 struct ResetOutcome {
@@ -1772,8 +1762,14 @@ struct ResetOutcome {
     did_change: bool,
 }
 
-#[allow(clippy::disallowed_methods, reason = "body of a durability-io lane job")]
+/// Resets a category under the data folder's lock, its files archived under the meta's lock so that no writer comes
+/// between archiving them and putting them back.
 fn reset_category_files(lane: &mixdog_rt::InLane<mixdog_rt::DurabilityIo>, paths: &InstructionPaths, category: &str) -> ResetOutcome {
+    locked(&paths.data_dir, || reset_category_files_locked(lane, paths, category))
+}
+
+#[allow(clippy::disallowed_methods, reason = "body of a durability-io lane job")]
+fn reset_category_files_locked(lane: &mixdog_rt::InLane<mixdog_rt::DurabilityIo>, paths: &InstructionPaths, category: &str) -> ResetOutcome {
     let mut shipped_model_ids = HashSet::new();
     let mut shipped_system_ids = Vec::new();
     let targets: Vec<(String, PathBuf)> = match category {
@@ -1795,72 +1791,80 @@ fn reset_category_files(lane: &mixdog_rt::InLane<mixdog_rt::DurabilityIo>, paths
             return ResetOutcome { result: Err(bad_argument(format!("harness category must be one of {}", HARNESS_CATEGORIES.join(", ")))), did_change: false };
         }
     };
-    // Validate metadata before removing any override so malformed `harness.json` leaves files intact,
-    // and commit metadata only after all removals succeed so a failed removal never re-enables a disabled override.
-    if let Err(error) = load_harness_meta(&paths.data_dir) {
-        return ResetOutcome { result: Err(bad_argument(error)), did_change: false };
-    }
+    // A malformed `harness.json` refuses before any override moves, and the meta is written only after every removal
+    // succeeded, so a failed removal never re-enables a disabled override.
+    let archive = RefCell::new(UserFileArchive::new(&paths.data_dir, &format!("reset-{category}")));
     let mut removed = Vec::new();
     let mut any_file_removed = false;
-    let mut archive = UserFileArchive::new(&paths.data_dir, &format!("reset-{category}"));
-    for (key, user_path) in targets {
-        let step = locked(&user_path, || -> Result<(), CoreError> {
-            if archive.take(&backup_path(&user_path)).map_err(|error| failed(DOMAIN, error))? {
-                any_file_removed = true;
+    let mut meta_restore = None;
+    let updated = update_harness_meta_with(
+        lane,
+        &paths.data_dir,
+        |meta| -> Result<(), CoreError> {
+            let mut archive = archive.borrow_mut();
+            for (key, user_path) in &targets {
+                let step = locked(user_path, || -> Result<(), CoreError> {
+                    if archive.take(&backup_path(user_path)).map_err(|error| failed(DOMAIN, error))? {
+                        any_file_removed = true;
+                    }
+                    if archive.take(user_path).map_err(|error| failed(DOMAIN, error))? {
+                        removed.push(key.clone());
+                        any_file_removed = true;
+                    }
+                    Ok(())
+                });
+                if let Err(error) = step {
+                    // A file that cannot be archived leaves the category as it was: the ones archived already go back.
+                    return Err(match archive.restore() {
+                        Ok(()) => error,
+                        Err(restore) => failed(DOMAIN, format!("{error}; {restore}")),
+                    });
+                }
             }
-            if archive.take(&user_path).map_err(|error| failed(DOMAIN, error))? {
-                removed.push(key.clone());
-                any_file_removed = true;
+            match category {
+                // Custom rules are the user's own: they keep their switch and, after the shipped rules, their order.
+                "system" => {
+                    let custom_order: Vec<String> = meta.order.get("shared").into_iter().flatten().filter(|id| is_custom_system_rule_id(id)).cloned().collect();
+                    meta.clear_group("shared", is_custom_system_rule_id);
+                    if !custom_order.is_empty() {
+                        meta.order.insert("shared".into(), shipped_system_ids.iter().cloned().chain(custom_order).collect());
+                    }
+                }
+                "model" => meta.clear_group("model", |id| !shipped_model_ids.contains(id)),
+                "tools" => {
+                    meta.disabled_tools.clear();
+                    meta.class_disabled_tools.clear();
+                    meta.class_tool_loading.clear();
+                    meta.clear_group("tools", |_| false);
+                }
+                "style" => meta.clear_group("outputStyle", |_| false),
+                "mode" => meta.clear_group("delegation", |_| false),
+                "roles" => meta.clear_group("role", |id| BUILTIN_AGENT_FILES.iter().any(|(builtin, _, _)| *builtin == id)),
+                _ => {}
             }
             Ok(())
-        });
-        if let Err(error) = step {
-            // A file that cannot be archived leaves the category as it was: the ones archived already go back.
-            let restored = archive.restore();
+        },
+        // The switches and order could not follow: the archived files go back, so the category is as it was.
+        |()| meta_restore = Some(archive.borrow_mut().restore()),
+        bad_argument,
+    );
+    let archive = archive.into_inner();
+    match updated {
+        Ok((meta, meta_changed, ())) => {
+            // The archive's own listing is a record, not the reset: the files are in place in the archive either way.
             let _ = archive.finish();
-            let result = match &restored {
-                Ok(()) => Err(error),
-                Err(restore) => Err(failed(DOMAIN, format!("{error}; {restore}"))),
+            ResetOutcome { result: Ok(json!({ "category": category, "removed": removed, "meta": meta })), did_change: any_file_removed || meta_changed }
+        }
+        Err(error) => {
+            let error = match meta_restore {
+                Some(Err(restore)) => failed(DOMAIN, format!("{error}; {restore}")),
+                _ => error,
             };
-            return ResetOutcome { result, did_change: any_file_removed && restored.is_err() };
+            let did_change = !archive.is_empty();
+            let _ = archive.finish();
+            ResetOutcome { result: Err(error), did_change }
         }
     }
-    let (meta, meta_changed) = match update_harness_meta(lane, &paths.data_dir, |meta| match category {
-        // Custom rules are the user's own: they keep their switch and, after the shipped rules, their order.
-        "system" => {
-            let custom_order: Vec<String> = meta.order.get("shared").into_iter().flatten().filter(|id| is_custom_system_rule_id(id)).cloned().collect();
-            meta.clear_group("shared", is_custom_system_rule_id);
-            if !custom_order.is_empty() {
-                meta.order.insert("shared".into(), shipped_system_ids.iter().cloned().chain(custom_order).collect());
-            }
-        }
-        "model" => meta.clear_group("model", |id| !shipped_model_ids.contains(id)),
-        "tools" => {
-            meta.disabled_tools.clear();
-            meta.class_disabled_tools.clear();
-            meta.class_tool_loading.clear();
-            meta.clear_group("tools", |_| false);
-        }
-        "style" => meta.clear_group("outputStyle", |_| false),
-        "mode" => meta.clear_group("delegation", |_| false),
-        "roles" => meta.clear_group("role", |id| BUILTIN_AGENT_FILES.iter().any(|(builtin, _, _)| *builtin == id)),
-        _ => {}
-    }) {
-        Ok(updated) => updated,
-        Err(error) => {
-            // The switches and order could not follow: the archived files go back, so the category is as it was.
-            let restored = archive.restore();
-            let _ = archive.finish();
-            let error = match &restored {
-                Ok(()) => error,
-                Err(restore) => format!("{error}; {restore}"),
-            };
-            return ResetOutcome { result: Err(bad_argument(error)), did_change: restored.is_err() };
-        }
-    };
-    // The archive's own listing is a record, not the reset: the files are in place in the archive either way.
-    let _ = archive.finish();
-    ResetOutcome { result: Ok(json!({ "category": category, "removed": removed, "meta": meta })), did_change: any_file_removed || meta_changed }
 }
 
 #[async_trait]

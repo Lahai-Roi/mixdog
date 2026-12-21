@@ -355,8 +355,36 @@
             "enum": [
               "smart",
               "maintainer",
-              "self"
-            ]
+              "self",
+              "custom"
+            ],
+            "description": "custom: summaries only on summaryRoute, no fallback."
+          },
+          "summaryRoute": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "provider": {
+                "type": "string"
+              },
+              "model": {
+                "type": "string"
+              },
+              "effort": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "provider",
+              "model"
+            ],
+            "description": "Custom summary route (required for custom); kept across modes; null clears."
           }
         },
         "description": "Compaction settings (tokens OR percent, not both)."

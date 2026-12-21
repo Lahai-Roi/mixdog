@@ -574,3 +574,30 @@ fn revisions_follow_their_inputs() {
     assert_ne!(mixdog.content_revision, freedog.content_revision);
     assert_eq!(mixdog.mode_name(), "none");
 }
+
+/// The mode conflict names the base the user's preset declares, not the one under it.
+#[test]
+fn a_mode_conflict_names_the_presets_own_base() {
+    let mut mem = world();
+    let roots = roots();
+    user(&mut mem, "mine", json!({ "schemaVersion": 1, "id": "mine", "label": "Mine", "base": "freedog", "rules": { "mode": "merge" } }));
+    let failure = load(&mem, &layout(&roots), "mine").unwrap_err();
+    let text = failure.diagnostics.join("\n");
+    assert!(text.contains("a preset based on freedog keeps"), "{text}");
+}
+
+/// A file written where an archived one stood is not replaced when the archive is put back.
+#[test]
+fn restoring_an_archive_never_overwrites_a_file_written_since() {
+    let data = tempfile::tempdir().unwrap();
+    let path = data.path().join("rules/shared/a.md");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "old").unwrap();
+    let mut archive = UserFileArchive::new(data.path(), "test");
+    assert!(archive.take(&path).unwrap());
+    std::fs::write(&path, "new").unwrap();
+    assert!(archive.restore().is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+    assert!(!archive.is_empty(), "the archived copy stays archived");
+    archive.finish().unwrap();
+}

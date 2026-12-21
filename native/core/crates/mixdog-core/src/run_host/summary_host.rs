@@ -26,7 +26,7 @@ use crate::run_host::maintenance::{agent_can_fallback, maintainer_routes};
 use crate::run_host::retry::{RandomJitter, TimerWait};
 use crate::run_host::run_seams::EnvReader;
 use crate::run_host::run_seams::token_calibration;
-use crate::run_host::summary_routes::{MaintainerRoute, SessionRoute, SummaryHost};
+use crate::run_host::summary_routes::{CustomSummaryRoute, MaintainerRoute, SessionRoute, SummaryHost};
 use mixdog_core_base::support::on_lane;
 use mixdog_core_ports::ports::route_facts::{AgentAnswer, RouteFacts, RouteSender};
 use mixdog_core_run::run_host::hop_host::ConfigSnapshot;
@@ -259,6 +259,11 @@ impl SummaryHost for ProcessSummaryHost {
 
     fn maintainer_routes(&self) -> Vec<MaintainerRoute> {
         maintainer_routes(&(self.deps.config)())
+    }
+
+    /// Read from the saved `config.compaction`, the section the summary mode is read from.
+    fn custom_route(&self) -> Option<CustomSummaryRoute> {
+        CustomSummaryRoute::of_compaction((self.deps.config)().get("compaction"))
     }
 
     async fn provider_ready(&self, provider: &str, init: bool) -> Result<bool, SummaryFailure> {

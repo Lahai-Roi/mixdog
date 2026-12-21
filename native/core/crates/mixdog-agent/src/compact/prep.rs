@@ -141,6 +141,64 @@ fn splits_tool_pair(messages: &[AgentMessage], anchor: usize) -> bool {
 
 type Outcome = Arc<Mutex<Option<Result<Handoff, CompactError>>>>;
 
+/// A stopped job's `done`: its sender is the job's [`SummaryLease`], so the wait for it ends once the job's task and every
+/// task its summary request spawned have.
+type Stopped = tokio::sync::watch::Receiver<bool>;
+
+/// Returns once the tasks of the jobs that were stopped while being written have ended, with every request task they
+/// spawned: their summary requests were dropped with them.
+async fn all_ended(stopped: Vec<Stopped>) {
+    for mut done in stopped {
+        let _ = done.wait_for(|done| *done).await;
+    }
+}
+
+/// Shared state backing [`SummaryLease`]: releases the session's exclusive summary permit and signals
+/// `done = true` only when the VERY LAST clone (including any spawned [`crate::one_shot::on_own_task`]
+/// provider request) has been dropped.
+struct LeaseInner {
+    done: tokio::sync::watch::Sender<bool>,
+    permit: Option<tokio::sync::OwnedMutexGuard<()>>,
+    request_gate: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Drop for LeaseInner {
+    fn drop(&mut self) {
+        self.permit.take();
+        let _ = self.done.send(true);
+    }
+}
+
+/// A summary job's lease, held by the job's task and by every task its summary request spawns
+/// ([`crate::one_shot::on_own_task`]): the per-session summary permit stays held and `done` stays false
+/// until the last spawned provider task has dropped its work, and `request_gate` serializes sequential
+/// provider calls within the same pass (such as warm-fork timeout fallback to isolated).
+#[derive(Clone)]
+pub(crate) struct SummaryLease(Arc<LeaseInner>);
+
+tokio::task_local! {
+    static LEASE: SummaryLease;
+}
+
+impl SummaryLease {
+    /// The lease of the summary this task writes for, if any.
+    pub(crate) fn current() -> Option<Self> {
+        LEASE.try_with(Clone::clone).ok()
+    }
+
+    /// Runs `work` under `lease`, acquiring its per-pass `request_gate` so a timed-out/aborted provider
+    /// task must finish dropping before the next route in the same pass begins its provider call.
+    pub(crate) async fn held<F: std::future::Future>(lease: Option<Self>, work: F) -> F::Output {
+        match lease {
+            Some(lease) => {
+                let _call_guard = lease.0.request_gate.clone().lock_owned().await;
+                LEASE.scope(lease, work).await
+            }
+            None => work.await,
+        }
+    }
+}
+
 /// The background summary of `messages` by `writer`, the compactor pinned to the request settled when it was decided on
 /// ([`crate::env::Compactor::pin_summary`]). No writer, or no warm fork left to it, writes nothing and is no failure.
 pub async fn written_by(
@@ -168,6 +226,8 @@ struct Job {
 #[derive(Default)]
 struct State {
     job: Option<Job>,
+    /// Jobs stopped while being written whose tasks may not have ended yet.
+    stopping: Vec<Stopped>,
     failures: u32,
     growth: VecDeque<u64>,
     last_prompt: Option<u64>,
@@ -217,8 +277,8 @@ type Bills = Arc<BillSink>;
 pub struct SummaryPrep {
     state: Mutex<State>,
     bills: Bills,
+    summary_permit: Arc<tokio::sync::Mutex<()>>,
 }
-
 fn trace(session: &str, event: &str, reason: &str) {
     mixdog_rt::turn_trace!("[compact] prep session={} event={} reason={}", if session.is_empty() { "none" } else { session }, event, reason);
 }
@@ -290,26 +350,36 @@ impl State {
         }
     }
 
-    /// Lets the job go; one in flight is stopped, and bills what it spent once its task has ended.
+    /// Lets go of the job; one in flight is stopped, bills what it spent once its task has ended, and is kept among the
+    /// stopped jobs nothing may run beside until it has ended ([`Self::ending`]).
     fn discard(&mut self, session: &str, reason: &str) {
         self.poll(session);
-        if let Some(job) = self.job.take() {
-            job.task.abort();
-            trace(session, "discarded", reason);
+        let Some(job) = self.job.take() else { return };
+        job.task.abort();
+        trace(session, "discarded", reason);
+        // After the poll a job not ready is still being written.
+        if job.ready.is_none() {
+            self.stopping.push(job.done);
         }
     }
 
+    /// The ends of the stopped jobs still ending, to wait for before any other summary request ([`all_ended`]).
+    fn ending(&mut self) -> Vec<Stopped> {
+        self.stopping.retain(|done| !*done.borrow() && done.has_changed().is_ok());
+        self.stopping.clone()
+    }
+
     /// Where the verbatim messages of `point` start under the job's summary, when it covers them and they fit beside it;
-    /// else the job is let go (or none is held) and `None`.
-    fn fitting(&mut self, point: &SwapPoint<'_>) -> Option<usize> {
-        let job = self.job.as_ref()?;
+    /// else the job is let go (or none is held).
+    fn fitting(&mut self, point: &SwapPoint<'_>) -> Result<usize, ()> {
+        let Some(job) = self.job.as_ref() else { return Err(()) };
         let refused = match job.key.anchor_in(point.messages, point.provider, point.model) {
             Err(reason) => Err(reason),
             Ok(anchor) if (point.tail_tokens)(&point.messages[anchor..]) as f64 > point.budget_tokens as f64 * PREP_TAIL_SHARE => Err("tail_outgrown"),
             Ok(anchor) if splits_tool_pair(point.messages, anchor) => Err("splits_tool_pair"),
             Ok(anchor) => Ok(anchor),
         };
-        refused.map_err(|reason| self.discard(point.session, reason)).ok()
+        refused.map_err(|reason| self.discard(point.session, reason))
     }
 
     #[allow(clippy::too_many_arguments, reason = "the job's own facts and where it bills")]
@@ -320,8 +390,10 @@ impl State {
         reprepared: bool,
         idle: bool,
         bills: Bills,
+        summary_permit: Arc<tokio::sync::Mutex<()>>,
         start: impl FnOnce(Arc<SummarySpendLog>) -> BoxFuture<'static, Result<Handoff, CompactError>>,
     ) {
+        let previous = self.ending();
         let spent = Arc::new(SummarySpendLog::default());
         let outcome: Outcome = Arc::default();
         let (done_tx, done) = tokio::sync::watch::channel(false);
@@ -331,11 +403,20 @@ impl State {
         let ended = BillOnEnd { spent, bills, written: None };
         let task = tokio::spawn(async move {
             let mut ended = ended;
-            let result = written.await;
+            // A job stopped before this one writes nothing beside it: wait for prior stopped tasks and then hold the
+            // session's exclusive summary permit until the last spawned provider task drops its cloned lease.
+            all_ended(previous).await;
+            let permit = summary_permit.lock_owned().await;
+            let lease = SummaryLease(Arc::new(LeaseInner {
+                done: done_tx,
+                permit: Some(permit),
+                request_gate: Arc::new(tokio::sync::Mutex::new(())),
+            }));
+            let result = LEASE.scope(lease.clone(), written).await;
             ended.written = Some(bill_of(result.as_ref().ok(), &ended.spent));
             *held.lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
             drop(ended);
-            let _ = done_tx.send(true);
+            drop(lease);
         })
         .abort_handle();
         self.job = Some(Job { key, reprepared, idle, outcome, done, task, ready: None });
@@ -377,6 +458,19 @@ impl SummaryPrep {
         Self::default()
     }
 
+    /// Runs `work` while holding this session's exclusive summary permit and keeps the permit held until every
+    /// spawned [`crate::one_shot::on_own_task`] provider request drops its cloned [`SummaryLease`].
+    pub async fn run_exclusive<F: std::future::Future>(&self, work: F) -> F::Output {
+        let permit = self.summary_permit.clone().lock_owned().await;
+        let (done_tx, _done_rx) = tokio::sync::watch::channel(false);
+        let lease = SummaryLease(Arc::new(LeaseInner {
+            done: done_tx,
+            permit: Some(permit),
+            request_gate: Arc::new(tokio::sync::Mutex::new(())),
+        }));
+        LEASE.scope(lease, work).await
+    }
+
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -397,7 +491,9 @@ impl SummaryPrep {
         let mut reprepared = false;
         if let Some(job) = &state.job {
             match job.key.anchor_in(point.messages, point.provider, point.model) {
-                Err(reason) => state.discard(point.session, reason),
+                Err(reason) => {
+                    state.discard(point.session, reason);
+                }
                 Ok(anchor) => {
                     let outgrown = job.ready.is_some() && (point.tail_tokens)(&point.messages[anchor..]) as f64 > point.budget_tokens as f64 * PREP_TAIL_SHARE;
                     if !outgrown || job.reprepared {
@@ -421,7 +517,7 @@ impl SummaryPrep {
             return false;
         }
         let key = PrepKey::of(point.messages, point.provider, point.model);
-        state.start(point.session, key, reprepared, false, self.bills.clone(), start);
+        state.start(point.session, key, reprepared, false, self.bills.clone(), self.summary_permit.clone(), start);
         true
     }
 
@@ -449,7 +545,7 @@ impl SummaryPrep {
             trace(session, "skipped", reason);
             return false;
         }
-        state.start(session, PrepKey::of(messages, provider, model), false, true, self.bills.clone(), start);
+        state.start(session, PrepKey::of(messages, provider, model), false, true, self.bills.clone(), self.summary_permit.clone(), start);
         true
     }
 
@@ -465,24 +561,58 @@ impl SummaryPrep {
     /// The held summary for the request at the trigger, waiting for one still being written (it started before any the
     /// blocking pass could start now) only when it would fit. `None`, with the summary discarded, when the conversation it
     /// covers changed, the route is another, the verbatim messages outgrew their share or would split a tool call from its
-    /// result. A summary held while the cache expired is still taken: it needs no cache.
+    /// result. Every job stopped while being written has ended when this returns, so the blocking pass that follows never
+    /// runs beside one. A summary held while the cache expired is still taken: it needs no cache.
     pub async fn take(&self, point: &SwapPoint<'_>) -> Option<PreparedSummary> {
-        let waiting = {
+        let (waiting, ending) = {
             let mut state = self.state();
             state.poll(point.session);
-            state.fitting(point)?;
-            let job = state.job.as_ref()?;
-            (job.ready.is_none()).then(|| job.done.clone())
+            let waiting = state.fitting(point).ok().and_then(|_| state.job.as_ref().and_then(|job| job.ready.is_none().then(|| job.done.clone())));
+            (waiting, state.ending())
         };
+        all_ended(ending).await;
         if let Some(mut done) = waiting {
             let _ = done.wait_for(|done| *done).await;
         }
-        let mut state = self.state();
-        state.poll(point.session);
-        let anchor = state.fitting(point)?;
-        let handoff = state.job.take_if(|job| job.ready.is_some())?.ready?;
+        let (taken, ending) = {
+            let mut state = self.state();
+            state.poll(point.session);
+            let taken = state
+                .fitting(point)
+                .ok()
+                .and_then(|anchor| state.job.take_if(|job| job.ready.is_some()).and_then(|job| job.ready).map(|handoff| (anchor, handoff)));
+            (taken, state.ending())
+        };
+        all_ended(ending).await;
+        let (anchor, handoff) = taken?;
         trace(point.session, "swapped", "trigger");
         Some(PreparedSummary { text: handoff.text, summary_ms: handoff.summary_ms, route: handoff.route, anchor })
+    }
+
+    /// A blocking pass that writes its own summary is about to: a background summary still being written is stopped, and
+    /// this returns once it and every job stopped before it have ended, so the session never has two summary requests in
+    /// flight. A held one stays.
+    pub async fn stop_writing(&self, session: &str, reason: &str) {
+        let ending = {
+            let mut state = self.state();
+            state.poll(session);
+            if state.job.as_ref().is_some_and(|job| job.ready.is_none()) {
+                state.discard(session, reason);
+            }
+            state.ending()
+        };
+        all_ended(ending).await;
+    }
+
+    /// A blocking pass that may not use any summary written here is about to write its own: the job, held or being
+    /// written, is let go, and this returns once every job stopped while being written has ended.
+    pub async fn stop_all(&self, session: &str, reason: &str) {
+        let ending = {
+            let mut state = self.state();
+            state.discard(session, reason);
+            state.ending()
+        };
+        all_ended(ending).await;
     }
 
     /// What finished summaries spent since the last call.
@@ -830,6 +960,149 @@ mod tests {
         let prep = SummaryPrep::new();
         assert!(prep.settled(&point(&messages, 165_000, WARM, SMALL), |_| Box::pin(futures::future::pending())));
         prep.cancel("s", "closed");
+        assert!(!prep.holds());
+        assert!(prep.take(&swap(&messages, "p", SMALL)).await.is_none());
+    }
+
+    /// Counts the summaries being written: one is in flight from its start until its future is dropped or returns.
+    struct Writing(Arc<std::sync::atomic::AtomicUsize>);
+    impl Writing {
+        fn start(live: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
+            live.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Self(live.clone())
+        }
+    }
+    impl Drop for Writing {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    fn writing_forever(live: &Arc<std::sync::atomic::AtomicUsize>) -> impl FnOnce(Arc<SummarySpendLog>) -> BoxFuture<'static, Result<Handoff, CompactError>> {
+        let writing = Writing::start(live);
+        move |_| {
+            Box::pin(async move {
+                let _writing = writing;
+                futures::future::pending().await
+            })
+        }
+    }
+
+    /// A blocking pass that writes its own summary stops the background one being written, and only once that one's
+    /// request is gone does it go on: the session never has two summary requests in flight. A held summary stays.
+    #[tokio::test]
+    async fn a_foreground_summary_starts_only_after_the_background_one_being_written_has_ended() {
+        let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let messages = conversation(3);
+        let prep = SummaryPrep::new();
+        assert!(prep.idle("s", &messages, "p", "m", Ok(()), &|| true, writing_forever(&live)));
+        assert_eq!(live.load(std::sync::atomic::Ordering::SeqCst), 1);
+        prep.stop_writing("s", "foreground_compaction").await;
+        assert_eq!(live.load(std::sync::atomic::Ordering::SeqCst), 0, "the background request ended before the foreground one");
+        assert!(!prep.holds());
+
+        assert!(prep.settled(&point(&messages, 165_000, WARM, SMALL), written("held")));
+        while !prep.state().job.as_ref().is_some_and(|job| *job.done.borrow()) {
+            tokio::task::yield_now().await;
+        }
+        prep.stop_writing("s", "foreground_compaction").await;
+        assert!(prep.holds(), "a summary already written costs nothing more and stays");
+    }
+
+    /// A summary in flight that the request at the trigger cannot take is stopped, and the swap answers only once its task
+    /// has ended: the blocking pass that follows never runs beside it.
+    #[tokio::test]
+    async fn a_misfit_summary_in_flight_has_ended_when_the_swap_answers() {
+        let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let messages = conversation(3);
+        let prep = SummaryPrep::new();
+        assert!(prep.settled(&point(&messages, 165_000, WARM, SMALL), writing_forever(&live)));
+        let mut edited = messages.clone();
+        edited[1] = AgentMessage::user("rewritten");
+        assert!(prep.take(&swap(&edited, "p", SMALL)).await.is_none(), "prefix_changed");
+        assert_eq!(live.load(std::sync::atomic::Ordering::SeqCst), 0, "the stopped summary's request is gone");
+        assert!(!prep.holds());
+    }
+
+    /// A summary whose request runs on a task of its own ([`crate::one_shot::on_own_task`]), the way the summary routes
+    /// send theirs, counting the requests in flight from the request task's first poll until it drops its work.
+    fn writing_on_own_task(
+        live: &Arc<std::sync::atomic::AtomicUsize>,
+    ) -> impl FnOnce(Arc<SummarySpendLog>) -> BoxFuture<'static, Result<Handoff, CompactError>> {
+        let live = live.clone();
+        move |_| {
+            Box::pin(async move {
+                crate::one_shot::on_own_task("test.summary", async move {
+                    let _writing = Writing::start(&live);
+                    futures::future::pending::<()>().await
+                })
+                .await;
+                Err(CompactError::Aborted)
+            })
+        }
+    }
+
+    async fn until_live(live: &std::sync::atomic::AtomicUsize, count: usize) {
+        while live.load(std::sync::atomic::Ordering::SeqCst) != count {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// The stop of a background summary returns only once the task its request runs on has dropped that request, not when
+    /// the job's own task ended and asked it to stop; a job stopped earlier by a cancel is waited for as well.
+    #[tokio::test]
+    async fn a_stopped_summary_has_ended_only_once_its_request_task_has() {
+        mixdog_rt::testing::tokens();
+        let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let messages = conversation(3);
+        let prep = SummaryPrep::new();
+        assert!(prep.settled(&point(&messages, 165_000, WARM, SMALL), writing_on_own_task(&live)));
+        until_live(&live, 1).await;
+        prep.stop_writing("s", "foreground_compaction").await;
+        assert_eq!(live.load(std::sync::atomic::Ordering::SeqCst), 0, "the request task ended before the stop returned");
+
+        assert!(prep.idle("s", &messages, "p", "m", Ok(()), &|| true, writing_on_own_task(&live)));
+        until_live(&live, 1).await;
+        prep.cancel("s", "rewritten");
+        prep.stop_writing("s", "foreground_compaction").await;
+        assert_eq!(live.load(std::sync::atomic::Ordering::SeqCst), 0, "a summary cancelled before the stop was waited for");
+    }
+
+    /// A summary started over a stopped one asks for nothing until the stopped one's request task has ended.
+    #[tokio::test]
+    async fn a_new_summary_starts_writing_only_after_the_one_it_replaced_has_ended() {
+        mixdog_rt::testing::tokens();
+        let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let messages = conversation(3);
+        let prep = SummaryPrep::new();
+        assert!(prep.settled(&point(&messages, 165_000, WARM, SMALL), writing_on_own_task(&live)));
+        until_live(&live, 1).await;
+        let mut edited = messages.clone();
+        edited[1] = AgentMessage::user("rewritten");
+        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+        let (observed, beside) = (seen.clone(), live.clone());
+        assert!(prep.settled(&point(&edited, 165_000, WARM, SMALL), move |_| {
+            Box::pin(async move {
+                observed.store(beside.load(std::sync::atomic::Ordering::SeqCst), std::sync::atomic::Ordering::SeqCst);
+                Ok(handoff("second"))
+            })
+        }));
+        while !prep.state().job.as_ref().is_some_and(|job| *job.done.borrow()) {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 0, "the replaced summary's request was gone when the new one started");
+    }
+
+    /// A blocking pass that may use no summary written here lets go of a held one as well as one being written.
+    #[tokio::test]
+    async fn stop_all_lets_go_of_a_held_summary_too() {
+        let messages = conversation(3);
+        let prep = SummaryPrep::new();
+        assert!(prep.settled(&point(&messages, 165_000, WARM, SMALL), written("held")));
+        while !prep.state().job.as_ref().is_some_and(|job| *job.done.borrow()) {
+            tokio::task::yield_now().await;
+        }
+        prep.stop_all("s", "custom_mode").await;
         assert!(!prep.holds());
         assert!(prep.take(&swap(&messages, "p", SMALL)).await.is_none());
     }

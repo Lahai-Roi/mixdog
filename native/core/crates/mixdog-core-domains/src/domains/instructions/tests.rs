@@ -1598,3 +1598,74 @@ async fn a_custom_rule_title_round_trips_exactly() {
         assert_eq!(read["label"], shown, "{given}");
     }
 }
+
+/// A category reset and a custom rule delete wait for the data folder's lock, as the other override writers do.
+#[tokio::test(flavor = "multi_thread")]
+async fn category_reset_and_rule_delete_hold_the_data_folder_lock() {
+    let mut rig = rig().await;
+    rig.call("instructions/saveSystemRule", json!({ "input": { "label": "Mine", "body": "Mine." } })).await.unwrap();
+    for (method, params) in [("instructions/resetHarnessCategory", json!({ "category": "system" })), ("instructions/deleteSystemRule", json!({ "id": "user-mine" }))] {
+        let data = rig.data.path().to_owned();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let lock = path_lock(&data);
+            let _held = lock.lock().unwrap();
+            held_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        held_rx.recv().unwrap();
+        let service = rig.service.clone();
+        rig.next_op += 1;
+        let op = rig.next_op;
+        let mut call = tokio::spawn(async move { value(&*service, request(method, with_op(params, op), Some(op))).await });
+        assert!(mixdog_rt::time::timeout(std::time::Duration::from_millis(200), &mut call).await.is_err(), "{method}");
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        call.await.unwrap().unwrap();
+    }
+    assert!(!rig.data.path().join("rules/shared/user-mine.md").exists());
+}
+
+/// A deleted custom rule and its backup go straight into the archive; nothing is left beside the rules.
+#[tokio::test]
+async fn a_deleted_custom_rule_is_archived_with_its_backup() {
+    let mut rig = rig().await;
+    rig.call("instructions/saveSystemRule", json!({ "input": { "label": "Mine", "body": "Mine." } })).await.unwrap();
+    let shared = rig.data.path().join("rules/shared");
+    std::fs::write(shared.join("user-mine.md.bak"), "backup").unwrap();
+    rig.call("instructions/deleteSystemRule", json!({ "id": "user-mine" })).await.unwrap();
+    let left: Vec<String> = std::fs::read_dir(&shared).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    assert!(left.iter().all(|name| !name.starts_with("user-mine")), "{left:?}");
+    let archived = rig.archived();
+    assert!(archived.iter().any(|path| path == "files/rules/shared/user-mine.md"), "{archived:?}");
+    assert!(archived.iter().any(|path| path == "files/rules/shared/user-mine.md.bak"), "{archived:?}");
+}
+
+/// An `active.json` that cannot be read or parsed leaves the active preset unknown: no user preset is reset.
+#[tokio::test]
+async fn an_unreadable_active_file_refuses_a_preset_reset() {
+    let mut rig = rig().await;
+    rig.save(json!({ "group": "harness", "id": "my-lite", "cloneFrom": "freedog" })).await.unwrap();
+    rig.save(json!({ "group": "harness", "id": "active", "presetId": "my-lite" })).await.unwrap();
+    let active = rig.data.path().join("harness/active.json");
+    std::fs::write(&active, "{ broken").unwrap();
+    assert_eq!(code_of(rig.reset("harness", "my-lite", None).await.unwrap_err()), "HARNESS_INVARIANT");
+    std::fs::remove_file(&active).unwrap();
+    std::fs::create_dir_all(&active).unwrap();
+    assert_eq!(code_of(rig.reset("harness", "my-lite", None).await.unwrap_err()), "HARNESS_INVARIANT");
+    assert!(rig.data.path().join("harness/presets/my-lite/preset.json").is_file());
+}
+
+/// A user-only rule with nothing under it is answered as archived once its copy is reset.
+#[tokio::test]
+async fn resetting_a_user_only_rule_answers_it_archived() {
+    let mut rig = rig().await;
+    rig.save(json!({ "group": "harness", "id": "lite", "cloneFrom": "freedog" })).await.unwrap();
+    let rule = rig.data.path().join("harness/presets/lite/rules/shared/90-custom.md");
+    std::fs::create_dir_all(rule.parent().unwrap()).unwrap();
+    std::fs::write(&rule, "Custom rule.\n").unwrap();
+    let reset = rig.reset("rule", "lite/shared/90-custom", None).await.unwrap();
+    assert_eq!(reset, json!({ "group": "rule", "id": "lite/shared/90-custom", "archived": true }));
+    assert!(!rule.exists());
+}

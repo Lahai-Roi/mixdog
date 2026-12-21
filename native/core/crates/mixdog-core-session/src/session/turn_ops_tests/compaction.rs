@@ -516,7 +516,7 @@ async fn a_running_compaction_publishes_its_command_status_from_its_start() {
 }
 
 /// The idle auto-clear's status belongs to the wait that blocks the turn (`performAutoClear`'s `finally`): once the wait gives
-/// up at its bound and the turn goes on, `commandBusy` and `commandStatus` are released while the slow compaction still runs.
+/// up at its bound and the turn goes on, `commandBusy` and `commandStatus` are released while the slow compaction's task ends.
 #[tokio::test(start_paused = true)]
 async fn an_auto_clear_that_outlasts_its_wait_releases_the_command_status_when_the_turn_goes_on() {
     let rig = Rig::new();
@@ -543,7 +543,7 @@ async fn an_auto_clear_that_outlasts_its_wait_releases_the_command_status_when_t
     assert_eq!((status["mode"].clone(), status["verb"].clone()), (json!("auto-clear"), json!("Auto-clearing idle conversation")));
     assert!(status["startedAt"].as_i64().is_some_and(|at| at > 0));
     assert_eq!((frames[1]["commandBusy"].clone(), frames[1]["commandStatus"].clone()), (json!(false), Value::Null), "the wait gave up and released the status");
-    assert!(handle.cell.compacting.load(std::sync::atomic::Ordering::SeqCst), "the compaction itself runs on");
+    assert!(handle.cell.compacting.load(std::sync::atomic::Ordering::SeqCst), "the compaction's task has not ended yet");
     assert_eq!(*super::super::testing::lock(&rig.compaction.calls), ["compact auto_clear true"], "it is still parked in the engine");
     let notices: Vec<_> = rig
         .feeds
@@ -554,6 +554,52 @@ async fn an_auto_clear_that_outlasts_its_wait_releases_the_command_status_when_t
     assert!(notices.is_empty(), "a timed-out idle auto-clear emits no transcript notice: {notices:?}");
     *super::super::testing::lock(&rig.compaction.hold) = None;
     hold.notify_one();
+}
+
+/// The idle auto-clear's wait gives up at its bound: its compaction is aborted then, not left running beside the turn that
+/// goes on, and no other compaction starts until the aborted one has ended (`CompactionEnded`): its summary request may
+/// still be in flight, and the cancel a Stop reaches a compaction by stays its own.
+#[tokio::test(start_paused = true)]
+async fn an_auto_clear_that_outlasts_its_wait_is_aborted_so_no_two_compactions_run_at_once() {
+    let rig = Rig::new();
+    let directory = SessionDirectory::new(rig.deps());
+    let handle = start_thread(&directory).await;
+    turn(&handle, "first", "op-0").await;
+    eventually_on!(&[&handle.cell.stepped], || idle(&handle).then_some(())).await;
+    *super::super::testing::lock(&rig.compaction.route) = mixdog_app_protocol::v2::thread::ThreadRoute {
+        auto_clear: Some(json!({ "enabled": true, "idleMs": 0, "minContextPercent": 0 })),
+        ..Default::default()
+    };
+    // The engine never answers by itself, not even to the abort: only the release below ends a compaction.
+    let hold = Arc::new(tokio::sync::Notify::new());
+    *super::super::testing::lock(&rig.compaction.hold) = Some(hold.clone());
+    turn(&handle, "work", "op-1").await;
+    let cancels = || super::super::testing::lock(&rig.compaction.cancels).clone();
+    let completed = || rig.feeds.frames(handle.id.as_str()).iter().filter(|(_, method, _)| method == "turn/completed").count();
+    eventually_on!(&[&handle.cell.stepped], || (completed() == 2).then_some(())).await;
+    let clear = cancels();
+    assert_eq!(clear.len(), 1, "the clear's compaction started once");
+    assert!(clear[0].is_aborted(), "the wait gave up: the clear's compaction was aborted as the turn went on");
+    assert_eq!(clear[0].reason(), "auto-clear given up: compaction timed out");
+
+    // Aborted but not ended: a compaction asked now is refused, and reaches no engine.
+    let refused = call(&handle, "thread/compact/start", json!({}), "m-1").await.expect("answered");
+    assert_eq!(refused, json!({ "changed": false, "reason": "compact skipped: compaction in progress" }));
+    assert_eq!(cancels().len(), 1, "no second compaction started beside the aborted one");
+    assert!(handle.cell.compacting.load(std::sync::atomic::Ordering::SeqCst), "the aborted compaction's task has not ended");
+
+    // The aborted compaction ends: it did nothing, so nothing after a compaction runs for it.
+    *super::super::testing::lock(&rig.compaction.hold) = None;
+    hold.notify_one();
+    eventually_on!(&[&handle.cell.stepped], || (!handle.cell.compacting.load(std::sync::atomic::Ordering::SeqCst)).then_some(())).await;
+    let calls = super::super::testing::lock(&rig.compaction.calls).clone();
+    assert!(!calls.iter().any(|call| call.starts_with("post ")), "no PostCompact for an aborted compaction: {calls:?}");
+
+    let manual = call(&handle, "thread/compact/start", json!({}), "m-2").await;
+    manual.expect("compacted");
+    let both = cancels();
+    assert_eq!(both.len(), 2, "the compaction asked once the aborted one ended runs");
+    assert!(!both[1].is_aborted());
 }
 
 /// A manual compaction admitted while the idle clear's meter is read owns the status: the clear does not run beside it (its

@@ -174,6 +174,8 @@ pub enum RouteStep {
     Maintainer,
     /// The subscription provider's lighter model.
     Lighter,
+    /// The route the operator chose for summaries (`compaction.summaryRoute`).
+    Custom,
 }
 
 impl RouteStep {
@@ -183,6 +185,7 @@ impl RouteStep {
             Self::Session => "session",
             Self::Maintainer => "maintenance",
             Self::Lighter => "lighter",
+            Self::Custom => "custom",
         }
     }
 }
@@ -238,6 +241,8 @@ pub enum SummaryMode {
     Smart,
     Maintainer,
     Session,
+    /// Only the configured `summaryRoute` writes the summary.
+    Custom,
 }
 
 impl SummaryMode {
@@ -248,13 +253,15 @@ impl SummaryMode {
             Some("smart") => Self::Smart,
             Some("maintainer") => Self::Maintainer,
             Some("self") => Self::Session,
+            Some("custom") => Self::Custom,
             _ if use_maintainer == Some(false) => Self::Session,
             _ => Self::Smart,
         }
     }
 }
 
-/// The routes of a summary in the order they are tried; the conversation's own model is always the last step.
+/// The routes of a summary in the order they are tried; the conversation's own model is the last step of every mode but
+/// `custom`, which has no other step: a custom route that cannot write the summary fails the compaction.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Plan {
     /// The conversation's cached request is forked before any route's own request. A fork that writes no summary
@@ -268,6 +275,7 @@ pub fn plan(mode: SummaryMode, warm: bool) -> Plan {
         SummaryMode::Maintainer => Plan { fork_first: false, steps: vec![RouteStep::Maintainer, RouteStep::Session] },
         SummaryMode::Smart => Plan { fork_first: warm, steps: vec![RouteStep::Maintainer, RouteStep::Lighter, RouteStep::Session] },
         SummaryMode::Session => Plan { fork_first: false, steps: vec![RouteStep::Session] },
+        SummaryMode::Custom => Plan { fork_first: false, steps: vec![RouteStep::Custom] },
     }
 }
 
@@ -563,6 +571,8 @@ pub struct HandoffInput<'a> {
     /// `None`: the model's own output limit.
     pub max_output_tokens: Option<u64>,
     pub fast: bool,
+    /// The effort the call asks for; `None`: the compaction shape's own.
+    pub effort: Option<&'a str>,
     /// Active user request passed as orientation, and to schema repair.
     pub active_request: Option<&'a str>,
     /// Deadline of the request; `None` applies no timeout.
@@ -778,12 +788,16 @@ async fn send_isolated_prompt(
             of,
         );
     }
+    let mut shape = CallShape::compaction();
+    if let Some(effort) = input.effort {
+        effort.clone_into(&mut shape.effort);
+    }
     let call = SummaryCall {
         model: input.model.to_owned(),
         max_output_tokens: input.max_output_tokens,
         max_output_tokens_at_most: request.max_output_tokens_at_most,
         fast: input.fast,
-        shape: CallShape::compaction(),
+        shape,
     };
     let call_started = tokio::time::Instant::now();
     let send = input.sender.send(COMPACTION_SYSTEM_PROMPT, request.prompt, &call);
@@ -1677,6 +1691,8 @@ async fn isolated_on_route(
             input_budget_tokens: input_budget,
             max_output_tokens: None,
             fast: route.fast,
+            // Only a custom route's own effort reaches its summary calls; the other steps keep the compaction shape's.
+            effort: route.effort.as_deref().filter(|_| route.step == RouteStep::Custom),
             active_request: cx.active_request,
             call_timeout: Some(deadline(cx)),
         },
@@ -1811,6 +1827,9 @@ pub(crate) async fn summarize_on_plan_with_trim_plan(
         let mut route_spend: Vec<ForkSpend> = Vec::new();
         let reason = if let Some(reason) = unforked_reason {
             reason
+        } else if route.step == RouteStep::Custom {
+            // A custom route is asked on its own request, with its own effort, even when it names the warm request's model.
+            "custom_route"
         } else if warm {
             match fork_on_route(cx, &route, session).await {
                 Ok(Ok(done)) => return Ok(written(route, done, prior_spend)),
@@ -2560,6 +2579,92 @@ mod tests {
         assert_eq!(step, RouteStep::Maintainer);
         assert_eq!(got.summary, valid_summary("ALTERNATIVE"));
         assert_eq!((primary.prompts().len(), fallback.prompts().len()), (1, 1));
+    }
+
+    #[test]
+    fn a_custom_mode_plans_its_route_alone_whatever_the_cache() {
+        let custom = Plan { fork_first: false, steps: vec![RouteStep::Custom] };
+        assert_eq!((plan(SummaryMode::Custom, true), plan(SummaryMode::Custom, false)), (custom.clone(), custom));
+        assert_eq!(SummaryMode::normalize(Some("custom"), Some(false)), SummaryMode::Custom);
+        assert_eq!(RouteStep::Custom.name(), "custom");
+    }
+
+    /// A custom route that cannot write the summary fails it: no Maintainer, lighter or session route is asked instead.
+    #[tokio::test]
+    async fn a_failing_or_missing_custom_route_fails_the_summary_without_trying_another_route() {
+        let owner = ProviderId::from("test");
+        let meter = MessageMeter { media: &NoMedia, replay_owner: &owner };
+        let fresh = FreshContext {
+            tail: TailContext { meter: &meter, rows: &RawRows, archive: &NoArchive, redactor: &NoRedaction, preview: true },
+            attachments: &NoAttachments,
+        };
+        let messages = six_records();
+        let others = || {
+            let maintainer = Arc::new(QueueSender::new(vec![]));
+            let session = Arc::new(QueueSender::new(vec![]));
+            let routes = vec![
+                RouteEntry { step: RouteStep::Maintainer, provider: "p-cheap", model: "cheap-m", context_window: 20_000, sender: maintainer.clone() },
+                RouteEntry { step: RouteStep::Lighter, provider: "p-main", model: "light-m", context_window: 20_000, sender: maintainer.clone() },
+                RouteEntry { step: RouteStep::Session, provider: "p-main", model: "main-m", context_window: 20_000, sender: session.clone() },
+            ];
+            (routes, maintainer, session)
+        };
+        for failure in [SummaryFailure::NextRoute("quota exhausted".into()), SummaryFailure::Failed("boom".into())] {
+            let custom = Arc::new(QueueSender::new(vec![StepReply::Err(failure)]));
+            let (mut routes, maintainer, session) = others();
+            routes.push(RouteEntry { step: RouteStep::Custom, provider: "p-other", model: "custom-m", context_window: 20_000, sender: custom.clone() });
+            let resolver = StaticResolver { session: Some("sess-custom"), routes };
+            let err = summarize_on_plan(&plan_context(&fresh, &resolver, &messages), &plan(SummaryMode::Custom, true)).await.expect_err("fails");
+            let CompactError::RouteFailed(_, route) = err else { panic!("the failure names the custom route: {err:?}") };
+            assert_eq!((route.provider.as_str(), route.model.as_str()), ("p-other", "custom-m"));
+            assert_eq!((custom.prompts().len(), maintainer.prompts().len(), session.prompts().len()), (1, 0, 0));
+        }
+        let (routes, maintainer, session) = others();
+        let resolver = StaticResolver { session: Some("sess-custom"), routes };
+        let err = summarize_on_plan(&plan_context(&fresh, &resolver, &messages), &plan(SummaryMode::Custom, false)).await.expect_err("no custom route");
+        assert!(matches!(err, CompactError::Failed(_)), "{err:?}");
+        assert_eq!((maintainer.prompts().len(), session.prompts().len()), (0, 0));
+    }
+
+    /// Only a custom route's own effort reaches its summary call; a Maintainer's stays the compaction call's.
+    #[tokio::test]
+    async fn a_custom_routes_effort_is_its_summary_calls_and_other_steps_keep_the_compaction_effort() {
+        struct Efforts(Mutex<Vec<String>>);
+        #[async_trait]
+        impl SummarySender for Efforts {
+            async fn send(&self, _: &str, _: &str, call: &SummaryCall) -> Result<SummaryResponse, SummaryFailure> {
+                self.0.lock().unwrap().push(call.shape.effort.clone());
+                let StepReply::Ok(response) = ok_response(valid_summary("EFFORT"), 400, 50) else { unreachable!() };
+                Ok(response)
+            }
+        }
+        let owner = ProviderId::from("test");
+        let meter = MessageMeter { media: &NoMedia, replay_owner: &owner };
+        let fresh = FreshContext {
+            tail: TailContext { meter: &meter, rows: &RawRows, archive: &NoArchive, redactor: &NoRedaction, preview: true },
+            attachments: &NoAttachments,
+        };
+        let messages = six_records();
+        struct WithEffort(RouteEntry, Option<&'static str>);
+        #[async_trait]
+        impl RouteResolver for WithEffort {
+            async fn resolve(&self, step: RouteStep) -> Result<Option<SummaryRoute>, SummaryFailure> {
+                Ok((step == self.0.step).then(|| SummaryRoute { effort: self.1.map(str::to_owned), ..self.0.route() }))
+            }
+        }
+        let unused = StaticResolver { session: None, routes: vec![] };
+        for (step, mode, effort, want) in [
+            (RouteStep::Custom, SummaryMode::Custom, Some("high"), "high"),
+            (RouteStep::Custom, SummaryMode::Custom, None, "low"),
+            (RouteStep::Maintainer, SummaryMode::Maintainer, Some("high"), "low"),
+        ] {
+            let sender = Arc::new(Efforts(Mutex::new(Vec::new())));
+            let resolver = WithEffort(RouteEntry { step, provider: "p", model: "m", context_window: 20_000, sender: sender.clone() }, effort);
+            let cx = SummarizeContext { resolver: &resolver, ..plan_context(&fresh, &unused, &messages) };
+            let (got, _) = summarize_on_plan(&cx, &plan(mode, false)).await.expect("written");
+            assert_eq!(got, step);
+            assert_eq!(*sender.0.lock().unwrap(), [want], "{step:?} {effort:?}");
+        }
     }
 
     #[tokio::test]
@@ -3321,6 +3426,44 @@ mod tests {
 
     fn main_route(sender: Arc<dyn SummarySender>) -> RouteEntry {
         RouteEntry { step: RouteStep::Session, provider: "p-main", model: "main-m", context_window: 20_000, sender }
+    }
+
+    /// A custom route naming the warm request's own model is not answered by a fork of that request: its own request
+    /// carries the effort it names.
+    #[tokio::test]
+    async fn a_warm_same_model_custom_route_sends_its_own_request_with_its_effort() {
+        struct Efforts(Mutex<Vec<String>>);
+        #[async_trait]
+        impl SummarySender for Efforts {
+            async fn send(&self, _: &str, _: &str, call: &SummaryCall) -> Result<SummaryResponse, SummaryFailure> {
+                self.0.lock().unwrap().push(call.shape.effort.clone());
+                let StepReply::Ok(response) = ok_response(valid_summary("CUSTOM"), 400, 50) else { unreachable!() };
+                Ok(response)
+            }
+        }
+        struct WithEffort(RouteEntry);
+        #[async_trait]
+        impl RouteResolver for WithEffort {
+            async fn resolve(&self, step: RouteStep) -> Result<Option<SummaryRoute>, SummaryFailure> {
+                Ok((step == self.0.step).then(|| SummaryRoute { effort: Some("high".to_owned()), ..self.0.route() }))
+            }
+        }
+        let owner = ProviderId::from("test");
+        let meter = MessageMeter { media: &NoMedia, replay_owner: &owner };
+        let fresh = FreshContext {
+            tail: TailContext { meter: &meter, rows: &RawRows, archive: &NoArchive, redactor: &NoRedaction, preview: true },
+            attachments: &NoAttachments,
+        };
+        let messages = six_records();
+        let sender = Arc::new(Efforts(Mutex::new(Vec::new())));
+        let resolver = WithEffort(RouteEntry { step: RouteStep::Custom, ..main_route(sender.clone()) });
+        let unused = StaticResolver { session: None, routes: vec![] };
+        let fork = FailingFork::new(not_sent);
+        let cx = SummarizeContext { fork: &fork, resolver: &resolver, ..plan_context(&fresh, &unused, &messages) };
+        let (step, got) = summarize_on_plan(&cx, &plan(SummaryMode::Custom, true)).await.expect("written");
+        assert_eq!((step, got.mode, got.shared_prefix_fallback), (RouteStep::Custom, "isolated", Some("custom_route")));
+        assert_eq!(fork.sends(), 0, "the warm request was not forked");
+        assert_eq!(*sender.0.lock().unwrap(), ["high"]);
     }
 
     #[tokio::test]

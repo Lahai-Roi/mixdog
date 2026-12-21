@@ -228,6 +228,12 @@ impl UserFileArchive {
         let mut first = None;
         let mut kept = Vec::new();
         while let Some((path, target)) = self.moved.pop() {
+            if std::fs::symlink_metadata(&path).is_ok() {
+                // Something written there since stays: the archived copy is not put over it.
+                first.get_or_insert_with(|| format!("restoring {}: a file is there now; the archived copy stays at {}", path.display(), target.display()));
+                kept.push((path, target));
+                continue;
+            }
             if let Err(error) = std::fs::rename(&target, &path) {
                 first.get_or_insert_with(|| format!("restoring {} from {}: {error}", path.display(), target.display()));
                 kept.push((path, target));
@@ -1104,7 +1110,7 @@ fn resolve(files: &dyn HarnessFiles, layout: &Layout, id: &str, chain: Vec<Layer
     if let (Some(mode), Some(own)) = (mode, declared(user_layer))
         && own != mode
     {
-        let base = chain[0].preset.base.as_str();
+        let base = user_layer.map_or("", |index| chain[index].preset.base.as_str());
         diagnostics.push(format!("rules.mode must be {} (or absent): a preset based on {base} keeps its base's mode", mode.as_str()));
     }
     let upstream: BTreeMap<&'static str, Option<Vec<String>>> =
@@ -1297,9 +1303,19 @@ pub fn role_matches(applies: &AppliesTo, role: &str, explicit_override: bool) ->
 
 /// `active.json`, its last-known-good copy (preset and role overrides together) when it is malformed, else `mixdog`.
 pub fn read_active(files: &dyn HarnessFiles, data_dir: &Path) -> Active {
-    let Some(raw) = files.read(&active_file(data_dir)) else {
-        return Active { preset_id: MIXDOG.to_owned(), role_overrides: BTreeMap::new(), raw: None, failure: None };
-    };
+    match files.read(&active_file(data_dir)) {
+        Some(raw) => active_from(files, data_dir, raw),
+        None => no_active(),
+    }
+}
+
+/// The choice when there is no `active.json`: `mixdog`, with no role overrides.
+pub fn no_active() -> Active {
+    Active { preset_id: MIXDOG.to_owned(), role_overrides: BTreeMap::new(), raw: None, failure: None }
+}
+
+/// [`read_active`] of `active.json` bytes already read.
+pub fn active_from(files: &dyn HarnessFiles, data_dir: &Path, raw: Vec<u8>) -> Active {
     match parse_active_selection(&raw) {
         Ok((preset_id, role_overrides)) => Active { preset_id, role_overrides, raw: Some(raw), failure: None },
         Err(diagnostics) => {

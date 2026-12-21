@@ -479,7 +479,11 @@ async fn take_prepared(
     let point = SwapPoint { session: thread.as_str(), messages, provider: &provider, model: &model, budget_tokens, tail_tokens: &tail_tokens };
     tokio::select! {
         biased;
-        () = cancel.cancelled() => None,
+        // The aborted pass swaps nothing in: the summary it waited on is stopped with it, not left writing.
+        () = cancel.cancelled() => {
+            prep.cancel(thread.as_str(), "aborted");
+            None
+        }
         taken = prep.take(&point) => taken,
     }
 }
@@ -568,17 +572,49 @@ impl HostManualCompaction {
         }
         // The manager's savings gate passed: `compactStartedAt`, then PreCompact (`onStageChange('compacting')`).
         let started_at = self.now();
+        // An abort before PreCompact runs no hook for a pass that will not run.
+        if cancel.is_aborted() {
+            let message = cancel.reason();
+            return self.record_failure(thread, &snapshot, &session_messages, &plan, None, (&message, Some(&message))).await.map(Some);
+        }
         parts.hooks.pre(thread, trigger).await;
         // `runFreshContextCompact`'s `signal.throwIfAborted()` and the summary send's signal: the session's abort ends the pass,
-        // and dropping the pass's future (cancel-safe) ends the summary request in flight.
-        let prepared = match compactor.summary_prep().filter(|_| trigger == "auto_clear") {
-            Some(prep) => take_prepared(&prep, compactor.as_ref(), thread, &snapshot.header, &messages, plan.budget as u64, cancel).await,
+        // and dropping the pass's future (cancel-safe) ends the summary request in flight. A wait below that the abort ends
+        // leaves the pass to the abort's own answer.
+        let prepared = match compactor.summary_prep() {
+            // A custom mode takes no summary another model wrote: a held one is let go, and one being written ends first.
+            Some(prep) if !mixdog_agent::env::adopts_prepared(compactor.as_ref()) => {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {}
+                    () = prep.stop_all(thread.as_str(), mixdog_agent::env::CUSTOM_MODE) => {}
+                }
+                None
+            }
+            Some(prep) if trigger == "auto_clear" => {
+                take_prepared(&prep, compactor.as_ref(), thread, &snapshot.header, &messages, plan.budget as u64, cancel).await
+            }
+            // This pass writes its own summary: a background one still being written ends first, so the session never has
+            // two summary requests in flight.
+            Some(prep) => {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {}
+                    () = prep.stop_writing(thread.as_str(), "foreground_compaction") => {}
+                }
+                None
+            }
             None => None,
         };
         let (compacted, swapped) = tokio::select! {
             biased;
             () = cancel.cancelled() => (Err(CompactError::Aborted), false),
-            compacted = summarize_pass(compactor.as_ref(), thread, prepared.as_ref(), || request(require)) => compacted,
+            compacted = async {
+                match compactor.summary_prep() {
+                    Some(prep) => prep.run_exclusive(summarize_pass(compactor.as_ref(), thread, prepared.as_ref(), || request(require))).await,
+                    None => summarize_pass(compactor.as_ref(), thread, prepared.as_ref(), || request(require)).await,
+                }
+            } => compacted,
         };
         let output = match compacted {
             Ok(output) => output,
@@ -791,7 +827,16 @@ impl ManualCompaction for HostManualCompaction {
             tail_reminder: None,
             spent: None,
         };
-        let output = compactor.compact(request).await.map_err(|error| failed(DOMAIN, failure_message(error)))?;
+        // The carry's summary is the source session's too: stop any background prep and hold the source session's
+        // exclusive summary permit so neither source background prep nor another concurrent fork can overlap.
+        let output = match compactor.summary_prep() {
+            Some(prep) => {
+                prep.stop_writing(source.as_str(), "compact_for_heir").await;
+                prep.run_exclusive(compactor.compact(request)).await
+            }
+            None => compactor.compact(request).await,
+        }
+        .map_err(|error| failed(DOMAIN, failure_message(error)))?;
         Ok(Some(output.messages.iter().map(row_of).collect()))
     }
 

@@ -242,6 +242,25 @@ async fn the_swap_lays_the_held_summary_before_the_verbatim_tail() {
     assert!(texts.iter().position(|t| t.contains("HELD SUMMARY")).is_some_and(|summary| summary < at), "the summary comes before the tail");
 }
 
+/// A custom summary mode takes no held summary: one written ahead (by the conversation's own model, as Smart writes them)
+/// is refused, and the compactor tells it neither writes nor adopts one.
+#[tokio::test]
+async fn a_custom_mode_refuses_a_held_summary_written_by_another_model() {
+    let asked = Arc::new(Asked::default());
+    let custom = SessionCompactor { summary_mode: SummaryMode::Custom, ..session(settings(Some(200_000)), Some(1), asked.clone()) };
+    let compactor = FreshCompactor::for_session(custom).expect("a compactor");
+    assert_eq!(mixdog_agent::env::Compactor::can_prepare_summary(compactor.as_ref()), Err(mixdog_agent::env::CUSTOM_MODE));
+    assert!(!mixdog_agent::env::adopts_prepared(compactor.as_ref()));
+    let messages = conversation();
+    let prepared = mixdog_agent::compact::prep::PreparedSummary { text: "HELD SMART SUMMARY".into(), summary_ms: 1.0, route: None, anchor: 8 };
+    let error = compactor.compact_prepared(request(&messages), &prepared).await.err().expect("the held summary is refused");
+    assert!(matches!(error, CompactError::Failed(ref m) if m == mixdog_agent::env::CUSTOM_MODE), "{error:?}");
+    assert!(asked.0.lock().unwrap().is_empty(), "the refusal asks no route");
+
+    let smart = FreshCompactor::for_session(session(settings(Some(200_000)), Some(1), Arc::default())).expect("a compactor");
+    assert!(mixdog_agent::env::adopts_prepared(smart.as_ref()), "another mode still adopts one");
+}
+
 fn signed(id: &str) -> AgentMessage {
     let call = mixdog_core_api::domain::provider::ToolCall {
         id: id.to_owned(),

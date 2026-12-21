@@ -2350,9 +2350,9 @@ pub(crate) struct SessionActor {
     compaction_seq: u64,
     /// The compaction the idle auto-clear waits on, until it ends or the wait gives up ([`Self::idle_clear_ended`]).
     idle_clear_compaction: Option<u64>,
-    /// Compactions still running that no longer own the session: an idle clear's whose wait gave up at its bound
-    /// (`compactWithinTimeout` bounds the wait, not the compaction). They hold nothing back, and the next compaction to
-    /// start aborts them ([`Self::compacting`]).
+    /// Compactions whose tasks have not ended that no longer own the session: an idle clear's whose wait gave up at its
+    /// bound, aborted then ([`Self::idle_clear_ended`]). They hold back no turn ([`Self::compacting`]), but every other
+    /// compaction until they end (`compactions`).
     given_up: Vec<u64>,
     /// The side questions in flight (`thread/askSide`).
     side_asks: turn_ops::SideAsks,

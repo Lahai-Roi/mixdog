@@ -91,7 +91,17 @@ pub(super) fn spawn_acp_steering(
             return SteeringStep::Fallback;
         }
         let carried: Vec<Value> = blocks.iter().filter(|block| block.get("type").and_then(Value::as_str) != Some("text")).cloned().collect();
-        match session.send_steering(&stable_id, blocks, armed).await {
+        // Only the wait for the agent's reply is bounded once the turn ends: a reply already in hand is settled in full.
+        let reply_grace = async {
+            turn_end.cancelled().await;
+            mixdog_rt::time::sleep(std::time::Duration::from_millis(500)).await;
+        };
+        let sent = tokio::select! {
+            biased;
+            sent = session.send_steering(&stable_id, blocks, armed) => sent,
+            () = reply_grace => return SteeringStep::Idle,
+        };
+        match sent {
             Ok((crate::session::SteeringOutcome::Injected | crate::session::SteeringOutcome::StartedNewTurn, armed)) => {
                 session.steered_attachments(carried);
                 if let Ok(Ok(claimed)) = armed.finish(DeliveryOutcome::Flushed).await
@@ -257,9 +267,7 @@ pub(super) async fn run_inner(
     reply.turn_end.cancel();
     let TurnLoop { queued, stream, mut launched_rows, mut pending_prompt_ack, in_flight_steering, .. } = turn;
     if let Some(handle) = in_flight_steering {
-        if left_behind.load(std::sync::atomic::Ordering::SeqCst) {
-            handle.abort();
-        }
+        // The task bounds its own wait for an unanswered reply after `turn_end`.
         let _ = handle.await;
     }
     // Any prompt written to stdin that ended without an agent acknowledgement or update has an unknown

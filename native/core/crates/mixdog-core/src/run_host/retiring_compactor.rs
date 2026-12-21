@@ -30,8 +30,20 @@ impl Compactor for RetiringCompactor {
         self.inner.estimate_tokens(messages)
     }
 
+    async fn prepare(&self, messages: &[AgentMessage]) {
+        self.inner.prepare(messages).await;
+    }
+
     async fn reduces(&self, request: &CompactRequest<'_>) -> bool {
         self.inner.reduces(request).await
+    }
+
+    fn can_memoize_irreducible(&self) -> bool {
+        self.inner.can_memoize_irreducible()
+    }
+
+    async fn reduces_checked(&self, request: &CompactRequest<'_>) -> Result<bool, ()> {
+        self.inner.reduces_checked(request).await
     }
 
     async fn compact(&self, request: CompactRequest<'_>) -> Result<CompactOutput, CompactError> {

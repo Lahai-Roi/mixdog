@@ -199,6 +199,32 @@ fn the_compaction_bounds_hold_on_import() {
 }
 
 #[test]
+fn a_custom_summary_mode_travels_with_its_route() {
+    let route = json!({ "provider": "openai", "model": "gpt-x", "effort": "low" });
+    let held = doc(json!({ "agent": { "compaction": { "summaryMode": "custom", "summaryRoute": merged([route.clone(), json!({ "apiKey": "route-CANARY" })]) } } }));
+    let export = exported(&held);
+    assert_eq!(export["general"]["agent"]["compaction"], json!({ "auto": true, "summaryMode": "custom", "summaryRoute": route }));
+
+    let local = Doc::new();
+    let plan = |compaction: Value| plan_section("general", &local, Some(&json!({ "agent": { "compaction": compaction } })), false, None);
+    let accepted = plan(json!({ "summaryMode": "custom", "summaryRoute": { "provider": "openai", "model": "gpt-x" } }));
+    assert_eq!(accepted.status, Status::Change, "{:?}", accepted.reason);
+    assert_eq!(accepted.writes.len(), 2);
+    for refused in [
+        json!({ "summaryMode": "custom" }),
+        json!({ "summaryMode": "custom", "summaryRoute": { "provider": "openai" } }),
+        json!({ "summaryRoute": { "provider": "", "model": "gpt-x" } }),
+        json!({ "summaryRoute": { "provider": "openai", "model": "gpt-x", "apiKey": "x" } }),
+    ] {
+        let plan = plan(refused.clone());
+        assert_eq!(plan.status, Status::Invalid, "{refused}");
+    }
+    // A route held here already serves a custom mode the bundle brings alone.
+    let with_route = plan_section("general", &held, Some(&json!({ "agent": { "compaction": { "summaryMode": "custom" } } })), false, None);
+    assert_ne!(with_route.status, Status::Invalid, "{:?}", with_route.reason);
+}
+
+#[test]
 fn an_import_makes_the_allowed_settings_equal_and_touches_nothing_else() {
     let from = tempfile::tempdir().unwrap();
     let source = open(&from, stuffed());
