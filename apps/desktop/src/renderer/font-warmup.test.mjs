@@ -127,7 +127,7 @@ test('desktop English UI with visible Korean text warms Korean input glyphs imme
   assert.equal(listening(), 0);
 });
 
-test('remote warmup keeps the existing delayed face-set policy and skips KaTeX', async (t) => {
+test('remote warmup keeps the existing delayed face-set policy and skips KaTeX and the pickable code font', async (t) => {
   const { window, document } = installTestDom(t, {
     html: '<!doctype html><html><body><div id="root">Sessions</div></body></html>',
     globals: { navigator: { userAgent: 'Mozilla/5.0 Chrome/131 Mobile', connection: { effectiveType: '4g' } } },
@@ -138,7 +138,9 @@ test('remote warmup keeps the existing delayed face-set policy and skips KaTeX',
   window.setTimeout = (callback, delay) => timers.push({ callback, delay });
   const { loaded, requested, listening } = fontSet(
     document,
-    ['Pretendard Variable', 'KaTeX_Main', 'JetBrains Mono Variable'].map((family) => ({ family }))
+    ['Pretendard Variable', 'KaTeX_Main', 'OpenMono SemiCondensed Light', 'JetBrains Mono Variable'].map((family) => ({
+      family,
+    }))
   );
   const runIdle = idleQueue(window);
   scheduleFontWarmup();

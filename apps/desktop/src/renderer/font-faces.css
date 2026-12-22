@@ -25,6 +25,18 @@
   font-display: block;
 }
 
+/* The code font a phone or browser can pick (BUNDLED_FONTS, font-settings.ts);
+   an installed copy comes first. License in THIRD-PARTY-NOTICES.txt. */
+@font-face {
+  font-family: "OpenMono SemiCondensed Light";
+  src:
+    local("OpenMono SemiCondensed Light"),
+    url("./openmono-semicondensed-light.woff2") format("woff2");
+  font-weight: normal;
+  font-style: normal;
+  font-display: swap;
+}
+
 /* A scroller's position (scroll-progress.ts), in place of CSS scroll
    timelines (renderer crash on Electron 43, frozen Android WebView flings). Not
    inherited: a write restyles the scroller and its fade hosts only, and the

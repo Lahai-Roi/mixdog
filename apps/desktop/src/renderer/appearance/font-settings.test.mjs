@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { installTestDom } from '../test-support/test-dom.mjs';
-import { DEFAULT_FONT_SETTINGS, normalizeFontSettings, sanitizeFontFamily, userFontPrefix } from './font-settings';
+import { BUNDLED_FONTS, DEFAULT_FONT_SETTINGS, normalizeFontSettings, sanitizeFontFamily, userFontPrefix } from './font-settings';
 
 test('family names are sanitized before they reach CSS', () => {
   assert.equal(sanitizeFontFamily('  Inter  '), 'Inter');
@@ -87,6 +88,29 @@ test('settings paint the root, persist on this device, and reset clears every pr
   assert.equal(root.dataset.mixdogMonoLigatures, undefined);
   assert.equal(window.localStorage.getItem('mixdog.desktop.fonts.v1'), null);
   stop();
+});
+
+test("the device's font replaces the built-in stack, and another pick brings it back", async (t) => {
+  const { document } = installTestDom(t, { actEnvironment: false });
+  const fonts = await import('./font-settings');
+  const { style } = document.documentElement;
+  const stacks = () => ['--mx-font-prose-base', '--mx-font-mono-base'].map((name) => style.getPropertyValue(name));
+  fonts.setFontSettings({ ui: fonts.DEVICE_FONT, mono: fonts.DEVICE_FONT });
+  assert.deepEqual(stacks(), ['system-ui, sans-serif', 'ui-monospace, monospace']);
+  assert.equal(style.getPropertyValue('--mx-font-ui-user'), '', 'it is no family name');
+  assert.equal(fonts.getFontSettings().ui, fonts.DEVICE_FONT, 'it survives a reload');
+  fonts.setFontSettings({ ui: 'Inter', mono: '' });
+  assert.deepEqual(stacks(), ['', '']);
+});
+
+test('every bundled font is a family name the app ships a face for', () => {
+  const css = ['../font-faces.css', '../../../node_modules/pretendard/dist/web/variable/pretendardvariable-dynamic-subset.css']
+    .map((path) => readFileSync(new URL(path, import.meta.url), 'utf8'))
+    .join('');
+  for (const family of BUNDLED_FONTS) {
+    assert.equal(sanitizeFontFamily(family), family);
+    assert.match(css, new RegExp(`font-family: ["']${family}["'];`));
+  }
 });
 
 test('stepUiScale steps by 5%, resets to default and clamps at 85% and 150%', async (t) => {

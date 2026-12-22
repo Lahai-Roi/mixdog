@@ -548,6 +548,16 @@ is `LICENSES/liberation-fonts-GPL-2.0-with-exception.txt` (as shipped with
 pdf.js's `standard_fonts/LICENSE_LIBERATION`). The fonts are data files kept
 separate from Mixdog's code, which stays under Apache-2.0.
 
+## SIL Open Font License 1.1
+
+### OpenMono — Copyright (c) Renzhi Li, Ahmed Hatem and Anomaly
+
+<https://github.com/anomalyco/openmono>
+
+The bundled `apps/desktop/src/renderer/openmono-semicondensed-light.woff2`. Full
+license text in `apps/desktop/THIRD-PARTY-NOTICES.txt` and, beside the web app,
+`apps/desktop/src/renderer/public/licenses/openmono-OFL.txt`.
+
 ## CC0-1.0
 
 ### Simple Icons 16.35.0

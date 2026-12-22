@@ -456,15 +456,16 @@ markers are read with `status desktop`.
   `timeFormat` (already-shown times update after the window reloads, which is
   never automatic). A required reload is reported, never performed.
 - `set_appearance` also takes `uiFont` / `codeFont` (a family name, `""` =
-  built-in; text it lacks falls back to the built-in fonts), skin transparency
+  built-in, `"@device"` = the device's own font; text a family lacks falls
+  back to the built-in fonts), skin transparency
   (0–100, defaults outer 20 / main 40; higher shows more of the skin picture):
   `skinOuterTransparency` (window frame, titlebar, rail, sidebar, side dock),
   `skinMainTransparency` (conversation area and its cards), or `skinTransparency`
   to set both; and `colorTheme`
   (an id from `status appearance` `colorThemes`: `"builtin"`, a read-only
   preset (`preset: true`, each with a light and a dark variant):
-  `preset:tidewater`, `preset:almanac`, `preset:mossgrove`, `preset:lupine`,
-  `preset:basalt`, `preset:catppuccin`, `preset:dracula`,
+  `preset:tidewater`, `preset:almanac`, `preset:orange`, `preset:mossgrove`,
+  `preset:lupine`, `preset:basalt`, `preset:catppuccin`, `preset:dracula`,
   `preset:everforest`, `preset:gruvbox`, `preset:kanagawa`, `preset:nord`,
   `preset:one`, `preset:rose-pine`, `preset:solarized`,
   `preset:tokyo-night`; or an imported theme's id).

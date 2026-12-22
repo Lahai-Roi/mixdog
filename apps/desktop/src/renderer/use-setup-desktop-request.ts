@@ -22,10 +22,11 @@ import { getTimeFormat, setTimeFormat, type TimeFormat } from './time-format-pre
 import { CHAT_TEXT_SCALES, getChatTextSize, setChatTextSize, type ChatTextSize } from './chat-text-size-preference';
 import {
   CODE_SIZE_RANGE,
+  DEVICE_FONT,
   getFontSettings,
   normalizeFontSettings,
-  sanitizeFontFamily,
   setFontSettings,
+  storedFontFamily,
   UI_SCALE_RANGE,
 } from './appearance/font-settings';
 import { getActiveUserThemeId, listColorThemes, setActiveUserTheme } from './appearance/user-theme';
@@ -131,9 +132,9 @@ function assertAppearanceInput(
     throw new Error('Unknown Desktop theme');
   for (const field of Object.keys(FONT_FIELDS) as (keyof typeof FONT_FIELDS)[]) {
     const value = input[field];
-    if (value !== undefined && (typeof value !== 'string' || (value.trim() && !sanitizeFontFamily(value))))
+    if (value !== undefined && (typeof value !== 'string' || (value.trim() && !storedFontFamily(value))))
       throw new Error(
-        `${field} must be an installed font family name (letters, numbers, spaces and - _ . & + only, not a generic family) or "" for the built-in font`
+        `${field} must be an installed font family name (letters, numbers, spaces and - _ . & + only, not a generic family), "${DEVICE_FONT}" for this device's own font or "" for the built-in font`
       );
   }
   for (const field of SKIN_TRANSPARENCY_FIELDS) {
@@ -221,7 +222,7 @@ export function desktopSetupPreferences(
       }
       for (const [field, key] of Object.entries(FONT_FIELDS)) {
         if (input[field] === undefined) continue;
-        const family = sanitizeFontFamily(input[field]);
+        const family = storedFontFamily(input[field]);
         setFontSettings({ [key]: family });
         if (getFontSettings()[key] !== family) throw new Error('Desktop font was not persisted');
       }

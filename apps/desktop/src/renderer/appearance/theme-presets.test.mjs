@@ -6,14 +6,15 @@ import { parseThemeFile, resolveTheme, THEME_SCHEMA_URL } from './theme-file';
 import { BUILTIN_THEME_ID, findColorTheme, isPresetThemeId, THEME_PRESETS, themeCatalog } from './theme-presets';
 import { themeTokens } from './theme-tokens';
 
-const ORIGINALS = ['tidewater', 'almanac', 'mossgrove', 'lupine', 'basalt'];
+const ORIGINALS = ['tidewater', 'almanac', 'orange', 'mossgrove', 'lupine', 'basalt'];
 
-test('presets in menu order: the five originals, then the community themes alphabetically', () => {
+test('presets in menu order: the six originals, then the community themes alphabetically', () => {
   assert.deepEqual(
     THEME_PRESETS.map((entry) => [entry.id, entry.name, entry.preset]),
     [
       ['preset:tidewater', 'Tidewater', true],
       ['preset:almanac', 'Almanac', true],
+      ['preset:orange', 'Orange', true],
       ['preset:mossgrove', 'Mossgrove', true],
       ['preset:lupine', 'Lupine', true],
       ['preset:basalt', 'Basalt', true],
@@ -52,7 +53,7 @@ test('every preset is a clean mixdog-theme/v1 file with a dark and a light colou
 
 /** Every readability adjustment the guard makes to a shipped preset, against every
     surface the app draws each ink on (reading-surfaces.ts): inks as from → to colours,
-    washes tinted with their own ink (WASHES) as the plate before → after. The five
+    washes tinted with their own ink (WASHES) as the plate before → after. The six
     originals keep their prose, link and accent inks; the community themes keep their
     published values in the file and are fitted here. Chrome measures the result on the
     rendered app in theme-contrast-audit.slow.test.mjs. */
@@ -76,6 +77,14 @@ const EXPECTED_ADJUSTMENTS = {
     'danger #aa241c → #a6231b',
     'danger-bg #edd8d5 → #eedad7',
     'diff-removed-fill #eacfcc → #ebd2cf',
+    'success #3b6420 → #39601f',
+  ],
+  'preset:orange dark': ['skill-mention #e3a25a → #e7ae70', 'danger-bg #33231f → #2e201d'],
+  'preset:orange light': [
+    'skill-mention #94490f → #783b0c',
+    'danger #aa241c → #a1221b',
+    'danger-bg #ecd4cd → #edd6cf',
+    'diff-removed-fill #e8ccc5 → #e9cec7',
     'success #3b6420 → #39601f',
   ],
   'preset:mossgrove dark': [

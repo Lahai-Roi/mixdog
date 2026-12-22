@@ -4,7 +4,9 @@
 import { type ReactNode, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { OpenSelect } from '../OpenSelect';
 import {
+  BUNDLED_FONTS,
   CODE_SIZE_RANGE,
+  DEVICE_FONT,
   type FontSettings,
   getFontSettings,
   resetFontSettings,
@@ -248,6 +250,9 @@ function ChatTextSizeRow() {
   );
 }
 
+const fontLabel = (name: string): string => (name === DEVICE_FONT ? t('Device font') : name);
+const REMOTE_FONTS: readonly string[] = [DEVICE_FONT, ...BUNDLED_FONTS];
+
 function FontField({
   label,
   value,
@@ -256,14 +261,14 @@ function FontField({
 }: {
   label: string;
   value: string;
-  fonts: string[];
+  fonts: readonly string[];
   onCommit(name: string): void;
 }) {
   const options = useMemo(
     () => [
       { value: '', label: t('Default') },
-      ...(value && !fonts.includes(value) ? [{ value, label: value }] : []),
-      ...fonts.map((name) => ({ value: name, label: name })),
+      ...(value && !fonts.includes(value) ? [{ value, label: fontLabel(value) }] : []),
+      ...fonts.map((name) => ({ value: name, label: fontLabel(name) })),
     ],
     [fonts, value]
   );
@@ -282,10 +287,10 @@ function FontField({
 
 export function FontsGroup() {
   const fonts = useFonts();
-  const [installed, setInstalled] = useState<string[]>([]);
+  const [installed, setInstalled] = useState<readonly string[]>(() => (isNativeDesktopWindow() ? [] : REMOTE_FONTS));
   useEffect(() => {
     // Only this computer's own window lists its fonts; a browser or phone
-    // (whose fonts differ from the host's) keeps free-text entry.
+    // (whose fonts differ from the host's) picks from its own and the bundled ones.
     if (!isNativeDesktopWindow()) return;
     let live = true;
     void window.mixdogDesktop

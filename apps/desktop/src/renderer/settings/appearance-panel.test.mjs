@@ -245,13 +245,24 @@ test('size sliders and the ligature switch apply live; reset restores fonts and 
   await act(async () => root.render(null));
 });
 
-test('outside the desktop app (browser, phone) the host font list is not asked for: only Default', async (t) => {
-  const { document, root } = await mountPanel(t, { native: false });
-  await openFont(document, 'UI font');
-  assert.deepEqual(
-    menuOptions(document).map((o) => o.textContent),
-    ['Default']
-  );
+test('outside the desktop app (browser, phone) the fonts are its own and the bundled ones, not the host list', async (t) => {
+  const { document, root, fontSettings } = await mountPanel(t, { native: false });
+  const html = document.documentElement;
+  const offered = ['Default', 'Device font', 'Pretendard Variable', 'OpenMono SemiCondensed Light'];
+  for (const label of ['UI font', 'Code font']) {
+    await openFont(document, label);
+    assert.deepEqual(
+      menuOptions(document).map((o) => o.textContent),
+      offered
+    );
+    await act(async () => menuOptions(document)[0].click());
+  }
+  await chooseFont(document, 'Code font', 'OpenMono SemiCondensed Light');
+  assert.equal(html.style.getPropertyValue('--mx-font-mono-user'), '"OpenMono SemiCondensed Light",');
+  await chooseFont(document, 'UI font', 'Device font');
+  assert.equal(trigger(document, 'UI font').textContent.trim(), 'Device font');
+  assert.equal(fontSettings.getFontSettings().ui, fontSettings.DEVICE_FONT);
+  assert.equal(html.style.getPropertyValue('--mx-font-prose-base'), 'system-ui, sans-serif');
   await act(async () => root.render(null));
 });
 

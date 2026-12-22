@@ -659,6 +659,12 @@ test('appearance fonts write trimmed, read back and reject bad values', async (t
   await assert.rejects(prefs.write({ uiFont: 'Inter; color: red' }), /font family/);
   await assert.rejects(prefs.write({ codeFont: 'monospace' }), /font family/);
   assert.equal((await prefs.read()).codeFont, 'Fira Code');
+  // The device's own font, as a phone's settings backup brings it: what status reads can be written back.
+  await prefs.write({ uiFont: '@device', codeFont: '@device' });
+  const device = await prefs.read();
+  assert.deepEqual([device.uiFont, device.codeFont], ['@device', '@device']);
+  await prefs.write({ uiFont: device.uiFont });
+  assert.equal((await prefs.read()).uiFont, '@device');
 });
 
 test('appearance skin transparency: one value sets both sliders, a slider field overrides its own; bad values rejected', async (t) => {
@@ -692,6 +698,7 @@ test('appearance color themes: Built-in, the presets, then imports; selectable, 
   const presets = [
     'preset:tidewater',
     'preset:almanac',
+    'preset:orange',
     'preset:mossgrove',
     'preset:lupine',
     'preset:basalt',

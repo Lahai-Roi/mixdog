@@ -12,6 +12,11 @@ export type FontSettings = {
   ligatures: boolean;
 };
 
+/** The stored family that means the device's own font. No family name can hold an '@'. */
+export const DEVICE_FONT = '@device';
+/** The families the app ships (font-faces-styles.ts), for a device that lists no installed fonts. */
+export const BUNDLED_FONTS: readonly string[] = ['Pretendard Variable', 'OpenMono SemiCondensed Light'];
+
 export const UI_SCALE_RANGE = { min: 0.85, max: 1.5, step: 0.05 } as const;
 export const CODE_SIZE_RANGE = { min: 10, max: 20 } as const;
 const BASE_CODE_SIZE = 13;
@@ -64,6 +69,9 @@ export function sanitizeFontFamily(raw: unknown): string {
   return RESERVED.has(name.toLowerCase()) ? '' : name;
 }
 
+/** A family as it is stored: a safe name, {@link DEVICE_FONT}, or ''. */
+export const storedFontFamily = (raw: unknown): string => (raw === DEVICE_FONT ? DEVICE_FONT : sanitizeFontFamily(raw));
+
 /** The value of --mx-font-ui-user / --mx-font-mono-user: the quoted family
     and the comma the built-in stack continues after; '' for no family. */
 export function userFontPrefix(family: string): string {
@@ -85,8 +93,8 @@ function clampCodeSize(value: unknown): number {
 /** Any stored or requested value, made valid (bad parts take their default). */
 export function normalizeFontSettings(input: Partial<Record<keyof FontSettings, unknown>> | null): FontSettings {
   return {
-    ui: sanitizeFontFamily(input?.ui),
-    mono: sanitizeFontFamily(input?.mono),
+    ui: storedFontFamily(input?.ui),
+    mono: storedFontFamily(input?.mono),
     uiScale: clampScale(input?.uiScale),
     codeSize: clampCodeSize(input?.codeSize),
     ligatures: input?.ligatures !== false,
@@ -111,6 +119,10 @@ export function applyFontSettings(settings: FontSettings = getFontSettings()): v
   };
   set('--mx-font-ui-user', userFontPrefix(settings.ui));
   set('--mx-font-mono-user', userFontPrefix(settings.mono));
+  // The device's font replaces the built-in stack: before it, the script the device covers by fallback (Hangul)
+  // would still be drawn in Pretendard.
+  set('--mx-font-prose-base', settings.ui === DEVICE_FONT ? 'system-ui, sans-serif' : '');
+  set('--mx-font-mono-base', settings.mono === DEVICE_FONT ? 'ui-monospace, monospace' : '');
   set('--mx-ui-scale', settings.uiScale === 1 ? '' : String(settings.uiScale));
   set(
     '--mx-code-scale',

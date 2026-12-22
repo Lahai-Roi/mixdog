@@ -76,6 +76,8 @@ export function scheduleFontWarmup(): void {
         if (!warmHangul && isPretendard(face)) return;
         // Math loads the faces it actually uses. Its styles are already present for the first equation.
         if (/katex/i.test(face.family)) return;
+        // A pick of the font settings: its own text loads it.
+        if (/openmono/i.test(face.family)) return;
         pending.push(face);
       });
       if (pending.length === 0) return;
