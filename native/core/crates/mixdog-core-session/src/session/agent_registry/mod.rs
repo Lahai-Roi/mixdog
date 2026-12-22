@@ -455,6 +455,8 @@ struct State {
     pending: HashMap<String, Option<Row>>,
     /// The writes of worker maps this process made: each one's number is its revision.
     writes: u64,
+    /// The last of [`State::writes`] of each session.
+    wrote: HashMap<String, u64>,
     /// Each session's last release, until its receipt comes back stored or a later write of the session replaces it: what
     /// [`Registry::recover_releases`] stores again.
     releases: HashMap<String, Unstored>,
@@ -687,6 +689,12 @@ impl State {
 
     fn map(&self, session: &str) -> Option<&Row> {
         self.maps.get(session)
+    }
+
+    fn count_write(&mut self, session: &str) -> u64 {
+        self.writes += 1;
+        self.wrote.insert(session.to_owned(), self.writes);
+        self.writes
     }
 
     fn put(&mut self, session: &str, map: Option<Row>) {
@@ -1242,7 +1250,9 @@ impl AgentRegistry {
             && let Some(mut map) = st.map(session).cloned()
         {
             if on {
-                map.insert(CANCELLED_KEY.into(), Value::from(self.clock.now_ms()));
+                // Later than the finish the row holds, which is an earlier turn's: `is_confirmed_cancel` tells them by it.
+                let at = self.now().max(stamp_ms(map.get("finishedAt")) + 1.0);
+                map.insert(CANCELLED_KEY.into(), Value::from(at as i64));
             } else {
                 map.shift_remove(CANCELLED_KEY);
             }
@@ -1983,9 +1993,10 @@ impl super::TurnStarts for AgentRegistry {
         {
             let mut st = self.lock();
             if let Some(mut map) = st.map(id).filter(|map| normalize_row(map).is_some()).cloned() {
-                let ended = Value::String(iso(self.now()));
+                let ended = Value::String(iso(self.now().max(stamp_ms(map.get(CANCELLED_KEY)))));
                 map.insert("finishedAt".into(), ended.clone());
                 map.insert("updatedAt".into(), ended);
+                confirm_cancel(&mut map);
                 self.persist(&mut st, id, Some(map));
             }
         }

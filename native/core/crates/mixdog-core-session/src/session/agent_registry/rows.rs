@@ -163,6 +163,27 @@ pub fn is_terminal_row(row: &Row) -> bool {
     is_terminal_worker_status(&clean(either(row, "status", "stage")))
 }
 
+/// A cancelled row whose turn was still unwinding when it was written: its stage is not confirmed yet.
+pub fn is_unwinding_cancel(row: &Row) -> bool {
+    matches!(clean(row.get("status")).to_lowercase().as_str(), "cancelled" | "canceled" | "killed")
+        && clean(row.get("stage")).eq_ignore_ascii_case("cancelling")
+}
+
+/// A cancelled row its turn's end settled: `cancelled` in status and stage, with a finish no earlier than the last cancel. An
+/// earlier finish is a previous turn's.
+pub fn is_confirmed_cancel(row: &Row) -> bool {
+    let finished = stamp_ms(row.get("finishedAt"));
+    clean(row.get("status")) == "cancelled" && clean(row.get("stage")) == "cancelled" && finished > 0.0 && finished >= stamp_ms(row.get(super::CANCELLED_KEY))
+}
+
+/// The unwinding is over: the stage takes the row's own status.
+pub fn confirm_cancel(row: &mut Row) {
+    if is_unwinding_cancel(row) {
+        let status = row.get("status").cloned().unwrap_or(Value::Null);
+        row.insert("stage".into(), status);
+    }
+}
+
 /// `WORKING_WORKER_STATUS`.
 fn is_working_status(status: &str) -> bool {
     let lower = status.to_lowercase();

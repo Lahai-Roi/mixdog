@@ -206,6 +206,119 @@ fn is_active_worker_row_matches_js_regex_semantics() {
     }
 }
 
+/// A row left at `cancelled`/`cancelling` by a process that is gone reads confirmed after the restart's settlement: nothing is
+/// unwinding any more. One this process holds, and a cancel recorded as unconfirmed, stay as they are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_confirms_the_cancels_a_dead_process_left_unwinding() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::up(dir.path()).await;
+    let row = |id: &ThreadId, status: &str, pid: u64| {
+        let map = worker_row(
+            id.as_str(),
+            id.as_str(),
+            json!({ "status": status, "stage": "cancelling", "runtimePid": pid, "finishedAt": null, "updatedAt": at(NOW - HOUR), "releasedAt": at(NOW - HOUR) }),
+        );
+        obj(json!({ "worker": map }))
+    };
+    let (dead, own, unconfirmed) =
+        (core.start("op-dead", json!({})).await, core.start("op-own", json!({})).await, core.start("op-unconfirmed", json!({})).await);
+    core.set_header(dead.as_str(), row(&dead, "cancelled", PID + 1)).await;
+    core.set_header(own.as_str(), row(&own, "cancelled", PID)).await;
+    core.set_header(unconfirmed.as_str(), row(&unconfirmed, "cancel-unconfirmed", PID + 1)).await;
+    core.written().await;
+
+    let live = restart::Liveness { probe: &Dead, own_pid: PID, running: &|_| false, reap: &Hour, now_ms: NOW };
+    for dead_only in [true, false] {
+        let maps = WorkerStore::settlement_worker_maps(&*core.workers, dead_only, PID).await.unwrap();
+        assert!(maps.iter().any(|(id, _)| id == dead.as_str()), "dead_only={dead_only}: the stored read finds the row");
+        assert!(maps.iter().all(|(id, _)| id != own.as_str()), "dead_only={dead_only}: this process's row is not read");
+    }
+    assert!(core.registry.recover_stale_worker_rows(true, &live).await.unwrap());
+    core.written().await;
+    let maps: HashMap<String, Row> = WorkerStore::worker_maps(&*core.workers).await.unwrap().into_iter().collect();
+    let shown = |id: &ThreadId| (maps[id.as_str()]["status"].clone(), maps[id.as_str()]["stage"].clone(), maps[id.as_str()]["finishedAt"].clone());
+    assert_eq!(shown(&dead), (json!("cancelled"), json!("cancelled"), json!(at(NOW - HOUR))));
+    assert_eq!(maps[dead.as_str()]["releasedAt"], json!(at(NOW - HOUR)), "the release stays");
+    assert_eq!(shown(&own), (json!("cancelled"), json!("cancelling"), Value::Null));
+    assert_eq!(shown(&unconfirmed), (json!("cancel-unconfirmed"), json!("cancelling"), Value::Null));
+    assert!(!core.registry.recover_stale_worker_rows(true, &live).await.unwrap(), "settled once");
+    core.directory.shutdown().await;
+}
+
+/// A worker resumed here after a sweep read its row, and before the sweep writes what it settled, keeps the row its new turn wrote.
+#[tokio::test]
+async fn a_sweep_leaves_the_row_of_a_worker_resumed_while_it_ran() {
+    use crate::session::TurnStarts;
+    /// Finds the process gone, and the worker resumed by the time it answers.
+    struct Resumes<'a>(&'a AgentRegistry);
+    impl restart::ProcessProbe for Resumes<'_> {
+        fn alive(&self, _: u64) -> bool {
+            TurnStarts::turn_started(self.0, &"s-a".into(), &"turn-2".into());
+            let header = session("s-a", "a", &at(NOW - HOUR), json!({}));
+            self.0.upsert_session_row(&header, "a", &obj(json!({ "status": "running", "turnStartedAt": at(NOW), "runtimePid": PID })));
+            false
+        }
+    }
+    for left in [json!({ "status": "cancelled", "stage": "cancelling" }), json!({ "status": "running", "stage": "tool_running" })] {
+        let rig = Rig::new();
+        let mut row = worker_row("s-a", "a", left);
+        row.extend(obj(json!({ "runtimePid": PID + 1, "finishedAt": null, "updatedAt": at(NOW - HOUR), "startedTurns": 1, "countedTurn": "turn-1" })));
+        rig.store.write("s-a", Some(row));
+        let registry = rig.registry();
+        registry.reload().await.unwrap();
+
+        let live = restart::Liveness { probe: &Resumes(&registry), own_pid: PID, running: &|_| false, reap: &Hour, now_ms: NOW };
+        registry.recover_stale_worker_rows(true, &live).await.unwrap();
+        let stored = rig.store.map("s-a").expect("the row");
+        assert_eq!((&stored["status"], &stored["startedTurns"], &stored["runtimePid"]), (&json!("running"), &json!(2), &json!(PID)));
+    }
+}
+
+/// A sweep's settlement reaches the registry's own rows: one this process had written and not loaded back yet, and one whose
+/// last write the store refused.
+#[tokio::test]
+async fn a_sweeps_settlement_shows_over_an_unloaded_and_a_refused_write() {
+    let live = restart::Liveness { probe: &Dead, own_pid: PID, running: &|_| false, reap: &Hour, now_ms: NOW };
+    for refused in [false, true] {
+        let rig = Rig::new();
+        let left = json!({ "status": "running", "stage": "tool_running", "runtimePid": PID + 1, "ownerSessionId": "lead", "startedTurns": 1 });
+        rig.store.write("s-a", Some(worker_row("s-a", "a", left)));
+        let registry = rig.registry();
+        registry.reload().await.unwrap();
+        rig.store.refuse_writes.store(refused, Ordering::SeqCst);
+        crate::session::TurnStarts::turn_started(&registry, &"s-a".into(), &"turn-2".into());
+        rig.store.refuse_writes.store(false, Ordering::SeqCst);
+
+        assert!(registry.recover_stale_worker_rows(true, &live).await.unwrap());
+        registry.mark_restart_notified(&["s-a".to_owned()], &at(NOW)).await.unwrap();
+        registry.reload().await.unwrap();
+        let held = registry.lock().map("s-a").cloned().expect("the row");
+        assert_eq!((&held["status"], &held["restartNotified"]), (&json!("failed"), &json!(at(NOW))), "refused={refused}");
+        assert_eq!(rig.store.map("s-a"), Some(held), "refused={refused}");
+    }
+}
+
+/// A row this process wrote while a sweep ran keeps that write, a turn's start or not, once a load showed it too.
+#[tokio::test]
+async fn a_sweep_leaves_a_row_written_while_it_ran_that_a_load_already_showed() {
+    struct Releases<'a>(&'a AgentRegistry);
+    impl restart::ProcessProbe for Releases<'_> {
+        fn alive(&self, _: u64) -> bool {
+            self.0.release_closed_at(&Scope::default(), Some("a"), "s-a", &[], None);
+            self.0.lock().pending.clear();
+            false
+        }
+    }
+    let rig = Rig::new();
+    rig.store.write("s-a", Some(worker_row("s-a", "a", json!({ "status": "cancelled", "stage": "cancelling", "runtimePid": PID + 1 }))));
+    let registry = rig.registry();
+    registry.reload().await.unwrap();
+    let live = restart::Liveness { probe: &Releases(&registry), own_pid: PID, running: &|_| false, reap: &Hour, now_ms: NOW };
+    registry.recover_stale_worker_rows(true, &live).await.unwrap();
+    let stored = rig.store.map("s-a").expect("the release");
+    assert!(stored.contains_key("releasedAt") && !stored.contains_key("status"), "{stored:?}");
+}
+
 /// Real `StoreWorkers` settlement, notices, held-notices, kept-row shadowing, withheld privacy, and repeated sweeps.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn store_workers_settlement_notices_and_repeated_sweeps_preserve_kept_shadowing_and_withheld_privacy() {

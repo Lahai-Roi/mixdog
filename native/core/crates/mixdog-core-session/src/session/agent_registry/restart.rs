@@ -157,6 +157,19 @@ impl Liveness<'_> {
         out.insert("failureReason".into(), reason.into());
         out
     }
+
+    /// A cancel whose turn was unwinding in a process that is gone: nothing unwinds any more, so it is confirmed, finished
+    /// when the row was last written unless it names its finish.
+    fn confirmed_row(&self, row: &Row) -> Row {
+        let mut out = row.clone();
+        out.shift_remove("awaitingUser");
+        confirm_cancel(&mut out);
+        if clean(row.get("finishedAt")).is_empty() {
+            let at = Some(clean(row.get("updatedAt"))).filter(|at| !at.is_empty()).unwrap_or_else(|| iso_from_ms(self.now_ms));
+            out.insert("finishedAt".into(), Value::String(at));
+        }
+        out
+    }
 }
 
 /// `recoverStaleWorkerRows({ deadOnly })` over the rows of every session: the rows that change (by
@@ -174,6 +187,9 @@ pub fn settle_rows(rows: &[(String, Row)], dead_only: bool, live: &Liveness<'_>)
             if next != *row {
                 changed.push((session.clone(), next));
             }
+        } else if is_unwinding_cancel(row) && live.died(row) {
+            any = true;
+            changed.push((session.clone(), live.confirmed_row(row)));
         } else if live.stale_wait(row) {
             any = true;
             let mut next = row.clone();
@@ -224,10 +240,16 @@ impl AgentRegistry {
     }
 
     async fn settle_stale_rows(&self, dead_only: bool, live: &Liveness<'_>) -> Result<bool, String> {
+        let before = self.before_read();
         let rows = Self::pool_rows(self.store.settlement_worker_maps(dead_only, live.own_pid).await?);
         let (changed, any) = settle_rows(&rows, dead_only, live);
         let watchdog = self.watchdog_exit.get();
+        let mut st = self.lock();
         for (session, mut row) in changed {
+            let read = rows.iter().find(|(id, _)| *id == session).map(|(_, read)| read);
+            if read.is_some_and(|read| self.written_since(&st, &session, read, &before)) {
+                continue;
+            }
             if let Some((pid, cause)) = watchdog
                 && is_restart_failure(&row)
                 && positive_int(row.get("runtimePid")) == Some(*pid)
@@ -235,9 +257,38 @@ impl AgentRegistry {
                 let ended = restart_notification_id(&row);
                 row.insert(RESTART_CAUSE.into(), serde_json::json!({ "for": ended, "text": cause }));
             }
-            self.store.write(&session, Some(row));
+            self.write_read_row(&mut st, &session, row);
         }
         Ok(any)
+    }
+
+    fn before_read(&self) -> BeforeRead {
+        let st = self.lock();
+        BeforeRead { writes: st.writes, unshown: st.pending.clone() }
+    }
+
+    /// Whether this process wrote the session's row later than what the store answered as `read`: since the read began, or
+    /// before it with a write the read does not show and the store did not turn down.
+    fn written_since(&self, st: &State, session: &str, read: &Row, before: &BeforeRead) -> bool {
+        let turned_down = self.write_refused(st, session) || Self::release_superseded(st, session);
+        st.wrote.get(session).is_some_and(|write| *write > before.writes)
+            || (before.unshown.get(session).is_some_and(|held| held.as_ref() != Some(read)) && !turned_down)
+    }
+
+    /// The session's last write is a release that lost to what its target held: the row held here is not the stored one.
+    fn release_superseded(st: &State, session: &str) -> bool {
+        st.releases.get(session).is_some_and(|held| matches!(held.done.now(), Some(ReleaseOutcome::Superseded(_))))
+    }
+
+    /// Writes a row made from one the store answered. A row the registry holds changes with it: a write it was waiting to see
+    /// would otherwise keep every later load from showing this one.
+    fn write_read_row(&self, st: &mut State, session: &str, row: Row) {
+        if st.map(session).is_some() || st.pending.contains_key(session) {
+            self.persist(st, session, Some(row));
+        } else {
+            st.count_write(session);
+            self.store.write(session, Some(row));
+        }
     }
 
     async fn restart_failure_rows(&self, unnotified_only: bool) -> Result<Vec<(String, Row)>, String> {
@@ -279,22 +330,38 @@ impl AgentRegistry {
     }
 
     /// `markRestartNotified(rows)`: stamp them, once their notification is durably queued; a row that
-    /// changed meanwhile is left alone.
-    pub async fn mark_restart_notified(&self, sessions: &[String], stamp: &str) -> Result<(), String> {
+    /// changed meanwhile is left alone. `false` when one is still to be stamped: its release is not stored yet, which any other
+    /// write of the row would replace, or was superseded since the row was read.
+    pub async fn mark_restart_notified(&self, sessions: &[String], stamp: &str) -> Result<bool, String> {
         self.worker_rows_open().await?;
         if sessions.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
+        let mut stamped = true;
+        let before = self.before_read();
         let rows = Self::pool_rows(self.store.worker_maps_by_ids(sessions).await?);
+        let mut st = self.lock();
         for (session, row) in rows {
-            if sessions.contains(&session) && is_unnotified_restart_failure(&row) {
-                let mut next = row;
-                next.insert("restartNotified".into(), stamp.into());
-                self.store.write(&session, Some(next));
+            let newer = self.written_since(&st, &session, &row, &before);
+            let row = if newer { st.map(&session).cloned() } else { Some(row) };
+            let Some(mut next) = row.filter(|row| sessions.contains(&session) && is_unnotified_restart_failure(row)) else { continue };
+            let unstored = st.releases.get(&session).is_some_and(|held| !settled(&held.done));
+            if unstored || (newer && Self::release_superseded(&st, &session)) {
+                stamped = false;
+                continue;
             }
+            next.insert("restartNotified".into(), stamp.into());
+            self.write_read_row(&mut st, &session, next);
         }
-        Ok(())
+        Ok(stamped)
     }
+}
+
+/// What this process had written of the worker rows when a read of the store began.
+struct BeforeRead {
+    writes: u64,
+    /// The writes no load had shown yet.
+    unshown: HashMap<String, Option<Row>>,
 }
 
 /// `RESTART_FAILURE_ERROR`.
@@ -523,7 +590,10 @@ pub async fn notify_restart_failures(registry: &AgentRegistry, notices: &dyn Res
             registry.restart_notice_stored(&execution, &session, &owner_id);
             crate::session::new_task::crash_gate("restart-notice-stored");
         }
-        registry.mark_restart_notified(&[session], stamp).await?;
+        // Not stamped yet: the notice stays known as stored, so the next pass stamps it and queues nothing.
+        if !registry.mark_restart_notified(&[session], stamp).await? {
+            continue;
+        }
         registry.restart_notice_stamped(&execution);
         told += 1;
     }

@@ -234,8 +234,7 @@ impl AgentRegistry {
             held.recovered.holds.push(self.store.hold_signals(std::slice::from_ref(&session)));
             held.recovered.sessions.push(session);
         }
-        st.writes += 1;
-        st.writes
+        st.count_write(session)
     }
 
     /// Resolves once every worker-map write made so far is applied to its header ([`WorkerStore::settled`]).

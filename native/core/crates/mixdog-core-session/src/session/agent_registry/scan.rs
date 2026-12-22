@@ -86,7 +86,10 @@ impl AgentRegistry {
         // An idle session header is not a new task outcome. Only an actual turn's row
         // update can replace the durable failure left by restart recovery. The row of a session its owner closed holds
         // nothing a scan could bring up to date either: no turn ran on it since.
-        let settled = |map: &Row| restart::is_restart_failure(map) || (released_at(map, now) && normalize_row(map).is_some());
+        // Nor does a runtime stage still read as unwinding reopen a cancel the turn's end confirmed.
+        let unwinding = clean(session.get("status")) == "cancelled" && !self.scan_is_terminal(session);
+        let settled =
+            |map: &Row| restart::is_restart_failure(map) || (released_at(map, now) && normalize_row(map).is_some()) || (unwinding && is_confirmed_cancel(map));
         if st.map(&clean(session.get("id"))).is_some_and(settled) {
             return true;
         }

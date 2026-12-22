@@ -113,7 +113,8 @@ impl SessionActor {
         }
         self.cell.publish_run(None);
         // askSession's `_evictTerminalSessionRuntime`, once the turn has unwound.
-        self.cell.progress.send_modify(|progress| progress.evict_terminal());
+        let cancelled = matches!(outcome, RunOutcome::Interrupted);
+        self.cell.progress.send_modify(|progress| if cancelled { progress.evict_cancelled() } else { progress.evict_terminal() });
         // A stop that handed the prompt back (`reclaimInFlightPrompt`): it leaves the prompt history, another device's
         // composer is told, and the cancelled turn shows no end.
         let reclaimed = slot.prompt.take_reclaim().filter(|_| matches!(outcome, RunOutcome::Interrupted));

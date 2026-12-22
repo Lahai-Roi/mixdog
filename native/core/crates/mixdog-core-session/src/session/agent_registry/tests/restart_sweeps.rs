@@ -291,6 +291,51 @@ async fn restart_ownership_keeps_all_failures_visible_independently_of_notice_de
     assert_eq!(rig.store.map("s-0").unwrap()["status"], "running", "a genuine new task can still start");
 }
 
+/// A told failure whose release the store refused is not stamped until that release is stored: a stamp written before would take
+/// the release's place. The owner is told once.
+#[tokio::test]
+async fn a_restart_notice_leaves_a_release_awaiting_its_store_to_be_stored_first() {
+    use mixdog_agent::agent_tool::host::Registry;
+    let (rig, registry, board) = lost_task_world();
+    registry.reload().await.unwrap();
+    rig.store.refuse_releases.store(true, Ordering::SeqCst);
+    let scope = lead("lead-a");
+    registry.release_closed_at(&scope, Some("owed"), "s-owed", &[], None);
+    let owner = OwnerQueue::new();
+    owner.gate.add_permits(8);
+    let notify = async || restart::notify_restart_failures(&registry, &owner, &board, &at(NOW)).await.unwrap();
+    assert_eq!(notify().await, 0, "told, not stamped");
+    assert!(registry.lock().releases.contains_key("s-owed"), "the release still waits to be stored");
+    owner.take();
+
+    rig.store.refuse_releases.store(false, Ordering::SeqCst);
+    assert_eq!(registry.recover_releases(&scope).len(), 1, "the same release is stored");
+    assert_eq!((notify().await, notify().await), (1, 0), "stamped once");
+    let stored = rig.store.map("s-owed").expect("the row");
+    assert!(stored.contains_key("releasedAt") && stored["restartNotified"] == json!(at(NOW)), "{stored:?}");
+    assert_eq!((owner.queued.load(Ordering::SeqCst), owner.taken.lock().unwrap().len()), (1, 1), "told once");
+}
+
+/// A told failure whose release lost to a newer stored row is stamped on that row, not on the released one held here.
+#[tokio::test]
+async fn a_restart_notice_after_a_superseded_release_is_stamped_on_the_stored_row() {
+    use mixdog_agent::agent_tool::host::Registry;
+    let (rig, registry, board) = lost_task_world();
+    registry.reload().await.unwrap();
+    rig.store.refuse_releases.store(true, Ordering::SeqCst);
+    registry.release_closed_at(&lead("lead-a"), Some("owed"), "s-owed", &[], None);
+    registry.lock().releases.get_mut("s-owed").expect("the release").done = ReleaseDone::settled(ReleaseOutcome::Superseded("a newer row".into()));
+    let mut newer = rig.store.map("s-owed").expect("the row");
+    newer.insert("preset".into(), "newer".into());
+    rig.store.write("s-owed", Some(newer.clone()));
+
+    let owner = OwnerQueue::new();
+    owner.gate.add_permits(8);
+    assert_eq!(restart::notify_restart_failures(&registry, &owner, &board, &at(NOW)).await.unwrap(), 1);
+    newer.insert("restartNotified".into(), json!(at(NOW)));
+    assert_eq!(rig.store.map("s-owed"), Some(newer));
+}
+
 /// A task whose process the stall watchdog ended fails, and its owner is told, with that end named; a task another process lost
 /// keeps the plain restart failure.
 #[tokio::test]

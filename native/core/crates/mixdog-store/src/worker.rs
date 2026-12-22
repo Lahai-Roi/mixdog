@@ -311,6 +311,14 @@ macro_rules! foreign_runtime_pid_sql {
     };
 }
 
+/// Strictly two-valued SQLite predicate that is true for a cancelled row whose stage still reads `cancelling`.
+macro_rules! unwinding_cancel_sql {
+    () => {
+        "(COALESCE(lower(json_extract(worker, '$.status')), '') IN ('cancelled', 'canceled', 'killed') \
+         AND COALESCE(lower(json_extract(worker, '$.stage')), '') = 'cancelling')"
+    };
+}
+
 /// Candidate worker maps for dead-only settlement (`?1`: `own_pid` or `NULL`).
 /// Withheld rows have `runtimePid` and `awaitingUser` stripped so they cannot settle under `dead_only`.
 pub(crate) const SETTLE_DEAD_MAPS_SQL: &str = concat!(
@@ -320,6 +328,8 @@ pub(crate) const SETTLE_DEAD_MAPS_SQL: &str = concat!(
     provably_inactive_sql!(),
     " OR ",
     js_truthy_sql!("$.awaitingUser"),
+    " OR ",
+    unwinding_cancel_sql!(),
     ") AND ",
     foreign_runtime_pid_sql!(),
     ")) ORDER BY created_at DESC, id"
@@ -331,9 +341,11 @@ pub(crate) const SETTLE_ALL_MAPS_SQL: &str = concat!(
     "FROM sessions WHERE worker_tag IS NOT NULL AND +deleted = 0 AND log_id <> '' ",
     "AND (json_type(worker) IS NOT 'object' OR NOT ",
     provably_inactive_sql!(),
-    " OR (NOT EXISTS (SELECT 1 FROM withheld_sessions w WHERE w.id = sessions.id) AND ",
+    " OR (NOT EXISTS (SELECT 1 FROM withheld_sessions w WHERE w.id = sessions.id) AND (",
     js_truthy_sql!("$.awaitingUser"),
-    " AND ",
+    " OR ",
+    unwinding_cancel_sql!(),
+    ") AND ",
     foreign_runtime_pid_sql!(),
     ")) ORDER BY created_at DESC, id"
 );

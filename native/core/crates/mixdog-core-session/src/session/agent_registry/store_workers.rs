@@ -9,7 +9,7 @@ use super::Revision;
 use super::Row;
 use super::WorkerStore;
 use super::restart::{is_active_worker_row, is_restart_failure, is_unnotified_restart_failure, runtime_pid_may_be_foreign};
-use super::rows::{is_lead_pool_agent, truthy};
+use super::rows::{is_lead_pool_agent, is_unwinding_cancel, truthy};
 use super::signals;
 use async_trait::async_trait;
 use futures::StreamExt as _;
@@ -1291,10 +1291,11 @@ impl WorkerStore for StoreWorkers {
             if is_lead_pool_agent(row.get("agent")) {
                 return false;
             }
+            let left_behind = truthy(row.get("awaitingUser")) || is_unwinding_cancel(row);
             if dead_only {
-                (is_active_worker_row(row) || truthy(row.get("awaitingUser"))) && runtime_pid_may_be_foreign(row.get("runtimePid"), own_pid)
+                (is_active_worker_row(row) || left_behind) && runtime_pid_may_be_foreign(row.get("runtimePid"), own_pid)
             } else {
-                is_active_worker_row(row) || (truthy(row.get("awaitingUser")) && runtime_pid_may_be_foreign(row.get("runtimePid"), own_pid))
+                is_active_worker_row(row) || (left_behind && runtime_pid_may_be_foreign(row.get("runtimePid"), own_pid))
             }
         })
         .await

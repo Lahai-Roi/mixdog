@@ -318,6 +318,12 @@ impl RunProgress {
         }
     }
 
+    /// `markSessionCancelled`, then the eviction: a cancelled turn that has unwound leaves no entry, whatever stage its stop
+    /// left it in.
+    pub fn evict_cancelled(&mut self) {
+        self.entry = None;
+    }
+
     /// The turn's model loop entered (`true`) or returned (`false`).
     pub fn model_loop(&mut self, running: bool) {
         self.touch().in_call = running;
