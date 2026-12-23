@@ -134,7 +134,7 @@ fn creation_filetime(child: &ChildProcess) -> Option<u64> {
 }
 
 #[cfg(windows)]
-fn start_child(req: &SpawnRequest, capture_files: Option<(File, File)>, control: &ProcessControl) -> std::io::Result<StartedChild> {
+fn start_child(req: &SpawnRequest, capture_files: Option<(File, File)>, control: &mut ProcessControl) -> std::io::Result<StartedChild> {
     use std::os::windows::io::AsHandle;
     let stdin = if req.stdin_pipe { Some(std::io::pipe()?) } else { None };
     let (stdout, stderr) = match capture_files {
@@ -150,7 +150,7 @@ fn start_child(req: &SpawnRequest, capture_files: Option<(File, File)>, control:
     let cwd = req.cwd.as_deref().filter(|cwd| !cwd.is_empty()).map(std::path::Path::new);
     let process = winspawn::spawn(
         control.handle,
-        winspawn::Join::AtCreationOrBeforeRun,
+        winspawn::Join::AtCreationOrBeforeRun(&mut || control.renew()),
         &winspawn::Spawn {
             program: &req.program,
             command_line: &command_line,
@@ -315,7 +315,7 @@ fn run_spawn(req: SpawnRequest, manager: Arc<Manager>) {
     // Windows only; a POSIX command's process group is its only boundary.
     let contained = cfg!(windows) && req.contain;
     #[cfg(windows)]
-    let control = match ProcessControl::create(contained) {
+    let mut control = match ProcessControl::create(contained) {
         Ok(control) => control,
         Err(error) => {
             spawn_io_error(id, &req.program, error);
@@ -324,7 +324,7 @@ fn run_spawn(req: SpawnRequest, manager: Arc<Manager>) {
     };
 
     #[cfg(windows)]
-    let started = start_child(&req, capture_files, &control);
+    let started = start_child(&req, capture_files, &mut control);
     #[cfg(unix)]
     let started = start_child(&req, capture_files);
     let StartedChild { process: mut child, stdin: stdin_handle, stdout: child_stdout, stderr: child_stderr } = match started {

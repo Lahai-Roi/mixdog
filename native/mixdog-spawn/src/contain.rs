@@ -197,6 +197,7 @@ mod imp {
         /// handle names the job this process itself runs in.
         job: RwLock<HANDLE>,
         breakaway_ok: bool,
+        no_child_processes: bool,
         watch: Option<(usize, Arc<Notify>)>,
         /// Process handles captured immediately before `TerminateJobObject`. Windows zeroes `ActiveProcesses` before
         /// closing terminated processes' handle tables and locks, so the job is not treated as empty until every
@@ -236,7 +237,20 @@ mod imp {
                 return Err(error);
             }
             let watch = associate_port(job);
-            Ok(Self { job: RwLock::new(job), breakaway_ok, watch, terminating: Mutex::new(Vec::new()), unverified_kill: AtomicBool::new(false) })
+            Ok(Self {
+                job: RwLock::new(job),
+                breakaway_ok,
+                no_child_processes,
+                watch,
+                terminating: Mutex::new(Vec::new()),
+                unverified_kill: AtomicBool::new(false),
+            })
+        }
+
+        /// Replaces this job, which refused its first process, with an empty one of the same limits.
+        pub(crate) fn renew(&mut self) -> io::Result<HANDLE> {
+            *self = Self::create(self.breakaway_ok, self.no_child_processes)?;
+            Ok(self.job())
         }
 
         fn handle(&self) -> RwLockReadGuard<'_, HANDLE> {

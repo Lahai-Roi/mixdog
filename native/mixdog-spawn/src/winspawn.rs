@@ -11,7 +11,8 @@
 //!   with no creation-to-assignment window. Only when `CreateProcessW` refuses with
 //!   `ERROR_ACCESS_DENIED` — observed for MSIX Store package aliases on Windows 11 build 26300
 //!   while another process of the same package is running — do they fall back to `Join::BeforeRun`
-//!   (created suspended, assigned via `AssignProcessToJobObject`, then resumed).
+//!   (created suspended, assigned via `AssignProcessToJobObject`, then resumed), in a fresh job: the
+//!   one of the refused creation refuses the later assignment too.
 #![allow(dead_code)]
 
 use std::ffi::OsString;
@@ -320,13 +321,13 @@ impl Drop for AttributeList {
 }
 
 /// How a child joins its job.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Join {
+pub(crate) enum Join<'a> {
     /// Created in it. For Mixdog's own programs only: a program of an MSIX package can be refused so.
     AtCreation,
     /// Created in the job (`PROC_THREAD_ATTRIBUTE_JOB_LIST`) when permitted, falling back to
-    /// [`Join::BeforeRun`] only on `ERROR_ACCESS_DENIED` (MSIX package aliases).
-    AtCreationOrBeforeRun,
+    /// [`Join::BeforeRun`] only on `ERROR_ACCESS_DENIED` (MSIX package aliases), in the job this
+    /// makes and answers in place of the refused one.
+    AtCreationOrBeforeRun(&'a mut dyn FnMut() -> io::Result<HANDLE>),
     /// Created suspended, then assigned to it and resumed.
     BeforeRun,
 }
@@ -375,12 +376,12 @@ impl std::fmt::Display for Unended {
 impl std::error::Error for Unended {}
 
 /// Starts `spec` inside `job`.
-pub(crate) fn spawn(job: HANDLE, join: Join, spec: &Spawn<'_>) -> io::Result<WinProcess> {
+pub(crate) fn spawn(job: HANDLE, join: Join<'_>, spec: &Spawn<'_>) -> io::Result<WinProcess> {
     spawn_observed(job, join, spec, |_| {})
 }
 
 /// [`spawn`], running `observe` at each [`Stage`] of the start, in order, before this returns.
-pub(crate) fn spawn_observed(job: HANDLE, join: Join, spec: &Spawn<'_>, observe: impl FnMut(Stage)) -> io::Result<WinProcess> {
+pub(crate) fn spawn_observed(job: HANDLE, join: Join<'_>, spec: &Spawn<'_>, observe: impl FnMut(Stage)) -> io::Result<WinProcess> {
     spawn_observed_until(job, join, spec, observe, || false)
 }
 
@@ -455,7 +456,7 @@ fn create_process(
 /// [`spawn_observed`], terminating the child when `abandoned` is true before returning it.
 pub(crate) fn spawn_observed_until(
     job: HANDLE,
-    join: Join,
+    join: Join<'_>,
     spec: &Spawn<'_>,
     mut observe: impl FnMut(Stage),
     abandoned: impl Fn() -> bool,
@@ -479,7 +480,7 @@ pub(crate) fn spawn_observed_until(
 
     let environment = spec.env.map(environment_block);
     let directory = spec.cwd.map(wide);
-    let create = |at_creation: bool| {
+    let create = |job: HANDLE, at_creation: bool| {
         create_process(
             &application,
             spec.command_line,
@@ -493,12 +494,15 @@ pub(crate) fn spawn_observed_until(
             at_creation,
         )
     };
-    let (info, joined_at_creation) = match join {
-        Join::AtCreation => (create(true)?, true),
-        Join::BeforeRun => (create(false)?, false),
-        Join::AtCreationOrBeforeRun => match create(true) {
-            Ok(info) => (info, true),
-            Err(error) if is_msix_job_list_access_denied(&error) => (create(false)?, false),
+    let (info, job, joined_at_creation) = match join {
+        Join::AtCreation => (create(job, true)?, job, true),
+        Join::BeforeRun => (create(job, false)?, job, false),
+        Join::AtCreationOrBeforeRun(fresh_job) => match create(job, true) {
+            Ok(info) => (info, job, true),
+            Err(error) if is_msix_job_list_access_denied(&error) => {
+                let job = fresh_job()?;
+                (create(job, false)?, job, false)
+            }
             Err(error) => return Err(error),
         },
     };
@@ -626,6 +630,44 @@ mod tests {
             let resolved = resolve_program(program, None).unwrap();
             let path = PathBuf::from(OsString::from_wide(&resolved[..resolved.len() - 1]));
             assert!(path.is_absolute(), "{program} resolved to {path:?}");
+        }
+    }
+
+    /// A job that refuses the creation refuses the assignment after it as well: the child runs only in a
+    /// fresh one. Refused here by a handle without the right to assign, as a packaged program's is.
+    #[test]
+    fn a_child_whose_job_refuses_it_joins_a_fresh_job_instead() {
+        use windows_sys::Win32::System::JobObjects::IsProcessInJob;
+        const JOB_OBJECT_QUERY: u32 = 4;
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            let fresh = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            let mut refusing: HANDLE = std::ptr::null_mut();
+            let process = GetCurrentProcess();
+            assert_ne!(DuplicateHandle(process, job, process, &mut refusing, JOB_OBJECT_QUERY, 0, 0), 0);
+            let program = ping();
+            let line = format!("{program} -n 60 127.0.0.1");
+            let spec =
+                Spawn { program: &program, command_line: &line, cwd: None, env: None, stdio: Stdio::Handles { stdin: None, stdout: None, stderr: None } };
+            let mut made = 0;
+            let child = spawn(
+                refusing,
+                Join::AtCreationOrBeforeRun(&mut || {
+                    made += 1;
+                    Ok(fresh)
+                }),
+                &spec,
+            );
+            let mut joined = 0;
+            if let Ok(child) = &child {
+                IsProcessInJob(child.handle, fresh, &mut joined);
+                let _ = child.terminate(1);
+            }
+            for handle in [refusing, fresh, job] {
+                CloseHandle(handle);
+            }
+            child.expect("the child starts in the fresh job");
+            assert_eq!((made, joined), (1, 1));
         }
     }
 
