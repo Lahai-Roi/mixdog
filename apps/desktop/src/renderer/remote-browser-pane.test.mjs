@@ -101,7 +101,8 @@ const { default: RemoteBrowserPane, TOUCH_INDICATOR_MS } = await import('./Remot
 const { createRemoteTouchController, DOUBLE_TAP_TIMEOUT_MS, TOUCH_LONG_PRESS_MS } = await import(
   './remote-browser-touch.ts'
 );
-const { STREAM_RENEW_MS } = await import('./use-remote-browser-stream.ts');
+const { REMOTE_CONNECTION_READY_EVENT, STREAM_RENEW_MS } = await import('./use-remote-browser-stream.ts');
+const { EGO_VIEW_ONLY_MESSAGE } = await import('../shared/ego-remote.ts');
 const { sheetWentBack } = await import('./touch-gestures.ts');
 // The surface host imports its stylesheet; styles play no part here.
 const cssStub = registerHooks({
@@ -1638,15 +1639,262 @@ test('an Ego Lite frame with no address and no picture clears the page shown bef
   assert.ok(document.querySelector('.browser-remote-content img'), 'the page is shown');
   await act(async () =>
     state.listener(
-      ego({ seq: 2, frameId: 'g', url: '', title: 'This page cannot be shown remotely.', image: undefined })
+      ego({
+        seq: 2,
+        frameId: 'g',
+        url: '',
+        title: 'This page cannot be shown remotely.',
+        image: undefined,
+        notice: true,
+      })
     )
   );
   await flush();
   assert.equal(document.querySelector('.browser-remote-content img'), null, 'the earlier pixels are gone');
   const empty = document.querySelector('.browser-remote-empty');
   assert.ok(empty, 'the pane shows its notice instead');
-  assert.ok(!/Connecting to desktop/.test(empty.textContent), 'the facts, not a connecting spinner');
+  assert.equal(empty.textContent, 'This page cannot be shown here.', 'the facts: no spinner, no connection error');
   await pane.unmount();
+});
+
+const AGENT_PAGE = 'main-browser-ego-agent';
+const OWN_PAGE = 'main-browser-ego-own';
+
+/** The phone's Ego Lite sheet, on a host that fits pages, showing an agent's tab beside one of the phone's own. */
+async function withAgentTab(body, { page = AGENT_PAGE } = {}) {
+  const screen = surface();
+  const state = fakeApi();
+  // The keep-alive runs beside the stream's renewal: both on the test clock.
+  window.setInterval = clock.setInterval;
+  window.clearInterval = clock.clearInterval;
+  window.mixdogDesktop.remoteBrowserFit = true;
+  const proto = window.HTMLElement.prototype;
+  const box = proto.getBoundingClientRect;
+  proto.getBoundingClientRect = function getBoundingClientRect() {
+    if (!this.classList.contains('browser-remote-content')) return box.call(this);
+    return { left: 0, top: 0, right: 390, bottom: 700, width: 390, height: 700, x: 0, y: 0, toJSON() {} };
+  };
+  const { closed } = tabHost([
+    { id: 'main-browser-ego-home', title: 'Ego Lite', url: '', loading: false },
+    { id: OWN_PAGE, title: 'Mine', url: 'https://mine.test/', loading: false },
+    { id: AGENT_PAGE, title: 'Draft', url: 'https://a.test/', loading: false, owner: 'copyedit' },
+  ]);
+  /** How the host answers a control; a promise holds the answer back. */
+  state.answer = () => undefined;
+  const control = window.mixdogDesktop.remoteBrowserControl;
+  window.mixdogDesktop.remoteBrowserControl = async (sessionId, input) => {
+    await control(sessionId, input);
+    await state.answer(input);
+  };
+  const pane = await mount({ sessionId: page, active: true });
+  const show = async (overrides = {}) => {
+    await act(async () =>
+      state.listener(streamFrame({ sessionId: AGENT_PAGE, canGoBack: true, agent: { name: 'copyedit' }, ...overrides }))
+    );
+    await flush();
+  };
+  const button = (label) => [...document.querySelectorAll('button')].find((item) => item.textContent === label);
+  const press = async (label) => {
+    await act(async () => button(label).click());
+    await flush();
+  };
+  const finger = () => {
+    const content = document.querySelector('.browser-remote-content');
+    content.setPointerCapture = () => {};
+    document.querySelector('.browser-remote-content img').getBoundingClientRect = () => ({
+      left: 0,
+      top: 0,
+      right: 200,
+      bottom: 100,
+      width: 200,
+      height: 100,
+      x: 0,
+      y: 0,
+      toJSON() {},
+    });
+    const touch = touchOn(content);
+    return (type) => act(async () => touch(type, 1, 50, 50));
+  };
+  const tap = async () => {
+    const touch = finger();
+    await touch('pointerdown');
+    await touch('pointerup');
+    await act(async () => wait(DOUBLE_TAP_TIMEOUT_MS + FRAME_MS));
+  };
+  const sent = () => state.controls.map(({ input }) => input.egoControl ?? input.type);
+  try {
+    await flush();
+    await body({ state, pane, show, button, press, finger, tap, sent, closed });
+  } finally {
+    await pane.unmount();
+    proto.getBoundingClientRect = box;
+    screen.restore();
+  }
+}
+
+test('phone: an agent’s Ego Lite tab opens view-only, and nothing touched is sent', async () => {
+  await withAgentTab(async ({ show, button, tap, sent, closed }) => {
+    assert.equal(button('Request control'), undefined, 'no view to take control of yet');
+    await show();
+    assert.ok(document.querySelector('.browser-remote-content img'), 'shown without waiting for a fit');
+    assert.ok(button('Request control'));
+    assert.equal(document.querySelector('.browser-remote-keyboard').dataset.open, 'false');
+    assert.equal(document.querySelector('button[aria-label="Back"]').disabled, true);
+    assert.equal(document.querySelector('input[aria-label="Address bar"]').readOnly, true);
+    assert.equal(document.querySelector('button[aria-label="Close tab: copyedit · Draft"]'), null);
+    await tap();
+    assert.deepEqual(sent(), []);
+    assert.deepEqual(closed, []);
+  });
+});
+
+test('phone: the phone’s own Ego Lite tab is fitted to the screen, an agent’s keeps the size it is worked at', async () => {
+  await withAgentTab(
+    async ({ state }) => {
+      assert.deepEqual([state.streams.at(-1)[0], state.streams.at(-1)[1].fit.width], [OWN_PAGE, 390]);
+      await act(async () => document.querySelector(`[role="tab"][data-page-id="${AGENT_PAGE}"]`).click());
+      await flush();
+      const asked = state.streams.filter(([id, options]) => id === AGENT_PAGE && options);
+      assert.ok(asked.length > 0);
+      assert.ok(asked.every(([, options]) => !options.fit));
+    },
+    { page: OWN_PAGE }
+  );
+});
+
+test('phone: requested control drives the page once the host gives it, is kept, and ends at Return', async () => {
+  await withAgentTab(async ({ state, show, button, press, finger, tap, sent }) => {
+    await show();
+    let give = () => {};
+    state.answer = (input) =>
+      input.egoControl === 'take'
+        ? new Promise((resolve) => {
+            give = resolve;
+          })
+        : undefined;
+    await press('Request control');
+    await tap();
+    assert.deepEqual(sent(), ['take'], 'nothing is sent before the host answers');
+    assert.equal(button('Request control').disabled, true);
+    // A finger that went down on the watched page is no press on the driven one, however long it stays.
+    const touch = finger();
+    await touch('pointerdown');
+    await act(async () => give());
+    await flush();
+    assert.ok(button('Return control'));
+    await act(async () => wait(TOUCH_LONG_PRESS_MS + FRAME_MS));
+    await touch('pointerup');
+    await flush();
+    assert.deepEqual(sent(), ['take']);
+
+    assert.equal(document.querySelector('.browser-remote-keyboard').dataset.open, 'true');
+    await tap();
+    await act(async () => document.querySelector('button[aria-label="Back"]').click());
+    await flush();
+    const { egoGrant } = state.controls[0].input;
+    assert.match(egoGrant, /^[a-f0-9]{32}$/);
+    const driven = state.controls.map(({ input }) => input).filter((input) => input.type !== 'viewport');
+    assert.deepEqual([...new Set(driven.map((input) => input.type))], ['pointer', 'back']);
+    assert.ok(driven.every((input) => input.egoGrant === egoGrant));
+    await act(async () => wait(2 * STREAM_RENEW_MS));
+    assert.ok(sent().filter((type) => type === 'keep').length >= 2);
+
+    const before = sent().length;
+    await press('Return control');
+    await tap();
+    await act(async () => wait(2 * STREAM_RENEW_MS));
+    assert.deepEqual(sent().slice(before), ['return'], 'view-only before the host answers, and kept no longer');
+    assert.equal(state.controls.at(-1).input.egoGrant, egoGrant);
+    assert.ok(button('Request control'));
+    state.answer = () => undefined;
+    await press('Request control');
+    assert.notEqual(state.controls.at(-1).input.egoGrant, egoGrant, 'each control is its own');
+  });
+});
+
+const setVisibility = (value) => {
+  Object.defineProperty(document, 'visibilityState', { value, configurable: true });
+  document.dispatchEvent(new window.Event('visibilitychange'));
+};
+
+for (const [name, leave] of [
+  ['the phone is hidden', () => setVisibility('hidden')],
+  ['the link was made again', () => window.dispatchEvent(new window.Event(REMOTE_CONNECTION_READY_EVENT))],
+  ['another tab is shown', () => document.querySelector(`[role="tab"][data-page-id="${OWN_PAGE}"]`).click()],
+  ['the sheet is closed', null],
+]) {
+  test(`phone: control of an agent’s tab is returned at once when ${name}`, async () => {
+    await withAgentTab(async ({ state, pane, show, press, sent }) => {
+      await show();
+      await press('Request control');
+      assert.deepEqual(sent(), ['take']);
+      try {
+        if (leave) await act(async () => leave());
+        else await pane.rerender({ sessionId: AGENT_PAGE, active: false });
+        assert.deepEqual(sent(), ['take', 'return']);
+        assert.deepEqual(state.controls[1].sessionId, AGENT_PAGE);
+        assert.equal(state.controls[1].input.egoGrant, state.controls[0].input.egoGrant);
+      } finally {
+        await act(async () => setVisibility('visible'));
+      }
+      await act(async () => wait(2 * STREAM_RENEW_MS));
+      assert.deepEqual(sent(), ['take', 'return'], 'not taken again by itself');
+    });
+  });
+}
+
+test('phone: control the host gives only after the phone has moved on is returned', async () => {
+  await withAgentTab(async ({ state, show, press, sent }) => {
+    await show();
+    let give = () => {};
+    state.answer = (input) =>
+      input.egoControl === 'take'
+        ? new Promise((resolve) => {
+            give = resolve;
+          })
+        : undefined;
+    await press('Request control');
+    await act(async () => document.querySelector(`[role="tab"][data-page-id="${OWN_PAGE}"]`).click());
+    await act(async () => give());
+    await flush();
+    assert.deepEqual(sent(), ['take', 'return', 'return']);
+  });
+});
+
+test('phone: control the host refuses or has ended makes the tab view-only again, without an input error', async () => {
+  await withAgentTab(async ({ state, show, button, press, tap }) => {
+    await show();
+    const refuse = (kind) => (input) => {
+      if ((input.egoControl ?? input.type) === kind) throw new Error(EGO_VIEW_ONLY_MESSAGE);
+    };
+    const failed = () => /Something went wrong/.test(document.querySelector('.browser-remote-pane').textContent);
+    await press('Request control');
+    state.answer = refuse('pointer');
+    await tap();
+    assert.ok(button('Request control'), 'another phone took it');
+    assert.equal(failed(), false);
+
+    await press('Request control');
+    assert.ok(button('Return control'));
+    state.answer = refuse('keep');
+    await act(async () => wait(STREAM_RENEW_MS + FRAME_MS));
+    assert.ok(button('Request control'));
+    assert.equal(failed(), false);
+
+    state.answer = () => undefined;
+    await press('Request control');
+    await show({ seq: 2, url: '', title: 'This page cannot be shown remotely.', image: undefined, notice: true });
+    assert.equal(button('Return control'), undefined);
+    await show({ seq: 3 });
+    assert.ok(button('Request control'), 'a page that was not shown in between ended it');
+
+    state.answer = (input) => {
+      if (input.egoControl === 'take') throw new Error('No such luck.');
+    };
+    await press('Request control');
+    assert.ok(button('Request control'));
+    assert.equal(failed(), true);
+  });
 });
 
 test('an address submitted on the Ego Lite lobby shows the tab the host created for it', async () => {

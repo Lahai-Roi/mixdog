@@ -100,6 +100,12 @@ export function normalizeRemoteBrowserControl(value: unknown): DesktopRemoteBrow
     throw new TypeError('remote browser control is invalid.');
   }
   const input = value as Record<string, unknown>;
+  const { egoGrant } = input;
+  const control = normalizeControl(input);
+  return typeof egoGrant === 'string' && /^[a-f0-9]{32}$/u.test(egoGrant) ? { ...control, egoGrant } : control;
+}
+
+function normalizeControl(input: Record<string, unknown>): DesktopRemoteBrowserControl {
   const type = String(input.type || '');
   if (type === 'navigate') {
     if (typeof input.url !== 'string' || input.url.length < 1 || input.url.length > 4_096) {
@@ -118,7 +124,12 @@ export function normalizeRemoteBrowserControl(value: unknown): DesktopRemoteBrow
     return { type, tabId: input.tabId };
   }
   if (type === 'viewport') {
-    return { type, ...normalizeDriveViewport(input) };
+    const { egoControl } = input;
+    return {
+      type,
+      ...normalizeDriveViewport(input),
+      ...(egoControl === 'take' || egoControl === 'keep' || egoControl === 'return' ? { egoControl } : {}),
+    };
   }
   if (
     type === 'pointer' ||

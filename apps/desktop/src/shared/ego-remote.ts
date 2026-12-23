@@ -6,6 +6,16 @@ export const EGO_REMOTE_TAB_PREFIX = `${MAIN_BROWSER_PAGE_PREFIX}ego-`;
 /** The lobby page: always listed while the PC allows it, and what the ⋯ menu entry opens. */
 export const EGO_REMOTE_HOME_TAB_ID = `${EGO_REMOTE_TAB_PREFIX}home`;
 
+/** What the host says where an Ego page has no picture: sent as a `notice` frame's title, worded by the phone. */
+export const EGO_DISABLED_MESSAGE = 'Ego Lite remote access is turned off on this PC.';
+export const EGO_NOT_RUNNING_MESSAGE = 'Ego Lite is not running on this PC.';
+export const EGO_UNAVAILABLE_MESSAGE = 'Ego Lite could not be reached on this PC.';
+export const EGO_BLOCKED_MESSAGE = 'This page cannot be shown remotely.';
+export const EGO_LOBBY_MESSAGE = 'Ego Lite is ready. Open a tab to start.';
+export const EGO_TAB_GONE_MESSAGE = 'Ego Lite tab is no longer available.';
+/** Refuses input to an agent's page from a phone that is not, or no longer, in control of it. */
+export const EGO_VIEW_ONLY_MESSAGE = 'This tab is view-only until you take control.';
+
 export function isEgoRemoteTabId(value: unknown): value is string {
   return typeof value === 'string' && value.startsWith(EGO_REMOTE_TAB_PREFIX);
 }

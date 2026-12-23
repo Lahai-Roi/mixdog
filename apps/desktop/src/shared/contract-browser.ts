@@ -229,6 +229,8 @@ export interface DesktopRemoteBrowserTab {
   title: string;
   url: string;
   loading: boolean;
+  /** An Ego Lite tab an agent works in: its task's name. The phone watches it and never closes it. */
+  owner?: string;
 }
 
 /** Local display client. The document token is scoped to the session-owned
@@ -395,6 +397,10 @@ export interface DesktopRemoteBrowserStreamFrame extends DesktopRemoteBrowserFra
    *  and shows the page as when watching; the service sends it pictures
    *  again from this frame on. Present on a host advertising `browserFit`. */
   fitFailed?: true;
+  /** An Ego Lite page with no picture to come: `title` is the host's message, not a page's. */
+  notice?: true;
+  /** An Ego Lite tab an agent works in: view-only for every client but the one that took control of it. */
+  agent?: { name: string };
 }
 
 /** Human page input from a paired client: the local pane's own input set and
@@ -421,11 +427,17 @@ export interface DesktopBrowserTabControlResult {
   tabId?: string;
 }
 
-export type DesktopRemoteBrowserControl =
+export type DesktopRemoteBrowserControl = (
   | { type: 'navigate'; url: string }
   | { type: 'back' | 'forward' | 'reload' | 'stop' }
-  | ({ type: 'viewport' } & DesktopRemoteBrowserViewport)
+  /** `egoControl`: on an agent's Ego Lite tab, take, keep (within every 4 s) or return page control; ignored
+   *  everywhere else. */
+  | ({ type: 'viewport'; egoControl?: 'take' | 'keep' | 'return' } & DesktopRemoteBrowserViewport)
   /** Tab chrome of the session's own browser; a host advertising `browserSessionTabs` takes these. */
   | { type: 'new-tab' }
   | { type: 'select-tab' | 'close-tab'; tabId: string }
-  | DesktopRemoteBrowserPageInput;
+  | DesktopRemoteBrowserPageInput
+) & {
+  /** Names the control of an agent's Ego Lite tab this input is sent under: made up by the client that takes it. */
+  egoGrant?: string;
+};

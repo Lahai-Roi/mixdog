@@ -138,6 +138,37 @@ test('a panel the user hid stays out of ⋯, a session without Visualize has no 
   }
 });
 
+test('Ego Lite sits right under Browser Use in ⋯ when the PC offers it, and opens the Ego Lite view', async () => {
+  const lobby = [{ id: 'main-browser-ego-home', title: 'Ego Lite', url: '', loading: false }];
+  const offering = async (list) => {
+    const view = await mountStrip({ groups: ALL });
+    window.mixdogDesktop = { remoteBrowserTabs: async () => list, onRemoteBrowserTabs: () => () => {} };
+    await view.click(view.more());
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 10)));
+    return view;
+  };
+  const { closeEgoRemote, egoRemoteOpen } = await import('./ego-remote-request.ts');
+  const offered = await offering(lobby);
+  try {
+    assert.deepEqual(
+      offered.menuItems().map(([label]) => label),
+      ['Browser', 'Ego Lite', 'Terminal']
+    );
+    await offered.click(offered.item('switch-ego-lite'));
+    assert.equal(egoRemoteOpen(), true);
+    assert.deepEqual(offered.calls, [], 'no dock panel opens for it');
+  } finally {
+    closeEgoRemote();
+    await offered.dispose();
+  }
+  const refused = await offering([]);
+  try {
+    assert.equal(refused.item('switch-ego-lite'), null);
+  } finally {
+    await refused.dispose();
+  }
+});
+
 test("the terminal's run dot rides on ⋯ and beside Terminal while a command runs with the terminal closed", async () => {
   const sid = 'sess-overflow';
   const terminalId = `session-terminal:${sid}`;

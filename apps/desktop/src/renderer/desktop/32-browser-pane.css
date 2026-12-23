@@ -330,6 +330,44 @@ html[data-mx-input="pointer"] .browser-pane-address:focus {
   pointer-events: none;
 }
 
+/* An agent's Ego Lite page: view-only or driven, and the button that switches. */
+.browser-remote-agent {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  margin: 6px 8px;
+  padding: 4px 4px 4px 12px;
+  border-radius: var(--mx-radius-sheet);
+  background: var(--mx-composer-surface);
+  box-shadow: var(--mx-composer-edge), var(--mx-composer-lift);
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-body);
+}
+
+.browser-remote-agent > svg {
+  flex: none;
+}
+
+.browser-remote-agent > span {
+  min-width: 0;
+  flex: 1;
+}
+
+.browser-remote-agent > button {
+  min-height: 36px;
+  flex: none;
+  padding: 0 14px;
+  border: 0;
+  border-radius: var(--mx-radius-pill);
+  background: var(--mx-text);
+  color: var(--mx-workspace-sheet);
+}
+
+.browser-remote-agent > button:disabled {
+  opacity: 0.5;
+}
+
 .browser-remote-touch-dot {
   position: absolute;
   width: 36px;

@@ -306,3 +306,20 @@ test('the UI action corpus is refused with the same text the core gives', () => 
     assert.equal(hostRefusal(row.action, row.input), row.error, JSON.stringify(row));
   }
 });
+
+test('a viewport control carries an Ego Lite control change, and any control the grant it is sent under', () => {
+  const viewport = { type: 'viewport', width: 800, height: 600, deviceScaleFactor: 1 };
+  const egoGrant = 'ab'.repeat(16);
+  for (const egoControl of ['take', 'keep', 'return']) {
+    const control = { ...viewport, egoControl, egoGrant };
+    assert.deepEqual(normalizeRemoteBrowserControl({ ...control, extra: 1 }), control);
+  }
+  for (const control of [{ type: 'reload' }, { type: 'text', documentId: 'p1:1', text: 'x' }]) {
+    assert.deepEqual(normalizeRemoteBrowserControl({ ...control, egoGrant }), { ...control, egoGrant });
+    // The core accepts such an input: it is not refused here either, only left out.
+    for (const bad of ['', 'zz'.repeat(16), 7]) {
+      assert.deepEqual(normalizeRemoteBrowserControl({ ...control, egoGrant: bad }), control);
+    }
+  }
+  assert.deepEqual(normalizeRemoteBrowserControl({ ...viewport, egoControl: 'own', extra: 1 }), viewport);
+});

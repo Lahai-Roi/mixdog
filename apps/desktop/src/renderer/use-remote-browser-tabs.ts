@@ -9,6 +9,8 @@ import {
   remoteTabsForPage,
 } from '../shared/ego-remote';
 import { normalizeAddressInput } from './browser-address';
+import type { BrowserStripTab } from './browser-pane-borrowed-tab';
+import { egoNoticeText } from './ego-agent-control';
 import { REMOTE_CONNECTION_READY_EVENT } from './use-remote-browser-stream';
 /** One host-side watch per client, shared by every pane watching: the first starts it (the answer, then every push),
  *  later ones are handed the newest list, and the last to leave stops it. */
@@ -213,12 +215,19 @@ export function useRemoteBrowserTabs({
       reportFailure(error);
     }
   };
-  const stripTabs = useMemo<DesktopBrowserTab[]>(
+  const stripTabs = useMemo<BrowserStripTab[]>(
     () =>
       sessionTabsSupported
         ? (frameTabs ?? [])
-        : tabs.map((tab) => ({ ...tab, active: tab.id === streamId, kind: 'page' })),
-    [tabs, streamId, sessionTabsSupported, frameTabs]
+        : tabs.map((tab) => ({
+            ...tab,
+            ...(egoPage ? { title: egoNoticeText(tab.title) } : {}),
+            // An agent works in it: the phone leaves it by choosing another tab.
+            ...(tab.owner !== undefined ? { closable: false as const } : {}),
+            active: tab.id === streamId,
+            kind: 'page',
+          })),
+    [tabs, streamId, sessionTabsSupported, frameTabs, egoPage]
   );
 
   return {

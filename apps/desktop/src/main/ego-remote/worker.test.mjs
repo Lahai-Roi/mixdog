@@ -326,3 +326,201 @@ test('worker exits cleanly with code 1 when globalThis.ego is missing', async ()
   assert.match(stderr, /ego worker: ego API missing/);
   assert.doesNotMatch(stderr, /ReferenceError/);
 });
+
+/** An Ego Lite with several TaskSpaces; `Page.reload` on T1 makes the agent's space the user's, `Page.stopLoading`
+ *  makes it stop answering, `Page.handleJavaScriptDialog` hands the own space to the user, `Page.getFrameTree` answers what was called so far. As the real one, `sendCDPMessage` declares no
+ *  parameters and takes the space first. */
+const SPACES_EGO = `
+  const spaces = [
+    { id: 0, name: '', createdBy: 'user', ownership: 'user' },
+    { id: 2, name: 'kept by the user', createdBy: 'agent', ownership: 'user' },
+    { id: 3, name: 'opened by the user', createdBy: 'user', ownership: 'agent' },
+    { id: 4, name: 'copyedit', createdBy: 'agent', ownership: 'agent' },
+    { id: 5, name: 'research', createdBy: 'agent', ownership: 'agent' },
+    { id: 7, name: 'handed to the user', createdBy: 'agent', ownership: 'agentDelegatedToUser' },
+    { id: 6, name: 'unknown', createdBy: 'agent', ownership: 'somethingNew' },
+    { id: 1, name: 'Freedog Remote', createdBy: 'user', ownership: 'agent' },
+    { id: 8, name: 'Freedog Remote', createdBy: 'agent', ownership: 'agentDelegatedToUser' },
+    { id: 9, name: 'Freedog Remote', createdBy: 'agent', ownership: 'agent' },
+  ];
+  const tabsBySpace = { 0: 'P0', 2: 'P2', 3: 'P3', 4: 'A4', 5: 'A5', 6: 'P6', 7: 'P7', 9: 'T1', 10: 'T10' };
+  let used = null, silent = null, serial = 0;
+  const entered = new Set(), sent = [];
+  globalThis.ego = {
+    sendCDPMessage(...args) {
+      const [space, json] = args;
+      const message = JSON.parse(json);
+      sent.push([space, message.method, message.params.targetId ?? message.sessionId ?? '']);
+      if (message.method === 'Page.reload') spaces.find((entry) => entry.id === 4).ownership = 'user';
+      if (message.method === 'Page.stopLoading') silent = 4;
+      if (message.method === 'Page.handleJavaScriptDialog') {
+        spaces.find((entry) => entry.id === 9).ownership = 'agentDelegatedToUser';
+        entered.clear();
+      }
+      const result = message.method === 'Target.attachToTarget' ? { sessionId: 'S' + ++serial }
+        : message.method === 'Page.getFrameTree' ? { entered: [...entered], sent: [...sent] } : {};
+      setImmediate(() => {
+        ego.onCDPMessage(JSON.stringify({ id: message.id, result }));
+        if (message.method !== 'Page.startScreencast') return;
+        ego.onCDPMessage(JSON.stringify({ method: 'Page.screencastFrame', sessionId: message.sessionId, params: {} }));
+      });
+    },
+    async listTaskSpaces() { return { taskSpaces: spaces.map((entry) => ({ ...entry })) }; },
+    async createTaskSpace(name) {
+      if (spaces.some((entry) => entry.name === name && entry.createdBy === 'agent' && entry.ownership === 'agent')) throw new Error('the existing space is reused');
+      spaces.push({ id: 10, name, createdBy: 'agent', ownership: 'agent' });
+      return { id: 10 };
+    },
+    async useTaskSpace(id) { entered.add(id); used = id; },
+    async listTabs() { return used === silent ? { error: 'manual_takeover' } : { tabs: [{ targetId: tabsBySpace[used], title: 't' + used, url: 'https://s' + used + '.test/', active: true }] }; },
+    async createTab() { return { targetId: 'T2' }; },
+  };
+`;
+
+async function spacesBridge() {
+  const child = spawn(process.execPath, ['--input-type=module', '-'], { stdio: ['pipe', 'ignore', 'ignore'] });
+  const bridge = await startEgoWorkerBridge({
+    command: 'stub',
+    spawnImpl: () => ({
+      stdin: { on: () => undefined, end: (script) => child.stdin.end(SPACES_EGO + script) },
+      get exitCode() {
+        return child.exitCode;
+      },
+      on: (event, listener) => child.on(event, listener),
+      kill: () => child.kill(),
+    }),
+  });
+  const cdp = async (targetId, method, space) =>
+    (await bridge.request('cdp', { targetId, space, method, params: {} })).result;
+  return { bridge, cdp, seen: () => cdp('T1', 'Page.getFrameTree') };
+}
+
+test('only the spaces agents work in are listed beside the own one; the user’s are never entered', async () => {
+  const { bridge, cdp, seen } = await spacesBridge();
+  try {
+    const { tabs, unanswered } = await bridge.request('tabs');
+    assert.deepEqual(
+      tabs.map((tab) => [tab.targetId, tab.agent]),
+      [
+        ['T1', undefined],
+        ['A4', { spaceId: 4, name: 'copyedit' }],
+        ['A5', { spaceId: 5, name: 'research' }],
+      ]
+    );
+    assert.deepEqual(unanswered, []);
+    for (const target of ['P0', 'P2', 'P3', 'P6', 'P7']) {
+      await assert.rejects(cdp(target, 'Page.startScreencast'), /target_not_in_space/);
+      const space = Number(target.slice(1));
+      await assert.rejects(cdp(target, 'Page.startScreencast', space), /target_not_in_space/);
+    }
+    assert.deepEqual((await seen()).entered.sort(), [4, 5, 9]);
+  } finally {
+    await bridge.dispose();
+  }
+});
+
+test('an agent tab is addressed through its own space, never closed or resized, and let go on detach', async () => {
+  const { bridge, cdp, seen } = await spacesBridge();
+  try {
+    // Before the tabs were ever listed: the space a request names, not what was listed, decides.
+    await assert.rejects(cdp('A4', 'Page.startScreencast'), /target_not_in_space/, 'not a tab of the own space');
+    await assert.rejects(cdp('A4', 'Emulation.setDeviceMetricsOverride'), /target_not_in_space/);
+    await assert.rejects(bridge.request('closeTab', { targetId: 'A4' }), /target_not_in_space/);
+    await assert.rejects(cdp('A4', 'Page.startScreencast', 5), /target_not_in_space/, 'nor of another agent’s');
+    // Only the start of a picture opens a session: input that comes after a view has ended does not.
+    for (const method of ['Page.screencastFrameAck', 'Input.dispatchMouseEvent', 'Page.navigate']) {
+      await assert.rejects(cdp('A4', method, 4), /no_session/, method);
+    }
+    await cdp('A4', 'Page.startScreencast', 4);
+    await assert.rejects(cdp('A4', 'Emulation.setDeviceMetricsOverride', 4), /agent_tab_protected/);
+    await assert.rejects(cdp('A4', 'Emulation.clearDeviceMetricsOverride', 4), /agent_tab_protected/);
+    await assert.rejects(bridge.request('closeTab', { targetId: 'A4', space: 4 }), /agent_tab_protected/);
+    await cdp('A4', 'Page.screencastFrameAck', 4);
+    await bridge.request('detach', { targetId: 'A4', space: 5 });
+    await cdp('A4', 'Input.dispatchMouseEvent', 4);
+    await bridge.request('detach', { targetId: 'A4', space: 4 });
+    const { sent } = await seen();
+    assert.deepEqual(
+      sent.filter(([space, method]) => space === 4 && method !== 'Page.enable').map(([, method]) => method),
+      [
+        'Target.attachToTarget',
+        'Page.startScreencast',
+        'Page.screencastFrameAck',
+        'Input.dispatchMouseEvent',
+        'Target.detachFromTarget',
+      ]
+    );
+    assert.ok(!sent.some(([, method]) => method === 'Target.closeTarget' || method.startsWith('Emulation.')));
+  } finally {
+    await bridge.dispose();
+  }
+});
+
+test('an agent space that stops answering keeps its session; one that became the user’s loses it at once', async () => {
+  const { bridge, cdp, seen } = await spacesBridge();
+  try {
+    await cdp('A4', 'Page.startScreencast', 4);
+    await cdp('T1', 'Page.stopLoading');
+    const { tabs, unanswered } = await bridge.request('tabs');
+    assert.deepEqual([tabs.map((tab) => tab.targetId), unanswered], [['T1', 'A5'], [4]]);
+    await cdp('A4', 'Page.screencastFrameAck', 4);
+    await cdp('T1', 'Page.reload');
+    const before = (await seen()).sent.length;
+    await assert.rejects(cdp('A4', 'Input.insertText', 4), /target_not_in_space/);
+    const after = (await seen()).sent.slice(before).filter(([space]) => space === 4);
+    assert.deepEqual(
+      after.map(([, method]) => method),
+      ['Target.detachFromTarget']
+    );
+  } finally {
+    await bridge.dispose();
+  }
+});
+
+test('the own space is not entered again once the PC user has taken it over', async () => {
+  for (const next of ['createTab', 'tabs', 'cdp']) {
+    const { bridge, cdp } = await spacesBridge();
+    try {
+      const events = [];
+      bridge.onEvent(({ targetId, space, method }) => events.push([targetId, space, method]));
+      await cdp('T1', 'Page.handleJavaScriptDialog');
+      if (next === 'cdp') await assert.rejects(cdp('T1', 'Input.insertText'), /target_not_in_space/);
+      else await bridge.request(next);
+      const { tabs } = await bridge.request('tabs');
+      assert.deepEqual(
+        tabs.map((tab) => tab.targetId),
+        ['T10', 'A4', 'A5'],
+        next
+      );
+      const { entered, sent } = await cdp('T10', 'Page.getFrameTree');
+      assert.ok(entered.includes(10) && !entered.includes(9), next);
+      assert.deepEqual(
+        sent.filter(([space]) => space === 9).map(([, method]) => method),
+        ['Target.attachToTarget', 'Page.enable', 'Page.handleJavaScriptDialog', 'Target.detachFromTarget']
+      );
+      const deadline = Date.now() + 3_000;
+      while (!events.length && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.deepEqual(events, [['T1', undefined, 'Ego.sessionInvalidated']]);
+    } finally {
+      await bridge.dispose();
+    }
+  }
+});
+
+test('an event of an agent’s page names its space, one of an own page none', async () => {
+  const { bridge, cdp } = await spacesBridge();
+  try {
+    const events = [];
+    bridge.onEvent(({ targetId, space, method }) => events.push([targetId, space, method]));
+    await cdp('T1', 'Page.startScreencast');
+    await cdp('A4', 'Page.startScreencast', 4);
+    const deadline = Date.now() + 3_000;
+    while (events.length < 2 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(events, [
+      ['T1', undefined, 'Page.screencastFrame'],
+      ['A4', 4, 'Page.screencastFrame'],
+    ]);
+  } finally {
+    await bridge.dispose();
+  }
+});

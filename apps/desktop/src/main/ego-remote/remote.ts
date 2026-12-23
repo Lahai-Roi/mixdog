@@ -1,7 +1,8 @@
 /**
- * Ego Lite's tabs for a paired phone, through the host's own live-view path: the worker-owned TaskSpace's pages become
- * opaque `main-browser-ego-*` tabs, each streamed as JPEG frames and driven by the phone's human input. Electron-free:
- * the worker, the preference, the URL policy and the frame/tab publishing are injected.
+ * Ego Lite's tabs for a paired phone, through the host's own live-view path: the worker-owned TaskSpace's pages and the
+ * pages agents work in become opaque `main-browser-ego-*` tabs, each streamed as JPEG frames and driven by the phone's
+ * human input. An agent's page is view-only until the phone takes control of it, keeps its own size, and is never closed
+ * from here. Electron-free: the worker, the preference, the URL policy and the frame/tab publishing are injected.
  */
 import { randomBytes } from 'node:crypto';
 
@@ -14,21 +15,27 @@ import type {
   DesktopRemoteBrowserTab,
 } from '../../shared/contract';
 import {
+  EGO_BLOCKED_MESSAGE,
+  EGO_DISABLED_MESSAGE,
+  EGO_LOBBY_MESSAGE,
+  EGO_NOT_RUNNING_MESSAGE,
   EGO_REMOTE_HOME_TAB_ID,
   EGO_REMOTE_TAB_PREFIX,
+  EGO_TAB_GONE_MESSAGE,
+  EGO_UNAVAILABLE_MESSAGE,
+  EGO_VIEW_ONLY_MESSAGE,
   egoUrlAllowed,
   isEgoRemoteTabId,
 } from '../../shared/ego-remote';
 import { jpegSize } from './jpeg-size';
 import type { EgoWorkerBridge, EgoWorkerEvent } from './worker-bridge';
 
-export const EGO_DISABLED_MESSAGE = 'Ego Lite remote access is turned off on this PC.';
-export const EGO_NOT_RUNNING_MESSAGE = 'Ego Lite is not running on this PC.';
-export const EGO_UNAVAILABLE_MESSAGE = 'Ego Lite could not be reached on this PC.';
-export const EGO_BLOCKED_MESSAGE = 'This page cannot be shown remotely.';
+export { EGO_BLOCKED_MESSAGE, EGO_DISABLED_MESSAGE, EGO_NOT_RUNNING_MESSAGE, EGO_UNAVAILABLE_MESSAGE };
 export const EGO_STALE_DOCUMENT_MESSAGE = 'Browser page changed; input was not sent.';
-export const EGO_LOBBY_MESSAGE = 'Ego Lite is ready. Open a tab to start.';
+export const EGO_AGENT_TAB_CLOSE_MESSAGE = 'A tab an agent works in cannot be closed from here.';
 export const EGO_IDLE_MS = 60_000;
+/** Control not kept for this long is over: as long as a stream not renewed lives. */
+export const EGO_LEASE_MS = 4_000;
 const POLL_MS = 2_000;
 const NOT_RUNNING_RETRY_MS = 5_000;
 const LOBBY_TITLE = 'Ego Lite';
@@ -50,6 +57,7 @@ export interface EgoRemoteDeps {
   disable(): void;
   idleMs?: number;
   pollMs?: number;
+  leaseMs?: number;
 }
 
 type FitState = 'none' | 'settled' | 'failed';
@@ -81,6 +89,25 @@ interface EgoTab {
   viewport: { width: number; height: number };
   view: View | null;
   fitChangesInFlight?: number;
+  /** The agent's space this tab is in; null for the phone's own tabs. */
+  agent: { spaceId: number; name: string } | null;
+  /** An agent's tab: names the one phone that took control of it; null: view-only for all. */
+  grant: string | null;
+  lease: NodeJS.Timeout | null;
+  /** The mouse press that reached an agent's page and was not released yet. */
+  held: Record<string, unknown> | null;
+  /** The presses, releases and keys sent to an agent's page have arrived. */
+  settled: Promise<unknown>;
+  arrivals: Set<() => void>;
+  /** The last view's end still reaching an agent's page: the next view starts after it. */
+  ending: Promise<unknown> | null;
+}
+
+interface EgoWorkerTab {
+  targetId: string;
+  title: string;
+  url: string;
+  agent?: { spaceId: number; name: string };
 }
 class EgoUnavailableError extends Error {}
 
@@ -148,6 +175,7 @@ export function egoKeyEvents(raw: string): Array<Record<string, unknown>> {
 export function createEgoRemote(deps: EgoRemoteDeps) {
   const idleMs = deps.idleMs ?? EGO_IDLE_MS;
   const pollMs = deps.pollMs ?? POLL_MS;
+  const leaseMs = deps.leaseMs ?? EGO_LEASE_MS;
   const tabs = new Map<string, EgoTab>();
   let bridge: EgoWorkerBridge | null = null;
   let starting: Promise<EgoWorkerBridge> | null = null;
@@ -165,10 +193,13 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
     deps.enabled()
       ? [
           { id: EGO_REMOTE_HOME_TAB_ID, title: LOBBY_TITLE, url: '', loading: false },
-          ...[...tabs.values()].map(({ id, title, url, loading, blocked }) =>
+          ...[...tabs.values()].map(({ id, title, url, loading, blocked, agent }) => ({
+            id,
             // A refused page is facts only: its address (a data: payload, a local path) and title are not sent.
-            blocked ? { id, title: EGO_BLOCKED_MESSAGE, url: '', loading } : { id, title, url, loading }
-          ),
+            ...(blocked ? { title: EGO_BLOCKED_MESSAGE, url: '' } : { title, url }),
+            loading,
+            ...(agent ? { owner: agent.name } : {}),
+          })),
         ]
       : [];
 
@@ -190,7 +221,10 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
       height: tab.frameSize.height,
       viewportWidth: tab.viewport.width,
       viewportHeight: tab.viewport.height,
-      ...(tab.dialog && !tab.blocked ? { dialog: tab.dialog } : {}),
+      ...(tab.blocked ? { notice: true as const } : {}),
+      ...(tab.agent ? { agent: { name: tab.agent.name } } : {}),
+      // Only whoever drives an agent's page can answer its dialog.
+      ...(tab.dialog && !tab.blocked && (!tab.agent || tab.grant) ? { dialog: tab.dialog } : {}),
       ...(tab.view?.fit === 'settled' ? { fitSettled: true as const } : {}),
       ...(tab.view?.fit === 'failed' ? { fitFailed: true as const } : {}),
       ...extra,
@@ -213,10 +247,93 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
     viewportHeight: 0,
     // Nothing here is fitted: a phone waiting for its fit stops waiting and shows the message.
     fitFailed: true,
+    notice: true,
   });
 
   const publish = (frame: DesktopRemoteBrowserStreamFrame): void =>
     void deps.publishFrame(frame).catch(() => undefined);
+
+  /** How the worker is told a tab: an agent's page is only ever reached in the space it was listed in. */
+  const addressOf = (tab: EgoTab): Record<string, unknown> => ({
+    targetId: tab.targetId,
+    ...(tab.agent ? { space: tab.agent.spaceId } : {}),
+  });
+
+  /** Resolves once `sent` has reached the page. A dialog holds the page's answer back: its opening says as much. */
+  function arrival(tab: EgoTab, sent: Promise<unknown>): Promise<void> {
+    sent.catch(() => undefined);
+    if (tab.dialog) return Promise.resolve();
+    return new Promise((resolve) => {
+      const arrived = () => {
+        tab.arrivals.delete(arrived);
+        resolve();
+      };
+      tab.arrivals.add(arrived);
+      sent.then(arrived, arrived);
+    });
+  }
+
+  /** A press, release or key sent to an agent's page: control passes on, and our session ends, only after it. */
+  function settle(tab: EgoTab, sent: Promise<unknown>): void {
+    if (!tab.agent) return;
+    const arrived = arrival(tab, sent);
+    tab.settled = tab.settled.then(() => arrived);
+  }
+
+  /** Control of an agent's page ends at once; resolves when a press still held on it is released. */
+  function dropControl(tab: EgoTab): Promise<unknown> {
+    const { held } = tab;
+    // This launch's worker only: a shutdown must not start another to deliver it.
+    const worker = bridge;
+    tab.grant = null;
+    tab.held = null;
+    if (tab.lease) clearTimeout(tab.lease);
+    tab.lease = null;
+    if (held && worker) {
+      const params = { ...held, type: 'mouseReleased', buttons: 0 };
+      tab.settled = tab.settled.then(() =>
+        arrival(tab, worker.request('cdp', { ...addressOf(tab), method: 'Input.dispatchMouseEvent', params }))
+      );
+    }
+    return tab.settled;
+  }
+
+  /** The phone in control must keep saying so: one that vanished while another still watches gives control back. */
+  function renewLease(tab: EgoTab): void {
+    if (tab.lease) clearTimeout(tab.lease);
+    tab.lease = setTimeout(() => {
+      void dropControl(tab);
+      if (tab.view) publish(frameOf(tab));
+    }, leaseMs);
+    tab.lease.unref?.();
+  }
+
+  /** One phone takes, keeps or returns control of an agent's page, named by the grant it made up for it. */
+  async function changeControl(tabId: string, change: 'take' | 'keep' | 'return', grant?: string): Promise<void> {
+    const tab = tabs.get(tabId);
+    if (change === 'return') {
+      if (!tab?.grant || tab.grant !== grant) return;
+      void dropControl(tab);
+      // A still page sends no frame of its own: this one takes back what only the phone in control is shown.
+      if (tab.view) publish(frameOf(tab));
+      return;
+    }
+    if (!tab) throw new Error(EGO_TAB_GONE_MESSAGE);
+    if (!tab.agent) return;
+    if (change === 'keep') {
+      if (!tab.grant || tab.grant !== grant) throw new Error(EGO_VIEW_ONLY_MESSAGE);
+      renewLease(tab);
+      return;
+    }
+    if (!grant || !tab.view) throw new Error('Open the tab before taking control.');
+    if (tab.blocked) throw new Error(EGO_BLOCKED_MESSAGE);
+    void dropControl(tab);
+    tab.grant = grant;
+    await tab.settled;
+    if (tab.grant !== grant) throw new Error(EGO_VIEW_ONLY_MESSAGE);
+    renewLease(tab);
+    publish(frameOf(tab));
+  }
 
   function updateIndicator(): void {
     if (viewerCount() > 0 && !indicator && deps.showIndicator) {
@@ -239,6 +356,7 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
     epoch += 1;
     lobbySeq += 1;
     clearTimers();
+    const releases = [...tabs.values()].filter((tab) => tab.agent).map(dropControl);
     for (const off of unsubscribe) off();
     unsubscribe = [];
     const current = bridge;
@@ -247,6 +365,7 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
     tabs.clear();
     lobby = null;
     updateIndicator();
+    if (releases.length) await Promise.all(releases);
     await current?.dispose().catch(() => undefined);
   }
   function viewersChanged(): void {
@@ -353,7 +472,7 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
   }
 
   const cdp = async (tab: EgoTab, method: string, params: Record<string, unknown> = {}): Promise<unknown> =>
-    (await call('cdp', { targetId: tab.targetId, method, params })).result;
+    (await call('cdp', { ...addressOf(tab), method, params })).result;
 
   const mint = (): string => `${EGO_REMOTE_TAB_PREFIX}${randomBytes(9).toString('base64url')}`;
 
@@ -382,6 +501,7 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
   async function startScreencast(tab: EgoTab): Promise<void> {
     const view = tab.view;
     if (!view || view.screencast || tab.blocked) return;
+    const mine = epoch;
     view.screencast = true;
     const { maxWidth, maxHeight } = view.options;
     try {
@@ -390,6 +510,14 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
       // Not running: the next renewal starts it again.
       view.screencast = false;
       throw error;
+    }
+    if (mine !== epoch || tabs.get(tab.id) !== tab) return;
+    // It began after its view had ended, or after its page became one that is not shown: it is ended again.
+    if (!tab.view) {
+      if (tab.agent) letGo(tab);
+      else void cdp(tab, 'Page.stopScreencast').catch(() => undefined);
+    } else if (tab.view === view && tab.blocked) {
+      await stopScreencast(tab);
     }
   }
 
@@ -407,6 +535,8 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
     if (blocked || blocked !== tab.blocked) tab.title = '';
     if (blocked === tab.blocked) return;
     tab.blocked = blocked;
+    // Its bar, and so the way to return control, is gone with the page.
+    if (blocked && tab.grant) void dropControl(tab);
     if (!tab.view) return;
     if (blocked) {
       await stopScreencast(tab);
@@ -416,8 +546,10 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
     }
   }
 
-  function onEvent({ targetId, method, params }: EgoWorkerEvent): void {
-    const tab = [...tabs.values()].find((candidate) => candidate.targetId === targetId);
+  function onEvent({ targetId, space, method, params }: EgoWorkerEvent): void {
+    const tab = [...tabs.values()].find(
+      (candidate) => candidate.targetId === targetId && candidate.agent?.spaceId === space
+    );
     if (!tab) return;
     if (method === 'Ego.sessionInvalidated') {
       const view = tab.view;
@@ -439,6 +571,8 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
       const data = typeof params.data === 'string' ? params.data : '';
       const ack = () =>
         void cdp(tab, 'Page.screencastFrameAck', { sessionId: params.sessionId }).catch(() => undefined);
+      // An agent's page nobody views: its session is being ended, and an ack would only open another.
+      if (tab.agent && !tab.view) return;
       if (!tab.view?.screencast || tab.blocked || !data) {
         ack();
         return;
@@ -511,6 +645,7 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
       return;
     }
     if (method === 'Page.javascriptDialogOpening') {
+      for (const arrived of tab.arrivals) arrived();
       tab.dialogSeq += 1;
       const type = typeof params.type === 'string' ? params.type : 'alert';
       const message = type === 'beforeunload' ? '' : String(params.message ?? '');
@@ -535,11 +670,17 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
     syncing ??= (async () => {
       let changed = false;
       let gone = false;
-      const result = (await call('tabs')).tabs as Array<{ targetId: string; title: string; url: string }>;
-      const seen = new Set<string>();
-      for (const entry of result) {
-        seen.add(entry.targetId);
-        let tab = [...tabs.values()].find((candidate) => candidate.targetId === entry.targetId);
+      const { tabs: entries, unanswered = [] } = (await call('tabs')) as {
+        tabs: EgoWorkerTab[];
+        unanswered?: number[];
+      };
+      const seen = new Set<EgoTab>();
+      for (const entry of entries) {
+        // A target that moved to another space is another tab: nothing granted or viewed there carries over.
+        const space = entry.agent?.spaceId;
+        let tab = [...tabs.values()].find(
+          (candidate) => candidate.targetId === entry.targetId && candidate.agent?.spaceId === space
+        );
         if (!tab) {
           tab = {
             id: mint(),
@@ -560,9 +701,22 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
             frameSize: { width: 0, height: 0 },
             viewport: { width: 0, height: 0 },
             view: null,
+            agent: entry.agent ?? null,
+            grant: null,
+            lease: null,
+            held: null,
+            settled: Promise.resolve(),
+            arrivals: new Set(),
+            ending: null,
           };
           tabs.set(tab.id, tab);
           changed = true;
+        }
+        seen.add(tab);
+        if (tab.agent && entry.agent && tab.agent.name !== entry.agent.name) {
+          tab.agent = entry.agent;
+          changed = true;
+          if (tab.view) publish(frameOf(tab));
         }
         if (tab.url !== entry.url) {
           changed = true;
@@ -576,9 +730,10 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
       }
       const removedViewed: string[] = [];
       for (const [id, tab] of [...tabs]) {
-        if (seen.has(tab.targetId)) continue;
+        if (seen.has(tab) || (tab.agent && unanswered.includes(tab.agent.spaceId))) continue;
         if (tab.view) removedViewed.push(id);
         tab.viewSeq += 1;
+        void dropControl(tab);
         tab.view = null;
         tabs.delete(id);
         changed = true;
@@ -587,7 +742,7 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
       // The last viewed tab may be the one that went: the indicator, polling and idle timer follow the viewers.
       if (gone) viewersChanged();
       if (changed) deps.tabsChanged();
-      for (const id of removedViewed) publish(statusFrame(id, 'Ego Lite tab is no longer available.'));
+      for (const id of removedViewed) publish(statusFrame(id, EGO_TAB_GONE_MESSAGE));
     })().finally(() => {
       syncing = null;
     });
@@ -620,15 +775,52 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
     }
   }
 
+  /** An agent's page is let go: the next view of it starts once our session there has ended. */
+  function letGo(tab: EgoTab): void {
+    const worker = bridge;
+    const ending: Promise<unknown> = Promise.all([tab.ending, dropControl(tab)])
+      .then(() => worker?.request('detach', addressOf(tab)))
+      .catch(() => undefined)
+      .finally(() => {
+        if (tab.ending === ending) tab.ending = null;
+      });
+    tab.ending = ending;
+  }
+
+  /** Starts a view's picture; a view whose picture cannot start is over. */
+  async function startPicture(tab: EgoTab, view: View, stale: () => boolean): Promise<void> {
+    try {
+      await startScreencast(tab);
+    } catch (error) {
+      if (!stale() && tab.view === view) {
+        tab.view = null;
+        if (tab.agent) letGo(tab);
+        viewersChanged();
+      }
+      throw error;
+    }
+  }
+
   async function startTabView(
     tab: EgoTab,
-    options: DesktopRemoteBrowserStreamOptions,
+    asked: DesktopRemoteBrowserStreamOptions,
     seq = ++tab.viewSeq,
     mine = epoch
   ): Promise<void> {
     const stale = (): boolean => mine !== epoch || tabs.get(tab.id) !== tab || tab.viewSeq !== seq;
+    // An agent's page keeps its own size: a fit asked for it is answered as failed, and nothing is emulated.
+    const options = tab.agent ? { maxWidth: asked.maxWidth, maxHeight: asked.maxHeight } : asked;
+    const refusedFit: FitState = tab.agent && asked.fit ? 'failed' : 'none';
+    while (tab.ending) {
+      await tab.ending;
+      if (stale()) return;
+    }
     const previous = tab.view;
-    const hadFit = previous && (previous.fit !== 'none' || previous.options.fit != null);
+    if (tab.agent && previous && previous.fit !== refusedFit) {
+      previous.fit = refusedFit;
+      if (refusedFit === 'failed') publish(frameOf(tab));
+    }
+    const hadFit = !tab.agent && previous && (previous.fit !== 'none' || previous.options.fit != null);
     const fitPending = (tab.fitChangesInFlight ?? 0) > 0;
     if (
       previous &&
@@ -637,18 +829,7 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
       (options.fit ? sameFit(previous.options.fit, options.fit) : !hadFit)
     ) {
       // A picture that failed to start is started again by the renewal.
-      try {
-        await startScreencast(tab);
-      } catch (error) {
-        if (!stale() && tab.view === previous) {
-          tab.view = null;
-          viewersChanged();
-        }
-        throw error;
-      }
-      if (stale() && tabs.get(tab.id) === tab && mine === epoch && !tab.view) {
-        void cdp(tab, 'Page.stopScreencast').catch(() => undefined);
-      }
+      await startPicture(tab, previous, stale);
       return;
     }
     if (previous) {
@@ -657,7 +838,7 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
     }
     const view: View = {
       options: { ...options, fit: options.fit ?? undefined },
-      fit: 'none',
+      fit: refusedFit,
       screencast: false,
     };
     if (options.fit || hadFit || fitPending) await applyFit(tab, view, options);
@@ -679,26 +860,10 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
       publish(frameOf(tab));
       return;
     }
-    try {
-      await startScreencast(tab);
-    } catch (error) {
-      if (!stale() && tab.view === view) {
-        tab.view = null;
-        viewersChanged();
-      }
-      throw error;
-    }
-    if (stale()) {
-      if (tabs.get(tab.id) === tab && mine === epoch && !tab.view) {
-        void cdp(tab, 'Page.stopScreencast').catch(() => undefined);
-      }
-      return;
-    }
-    if (tab.blocked) {
-      if (view.screencast) await stopScreencast(tab);
-      return;
-    }
-    if (view.fit === 'failed') publish(frameOf(tab));
+    await startPicture(tab, view, stale);
+    if (stale() || tab.blocked) return;
+    // An agent's tab says at once whose it is and that it is view-only; a refused fit is told at once too.
+    if (tab.agent || view.fit === 'failed') publish(frameOf(tab));
   }
 
   async function startLobby(options: DesktopRemoteBrowserStreamOptions): Promise<void> {
@@ -727,39 +892,46 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
       if (!tab) return;
       tab.viewSeq += 1;
       if (!tab.view) return;
-      void stopScreencast(tab);
-      void cdp(tab, 'Emulation.clearDeviceMetricsOverride').catch(() => undefined);
-      tab.view = null;
+      if (tab.agent) {
+        tab.view = null;
+        letGo(tab);
+      } else {
+        void stopScreencast(tab);
+        void cdp(tab, 'Emulation.clearDeviceMetricsOverride').catch(() => undefined);
+        tab.view = null;
+      }
     }
     viewersChanged();
   }
 
   function requireTab(tabId: string): EgoTab {
     const tab = tabs.get(tabId);
-    if (!tab) throw new Error('Ego Lite tab is no longer available.');
+    if (!tab) throw new Error(EGO_TAB_GONE_MESSAGE);
     return tab;
   }
 
   async function createTab(url: string): Promise<EgoTab> {
     const { targetId } = (await call('createTab', { url })) as { targetId: string };
     await sync();
-    const tab = [...tabs.values()].find((candidate) => candidate.targetId === targetId);
-    if (!tab) throw new Error('Ego Lite tab is no longer available.');
+    const tab = [...tabs.values()].find((candidate) => !candidate.agent && candidate.targetId === targetId);
+    if (!tab) throw new Error(EGO_TAB_GONE_MESSAGE);
     return tab;
   }
 
-  async function navigate(tab: EgoTab, raw: string): Promise<void> {
+  async function navigate(tab: EgoTab, raw: string, allowed: () => void): Promise<void> {
     const url = await deps.normalizeUrl(raw);
     if (!/^https?:\/\//iu.test(url)) throw new Error('Only http and https addresses can be opened.');
+    allowed();
     await cdp(tab, 'Page.navigate', { url });
   }
 
-  async function moveInHistory(tab: EgoTab, step: -1 | 1): Promise<void> {
+  async function moveInHistory(tab: EgoTab, step: -1 | 1, allowed: () => void): Promise<void> {
     const history = (await cdp(tab, 'Page.getNavigationHistory')) as {
       currentIndex: number;
       entries: Array<{ id: number }>;
     };
     const entry = history.entries[history.currentIndex + step];
+    allowed();
     if (entry) await cdp(tab, 'Page.navigateToHistoryEntry', { entryId: entry.id });
   }
 
@@ -768,8 +940,8 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
     if (control.documentId !== `p1:${tab.documentSeq}`) throw new Error(EGO_STALE_DOCUMENT_MESSAGE);
     if (tab.blocked) throw new Error(EGO_BLOCKED_MESSAGE);
     switch (control.type) {
-      case 'pointer':
-        await cdp(tab, 'Input.dispatchMouseEvent', {
+      case 'pointer': {
+        const params = {
           type: control.phase,
           x: control.x,
           y: control.y,
@@ -777,8 +949,14 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
           buttons: control.buttons,
           modifiers: control.modifiers,
           clickCount: control.clickCount,
-        });
+        };
+        const sent = cdp(tab, 'Input.dispatchMouseEvent', params);
+        if (tab.agent && control.phase === 'mousePressed') tab.held = params;
+        else if (control.phase === 'mouseReleased') tab.held = null;
+        if (control.phase !== 'mouseMoved') settle(tab, sent);
+        await sent;
         return;
+      }
       case 'wheel':
         await cdp(tab, 'Input.dispatchMouseEvent', {
           type: 'mouseWheel',
@@ -791,9 +969,19 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
       case 'text':
         await cdp(tab, 'Input.insertText', { text: control.text });
         return;
-      case 'key':
-        for (const event of egoKeyEvents(control.key)) await cdp(tab, 'Input.dispatchKeyEvent', event);
+      case 'key': {
+        const { grant } = tab;
+        const typed = (async () => {
+          for (const event of egoKeyEvents(control.key)) {
+            // A dialog can hold the key down until control has passed on: the key then only comes up.
+            if (event.type === 'char' && tab.grant !== grant) continue;
+            await cdp(tab, 'Input.dispatchKeyEvent', event);
+          }
+        })();
+        settle(tab, typed);
+        await typed;
         return;
+      }
       case 'composition':
         await cdp(tab, 'Input.imeSetComposition', {
           text: control.text,
@@ -849,16 +1037,16 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
             await startLobby(options);
           } else {
             const target = tabs.get(tabId);
-            if (!target) throw new Error('Ego Lite tab is no longer available.');
+            if (!target) throw new Error(EGO_TAB_GONE_MESSAGE);
             const seq = ++target.viewSeq;
             const mine = epoch;
             await ensureBridge();
-            if (tabs.get(tabId) !== target) throw new Error('Ego Lite tab is no longer available.');
+            if (tabs.get(tabId) !== target) throw new Error(EGO_TAB_GONE_MESSAGE);
             if (mine !== epoch || target.viewSeq !== seq) return;
             await startTabView(target, options, seq, mine);
           }
         } catch (error) {
-          if (error instanceof EgoUnavailableError || (error as Error).message === 'Ego Lite tab is no longer available.') {
+          if (error instanceof EgoUnavailableError || (error as Error).message === EGO_TAB_GONE_MESSAGE) {
             publish(statusFrame(tabId, (error as Error).message));
           }
           if (!(error instanceof EgoUnavailableError)) throw error;
@@ -874,7 +1062,10 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
     ): Promise<DesktopBrowserTabControlResult | undefined> =>
       (async () => {
         if (!deps.enabled()) throw new Error(EGO_DISABLED_MESSAGE);
-        if (control.type === 'viewport') return;
+        if (control.type === 'viewport') {
+          if (control.egoControl) await changeControl(tabId, control.egoControl, control.egoGrant);
+          return;
+        }
         if (control.type === 'new-tab') {
           const created = await createTab('about:blank');
           return { remainingTabs: tabs.size, tabId: created.id };
@@ -887,16 +1078,24 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
           return { remainingTabs: tabs.size, tabId: created.id };
         }
         const tab = requireTab(tabId);
+        // Asked again after every wait: what a return, another phone or the view's end overtook is not sent.
+        const allowed = (): void => {
+          if (tab.agent && !(tab.view && tab.grant && tab.grant === control.egoGrant)) {
+            throw new Error(EGO_VIEW_ONLY_MESSAGE);
+          }
+        };
+        allowed();
         await ensureBridge();
+        allowed();
         switch (control.type) {
           case 'navigate':
-            await navigate(tab, control.url);
+            await navigate(tab, control.url, allowed);
             return;
           case 'back':
-            await moveInHistory(tab, -1);
+            await moveInHistory(tab, -1, allowed);
             return;
           case 'forward':
-            await moveInHistory(tab, 1);
+            await moveInHistory(tab, 1, allowed);
             return;
           case 'reload':
             await cdp(tab, 'Page.reload');
@@ -916,6 +1115,7 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
         if (!deps.enabled()) throw new Error(EGO_DISABLED_MESSAGE);
         if (tabId === EGO_REMOTE_HOME_TAB_ID) return;
         const tab = requireTab(tabId);
+        if (tab.agent) throw new Error(EGO_AGENT_TAB_CLOSE_MESSAGE);
         stopView(tabId);
         await call('closeTab', { targetId: tab.targetId });
         tabs.delete(tabId);

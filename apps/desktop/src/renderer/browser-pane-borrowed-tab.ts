@@ -3,7 +3,11 @@ import type { DesktopBrowserTab } from '../shared/contract';
 
 export type BorrowedBrowserTab = { ownerSessionId: string; ownerName: string; tabId: string };
 /** A strip tab; `owner` names the session that owns a borrowed page. */
-export type BrowserStripTab = DesktopBrowserTab & { owner?: string };
+export type BrowserStripTab = DesktopBrowserTab & {
+  owner?: string;
+  /** False: the tab is not this pane's to close. */
+  closable?: false;
+};
 
 const borrowed = new Map<string, BorrowedBrowserTab>();
 const listeners = new Set<() => void>();

@@ -49,23 +49,30 @@ export function BrowserTabStrip({
   const pending = useRef(false);
   const [busy, setBusy] = useState(false);
   const [menu, setMenu] = useState<ScmContextMenuState | null>(null);
-  const openMenu = (tab: DesktopBrowserTab, title: string, point: { x: number; y: number }) =>
+  const openMenu = (tab: BrowserStripTab, title: string, point: { x: number; y: number }) => {
+    const others = tabs.filter((other) => other.id !== tab.id && other.closable !== false);
     setMenu({
       label: title,
       ...point,
       items: [
-        { id: 'close-tab', label: t('Close tab'), disabled: busy, onSelect: () => void run(() => onClose(tab.id)) },
+        {
+          id: 'close-tab',
+          label: t('Close tab'),
+          disabled: busy || tab.closable === false,
+          onSelect: () => void run(() => onClose(tab.id)),
+        },
         {
           id: 'close-others',
           label: t('Close Others'),
-          disabled: busy || tabs.length < 2,
+          disabled: busy || !others.length,
           onSelect: () =>
             void run(async () => {
-              for (const other of tabs) if (other.id !== tab.id) await onClose(other.id);
+              for (const other of others) await onClose(other.id);
             }),
         },
       ],
     });
+  };
   const activeId = tabs.find((tab) => tab.active)?.id;
   // biome-ignore lint/correctness/useExhaustiveDependencies: the selected tab changing is the trigger; the body only reads the DOM.
   useEffect(() => {
@@ -117,7 +124,7 @@ export function BrowserTabStrip({
               onMouseDown={(event) => {
                 if (event.button !== 1) return;
                 event.preventDefault();
-                void run(() => onClose(tab.id));
+                if (tab.closable !== false) void run(() => onClose(tab.id));
               }}
               onContextMenu={(event) => {
                 event.preventDefault();
@@ -150,16 +157,18 @@ export function BrowserTabStrip({
                 )}
                 {tab.kind === 'popup' && <small>{t('Popup')}</small>}
               </button>
-              <button
-                type="button"
-                className="browser-tab-close"
-                disabled={busy}
-                aria-label={`${t('Close tab')}: ${title}`}
-                data-tooltip={t('Close tab')}
-                onClick={() => void run(() => onClose(tab.id))}
-              >
-                <X size={16} aria-hidden="true" />
-              </button>
+              {tab.closable !== false && (
+                <button
+                  type="button"
+                  className="browser-tab-close"
+                  disabled={busy}
+                  aria-label={`${t('Close tab')}: ${title}`}
+                  data-tooltip={t('Close tab')}
+                  onClick={() => void run(() => onClose(tab.id))}
+                >
+                  <X size={16} aria-hidden="true" />
+                </button>
+              )}
             </div>
           );
         })}

@@ -2,6 +2,7 @@ import { ExternalLink, KeyRound, Link2, ZoomIn, ZoomOut } from 'lucide-react';
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -11,7 +12,7 @@ import {
 } from 'react';
 
 import type { DesktopRemoteBrowserControl } from '../shared/contract';
-import { EGO_REMOTE_HOME_TAB_ID, egoUrlAllowed, isEgoRemoteTabId } from '../shared/ego-remote';
+import { EGO_REMOTE_HOME_TAB_ID, isEgoRemoteTabId } from '../shared/ego-remote';
 import { remoteBrowserDriveViewport, remoteBrowserImagePoint } from '../shared/remote-browser';
 import { useCompositionFinisher } from './remote-composition';
 import { remoteWebrtcHost } from './remote-webrtc-bridge';
@@ -22,6 +23,7 @@ import { useBrowserCredentials, useHistorySuggestions } from './browser-pane-hoo
 import { BrowserImportDialog } from './BrowserImportDialog';
 import { BrowserPagePrompts } from './BrowserPagePrompts';
 import { BrowserTabStrip } from './BrowserTabStrip';
+import { EgoAgentBar, egoNoticeText, useEgoAgentControl } from './ego-agent-control';
 import { requestPaneDockClose, type DockAction } from './pane-dock-chrome';
 import { useMobileRemoteSurface } from './mobile-surface';
 import { browserInputNotice } from '../shared/browser-input-policy';
@@ -175,7 +177,11 @@ function useRemotePageInput({
   tapRef,
   gestureRef,
   routeRef,
+  accessRef,
+  inputFailure,
 }: {
+  /** The page may be only watched from here (nothing is sent to it), or driven under a grant. Read per input. */
+  accessRef: RefObject<{ viewOnly: boolean; grant: string }>;
   tapRef: RefObject<() => void>;
   gestureRef: RefObject<TouchView>;
   /** Phone touch (the shared gesture layer) or the desktop pane's. */
@@ -186,6 +192,8 @@ function useRemotePageInput({
   active: boolean;
   ownerSessionId: string;
   setActionFailure: Dispatch<SetStateAction<string>>;
+  /** The host refused or lost an input. */
+  inputFailure(message: string): void;
   frameRef: RefObject<RemoteInputFrame | null>;
   imageRef: RefObject<HTMLElement | null>;
   keyboardRef: RefObject<HTMLTextAreaElement | null>;
@@ -205,10 +213,10 @@ function useRemotePageInput({
           else await api?.remoteBrowserControl?.(ownerSessionId, input);
         },
         pipelined: () => remoteWebrtcHost(api),
-        failure: (message) => setActionFailure(browserInputNotice(message)),
+        failure: inputFailure,
         settled: () => {},
       }),
-    [api, ownerSessionId, setActionFailure]
+    [api, ownerSessionId, inputFailure]
   );
   const shortcutRef = useRef((_name: string) => {});
   shortcutRef.current = (name) => {
@@ -224,13 +232,16 @@ function useRemotePageInput({
       createRemoteBrowserInputClient({
         frame: () => frameRef.current,
         send: (input) => {
+          const { viewOnly, grant } = accessRef.current;
+          if (viewOnly) return Promise.resolve();
           setActionFailure('');
-          return routeRef.current ? routeRef.current(input) : inputQueue.enqueue(input);
+          const named = grant ? { ...input, egoGrant: grant } : input;
+          return routeRef.current ? routeRef.current(named) : inputQueue.enqueue(named);
         },
         failure: (message) => setActionFailure(browserInputNotice(message)),
         shortcut: (name) => shortcutRef.current(name),
       }),
-    [inputQueue, frameRef, setActionFailure, routeRef]
+    [inputQueue, frameRef, setActionFailure, routeRef, accessRef]
   );
   // The phone's typing bar sends at once (what is typed stays in the bar until
   // send), so no half-typed syllable ever needs finishing before a touch; the
@@ -631,6 +642,52 @@ export default function RemoteBrowserPane({
     setStreamId(sessionId);
   }, [sessionId]);
 
+  useRerenderOnRemoteConnectionReady();
+  const {
+    newTab,
+    setNewTab,
+    tabs,
+    tabsSupported,
+    selectTab,
+    openTab,
+    navigateLobby,
+    stripTabs,
+    closeDockTab,
+    addressNewTab,
+    createStripTab,
+  } = useRemoteDockTabs({
+    api,
+    active,
+    sessionId,
+    streamId,
+    setStreamId,
+    setActionFailure,
+    frameTabs: frame?.tabs,
+    setAddress,
+    addressRef,
+    closeDock,
+    // The Ego Lite sheet is its own surface: a tab ✕ closes that Ego tab, the header ✕ leaves the sheet.
+    borrowed: Boolean(onDockClose) && !ego,
+  });
+  const agentControl = useEgoAgentControl({
+    api,
+    active,
+    streamId,
+    owner: tabs.find((tab) => tab.id === streamId)?.owner,
+    agent: frame?.sessionId === streamId ? frame.agent : undefined,
+    notShown: frame?.sessionId === streamId && frame.notice === true,
+    failure: (message) => setActionFailure(browserInputNotice(message)),
+  });
+  const { viewOnly, refused } = agentControl;
+  /** What input may do now, read per input; changed only once nothing begun before is left (below). */
+  const accessRef = useRef({ viewOnly, grant: '' });
+  const inputFailure = useCallback(
+    (message: string) => {
+      if (!refused(message)) setActionFailure(browserInputNotice(message));
+    },
+    [refused]
+  );
+
   const tapRef = useRef(() => {});
   tapRef.current = () => {
     // The phone raises its keyboard from its typing bar only: a focus once the
@@ -656,10 +713,12 @@ export default function RemoteBrowserPane({
     tapRef,
     gestureRef,
     routeRef,
+    accessRef,
     api,
     active,
     ownerSessionId,
     setActionFailure,
+    inputFailure,
     frameRef: inputFrameRef,
     imageRef: surfaceRef,
     keyboardRef,
@@ -668,6 +727,12 @@ export default function RemoteBrowserPane({
     zoomRef,
     setTouchDot,
   });
+  const { grant: agentGrant } = agentControl;
+  useLayoutEffect(() => {
+    // What began while the page was only watched, a finger still down included, never becomes input to it.
+    if (agentGrant) resetDocumentInput();
+    accessRef.current = { viewOnly, grant: agentGrant };
+  }, [viewOnly, agentGrant, resetDocumentInput]);
   const webrtc = useRemoteWebrtc({
     api,
     active,
@@ -713,7 +778,8 @@ export default function RemoteBrowserPane({
     api,
     active,
     ownerSessionId,
-    fitOnOpen: phone,
+    // An agent's page keeps the size it is worked at.
+    fitOnOpen: phone && !agentControl.watching,
     contentRef,
     frameRef,
     imageSize,
@@ -740,19 +806,25 @@ export default function RemoteBrowserPane({
   // biome-ignore lint/correctness/useExhaustiveDependencies: api is window.mixdogDesktop; keeping it as a dependency refreshes the callback if the bridge object is replaced.
   const control = useCallback(
     async (next: DesktopRemoteBrowserControl) => {
-      if (!api?.remoteBrowserControl) return;
+      const { viewOnly: watchedOnly, grant } = accessRef.current;
+      if (!api?.remoteBrowserControl || watchedOnly) return;
       setActionFailure('');
-      await inputQueue.enqueue(next);
+      await inputQueue.enqueue(grant ? { ...next, egoGrant: grant } : next);
     },
     [api, inputQueue]
   );
+  const returnControl = () => {
+    // Nothing still on its way may land after the return; the host releases a press it holds.
+    resetDocumentInput();
+    agentControl.giveBack();
+  };
 
   // The sheet holding this page asks before Back or its swipe closes it: while
   // the shown page can go back, it goes back instead.
   const paneRef = useRef<HTMLDivElement | null>(null);
   const pageBack = useRef((): boolean => false);
   pageBack.current = () => {
-    if (!phone || !active || failure || !frame?.canGoBack || frame.dialog) return false;
+    if (!phone || !active || viewOnly || failure || !frame?.canGoBack || frame.dialog) return false;
     void control({ type: 'back' });
     return true;
   };
@@ -772,38 +844,10 @@ export default function RemoteBrowserPane({
     else navigate(raw);
   };
 
-  useRerenderOnRemoteConnectionReady();
-  const {
-    newTab,
-    setNewTab,
-    tabs,
-    tabsSupported,
-    selectTab,
-    openTab,
-    navigateLobby,
-    stripTabs,
-    closeDockTab,
-    addressNewTab,
-    createStripTab,
-  } = useRemoteDockTabs({
-    api,
-    active,
-    sessionId,
-    streamId,
-    setStreamId,
-    setActionFailure,
-    frameTabs: frame?.tabs,
-    setAddress,
-    addressRef,
-    closeDock,
-    // The Ego Lite sheet is its own surface: a tab ✕ closes that Ego tab, the header ✕ leaves the sheet.
-    borrowed: Boolean(onDockClose) && !ego,
-  });
-
   const navigate = useCallback(
     (raw: string) => {
       const url = normalizeAddressInput(raw);
-      if (!url) return;
+      if (!url || accessRef.current.viewOnly) return;
       // The Ego Lite lobby is no page: its address opens a tab, which this pane then shows.
       if (streamId === EGO_REMOTE_HOME_TAB_ID) {
         void navigateLobby(url);
@@ -838,7 +882,7 @@ export default function RemoteBrowserPane({
   const keyboardBar = (
     <RemoteKeyboardBar
       keyboardRef={keyboardRef}
-      open={phone || keyboardOpen}
+      open={!viewOnly && (phone || keyboardOpen)}
       phone={phone}
       onClose={() => setKeyboardOpen(false)}
       onSend={input.submit}
@@ -875,7 +919,7 @@ export default function RemoteBrowserPane({
         />
       )}
       <div className="browser-pane-toolbar">
-        <RemoteNavButtons frame={frame} iconSize={phone ? 15 : 16} control={control} />
+        <RemoteNavButtons frame={frame} iconSize={phone ? 15 : 16} disabled={viewOnly} control={control} />
         <RemoteAddressForm
           addressRef={addressRef}
           addressFocused={addressFocused}
@@ -886,6 +930,7 @@ export default function RemoteBrowserPane({
           setNewTab={setNewTab}
           externalUrl={externalUrl}
           historySuggestions={historySuggestions}
+          readOnly={viewOnly && !newTab}
           go={go}
         />
         {phone && !ego && api?.browserProfileImportSources && (
@@ -932,10 +977,11 @@ export default function RemoteBrowserPane({
           title={frame?.title}
           pictureStyle={pictureStyle}
           zoom={zoom}
-          failure={failure || (ego && frame && (!imageUrl || !egoUrlAllowed(frame.url)) ? frame.title : '')}
+          failure={failure}
+          notice={frame?.notice ? egoNoticeText(frame.title) : ''}
           actionFailure={actionFailure}
           setActionFailure={setActionFailure}
-          touchDot={touchDot}
+          touchDot={viewOnly ? null : touchDot}
           zoomPill={!phone}
           videoRef={webrtc.videoRef}
           showsVideo={webrtc.showsVideo && !awaitingFit}
@@ -945,7 +991,7 @@ export default function RemoteBrowserPane({
         {/* Every touch on the page drives the PC page, so the phone's
             swipe that pushes this sheet away starts on its own edge strip. */}
         {phone && <div className="browser-remote-swipe-grip" data-edge-swipe-grip="" aria-hidden="true" />}
-        {frame?.dialog && (
+        {frame?.dialog && !viewOnly && (
           <BrowserPagePrompts
             key={`${frame.documentId}:${frame.dialog.id}`}
             frame={frame}
@@ -956,6 +1002,14 @@ export default function RemoteBrowserPane({
           />
         )}
       </div>
+      {agentControl.watching && frame?.sessionId === streamId && !frame.notice && (
+        <EgoAgentBar
+          driving={!viewOnly}
+          asking={agentControl.asking}
+          onRequest={agentControl.request}
+          onReturn={returnControl}
+        />
+      )}
       {phone && keyboardBar}
     </div>
   );

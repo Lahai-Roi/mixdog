@@ -6,9 +6,11 @@ import path from 'node:path';
 
 import { buildEgoWorkerScript } from './worker-script';
 
-/** A CDP event of a tab of the worker's TaskSpace. */
+/** A CDP event of a tab the worker holds a session on. */
 export interface EgoWorkerEvent {
   targetId: string;
+  /** The agent's space the session was opened through; absent for the worker's own. */
+  space?: number;
   method: string;
   params: Record<string, unknown>;
 }

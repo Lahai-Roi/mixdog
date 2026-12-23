@@ -10,7 +10,8 @@ import {
   type SetStateAction,
 } from 'react';
 
-import type { DesktopBrowserTab, DesktopRemoteBrowserControl } from '../shared/contract';
+import type { DesktopRemoteBrowserControl } from '../shared/contract';
+import type { BrowserStripTab } from './browser-pane-borrowed-tab';
 import type { useHistorySuggestions } from './browser-pane-hooks';
 import { BrowserTabStrip } from './BrowserTabStrip';
 import { BrowserZoomPill } from './BrowserZoomPill';
@@ -49,14 +50,14 @@ export function RemotePhoneHeader({
   streamId: string;
   frame: StreamFrameMeta | null;
   externalUrl: string;
-  stripTabs: DesktopBrowserTab[];
+  stripTabs: BrowserStripTab[];
   moreActions: DockAction[];
   selectTab(id: string): void;
   closeDockTab(id: string): Promise<void>;
   createStripTab: (() => Promise<void>) | undefined;
 }) {
   // PC always shows the page's tab pill (a blank tab when empty); a host that lists no tabs still gets one.
-  const currentTab: DesktopBrowserTab[] = [
+  const currentTab: BrowserStripTab[] = [
     {
       id: streamId,
       title: frame?.title || externalUrl || t('New tab'),
@@ -96,8 +97,11 @@ export function RemoteAddressForm({
   setNewTab,
   externalUrl,
   historySuggestions,
+  readOnly,
   go,
 }: {
+  /** A page this device only watches: its address is shown, not edited. */
+  readOnly: boolean;
   addressRef: RefObject<HTMLInputElement | null>;
   addressFocused: RefObject<boolean>;
   address: string;
@@ -122,6 +126,7 @@ export function RemoteAddressForm({
         type="text"
         value={address}
         spellCheck={false}
+        readOnly={readOnly}
         placeholder={newTab ? t('Address for new tab') : t('Search or enter address')}
         aria-label={t('Address bar')}
         onChange={(event) => setAddress(event.target.value)}
@@ -162,8 +167,11 @@ export function RemoteAddressForm({
 export function RemoteNavButtons({
   frame,
   iconSize,
+  disabled,
   control,
 }: {
+  /** A page this device only watches. */
+  disabled: boolean;
   frame: StreamFrameMeta | null;
   iconSize: number;
   control(next: DesktopRemoteBrowserControl): Promise<void>;
@@ -173,7 +181,7 @@ export function RemoteNavButtons({
       <button
         type="button"
         className="browser-pane-nav-button"
-        disabled={!frame?.canGoBack}
+        disabled={disabled || !frame?.canGoBack}
         onClick={() => void control({ type: 'back' })}
         aria-label={t('Back')}
         data-tooltip={t('Back')}
@@ -183,7 +191,7 @@ export function RemoteNavButtons({
       <button
         type="button"
         className="browser-pane-nav-button"
-        disabled={!frame?.canGoForward}
+        disabled={disabled || !frame?.canGoForward}
         onClick={() => void control({ type: 'forward' })}
         aria-label={t('Forward')}
         data-tooltip={t('Forward')}
@@ -193,6 +201,7 @@ export function RemoteNavButtons({
       <button
         type="button"
         className="browser-pane-nav-button"
+        disabled={disabled}
         onClick={() => void control({ type: frame?.loading ? 'stop' : 'reload' })}
         aria-label={frame?.loading ? t('Stop loading') : t('Reload')}
         data-tooltip={frame?.loading ? t('Stop loading') : t('Reload')}
@@ -357,6 +366,7 @@ export function RemoteBrowserContent({
   pictureStyle,
   zoom,
   failure,
+  notice,
   actionFailure,
   setActionFailure,
   touchDot,
@@ -386,6 +396,8 @@ export function RemoteBrowserContent({
   pictureStyle: CSSProperties | null;
   zoom: RemoteZoom;
   failure: string;
+  /** Why there is no picture although the connection is fine. */
+  notice: string;
   actionFailure: string;
   setActionFailure(failure: string): void;
   touchDot: TouchDot | null;
@@ -465,9 +477,9 @@ export function RemoteBrowserContent({
       />
       {(covered || (!imageUrl && !showsVideo)) && (
         <div className="browser-remote-empty mx-empty-state mx-empty-state-cover" ref={emptyStateHost}>
-          {failure ? (
-            <ErrorNotice error={failure} title={t('Could not connect to browser screen')} role="status" />
-          ) : (
+          {failure && <ErrorNotice error={failure} title={t('Could not connect to browser screen')} role="status" />}
+          {!failure && notice && <span role="status">{notice}</span>}
+          {!failure && !notice && (
             <>
               <ProgressSpinner size={24} />
               <span>{t('Connecting to desktop Browser Use…')}</span>

@@ -15,6 +15,8 @@ import { useTouchPrimaryPointer } from './surface-input-focus';
 import { t } from './i18n';
 import { useDockVisibilityMenu } from './dock-icon-visibility';
 import { isMobileRemoteSurface, useMobileRemoteSurface } from './mobile-surface';
+import { phoneDockEgoAction } from './phone-dock-switch';
+import { useEgoRemoteAdvertised } from './use-remote-browser-tabs';
 import { useSessionPanelShown, useSidePanelPlacement } from './pane-side-dock-hooks';
 import { useSessionRailSlot } from './session-rail-layout';
 import { setSessionPanelShown } from './side-panel-preferences';
@@ -120,6 +122,8 @@ export function PaneDockToggles({
   // conversation the pane shows.
   const touch = useTouchPrimaryPointer();
   const find = usePaneConversationFind(phone || touch ? leafId : '');
+  const [moreOpen, setMoreOpen] = useState(false);
+  const ego = phoneDockEgoAction(useEgoRemoteAdvertised(phone, moreOpen), false);
   if (toggles.length === 0 && !files && !panelToggle && !find.available) return null;
   const shown = toggles
     .filter(({ root }) => isVisible(root))
@@ -155,6 +159,16 @@ export function PaneDockToggles({
       };
     }
   );
+  if (phone && ego) {
+    // Right under Browser Use; first when that toggle is hidden or absent.
+    const Icon = ego.icon;
+    overflowItems.splice(overflowItems.findIndex((item) => item.id === 'browser') + 1, 0, {
+      id: ego.id,
+      label: ego.label,
+      icon: Icon && <Icon size={16} aria-hidden={true} />,
+      onSelect: ego.onSelect,
+    });
+  }
   const toggleFiles = (shown: { active: boolean; onOpen(): void }) => {
     if (shown.active) press('files', false, onClose);
     else press('files', true, shown.onOpen);
@@ -237,6 +251,7 @@ export function PaneDockToggles({
           items={overflowItems}
           pressed={overflowItems.some((item) => item.checked)}
           dot={overflowTerminal && terminalDot(overflowTerminal.active)}
+          onOpenChange={setMoreOpen}
         />
       )}
       {panelToggle && (
@@ -275,9 +290,21 @@ function TerminalDockDot({ sessionId, open }: { sessionId: string; open: boolean
 
 /** The phone header's ⋯: the strip's other panels as one menu. It reads pressed
  *  while one of them is open and carries the terminal's run dot. */
-function PanelOverflowMenu({ items, pressed, dot }: { items: ScmContextMenuItem[]; pressed: boolean; dot: ReactNode }) {
+function PanelOverflowMenu({
+  items,
+  pressed,
+  dot,
+  onOpenChange,
+}: {
+  items: ScmContextMenuItem[];
+  pressed: boolean;
+  dot: ReactNode;
+  onOpenChange(open: boolean): void;
+}) {
   const anchor = useRef<HTMLButtonElement>(null);
   const [point, setPoint] = useState<{ x: number; y: number; flipY: number } | null>(null);
+  const isOpen = point !== null;
+  useEffect(() => onOpenChange(isOpen), [isOpen, onOpenChange]);
   const close = useCallback(() => setPoint(null), []);
   const label = t('More');
   return (
@@ -289,7 +316,7 @@ function PanelOverflowMenu({ items, pressed, dot }: { items: ScmContextMenuItem[
         data-view="more"
         aria-pressed={pressed}
         aria-haspopup="menu"
-        aria-expanded={point !== null}
+        aria-expanded={isOpen}
         aria-label={label}
         data-tooltip={label}
         onClick={(event) => {

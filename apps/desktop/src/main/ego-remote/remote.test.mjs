@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
+import { EGO_VIEW_ONLY_MESSAGE } from '../../shared/ego-remote.ts';
 import {
   createEgoRemote,
   EGO_BLOCKED_MESSAGE,
@@ -23,11 +24,17 @@ function fixture({
   cdpFails = {},
   idleMs = 40,
   pollMs = 1_000_000,
+  leaseMs = 1_000_000,
   gated = false,
   frameTreeGate = null,
   stopScreencastGate = null,
   setDeviceMetricsGate = null,
   startScreencastGate = null,
+  mouseGate = null,
+  releaseFails = false,
+  keyGate = null,
+  urlGate = null,
+  historyGate = null,
   urlFails = (raw) => raw.startsWith('chrome:'),
 } = {}) {
   const state = { enabled, running, tabsFails: false, tabs: [{ targetId: 'T1', title: 'One', url: 'https://one.test/' }] };
@@ -52,7 +59,7 @@ function fixture({
       if (op === 'status') return { spaceId: 7 };
       if (op === 'tabs') {
         if (state.tabsFails) throw new Error(typeof state.tabsFails === 'string' ? state.tabsFails : 'ego_unavailable');
-        return { tabs: state.tabs.map((tab) => ({ ...tab })) };
+        return { tabs: state.tabs.map((tab) => ({ ...tab })), unanswered: state.unanswered ?? [] };
       }
       if (op === 'createTab') {
         state.tabs.push({ targetId: `T${state.tabs.length + 1}`, title: '', url: body.url });
@@ -62,10 +69,15 @@ function fixture({
         state.tabs = state.tabs.filter((tab) => tab.targetId !== body.targetId);
         return {};
       }
+      if (op === 'detach') return {};
       if (op === 'cdp') {
         log.cdp.push([body.targetId, body.method, body.params]);
+        if (body.method === 'Input.dispatchMouseEvent' && body.params.type === 'mousePressed' && mouseGate) await mouseGate;
+        if (body.params.type === 'mouseReleased' && releaseFails) throw new Error('no_session');
+        if (body.params.type === 'rawKeyDown' && keyGate) await keyGate;
         if (cdpFails[body.method]) throw new Error('refused');
         if (body.method === 'Page.getNavigationHistory') {
+          if (historyGate) await historyGate;
           return { result: { currentIndex: 1, entries: [{ id: 10 }, { id: 11 }, { id: 12 }] } };
         }
         if (body.method === 'Page.getFrameTree') {
@@ -94,7 +106,8 @@ function fixture({
       if (gated) await gate;
       return bridge;
     },
-    normalizeUrl: (raw) => {
+    normalizeUrl: async (raw) => {
+      if (urlGate) await urlGate;
       if (urlFails(raw)) throw new Error('This address is not allowed.');
       return raw;
     },
@@ -108,8 +121,11 @@ function fixture({
     disable: () => void log.disabled++,
     idleMs,
     pollMs,
+    leaseMs,
   });
-  const emit = (targetId, method, params) => eventListener({ targetId, method, params });
+  const spaceOf = (targetId) => state.tabs.find((tab) => tab.targetId === targetId)?.agent?.spaceId;
+  const emit = (targetId, method, params, space = spaceOf(targetId)) =>
+    eventListener({ targetId, ...(space === undefined ? {} : { space }), method, params });
   const tabIds = () =>
     remote
       .tabs()
@@ -792,4 +808,385 @@ test('stopView during await ensureBridge never recreates view or restarts screen
   assert.deepEqual(f.log.indicator, ['show', 'close']);
   await wait(60);
   assert.equal(f.log.disposed, 1);
+});
+
+const AGENT_TAB = {
+  targetId: 'A1',
+  title: 'AI Studio',
+  url: 'https://aistudio.test/',
+  agent: { spaceId: 4, name: 'copyedit' },
+};
+const PHONE = 'a'.repeat(32);
+const OTHER_PHONE = 'b'.repeat(32);
+const viewport = (egoControl, egoGrant) => ({
+  type: 'viewport',
+  width: 800,
+  height: 600,
+  deviceScaleFactor: 1,
+  egoControl,
+  egoGrant,
+});
+const TAKE = viewport('take', PHONE);
+const KEEP = viewport('keep', PHONE);
+const RETURN = viewport('return', PHONE);
+/** A control sent by the phone that took the page under this grant. */
+const by = (egoGrant, control) => ({ ...control, egoGrant });
+const RELOAD = by(PHONE, { type: 'reload' });
+const press = (phase, egoGrant = PHONE) => ({
+  type: 'pointer',
+  documentId: 'p1:1',
+  phase,
+  x: 5,
+  y: 6,
+  button: 'left',
+  buttons: phase === 'mousePressed' ? 1 : 0,
+  modifiers: 0,
+  clickCount: 1,
+  egoGrant,
+});
+const viewOnly = new RegExp(EGO_VIEW_ONLY_MESSAGE);
+const gate = () => {
+  let open = () => {};
+  const closed = new Promise((resolve) => {
+    open = resolve;
+  });
+  return { closed, open };
+};
+
+/** A phone viewing an agent's tab beside its own. */
+async function viewAgentTab(options = {}, stream = OPTIONS) {
+  const f = fixture(options);
+  f.state.tabs.push({ ...AGENT_TAB });
+  await f.remote.stream(HOME, OPTIONS);
+  const id = f.remote.tabs().find((tab) => tab.owner).id;
+  const started = f.remote.stream(id, stream);
+  if (!options.startScreencastGate) await started;
+  const sent = () => f.log.cdp.filter(([targetId]) => targetId === 'A1').map(([, method, params]) => [method, params]);
+  const emulated = () => sent().filter(([method]) => method.startsWith('Emulation.'));
+  const agentFrames = () => f.log.frames.filter((frame) => frame.sessionId === id);
+  /** The mouse events that reached the page and the end of our session on it, in order. */
+  const page = () =>
+    f.log.requests
+      .filter(([op, body]) => body.targetId === 'A1' && (op === 'detach' || body.method === 'Input.dispatchMouseEvent'))
+      .map(([op, body]) => (op === 'detach' ? op : body.params.type));
+  return { ...f, id, started, sent, emulated, agentFrames, page };
+}
+
+test('an agent tab is listed under its task name and is view-only: every input is refused and none is sent', async () => {
+  const f = await viewAgentTab();
+  assert.deepEqual(
+    f.remote.tabs().map((tab) => [tab.title, tab.owner]),
+    [
+      ['Ego Lite', undefined],
+      ['One', undefined],
+      ['AI Studio', 'copyedit'],
+    ]
+  );
+  assert.deepEqual(f.agentFrames().at(-1).agent, { name: 'copyedit' });
+  const before = f.sent().length;
+  const base = { documentId: 'p1:1' };
+  for (const control of [
+    { type: 'navigate', url: 'https://two.test/' },
+    { type: 'back' },
+    { type: 'forward' },
+    { type: 'reload' },
+    { type: 'stop' },
+    by(undefined, press('mousePressed')),
+    { ...base, type: 'wheel', x: 1, y: 1, deltaX: 0, deltaY: 9 },
+    { ...base, type: 'text', text: 'x' },
+    { ...base, type: 'key', key: 'Enter' },
+    { ...base, type: 'composition', text: 'x', selectionStart: 0, selectionEnd: 0 },
+    { ...base, type: 'composition-end', text: 'x' },
+    { ...base, type: 'answer-dialog', requestId: 'dialog_1', accept: true },
+    KEEP,
+  ]) {
+    await assert.rejects(f.remote.control(f.id, control), viewOnly, control.type);
+    await assert.rejects(f.remote.control(f.id, by(PHONE, control)), viewOnly, control.type);
+  }
+  assert.equal(f.sent().length, before);
+  // "+" opens a tab of the phone's own space, whatever tab is shown.
+  await f.remote.control(f.id, { type: 'new-tab' });
+  assert.equal(f.log.requests.filter(([op]) => op === 'createTab').length, 1);
+});
+
+test('control taken holds across renewals, and a return makes the tab view-only again', async () => {
+  const f = await viewAgentTab();
+  await f.remote.control(f.id, TAKE);
+  await f.remote.control(f.id, by(PHONE, { type: 'text', documentId: 'p1:1', text: 'hi' }));
+  assert.deepEqual(f.sent().at(-1), ['Input.insertText', { text: 'hi' }]);
+  await f.remote.stream(f.id, OPTIONS);
+  await f.remote.stream(f.id, { maxWidth: 400, maxHeight: 300 });
+  await f.remote.control(f.id, RELOAD);
+  assert.equal(f.sent().at(-1)[0], 'Page.reload');
+  await f.remote.control(f.id, viewport('return', OTHER_PHONE));
+  await f.remote.control(f.id, RELOAD);
+  await f.remote.control(f.id, RETURN);
+  await assert.rejects(f.remote.control(f.id, RELOAD), viewOnly);
+});
+
+test('control belongs to the phone that took it: another one watching the same tab sends nothing', async () => {
+  const f = await viewAgentTab();
+  await f.remote.control(f.id, TAKE);
+  const before = f.sent().length;
+  for (const grant of [undefined, OTHER_PHONE]) {
+    await assert.rejects(f.remote.control(f.id, by(grant, { type: 'reload' })), viewOnly);
+    await assert.rejects(f.remote.control(f.id, by(grant, press('mousePressed'))), viewOnly);
+  }
+  assert.equal(f.sent().length, before);
+});
+
+test('a phone that vanished loses control though another keeps the tab in view; one that keeps it does not', async () => {
+  const f = await viewAgentTab({ leaseMs: 60 });
+  await f.remote.control(f.id, TAKE);
+  await f.remote.control(f.id, press('mousePressed'));
+  for (let turn = 0; turn < 4; turn += 1) {
+    await wait(25);
+    await f.remote.control(f.id, KEEP);
+    await f.remote.stream(f.id, OPTIONS);
+  }
+  await f.remote.control(f.id, RELOAD);
+  assert.deepEqual(f.page(), ['mousePressed']);
+  await wait(90);
+  await f.remote.stream(f.id, OPTIONS);
+  await assert.rejects(f.remote.control(f.id, RELOAD), viewOnly);
+  await assert.rejects(f.remote.control(f.id, KEEP), viewOnly);
+  assert.deepEqual(f.page(), ['mousePressed', 'mouseReleased']);
+});
+
+test('control passes on only after what the last holder pressed is released', async () => {
+  const mouse = gate();
+  const f = await viewAgentTab({ mouseGate: mouse.closed });
+  await f.remote.control(f.id, TAKE);
+  const pressed = f.remote.control(f.id, press('mousePressed'));
+  await flush();
+  let taken = false;
+  const second = f.remote.control(f.id, viewport('take', OTHER_PHONE)).then(() => {
+    taken = true;
+  });
+  await flush();
+  assert.equal(taken, false);
+  await assert.rejects(f.remote.control(f.id, RELOAD), viewOnly);
+  mouse.open();
+  await Promise.all([pressed, second]);
+  await f.remote.control(f.id, press('mousePressed', OTHER_PHONE));
+  assert.deepEqual(f.page(), ['mousePressed', 'mouseReleased', 'mousePressed']);
+});
+
+test('a dialog that holds a press back does not hold up the next control or view', async () => {
+  const unhandled = [];
+  const onUnhandled = (error) => unhandled.push(error);
+  process.on('unhandledRejection', onUnhandled);
+  const f = await viewAgentTab({ mouseGate: new Promise(() => {}), releaseFails: true });
+  await f.remote.control(f.id, TAKE);
+  void f.remote.control(f.id, press('mousePressed'));
+  await flush();
+  f.emit('A1', 'Page.javascriptDialogOpening', { type: 'alert', message: 'Hi' });
+  await f.remote.control(f.id, RETURN);
+  await f.remote.control(f.id, TAKE);
+  assert.equal(f.agentFrames().at(-1).dialog.message, 'Hi');
+  await f.remote.stream(f.id, null);
+  await f.remote.stream(f.id, OPTIONS);
+  assert.deepEqual(f.page(), ['mousePressed', 'mouseReleased', 'detach']);
+  await wait(5);
+  process.off('unhandledRejection', onUnhandled);
+  assert.deepEqual(unhandled, []);
+});
+
+test('a key a dialog held down past the end of its control only comes up again', async () => {
+  const down = gate();
+  const f = await viewAgentTab({ keyGate: down.closed });
+  await f.remote.control(f.id, TAKE);
+  const typed = f.remote.control(f.id, by(PHONE, { type: 'key', documentId: 'p1:1', key: 'Enter' }));
+  await flush();
+  f.emit('A1', 'Page.javascriptDialogOpening', { type: 'alert', message: 'Hi' });
+  await f.remote.control(f.id, viewport('take', OTHER_PHONE));
+  down.open();
+  await typed;
+  const keys = f.sent().filter(([method]) => method === 'Input.dispatchKeyEvent');
+  assert.deepEqual(
+    keys.map(([, { type }]) => type),
+    ['rawKeyDown', 'keyUp']
+  );
+});
+
+test('control ends with the view: a tab opened again is view-only, and one nobody views cannot be taken', async () => {
+  const f = await viewAgentTab();
+  await f.remote.control(f.id, TAKE);
+  await f.remote.stream(f.id, null);
+  await assert.rejects(f.remote.control(f.id, TAKE), /Open the tab/);
+  await f.remote.stream(f.id, OPTIONS);
+  await assert.rejects(f.remote.control(f.id, by(PHONE, { type: 'back' })), viewOnly);
+  const order = f.log.requests.filter(([op, body]) => op === 'detach' || body.method === 'Page.startScreencast');
+  assert.deepEqual(
+    order.filter(([, body]) => body.targetId === 'A1').map(([op]) => op),
+    ['cdp', 'detach', 'cdp'],
+    'the session of the old view is gone before the new view starts'
+  );
+});
+
+test('what a return or the view’s end overtakes on its way is not sent', async () => {
+  for (const end of [(f) => f.remote.control(f.id, RETURN), (f) => f.remote.stream(f.id, null)]) {
+    const url = gate();
+    const history = gate();
+    const f = await viewAgentTab({ urlGate: url.closed, historyGate: history.closed });
+    await f.remote.control(f.id, TAKE);
+    const late = [
+      f.remote.control(f.id, by(PHONE, { type: 'navigate', url: 'https://two.test/' })),
+      f.remote.control(f.id, by(PHONE, { type: 'back' })),
+    ];
+    await flush();
+    late.push(f.remote.control(f.id, press('mousePressed')));
+    const ended = end(f);
+    url.open();
+    history.open();
+    for (const work of late) await assert.rejects(work, viewOnly);
+    await ended;
+    await flush();
+    assert.deepEqual(
+      f.sent().filter(([method]) => /navigate|Input/iu.test(method)),
+      []
+    );
+  }
+});
+
+test('an agent page is never resized: a fit is answered as failed on start, renewal, release and stop', async () => {
+  const f = await viewAgentTab({}, { ...OPTIONS, fit: FIT });
+  assert.equal(f.agentFrames().at(-1).fitFailed, true);
+  await f.remote.stream(f.id, { ...OPTIONS, fit: FIT });
+  f.emit('A1', 'Ego.sessionInvalidated', {});
+  await flush();
+  await f.remote.stream(f.id, { ...OPTIONS, fit: null });
+  f.emit('A1', 'Page.screencastFrame', { data: JPEG_BASE64, sessionId: 1, metadata: {} });
+  assert.equal(f.agentFrames().at(-1).fitFailed, undefined, 'watching asks for no fit');
+  await f.remote.control(f.id, TAKE);
+  await f.remote.stream(f.id, null);
+  await flush();
+  assert.deepEqual(f.emulated(), []);
+});
+
+test('an agent tab is not closed from the phone, and refusing leaves its view and control alone', async () => {
+  const f = await viewAgentTab();
+  await f.remote.control(f.id, TAKE);
+  await assert.rejects(f.remote.release(f.id), /cannot be closed/);
+  assert.ok(!f.log.requests.some(([op]) => op === 'closeTab'));
+  await f.remote.control(f.id, RELOAD);
+  assert.equal(f.sent().at(-1)[0], 'Page.reload');
+});
+
+test('a press still held when control ends is released once, after it arrived and before our session ends', async () => {
+  for (const [end, rest] of [
+    [(f) => f.remote.control(f.id, RETURN), []],
+    [(f) => f.remote.stream(f.id, null), ['detach']],
+    [(f) => f.remote.control(f.id, RETURN).then(() => f.remote.stream(f.id, null)), ['detach']],
+  ]) {
+    const mouse = gate();
+    const f = await viewAgentTab({ mouseGate: mouse.closed });
+    await f.remote.control(f.id, TAKE);
+    const pressed = f.remote.control(f.id, press('mousePressed'));
+    await flush();
+    await end(f);
+    await flush();
+    assert.deepEqual(f.page(), ['mousePressed'], 'not before the press');
+    mouse.open();
+    await pressed;
+    await flush();
+    assert.deepEqual(f.page(), ['mousePressed', 'mouseReleased', ...rest]);
+  }
+  const f = await viewAgentTab();
+  await f.remote.control(f.id, TAKE);
+  await f.remote.control(f.id, press('mousePressed'));
+  await f.remote.control(f.id, press('mouseReleased'));
+  await f.remote.control(f.id, RETURN);
+  await flush();
+  assert.deepEqual(f.page(), ['mousePressed', 'mouseReleased']);
+});
+
+test('control ends as the page becomes one that is not shown, and is not back with the next page', async () => {
+  const f = await viewAgentTab();
+  await f.remote.control(f.id, TAKE);
+  f.emit('A1', 'Page.frameNavigated', { frame: { id: 'main', url: 'chrome://settings/' } });
+  await flush();
+  assert.equal(f.agentFrames().at(-1).notice, true);
+  await assert.rejects(f.remote.control(f.id, by(PHONE, { type: 'navigate', url: 'https://two.test/' })), viewOnly);
+  await assert.rejects(f.remote.control(f.id, TAKE), new RegExp(EGO_BLOCKED_MESSAGE));
+  f.emit('A1', 'Page.frameNavigated', { frame: { id: 'main', url: 'https://aistudio.test/' } });
+  await flush();
+  await assert.rejects(f.remote.control(f.id, RELOAD), viewOnly);
+});
+
+test('a picture that starts only after its view ended is ended again', async () => {
+  const start = gate();
+  const f = await viewAgentTab({ startScreencastGate: start.closed });
+  await flush();
+  await f.remote.stream(f.id, null);
+  await flush();
+  assert.deepEqual(f.page(), ['detach']);
+  start.open();
+  await f.started;
+  await flush();
+  assert.deepEqual(f.page(), ['detach', 'detach']);
+});
+
+test('an agent page is addressed in the space it was listed in; elsewhere it is another tab, and view-only', async () => {
+  const f = await viewAgentTab({ pollMs: 15 });
+  await f.remote.control(f.id, TAKE);
+  f.state.tabs[1] = { ...AGENT_TAB, agent: { spaceId: 5, name: 'other' } };
+  await f.remote.control(f.id, RELOAD);
+  assert.equal(f.log.requests.findLast(([, body]) => body.method === 'Page.reload')[1].space, 4);
+  await wait(40);
+  assert.ok(!f.remote.tabs().some((tab) => tab.id === f.id));
+  const moved = f.remote.tabs().find((tab) => tab.owner === 'other').id;
+  await f.remote.stream(moved, OPTIONS);
+  await assert.rejects(f.remote.control(moved, RELOAD), viewOnly);
+  // An event of the session in the old space is not the new tab's.
+  const before = f.log.frames.length;
+  f.emit('A1', 'Page.screencastFrame', { data: JPEG_BASE64, sessionId: 1, metadata: {} }, 4);
+  assert.equal(f.log.frames.length, before);
+  await f.remote.stop();
+});
+
+test('a renamed task renames its tabs, in the list and in view', async () => {
+  const f = await viewAgentTab({ pollMs: 15 });
+  f.state.tabs[1] = { ...AGENT_TAB, agent: { spaceId: 4, name: 'final edit' } };
+  await wait(40);
+  assert.equal(f.remote.tabs().find((tab) => tab.id === f.id).owner, 'final edit');
+  assert.equal(f.agentFrames().at(-1).agent.name, 'final edit');
+  await f.remote.stop();
+});
+
+test('a space that does not answer one poll keeps its tab, view and control; one that ends drops them', async () => {
+  const f = await viewAgentTab({ pollMs: 15 });
+  await f.remote.control(f.id, TAKE);
+  const [own] = f.state.tabs;
+  f.state.tabs = [own];
+  f.state.unanswered = [4];
+  await wait(40);
+  assert.ok(f.remote.tabs().some((tab) => tab.id === f.id));
+  await f.remote.control(f.id, RELOAD);
+  f.state.unanswered = [];
+  await wait(40);
+  assert.ok(!f.remote.tabs().some((tab) => tab.id === f.id));
+  await assert.rejects(f.remote.control(f.id, RELOAD), /no longer available/);
+  await assert.rejects(f.remote.control(f.id, TAKE), /no longer available/);
+  await f.remote.stop();
+});
+
+test('an agent page’s dialog is offered only while a phone drives it', async () => {
+  const f = await viewAgentTab();
+  f.emit('A1', 'Page.javascriptDialogOpening', { type: 'confirm', message: 'Leave?' });
+  assert.equal(f.agentFrames().at(-1).dialog, undefined);
+  await f.remote.control(f.id, TAKE);
+  assert.equal(f.agentFrames().at(-1).dialog.message, 'Leave?');
+  await f.remote.control(f.id, RETURN);
+  assert.equal(f.agentFrames().at(-1).dialog, undefined);
+});
+
+test('a late frame of an agent page nobody views is not acknowledged', async () => {
+  const f = await viewAgentTab();
+  await f.remote.stream(f.id, null);
+  await flush();
+  const before = f.sent().length;
+  f.emit('A1', 'Page.screencastFrame', { data: JPEG_BASE64, sessionId: 3, metadata: {} });
+  await flush();
+  assert.equal(f.sent().length, before);
 });
