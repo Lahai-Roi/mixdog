@@ -4,6 +4,7 @@ import { BROWSER_PERMISSION_MAX_SITES } from '../shared/browser-permission-polic
 import type { DesktopBrowserPageAction, DesktopBrowserPageFrame } from '../shared/contract';
 import { t } from './i18n';
 import { useMobileBack } from './mobile-back';
+import './desktop/browser-isolated-view.css';
 
 function focusOnArrival(node: HTMLElement | null) {
   node?.focus({ preventScroll: true });

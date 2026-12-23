@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
 import React, { act } from 'react';
@@ -147,6 +148,13 @@ test('a refresh the host does not answer keeps the listed tabs and is told to wh
   assert.equal(told, 1);
   offLate();
   offPane();
+});
+
+test('the Ego Lite sheet brings the browser pane styles itself: no Browser Use panel need have been open', async () => {
+  const own = (file) => readFileSync(new URL(file, import.meta.url), 'utf8');
+  assert.match(own('./EgoRemoteHost.tsx'), /import\('\.\/RemoteBrowserPane'\)/u);
+  assert.ok(own('./RemoteBrowserPane.tsx').includes("import './desktop/32-browser-pane.css';"));
+  assert.ok(own('./BrowserPagePrompts.tsx').includes("import './desktop/browser-isolated-view.css';"));
 });
 
 test('a closed ⋯ menu watches no tabs, and panes watching at once share one host watch', async () => {

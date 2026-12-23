@@ -58,6 +58,8 @@ import {
   type RemoteTouch,
   type TouchDot,
 } from './RemoteBrowserChrome';
+// Also loaded by BrowserPane.lazy, which the Ego Lite sheet opens this pane without.
+import './desktop/32-browser-pane.css';
 
 /** The view's side of touch, read per gesture: the phone's viewport, or the
  *  desktop pane's fitted zoom (which also pans only when zoomed in, and fits
