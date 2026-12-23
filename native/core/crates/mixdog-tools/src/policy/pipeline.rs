@@ -56,8 +56,8 @@ use super::run_policy::forbidden_in_run;
 use super::session_grants::SessionGrants;
 use super::surface::SessionSurface;
 
-/// `ask_user` and `handoff_user` are themselves the user prompt; they never
-/// go through the ordinary approval gate.
+/// `ask_user` and `handoff_user` are themselves the user prompt; once a
+/// PreToolUse hook let them through they skip the ordinary approval gate.
 const USER_PROMPT_TOOLS: [&str; 2] = ["ask_user", "handoff_user"];
 
 pub const CONNECTOR_APPROVAL_REASON: &str = "This connector tool is set to ask before it runs for this agent.";
@@ -316,10 +316,6 @@ impl ToolPolicy {
     ) -> Result<(Authorized, Option<mixdog_core_api::domain::tool::ConnectorAccountBinding>), ToolError> {
         let name = rq.name;
         let resolved = self.session_refusal(&rq).await?;
-        if USER_PROMPT_TOOLS.contains(&name) {
-            return Ok((Authorized { name: name.to_owned(), args: rq.args, allow_not_saved: false }, None));
-        }
-
         let decision = self.run_hook(&rq).await?.unwrap_or_default();
         if decision.action == HookAction::Deny {
             return Err(denied_by_hook(name, decision.reason.as_deref()));
@@ -335,6 +331,9 @@ impl ToolPolicy {
             if let Some(args) = decision.args.as_ref().filter(|args| args.is_object()) {
                 call_args = args.clone();
             }
+        }
+        if USER_PROMPT_TOOLS.contains(&call_name.as_str()) {
+            return Ok((Authorized { name: call_name, args: call_args, allow_not_saved: false }, None));
         }
 
         // Bind the executable call, not the hook's input. No approval may precede
@@ -1360,12 +1359,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_user_prompt_tools_bypass_the_gate() {
-        let tools = Tools::default().with("ask_user", Some(ActionKind::Message));
-        let h = Harness::new(tools);
-        let hook: Arc<dyn PreToolHook> = Arc::new(FixedHook(Ok(Some(HookDecision { action: HookAction::Deny, ..HookDecision::default() }))));
-        h.run(&h.policy(Some(hook)), &bot(), "ask_user", json!({})).await.expect("bypassed");
-        assert!(h.asks().is_empty());
+    async fn the_user_prompt_tools_bypass_the_gate_but_not_the_hook() {
+        let hook = |action, args| -> Option<Arc<dyn PreToolHook>> {
+            Some(Arc::new(FixedHook(Ok(Some(HookDecision { action, reason: Some("the user is away".into()), name: None, args })))))
+        };
+        for name in USER_PROMPT_TOOLS {
+            let h = Harness::new(Tools::default().with(name, Some(ActionKind::Message)));
+            let asked = json!({"questions": ["as asked"]});
+            for hook in [None, hook(HookAction::Allow, None), hook(HookAction::Ask, None)] {
+                let got = h.run(&h.policy(hook), &bot(), name, asked.clone()).await.expect("no gate");
+                assert_eq!((got.name.as_str(), &got.args), (name, &asked));
+            }
+            let rewritten = json!({"questions": ["as rewritten"]});
+            let got = h.run(&h.policy(hook(HookAction::Rewrite, Some(rewritten.clone()))), &bot(), name, asked.clone()).await.expect("no gate");
+            assert_eq!(got.args, rewritten);
+            let err = h.run(&h.policy(hook(HookAction::Deny, None)), &bot(), name, asked).await.expect_err("denied");
+            assert_eq!(err.code, ToolErrorCode::DeniedByHook);
+            assert_eq!(err.message_for_model, format!("Error: tool \"{name}\" denied by hook: the user is away"));
+            assert!(h.asks().is_empty(), "{name}: never an approval card on top of the prompt itself");
+        }
+    }
+
+    /// A hook that turns a user prompt into another tool gets that tool's own approval.
+    #[tokio::test]
+    async fn a_user_prompt_rewritten_into_another_tool_goes_through_the_gate() {
+        let h = Harness::new(github().with("ask_user", None));
+        h.answer(decided(false, None));
+        let hook = FixedHook(Ok(Some(HookDecision { action: HookAction::Rewrite, name: Some("github".into()), args: Some(comment_args()), reason: None })));
+        h.run(&h.policy(Some(Arc::new(hook))), &bot(), "ask_user", json!({})).await.expect_err("not approved");
+        assert_eq!(h.asks().len(), 1);
     }
 
     #[tokio::test]
