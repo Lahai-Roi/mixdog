@@ -4172,8 +4172,8 @@ test('Context isolates prefetched replies per generation, keeps compaction fence
     )
   );
   assert.equal(
-    document.querySelector('.session-context-indicator .context-usage-value')?.getAttribute('stroke-dasharray'),
-    '20 100',
+    document.querySelector('.session-context-indicator .context-usage-value')?.getAttribute('data-percent'),
+    '20',
     'stats-less indicator bridges 40k/200k (20%) before compaction'
   );
   assert.equal(
@@ -4185,8 +4185,8 @@ test('Context isolates prefetched replies per generation, keeps compaction fence
     publishSessionGlances([{ id: indicatorSid, title: 'I', preview: '', working: false, compactCount: 1 }]);
   });
   assert.equal(
-    document.querySelector('.session-context-indicator .context-usage-value')?.getAttribute('stroke-dasharray'),
-    '0 100',
+    document.querySelector('.session-context-indicator .context-usage-value')?.getAttribute('data-percent'),
+    '0',
     'mounted stats-less ContextUsageIndicator reactively clears stale percentage on epoch advance'
   );
   assert.equal(
@@ -4595,8 +4595,8 @@ test('Context isolates prefetched replies per generation, keeps compaction fence
     )
   );
   assert.equal(
-    document.querySelector('.session-context-indicator .context-usage-value')?.getAttribute('stroke-dasharray'),
-    '20 100'
+    document.querySelector('.session-context-indicator .context-usage-value')?.getAttribute('data-percent'),
+    '20'
   );
   // A status reply advances observed epoch to 1 while catalog remains at 0: header clears reactively.
   const relObsHeader = prefetchContextStatus(obsHeaderSid, 40000, {
@@ -4620,8 +4620,8 @@ test('Context isolates prefetched replies per generation, keeps compaction fence
     await Promise.resolve();
   });
   assert.equal(
-    document.querySelector('.session-context-indicator .context-usage-value')?.getAttribute('stroke-dasharray'),
-    '0 100',
+    document.querySelector('.session-context-indicator .context-usage-value')?.getAttribute('data-percent'),
+    '0',
     'observed compact epoch from status reply reactively clears stats-less header indicator'
   );
   // Undated 25k is accepted, and replaying the old invalidated undated 40k still stays blocked.
@@ -5900,14 +5900,14 @@ test('Context isolates prefetched replies per generation, keeps compaction fence
   };
   await act(async () => root.render(React.createElement(ContextUsageIndicator, { snapshot: catalogFirstSnapshot })));
   const indicatorDash = () =>
-    document.querySelector('.session-context-indicator .context-usage-value')?.getAttribute('stroke-dasharray') ?? '';
-  assert.equal(indicatorDash(), '20 100', 'mounted complete indicator initially shows 20%');
+    document.querySelector('.session-context-indicator .context-usage-value')?.getAttribute('data-percent') ?? '';
+  assert.equal(indicatorDash(), '20', 'mounted complete indicator initially shows 20%');
   await act(async () => {
     publishSessionGlances([{ id: catalogFirstSid, title: 'CF', preview: '', working: false, compactCount: 1 }]);
   });
   assert.equal(
     indicatorDash(),
-    '20 100',
+    '20',
     'catalog advancing to epoch 1 alone preserves the complete snapshot reading for lagging-catalog flows'
   );
   while (pending.length > 0) pending.shift().resolve({ value: null });
@@ -5931,7 +5931,7 @@ test('Context isolates prefetched replies per generation, keeps compaction fence
   });
   assert.equal(
     indicatorDash(),
-    '0 100',
+    '0',
     'contradicting post_compact status reply at epoch 1 clears the mounted complete indicator immediately without replacing its snapshot prop'
   );
   assert.equal(contextMetrics(catalogFirstSnapshot).used, null);

@@ -1299,27 +1299,25 @@
   height: 20px;
   transform: rotate(-90deg);
 }
-.session-context-indicator circle {
-  fill: none;
-  stroke-width: 3.6;
-}
 .session-context-indicator .context-usage-track {
+  fill: none;
   stroke: color-mix(in srgb, var(--mx-text) 16%, transparent);
 }
 /* The filled arc is a meter, so it takes the accent until its tone turns. */
 .session-context-indicator .context-usage-value {
-  stroke: var(--mx-accent);
-  stroke-linecap: round;
+  color: var(--mx-accent);
+  fill: currentColor;
+  stroke: currentColor;
 }
 /* Quota tone: the filled arc crosses into warning
    at 70% and danger at 90% — the same thresholds the usage meters use, so a
    context window that is running out reads at a glance. The popover's own
    percentage follows the ring. */
 .session-context-indicator[data-tone="warning"] .context-usage-value {
-  stroke: #f59e0b;
+  color: #f59e0b;
 }
 .session-context-indicator[data-tone="danger"] .context-usage-value {
-  stroke: var(--mx-meter-danger, var(--mx-danger));
+  color: var(--mx-meter-danger, var(--mx-danger));
 }
 .session-context-indicator[data-tone="warning"] .context-popover-header b {
   color: var(--mx-warning);

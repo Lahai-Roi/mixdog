@@ -13,6 +13,7 @@ import {
   useSyncExternalStore,
 } from 'react';
 import { resolveContextDisplayUsage } from './context-usage';
+import { ContextUsageRing } from './context-usage-ring';
 import type { Snapshot, TranscriptItem } from './desktop-types';
 import { useHoverPopover } from './hover-popover';
 import { centeredPanelOffset, rectFrom, viewportRect } from './anchored-panel';
@@ -543,17 +544,7 @@ export function ContextUsageIndicator({
         aria-describedby={context ? descriptionId : undefined}
         disabled={!context}
       >
-        <svg viewBox="0 0 20 20" aria-hidden="true">
-          <circle className="context-usage-track" cx="10" cy="10" r="7.2" />
-          <circle
-            className="context-usage-value"
-            cx="10"
-            cy="10"
-            r="7.2"
-            pathLength="100"
-            strokeDasharray={`${context?.percent ?? 0} 100`}
-          />
-        </svg>
+        <ContextUsageRing percent={context?.percent ?? 0} />
       </button>
       {context && (
         <ContextUsagePopover

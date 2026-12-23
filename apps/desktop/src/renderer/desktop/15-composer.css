@@ -2907,13 +2907,9 @@ html:not([data-mixdog-mobile-tabs]) form.composer.composer[data-card] .composer-
   flex: 0 0 auto;
   margin-left: 2px;
 }
-/* Thicker ring with r=7.2 inside the 20-unit viewBox keeps the meter clearly legible beside the usage readout. */
 .composer-model-aside .session-context-indicator svg {
   width: 18px;
   height: 18px;
-}
-.composer-model-aside .session-context-indicator circle {
-  stroke-width: 3.8;
 }
 /* An empty ring says nothing: the gauge appears once there is a reading. */
 .composer-model-aside .session-context-indicator[data-active="false"] {
