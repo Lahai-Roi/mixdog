@@ -12,9 +12,8 @@ installTestDom(null, {
   expose: ['HTMLElement', 'KeyboardEvent', 'CustomEvent', 'Event', 'navigator', 'location', 'localStorage'],
 });
 
-const { egoRemoteAdvertised, egoUrlAllowed, isEgoRemoteTabId, remoteTabsForPage } = await import(
-  '../shared/ego-remote.ts'
-);
+const { egoEntryTab, egoRemoteAdvertised, egoStartPage, egoUrlAllowed, isEgoRemoteTabId, remoteTabsForPage } =
+  await import('../shared/ego-remote.ts');
 const { phoneDockEgoAction, usePhoneDockSwitchActions } = await import('./phone-dock-switch.ts');
 const { closeEgoRemote, egoRemoteOpen } = await import('./ego-remote-request.ts');
 const { useRemoteBrowserTabs, watchRemoteBrowserTabs } = await import('./use-remote-browser-tabs.ts');
@@ -263,7 +262,7 @@ test('an Ego page makes no WebRTC offer: its JPEG frames and relay input stay th
   delete globalThis.RTCPeerConnection;
 });
 
-test('stale Ego tab falls back to lobby once non-empty Ego tab list arrives without it', async () => {
+test('an Ego tab that left the list gives way to one that is listed', async () => {
   const { api, state } = tabsApi([tab('main-browser-ego-home'), tab('main-browser-ego-live')]);
   const streams = [];
   const hook = await renderHook(() =>
@@ -276,8 +275,8 @@ test('stale Ego tab falls back to lobby once non-empty Ego tab list arrives with
       setActionFailure() {},
     })
   );
-  await waitFor(() => streams.includes('main-browser-ego-home'));
-  assert.deepEqual(streams, ['main-browser-ego-home']);
+  await waitFor(() => streams.length > 0);
+  assert.deepEqual([...new Set(streams)], ['main-browser-ego-live']);
   await hook.unmount();
 
   // An empty list (e.g. Ego disabled) does not fall back to the lobby.
@@ -335,4 +334,153 @@ test('closeTab ignores lobby and openTab rejects disallowed Ego URLs without cre
   assert.deepEqual(controls, [['main-browser-ego-home', { type: 'navigate', url: 'https://blocked.test/' }]]);
   assert.match(failures.at(-1), /not allowed/);
   await hook.unmount();
+});
+
+const HOME = 'main-browser-ego-home';
+const agentTab = (id, owner, front) => ({ ...tab(id), owner, ...(front ? { front: true } : {}) });
+
+test('an Ego pane opens on the tab the last listed agent has in front, else the last own tab, never on the lobby', () => {
+  const home = tab(HOME);
+  assert.equal(egoEntryTab([home]), undefined);
+  assert.equal(egoEntryTab([home, tab('own-1'), tab('own-2')]).id, 'own-2');
+  const agents = [agentTab('a1', 'first', true), agentTab('b1', 'second', true), agentTab('b2', 'second', false)];
+  assert.equal(egoEntryTab([home, tab('own-1'), ...agents]).id, 'b1');
+  assert.equal(egoEntryTab([home, agentTab('c1', 'third', false)]).id, 'c1');
+  assert.equal(egoEntryTab([{ ...home, loading: true }, ...agents]), undefined, 'the list may be an old one');
+  assert.equal(egoStartPage('chrome://newtab/'), true);
+  assert.equal(egoStartPage('chrome://new-tab-page/'), true);
+  assert.equal(egoStartPage('chrome://newtabs/'), false);
+  assert.equal(egoStartPage('https://newtab/'), false);
+});
+
+/** The Ego pane's tab hook with its own page state, over a host list the test pushes. */
+async function egoPane(list, calls = {}) {
+  const { api, state } = tabsApi(list);
+  const view = { typing: false, rerender() {} };
+  const hook = await renderHook(() => {
+    const [streamId, setStreamId] = React.useState(HOME);
+    const [, rerender] = React.useState(0);
+    view.rerender = () => rerender((count) => count + 1);
+    const hostApi = React.useMemo(() => ({ ...api, ...calls }), []);
+    const tabs = useRemoteBrowserTabs({
+      api: hostApi,
+      active: true,
+      sessionId: HOME,
+      streamId,
+      setStreamId,
+      setActionFailure() {},
+      typing: view.typing,
+    });
+    return { ...tabs, streamId };
+  });
+  const push = (next) =>
+    act(async () => {
+      for (const listener of state.listeners) listener(next);
+    });
+  const setTyping = (typing) =>
+    act(async () => {
+      view.typing = typing;
+      view.rerender();
+    });
+  const strip = () => hook.result.current.stripTabs.map((entry) => entry.id);
+  return { hook, push, setTyping, strip, shown: () => hook.result.current.streamId };
+}
+
+test('the lobby is never a tab: the strip is empty until there is a tab, and that tab is shown at once', async () => {
+  const pane = await egoPane([tab(HOME)]);
+  assert.deepEqual(pane.strip(), []);
+  assert.equal(pane.shown(), HOME);
+  await pane.push([tab(HOME), agentTab('main-browser-ego-a', 'copyedit', true)]);
+  assert.deepEqual(pane.strip(), ['main-browser-ego-a']);
+  assert.equal(pane.shown(), 'main-browser-ego-a');
+  // The agent opens another tab: the one being watched stays.
+  await pane.push([
+    tab(HOME),
+    agentTab('main-browser-ego-a', 'copyedit', false),
+    agentTab('main-browser-ego-b', 'copyedit', true),
+  ]);
+  assert.equal(pane.shown(), 'main-browser-ego-a');
+  // Its work is over: the lobby's message, and still no tab for it.
+  await pane.push([tab(HOME)]);
+  assert.deepEqual(pane.strip(), []);
+  assert.equal(pane.shown(), HOME);
+  await pane.hook.unmount();
+});
+
+test('an address being typed on the lobby is not taken away by an agent’s tab that turns up', async () => {
+  const pane = await egoPane([tab(HOME)]);
+  await pane.setTyping(true);
+  await pane.push([tab(HOME), agentTab('main-browser-ego-a', 'copyedit', true)]);
+  assert.equal(pane.shown(), HOME);
+  await pane.setTyping(false);
+  assert.equal(pane.shown(), 'main-browser-ego-a');
+  await pane.hook.unmount();
+});
+
+test('an address submitted on the lobby shows its own tab, not an agent’s listed meanwhile', async () => {
+  let answer = () => {};
+  const pane = await egoPane([tab(HOME)], {
+    remoteBrowserControl: () =>
+      new Promise((resolve) => {
+        answer = resolve;
+      }),
+  });
+  await act(async () => void pane.hook.result.current.navigateLobby('https://own.test/'));
+  await pane.push([tab(HOME), agentTab('main-browser-ego-a', 'copyedit', true)]);
+  assert.equal(pane.shown(), HOME);
+  await act(async () => answer({ tabId: 'main-browser-ego-own' }));
+  assert.equal(pane.shown(), 'main-browser-ego-own');
+  // The tab watched while the next address is on its way closes: nothing else is shown in between.
+  await act(async () => void pane.hook.result.current.openTab('https://next.test/'));
+  await pane.push([tab(HOME), agentTab('main-browser-ego-a', 'copyedit', true)]);
+  assert.equal(pane.shown(), 'main-browser-ego-own');
+  await act(async () => answer({ tabId: 'main-browser-ego-next' }));
+  assert.equal(pane.shown(), 'main-browser-ego-next');
+  await pane.hook.unmount();
+});
+
+test('a reopened pane waits for the refreshed list before it picks a tab', async () => {
+  const own = tab('main-browser-ego-own');
+  const pane = await egoPane([{ ...tab(HOME), loading: true }, own]);
+  assert.equal(pane.shown(), HOME);
+  await pane.push([tab(HOME), own, agentTab('main-browser-ego-a', 'copyedit', true)]);
+  assert.equal(pane.shown(), 'main-browser-ego-a');
+  // Its work ends while an address is being typed: the tab still open is shown, not the lobby.
+  await pane.setTyping(true);
+  await pane.push([tab(HOME), own]);
+  assert.equal(pane.shown(), 'main-browser-ego-own');
+  await pane.hook.unmount();
+});
+
+test('a tab that could not be closed is listed again', async () => {
+  const pane = await egoPane([tab(HOME), tab('main-browser-ego-own')], {
+    remoteBrowserCloseTab: async () => {
+      throw new Error('No such luck.');
+    },
+  });
+  await waitFor(() => pane.shown() === 'main-browser-ego-own');
+  await act(async () => pane.hook.result.current.closeTab('main-browser-ego-own'));
+  assert.deepEqual(pane.strip(), ['main-browser-ego-own']);
+  await pane.hook.unmount();
+});
+
+test('closing the only tab leaves it closed while the host still lists it', async () => {
+  let closed = () => {};
+  const pane = await egoPane([tab(HOME), tab('main-browser-ego-own')], {
+    remoteBrowserCloseTab: () =>
+      new Promise((resolve) => {
+        closed = resolve;
+      }),
+  });
+  await waitFor(() => pane.shown() === 'main-browser-ego-own');
+  await act(async () => void pane.hook.result.current.closeTab('main-browser-ego-own'));
+  await pane.push([tab(HOME), tab('main-browser-ego-own')]);
+  assert.deepEqual(pane.strip(), []);
+  assert.equal(pane.shown(), HOME);
+  await act(async () => closed());
+  // Sent before the close, received after its answer.
+  await pane.push([tab(HOME), tab('main-browser-ego-own')]);
+  assert.deepEqual(pane.strip(), []);
+  assert.equal(pane.shown(), HOME);
+  await pane.hook.unmount();
 });

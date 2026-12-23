@@ -1906,10 +1906,7 @@ test('an address submitted on the Ego Lite lobby shows the tab the host created 
       return { remainingTabs: 1, tabId: 'main-browser-ego-made' };
     }
   };
-  tabHost([
-    { id: 'main-browser-ego-home', title: 'Ego Lite', url: '', loading: false },
-    { id: 'main-browser-ego-made', title: 'Made', url: 'https://example.com/', loading: false },
-  ]);
+  tabHost([{ id: 'main-browser-ego-home', title: 'Ego Lite', url: '', loading: false }]);
   const pane = await mount({ sessionId: 'main-browser-ego-home', active: true });
   await flush();
   const address = document.querySelector('input[aria-label="Address bar"]');
@@ -2356,22 +2353,54 @@ test('stored-login suggestions come from the host and filling names only the cre
   }
 });
 
-test('closing the Ego Lite lobby tab in the strip does not close or strip the lobby when other Ego tabs exist', async () => {
-  fakeApi();
-  const seen = tabHost([
-    { id: 'main-browser-ego-home', title: 'Ego Lite', url: '', loading: false },
-    { id: 'main-browser-ego-a', title: 'Alpha', url: 'https://a.test/', loading: false },
-  ]);
-  const pane = await mount({ sessionId: 'main-browser-ego-home', active: true });
+test('phone: the Ego Lite sheet has no lobby tab: none while nothing is open, and closing the last tab stays in it', async () => {
+  const screen = surface();
+  const home = { id: 'main-browser-ego-home', title: 'Ego Lite', url: '', loading: false };
+  const own = { id: 'main-browser-ego-own', title: 'Mine', url: 'https://own.test/', loading: false };
+  const state = fakeApi();
+  const list = [home, own];
+  const { closed } = tabHost(list);
+  const left = [];
+  const pane = await mount({ sessionId: home.id, active: true, onDockClose: () => left.push('sheet') });
   try {
     await flush();
-    assert.deepEqual(tabIds(), ['main-browser-ego-home', 'main-browser-ego-a']);
-    await act(async () => document.querySelector('button[aria-label="Close tab: Ego Lite"]').click());
+    assert.deepEqual([tabIds(), selectedTabId()], [[own.id], own.id], 'the open tab is shown at once, and alone');
+    await act(async () => document.querySelector('button[aria-label="Close tab: Mine"]').click());
     await flush();
-    assert.deepEqual(seen.closed, []);
-    assert.deepEqual(tabIds(), ['main-browser-ego-home', 'main-browser-ego-a']);
+    assert.deepEqual([closed, left, tabIds()], [[own.id], [], []]);
+    assert.equal(state.streams.findLast(([, options]) => options)[0], home.id);
+    assert.equal(document.querySelector('button[aria-label="New tab"]'), null, 'the address field opens the first');
+    assert.equal(document.querySelector('input[aria-label="Address bar"]').readOnly, false);
   } finally {
     await pane.unmount();
+    screen.restore();
+  }
+});
+
+test('phone: an Ego Lite tab the host no longer lists is not drawn as one while the next address is opening', async () => {
+  const screen = surface();
+  fakeApi();
+  const home = { id: 'main-browser-ego-home', title: 'Ego Lite', url: '', loading: false };
+  const agent = { id: 'main-browser-ego-a', title: 'Draft', url: 'https://a.test/', loading: false, owner: 'copyedit' };
+  let pushTabs = () => {};
+  Object.assign(window.mixdogDesktop, {
+    remoteBrowserTabs: async () => [home, agent],
+    onRemoteBrowserTabs: (listener) => {
+      pushTabs = listener;
+      return () => {};
+    },
+    remoteBrowserControl: () => new Promise(() => {}),
+  });
+  const pane = await mount({ sessionId: home.id, active: true, onDockClose() {} });
+  try {
+    await flush();
+    assert.deepEqual(tabIds(), [agent.id]);
+    await openNewTab('https://next.test/');
+    await act(async () => pushTabs([home]));
+    assert.deepEqual(tabIds(), []);
+  } finally {
+    await pane.unmount();
+    screen.restore();
   }
 });
 

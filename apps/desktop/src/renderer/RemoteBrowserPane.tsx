@@ -340,7 +340,6 @@ function useRemoteDockTabs({
       const reply = await closeSessionTab(id);
       if (reply?.remainingTabs === 0) closeDock();
     } else if (tabs.length < 2) closeDock();
-    else if (id === EGO_REMOTE_HOME_TAB_ID) return;
     else await closeTab(id);
   };
   /** "+" on a main-workspace strip: the address field opens the new tab. */
@@ -663,6 +662,7 @@ export default function RemoteBrowserPane({
     setStreamId,
     setActionFailure,
     frameTabs: frame?.tabs,
+    typing: addressHasFocus,
     setAddress,
     addressRef,
     closeDock,
@@ -955,7 +955,7 @@ export default function RemoteBrowserPane({
           />
         )}{' '}
       </div>
-      {!phone && tabsSupported && tabs.length > 0 && (
+      {!phone && tabsSupported && stripTabs.length > 0 && (
         <div className="browser-pane-popup-tabs">
           <BrowserTabStrip
             tabs={stripTabs}

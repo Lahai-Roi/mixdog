@@ -17,7 +17,7 @@ import { REMOTE_CONNECTION_READY_EVENT, STREAM_RENEW_MS, type StreamFrameMeta } 
 export function egoNoticeText(message: string): string {
   switch (message) {
     case EGO_LOBBY_MESSAGE:
-      return t('Ego Lite is ready. Choose a tab above or enter an address.');
+      return t('Ego Lite is ready. Enter an address.');
     case EGO_BLOCKED_MESSAGE:
       return t('This page cannot be shown here.');
     case EGO_NOT_RUNNING_MESSAGE:

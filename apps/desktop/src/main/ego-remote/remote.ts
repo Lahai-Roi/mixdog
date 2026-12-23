@@ -24,6 +24,7 @@ import {
   EGO_TAB_GONE_MESSAGE,
   EGO_UNAVAILABLE_MESSAGE,
   EGO_VIEW_ONLY_MESSAGE,
+  egoStartPage,
   egoUrlAllowed,
   isEgoRemoteTabId,
 } from '../../shared/ego-remote';
@@ -91,6 +92,8 @@ interface EgoTab {
   fitChangesInFlight?: number;
   /** The agent's space this tab is in; null for the phone's own tabs. */
   agent: { spaceId: number; name: string } | null;
+  /** The tab in front in its space. */
+  front: boolean;
   /** An agent's tab: names the one phone that took control of it; null: view-only for all. */
   grant: string | null;
   lease: NodeJS.Timeout | null;
@@ -107,6 +110,7 @@ interface EgoWorkerTab {
   targetId: string;
   title: string;
   url: string;
+  active?: boolean;
   agent?: { spaceId: number; name: string };
 }
 class EgoUnavailableError extends Error {}
@@ -177,6 +181,8 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
   const pollMs = deps.pollMs ?? POLL_MS;
   const leaseMs = deps.leaseMs ?? EGO_LEASE_MS;
   const tabs = new Map<string, EgoTab>();
+  /** The targets a phone's own tabs were opened in: Ego Lite may open one in its start page, which it leaves at once. */
+  const opened = new Set<string>();
   let bridge: EgoWorkerBridge | null = null;
   let starting: Promise<EgoWorkerBridge> | null = null;
   let unsubscribe: Array<() => void> = [];
@@ -189,16 +195,27 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
   /** Bumped by every shutdown: a launch that began before one never installs its worker. */
   let epoch = 0;
   let lobbySeq = 0;
+  /** A view keeps the list up to date. Without one a listed tab may be gone and an agent's missing: the lobby is then
+   *  listed as loading, and a pane waits for the list before it picks a tab. */
+  let listKept = false;
+  const setListKept = (next: boolean): void => {
+    if (listKept === next) return;
+    listKept = next;
+    deps.tabsChanged();
+  };
+  /** A start page nobody opened is no tab to a phone; its space needs it, so it is left out and not closed. */
+  const shown = (tab: EgoTab): boolean => !egoStartPage(tab.url) || (!tab.agent && opened.has(tab.targetId));
   const listed = (): DesktopRemoteBrowserTab[] =>
     deps.enabled()
       ? [
-          { id: EGO_REMOTE_HOME_TAB_ID, title: LOBBY_TITLE, url: '', loading: false },
-          ...[...tabs.values()].map(({ id, title, url, loading, blocked, agent }) => ({
+          { id: EGO_REMOTE_HOME_TAB_ID, title: LOBBY_TITLE, url: '', loading: !listKept },
+          ...[...tabs.values()].filter(shown).map(({ id, title, url, loading, blocked, agent, front }) => ({
             id,
             // A refused page is facts only: its address (a data: payload, a local path) and title are not sent.
             ...(blocked ? { title: EGO_BLOCKED_MESSAGE, url: '' } : { title, url }),
             loading,
             ...(agent ? { owner: agent.name } : {}),
+            ...(agent && front ? { front: true as const } : {}),
           })),
         ]
       : [];
@@ -363,6 +380,8 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
     bridge = null;
     starting = null;
     tabs.clear();
+    opened.clear();
+    listKept = false;
     lobby = null;
     updateIndicator();
     if (releases.length) await Promise.all(releases);
@@ -370,6 +389,7 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
   }
   function viewersChanged(): void {
     updateIndicator();
+    if (viewerCount() === 0) setListKept(false);
     if (viewerCount() > 0) {
       if (idleTimer) clearTimeout(idleTimer);
       idleTimer = null;
@@ -702,6 +722,7 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
             viewport: { width: 0, height: 0 },
             view: null,
             agent: entry.agent ?? null,
+            front: false,
             grant: null,
             lease: null,
             held: null,
@@ -717,6 +738,10 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
           tab.agent = entry.agent;
           changed = true;
           if (tab.view) publish(frameOf(tab));
+        }
+        if (tab.front !== Boolean(entry.active)) {
+          tab.front = Boolean(entry.active);
+          changed = true;
         }
         if (tab.url !== entry.url) {
           changed = true;
@@ -739,9 +764,10 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
         changed = true;
         gone = true;
       }
-      // The last viewed tab may be the one that went: the indicator, polling and idle timer follow the viewers.
-      if (gone) viewersChanged();
       if (changed) deps.tabsChanged();
+      // The last viewed tab may be the one that went: the indicator, polling and idle timer follow the viewers. After
+      // the list, which its viewer picks the next tab from.
+      if (gone) viewersChanged();
       for (const id of removedViewed) publish(statusFrame(id, EGO_TAB_GONE_MESSAGE));
     })().finally(() => {
       syncing = null;
@@ -856,6 +882,7 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
     tab.view = view;
     viewersChanged();
     startPolling();
+    setListKept(true);
     if (tab.blocked) {
       publish(frameOf(tab));
       return;
@@ -880,6 +907,7 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
     lobby = { options };
     startPolling();
     viewersChanged();
+    setListKept(true);
     publish(statusFrame(EGO_REMOTE_HOME_TAB_ID, EGO_LOBBY_MESSAGE));
   }
 
@@ -912,9 +940,12 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
 
   async function createTab(url: string): Promise<EgoTab> {
     const { targetId } = (await call('createTab', { url })) as { targetId: string };
+    opened.add(targetId);
     await sync();
     const tab = [...tabs.values()].find((candidate) => !candidate.agent && candidate.targetId === targetId);
     if (!tab) throw new Error(EGO_TAB_GONE_MESSAGE);
+    // A start page it was opened in was known, but not listed until now.
+    deps.tabsChanged();
     return tab;
   }
 

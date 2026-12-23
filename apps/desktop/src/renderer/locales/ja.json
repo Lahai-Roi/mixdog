@@ -2576,7 +2576,7 @@
   "Ego Lite": "Ego Lite",
   "Ego Lite could not be reached on this PC.": "この PC の Ego Lite に接続できませんでした。",
   "Ego Lite is not running on this PC.": "この PC で Ego Lite が実行されていません。",
-  "Ego Lite is ready. Choose a tab above or enter an address.": "Ego Lite の準備ができました。上のタブを選ぶか、アドレスを入力してください。",
+  "Ego Lite is ready. Enter an address.": "Ego Lite の準備ができました。アドレスを入力してください。",
   "Ego Lite remote access is turned off on this PC.": "この PC では Ego Lite のリモートアクセスがオフになっています。",
   "Element path": "要素のパス",
   "Elements": "要素",

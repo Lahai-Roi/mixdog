@@ -43,6 +43,7 @@ function fixture({
     requests: [],
     frames: [],
     tabsChanged: 0,
+    lists: [],
     started: 0,
     disposed: 0,
     indicator: [],
@@ -62,6 +63,7 @@ function fixture({
         return { tabs: state.tabs.map((tab) => ({ ...tab })), unanswered: state.unanswered ?? [] };
       }
       if (op === 'createTab') {
+        if (state.reused) return { targetId: state.reused };
         state.tabs.push({ targetId: `T${state.tabs.length + 1}`, title: '', url: body.url });
         return { targetId: state.tabs.at(-1).targetId };
       }
@@ -112,7 +114,10 @@ function fixture({
       return raw;
     },
     publishFrame: async (frame) => void log.frames.push(frame),
-    tabsChanged: () => void log.tabsChanged++,
+    tabsChanged: () => {
+      log.tabsChanged++;
+      log.lists.push(remote.tabs());
+    },
     showIndicator: (onStop) => {
       log.indicator.push('show');
       log.onStop = onStop;
@@ -131,7 +136,11 @@ function fixture({
       .tabs()
       .filter((tab) => tab.id !== 'main-browser-ego-home')
       .map((tab) => tab.id);
-  return { remote, state, log, emit, tabIds, openGate };
+  /** Ego Lite opens the next tab in the start page it has, which still reports its old address. */
+  const reuseStartPage = () => {
+    state.reused = state.tabs[0].targetId;
+  };
+  return { remote, state, log, emit, tabIds, openGate, reuseStartPage };
 }
 
 const OPTIONS = { maxWidth: 800, maxHeight: 600 };
@@ -1189,4 +1198,73 @@ test('a late frame of an agent page nobody views is not acknowledged', async () 
   f.emit('A1', 'Page.screencastFrame', { data: JPEG_BASE64, sessionId: 3, metadata: {} });
   await flush();
   assert.equal(f.sent().length, before);
+});
+
+test('a start page nobody opened is not listed, an agent’s included, and shows up once it goes somewhere', async () => {
+  const f = fixture();
+  f.state.tabs = [
+    { targetId: 'S1', title: 'New Tab', url: 'chrome://newtab/', active: true },
+    { targetId: 'A1', title: 'New Tab', url: 'chrome://new-tab-page/', active: true, agent: { spaceId: 4, name: 'copyedit' } },
+  ];
+  await f.remote.stream(HOME, OPTIONS);
+  assert.deepEqual(f.tabIds(), []);
+  f.emit('A1', 'Page.frameNavigated', { frame: { id: 'main', url: 'https://work.test/' } });
+  await flush();
+  const [entry, ...others] = f.remote.tabs().filter((tab) => tab.id !== HOME);
+  assert.deepEqual([entry.url, entry.owner, entry.front, others.length], ['https://work.test/', 'copyedit', true, 0]);
+});
+
+test('a tab a phone opened stays listed while Ego Lite still reports the start page it was opened in', async () => {
+  const f = fixture();
+  f.state.tabs = [{ targetId: 'T2', title: 'New Tab', url: 'chrome://newtab/' }];
+  await f.remote.stream(HOME, OPTIONS);
+  assert.deepEqual(f.tabIds(), []);
+  f.reuseStartPage();
+  const pushes = f.log.tabsChanged;
+  const { tabId } = await f.remote.control(HOME, { type: 'navigate', url: 'https://own.test/' });
+  assert.deepEqual(f.tabIds(), [tabId]);
+  assert.ok(f.log.tabsChanged > pushes, 'the list is sent with it');
+});
+
+test('the lobby is listed as loading while no view keeps the list up to date, and each change is sent', async () => {
+  const f = fixture({ idleMs: 1_000_000 });
+  const loading = () => f.remote.tabs().find((tab) => tab.id === HOME).loading;
+  assert.equal(loading(), true);
+  await f.remote.stream(HOME, OPTIONS);
+  assert.equal(loading(), false);
+  const [id] = f.tabIds();
+  await f.remote.stream(id, OPTIONS);
+  await f.remote.stream(HOME, null);
+  assert.equal(loading(), false, 'the tab is still viewed');
+  let pushes = f.log.tabsChanged;
+  await f.remote.stream(id, null);
+  assert.equal(loading(), true);
+  assert.ok(f.log.tabsChanged > pushes);
+  // An agent begins while nobody watches: the reopened lobby is ready only with it listed.
+  f.state.tabs.push({ ...AGENT_TAB });
+  pushes = f.log.tabsChanged;
+  await f.remote.stream(HOME, OPTIONS);
+  assert.equal(loading(), false);
+  assert.ok(f.remote.tabs().some((tab) => tab.owner));
+  assert.ok(f.log.tabsChanged > pushes);
+  await f.remote.stop();
+});
+
+test('the only viewed tab going away sends the list as it is, then the lobby as loading', async () => {
+  const f = fixture({ pollMs: 15, idleMs: 1_000_000 });
+  f.state.tabs.push({ ...AGENT_TAB });
+  await f.remote.stream(HOME, OPTIONS);
+  await f.remote.stream(f.remote.tabs().find((tab) => tab.owner).id, OPTIONS);
+  await f.remote.stream(HOME, null);
+  f.log.lists.length = 0;
+  f.state.tabs.pop();
+  await wait(40);
+  assert.deepEqual(
+    f.log.lists.map((list) => [list[0].loading, list.length]),
+    [
+      [false, 2],
+      [true, 2],
+    ]
+  );
+  await f.remote.stop();
 });

@@ -231,6 +231,8 @@ export interface DesktopRemoteBrowserTab {
   loading: boolean;
   /** An Ego Lite tab an agent works in: its task's name. The phone watches it and never closes it. */
   owner?: string;
+  /** An agent's tab: the one in front among its task's tabs. */
+  front?: true;
 }
 
 /** Local display client. The document token is scoped to the session-owned

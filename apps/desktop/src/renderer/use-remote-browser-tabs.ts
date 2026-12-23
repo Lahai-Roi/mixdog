@@ -4,6 +4,7 @@ import type { DesktopBrowserTab, DesktopRemoteBrowserControl, DesktopRemoteBrows
 import { MAIN_BROWSER_PAGE_PREFIX } from '../shared/contract-browser';
 import {
   EGO_REMOTE_HOME_TAB_ID,
+  egoEntryTab,
   egoRemoteAdvertised,
   isEgoRemoteTabId,
   remoteTabsForPage,
@@ -84,6 +85,7 @@ export function useRemoteBrowserTabs({
   setStreamId,
   setActionFailure,
   frameTabs,
+  typing = false,
 }: {
   api: typeof window.mixdogDesktop;
   active: boolean;
@@ -95,12 +97,21 @@ export function useRemoteBrowserTabs({
   setActionFailure: Dispatch<SetStateAction<string>>;
   /** The conversation browser's own tab strip, as its stream frames carry it. */
   frameTabs?: DesktopBrowserTab[];
+  /** The address field is in use: the Ego Lite lobby it was opened on stays. */
+  typing?: boolean;
 }) {
   const [newTab, setNewTab] = useState(false);
   const [hostTabs, setTabs] = useState<DesktopRemoteBrowserTab[]>([]);
   // An Ego Lite page roams over Ego tabs only, and no other page lists them.
   const egoPage = isEgoRemoteTabId(sessionId);
-  const tabs = useMemo(() => remoteTabsForPage(hostTabs, sessionId), [hostTabs, sessionId]);
+  /** The Ego tabs closed from here: a list sent before the host heard of it may still name one. */
+  const [closed, setClosed] = useState<ReadonlySet<string>>(new Set());
+  /** A submitted address is on its way to an Ego tab of its own. */
+  const [opening, setOpening] = useState(false);
+  const tabs = useMemo(
+    () => remoteTabsForPage(hostTabs, sessionId).filter((tab) => !closed.has(tab.id)),
+    [hostTabs, sessionId, closed]
+  );
   // Only a main-workspace tab may roam over its siblings; a conversation's
   // dock page stays its own.
   const mainWorkspacePage = sessionId.startsWith(MAIN_BROWSER_PAGE_PREFIX);
@@ -134,13 +145,20 @@ export function useRemoteBrowserTabs({
   useEffect(() => {
     if (
       egoPage &&
+      !opening &&
       tabs.length > 0 &&
       streamId !== EGO_REMOTE_HOME_TAB_ID &&
       !tabs.some((tab) => tab.id === streamId)
     ) {
-      setStreamId(EGO_REMOTE_HOME_TAB_ID);
+      setStreamId(egoEntryTab(tabs)?.id ?? EGO_REMOTE_HOME_TAB_ID);
     }
-  }, [egoPage, tabs, streamId, setStreamId]);
+  }, [egoPage, opening, tabs, streamId, setStreamId]);
+  // The lobby is shown only while there is no tab to show.
+  useEffect(() => {
+    if (!egoPage || streamId !== EGO_REMOTE_HOME_TAB_ID || typing || newTab || opening) return;
+    const entry = egoEntryTab(tabs);
+    if (entry) setStreamId(entry.id);
+  }, [egoPage, streamId, typing, newTab, opening, tabs, setStreamId]);
   const selectTab = useCallback(
     (id: string) => {
       setNewTab(false);
@@ -151,40 +169,30 @@ export function useRemoteBrowserTabs({
   );
   const createSessionTab = () => sessionTabControl({ type: 'new-tab' });
   const closeSessionTab = (id: string) => sessionTabControl({ type: 'close-tab', tabId: id });
-  /** Ego Lite: a new tab of its own space (never an in-app tab), then the address in it. */
-  const openEgoTab = async (url: string) => {
-    if (!api?.remoteBrowserControl) return;
-    if (!/^https?:\/\//iu.test(url)) throw new Error('Only http and https addresses can be opened.');
-    const reply = (await api.remoteBrowserControl(EGO_REMOTE_HOME_TAB_ID, { type: 'navigate', url })) as
-      | { tabId?: string }
-      | undefined;
-    const id = reply?.tabId;
-    if (!id) return;
-    setTabs((current) =>
-      current.some((item) => item.id === id) ? current : [...current, { id, title: '', url, loading: true }]
-    );
-    selectTab(id);
-  };
-  /** An address submitted on the Ego Lite lobby: the host opens it in a new tab, and that tab is shown. */
-  const navigateLobby = useCallback(
+  /** Ego Lite: a new tab of its own space (never an in-app tab) at the address, shown once the host has made it. */
+  const openEgoTab = useCallback(
     async (url: string) => {
+      if (!api?.remoteBrowserControl) return;
+      if (!/^https?:\/\//iu.test(url)) throw new Error('Only http and https addresses can be opened.');
+      setOpening(true);
       try {
-        const reply = (await api?.remoteBrowserControl?.(streamId, { type: 'navigate', url })) as
+        const reply = (await api.remoteBrowserControl(EGO_REMOTE_HOME_TAB_ID, { type: 'navigate', url })) as
           | { tabId?: string }
           | undefined;
         const id = reply?.tabId;
-        if (id) {
-          setTabs((current) =>
-            current.some((item) => item.id === id) ? current : [...current, { id, title: '', url, loading: true }]
-          );
-          selectTab(id);
-        }
-      } catch (error) {
-        reportFailure(error);
+        if (!id) return;
+        setTabs((current) =>
+          current.some((item) => item.id === id) ? current : [...current, { id, title: '', url, loading: true }]
+        );
+        selectTab(id);
+      } finally {
+        setOpening(false);
       }
     },
-    [api, streamId, selectTab, reportFailure]
+    [api, selectTab]
   );
+  /** An address submitted on the Ego Lite lobby. */
+  const navigateLobby = useCallback((url: string) => openEgoTab(url).catch(reportFailure), [openEgoTab, reportFailure]);
   const openTab = async (raw: string) => {
     const url = normalizeAddressInput(raw);
     if (!url || (!egoPage && !api?.remoteBrowserOpenTab)) return;
@@ -208,10 +216,12 @@ export function useRemoteBrowserTabs({
     const index = tabs.findIndex((tab) => tab.id === id);
     if (index < 0 || tabs.length < 2 || !api?.remoteBrowserCloseTab) return;
     if (id === streamId) selectTab((tabs[index + 1] ?? tabs[index - 1]).id);
+    if (egoPage) setClosed((ids) => new Set(ids).add(id));
     try {
       await api.remoteBrowserCloseTab(id);
       setTabs((current) => current.filter((tab) => tab.id !== id));
     } catch (error) {
+      setClosed((ids) => new Set([...ids].filter((other) => other !== id)));
       reportFailure(error);
     }
   };
@@ -219,7 +229,7 @@ export function useRemoteBrowserTabs({
     () =>
       sessionTabsSupported
         ? (frameTabs ?? [])
-        : tabs.map((tab) => ({
+        : tabs.filter((tab) => tab.id !== EGO_REMOTE_HOME_TAB_ID).map((tab) => ({
             ...tab,
             ...(egoPage ? { title: egoNoticeText(tab.title) } : {}),
             // An agent works in it: the phone leaves it by choosing another tab.

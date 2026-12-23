@@ -11,6 +11,7 @@ import {
 } from 'react';
 
 import type { DesktopRemoteBrowserControl } from '../shared/contract';
+import { isEgoRemoteTabId } from '../shared/ego-remote';
 import type { BrowserStripTab } from './browser-pane-borrowed-tab';
 import type { useHistorySuggestions } from './browser-pane-hooks';
 import { BrowserTabStrip } from './BrowserTabStrip';
@@ -67,6 +68,8 @@ export function RemotePhoneHeader({
       kind: 'page',
     },
   ];
+  // Ego Lite lists every tab it has: with none open the strip is empty, and the address field opens the first.
+  const noEgoTab = isEgoRemoteTabId(streamId) && stripTabs.length === 0;
   return (
     <DockHeaderRow
       onClose={closeDock}
@@ -77,10 +80,10 @@ export function RemotePhoneHeader({
       }}
       left={
         <BrowserTabStrip
-          tabs={stripTabs.length ? stripTabs : currentTab}
+          tabs={stripTabs.length || noEgoTab ? stripTabs : currentTab}
           onSelect={async (id) => selectTab(id)}
           onClose={closeDockTab}
-          onCreate={createStripTab}
+          onCreate={noEgoTab ? undefined : createStripTab}
         />
       }
     />
