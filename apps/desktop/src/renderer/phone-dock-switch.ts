@@ -1,6 +1,7 @@
-import { Globe, Monitor } from 'lucide-react';
+import { Monitor } from 'lucide-react';
 import { startTransition, useMemo, useSyncExternalStore } from 'react';
 
+import { EgoLiteIcon } from './ego-lite-icon';
 import { openEgoRemote } from './ego-remote-request';
 import { t } from './i18n';
 import { useEgoRemoteAdvertised } from './use-remote-browser-tabs';
@@ -65,7 +66,7 @@ export function phoneDockEgoAction(available: boolean, separatorBefore: boolean)
     ? {
         id: 'switch-ego-lite',
         label: t('Ego Lite'),
-        icon: Globe,
+        icon: EgoLiteIcon,
         separatorBefore,
         onSelect: () => startTransition(openEgoRemote),
       }

@@ -2377,6 +2377,28 @@ test('phone: the Ego Lite sheet has no lobby tab: none while nothing is open, an
   }
 });
 
+test('on a wide screen the Ego Lite sheet has its ✕ in the toolbar, and no other pane gains one', async () => {
+  fakeApi();
+  const home = { id: 'main-browser-ego-home', title: 'Ego Lite', url: '', loading: false };
+  tabHost([home]);
+  const left = [];
+  const close = () => document.querySelector('.browser-pane-toolbar button[aria-label="Close panel"]');
+  const sheet = await mount({ sessionId: home.id, active: true, onDockClose: () => left.push('sheet') });
+  try {
+    await flush();
+    await act(async () => close().click());
+    assert.deepEqual(left, ['sheet']);
+  } finally {
+    await sheet.unmount();
+  }
+  const docked = await mount({ sessionId: 's', active: true, onDockClose() {} });
+  try {
+    assert.equal(close(), null);
+  } finally {
+    await docked.unmount();
+  }
+});
+
 test('phone: an Ego Lite tab the host no longer lists is not drawn as one while the next address is opening', async () => {
   const screen = surface();
   fakeApi();

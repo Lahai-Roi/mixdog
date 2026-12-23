@@ -123,6 +123,32 @@ test('the ⋯ menu offers Ego Lite only when the host lists its lobby, and the i
   delete window.mixdogDesktop;
 });
 
+test('a refresh the host does not answer keeps the listed tabs and is told to whoever asks, late joiners too', async () => {
+  let answer = async () => MIXED;
+  const api = { remoteBrowserTabs: () => answer(), onRemoteBrowserTabs: () => () => {} };
+  const settle = () => act(async () => new Promise((resolve) => setTimeout(resolve, 10)));
+  const lists = [];
+  let told = 0;
+  const offPane = watchRemoteBrowserTabs(api, (list) => lists.push(list));
+  await settle();
+  answer = async () => {
+    throw new Error('refused');
+  };
+  window.dispatchEvent(new window.Event('mixdog:remote-connection-ready'));
+  await settle();
+  assert.deepEqual(lists, [MIXED], 'an open strip keeps its tabs');
+  const offLate = watchRemoteBrowserTabs(
+    api,
+    () => {},
+    () => {
+      told += 1;
+    }
+  );
+  assert.equal(told, 1);
+  offLate();
+  offPane();
+});
+
 test('a closed ⋯ menu watches no tabs, and panes watching at once share one host watch', async () => {
   const closed = tabsApi(MIXED);
   window.mixdogDesktop = closed.api;

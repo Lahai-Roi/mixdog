@@ -215,7 +215,7 @@ export function RemoteNavButtons({
   );
 }
 
-/** The non-phone toolbar's end: keyboard toggle, external open, and ⋯. */
+/** The non-phone toolbar's end: keyboard toggle, external open, ⋯, and ✕ where the pane is a sheet of its own. */
 export function RemoteToolbarActions({
   api,
   keyboardOpen,
@@ -223,6 +223,7 @@ export function RemoteToolbarActions({
   narrow,
   externalUrl,
   moreActions,
+  onClose,
 }: {
   api: typeof window.mixdogDesktop;
   keyboardOpen: boolean;
@@ -230,6 +231,7 @@ export function RemoteToolbarActions({
   narrow: boolean;
   externalUrl: string;
   moreActions: DockAction[];
+  onClose: (() => void) | undefined;
 }) {
   return (
     <>
@@ -258,6 +260,17 @@ export function RemoteToolbarActions({
         </button>
       )}
       {moreActions.length > 0 && <DockOverflowMenu items={moreActions} />}
+      {onClose && (
+        <button
+          type="button"
+          className="browser-pane-nav-button"
+          onClick={onClose}
+          aria-label={t('Close panel')}
+          data-tooltip={t('Close panel')}
+        >
+          <X size={16} />
+        </button>
+      )}
     </>
   );
 }

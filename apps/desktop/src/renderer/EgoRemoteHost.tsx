@@ -31,7 +31,7 @@ function EgoRemoteOverlay() {
   );
 }
 
-/** Mounted once in the app shell; renders nothing until Ego Lite is opened from the ⋯ menu. */
+/** Mounted once in the app shell; renders nothing until Ego Lite is opened from the ⋯ menu or a wide screen's strip. */
 export function EgoRemoteHost() {
   return useEgoRemoteOpen() ? <EgoRemoteOverlay /> : null;
 }

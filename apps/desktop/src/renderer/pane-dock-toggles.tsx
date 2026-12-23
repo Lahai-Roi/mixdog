@@ -14,7 +14,7 @@ import { usePaneConversationFind } from './conversation-find-store';
 import { useTouchPrimaryPointer } from './surface-input-focus';
 import { t } from './i18n';
 import { useDockVisibilityMenu } from './dock-icon-visibility';
-import { isMobileRemoteSurface, useMobileRemoteSurface } from './mobile-surface';
+import { isMobileRemoteSurface, useMobileRemoteSurface, useWideTouchRemoteSurface } from './mobile-surface';
 import { phoneDockEgoAction } from './phone-dock-switch';
 import { useEgoRemoteAdvertised } from './use-remote-browser-tabs';
 import { useSessionPanelShown, useSidePanelPlacement } from './pane-side-dock-hooks';
@@ -101,10 +101,20 @@ export function PaneDockToggles({
   });
   const { pressedOf, press } = useTapFeedback(activeRoot, files?.active);
   const filesLabel = t('Files');
+  const phone = useMobileRemoteSurface();
+  const [moreOpen, setMoreOpen] = useState(false);
+  const browserRoot = groups.find((group) => group.includes('browser'))?.[0];
+  // An unfolded foldable or a tablet: the PC layout, still a paired device the PC may offer Ego Lite to.
+  const besideBrowser = useWideTouchRemoteSurface() && browserRoot !== undefined;
+  const ego = phoneDockEgoAction(useEgoRemoteAdvertised(phone || besideBrowser, besideBrowser || moreOpen), false);
+  const egoInStrip = besideBrowser ? ego : null;
   const { isVisible, menuProps, menu } = useDockVisibilityMenu(
     [
       ...(files ? [{ id: 'files', label: filesLabel }] : []),
-      ...toggles.map(({ root, descriptor }) => ({ id: root, label: descriptor.tooltip || descriptor.label })),
+      ...toggles.flatMap(({ root, descriptor }) => [
+        { id: root, label: descriptor.tooltip || descriptor.label },
+        ...(egoInStrip && root === browserRoot ? [{ id: egoInStrip.id, label: egoInStrip.label }] : []),
+      ]),
     ],
     'Utility panel'
   );
@@ -116,14 +126,11 @@ export function PaneDockToggles({
   const dockCovers = dockOpen && placement !== 'bottom';
   const railCovered = useSessionRailSlot(leafId).covered === true;
   const noRoom = panelShown && !dockCovers && railCovered;
-  const phone = useMobileRemoteSurface();
   const panelToggle = sessionPanel && !phone;
   // A touch-first device (a phone, a tablet in either layout) has no Ctrl+F: the strip opens the find bar of the
   // conversation the pane shows.
   const touch = useTouchPrimaryPointer();
   const find = usePaneConversationFind(phone || touch ? leafId : '');
-  const [moreOpen, setMoreOpen] = useState(false);
-  const ego = phoneDockEgoAction(useEgoRemoteAdvertised(phone, moreOpen), false);
   if (toggles.length === 0 && !files && !panelToggle && !find.available) return null;
   const shown = toggles
     .filter(({ root }) => isVisible(root))
@@ -185,6 +192,52 @@ export function PaneDockToggles({
       onSelect: () => toggleFiles(files),
     });
   }
+  const strip = inStrip.map(({ root, descriptor, active, unavailable, label, toggle }) => {
+    const Icon = descriptor.icon;
+    return (
+      <button
+        key={root}
+        type="button"
+        className="pane-dock-toggle"
+        data-view={root}
+        aria-pressed={pressedOf(root, active)}
+        aria-disabled={unavailable || undefined}
+        aria-label={label}
+        data-tooltip={active ? t('Close {{label}}', { label }) : t('Open {{label}}', { label })}
+        onPointerEnter={descriptor.onPrefetch}
+        onFocus={descriptor.onPrefetch}
+        onPointerDown={(event) => {
+          if (event.button === 0) descriptor.onPrefetch?.();
+        }}
+        onClick={toggle}
+      >
+        <Icon size={16} aria-hidden="true" />
+        {root === 'terminal' && terminalDot(active)}
+      </button>
+    );
+  });
+  if (egoInStrip && isVisible(egoInStrip.id)) {
+    // Right after the browser's place, whether or not that toggle is hidden.
+    const browserAt = toggles.findIndex(({ root }) => root === browserRoot);
+    const before = toggles.slice(0, browserAt + 1).filter(({ root }) => isVisible(root)).length;
+    const { id, label, icon: Icon, onSelect: open } = egoInStrip;
+    strip.splice(
+      before,
+      0,
+      <button
+        key={id}
+        type="button"
+        className="pane-dock-toggle"
+        data-view="ego-lite"
+        aria-haspopup="dialog"
+        aria-label={label}
+        data-tooltip={t('Open {{label}}', { label })}
+        onClick={open}
+      >
+        {Icon && <Icon size={16} aria-hidden={true} />}
+      </button>
+    );
+  }
   const overflowTerminal = overflow.find(({ root }) => root === 'terminal');
   return (
     // biome-ignore lint/a11y/useSemanticElements: a <fieldset> brings its own border, padding and min-width into the toggle strip.
@@ -222,30 +275,7 @@ export function PaneDockToggles({
           <FolderTree size={16} aria-hidden="true" />
         </button>
       )}
-      {inStrip.map(({ root, descriptor, active, unavailable, label, toggle }) => {
-        const Icon = descriptor.icon;
-        return (
-          <button
-            key={root}
-            type="button"
-            className="pane-dock-toggle"
-            data-view={root}
-            aria-pressed={pressedOf(root, active)}
-            aria-disabled={unavailable || undefined}
-            aria-label={label}
-            data-tooltip={active ? t('Close {{label}}', { label }) : t('Open {{label}}', { label })}
-            onPointerEnter={descriptor.onPrefetch}
-            onFocus={descriptor.onPrefetch}
-            onPointerDown={(event) => {
-              if (event.button === 0) descriptor.onPrefetch?.();
-            }}
-            onClick={toggle}
-          >
-            <Icon size={16} aria-hidden="true" />
-            {root === 'terminal' && terminalDot(active)}
-          </button>
-        );
-      })}
+      {strip}
       {overflowItems.length > 0 && (
         <PanelOverflowMenu
           items={overflowItems}

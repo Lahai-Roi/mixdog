@@ -952,6 +952,8 @@ export default function RemoteBrowserPane({
             narrow={narrow}
             externalUrl={externalUrl}
             moreActions={moreActions}
+            // The Ego Lite sheet covers the app: with no phone header to hold its ✕, the toolbar does.
+            onClose={ego ? onDockClose : undefined}
           />
         )}{' '}
       </div>
