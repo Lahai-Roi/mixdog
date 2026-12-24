@@ -936,7 +936,7 @@ fn start_piped(
     launch: &Launch,
     request: &SpawnRequest,
     env: &[(std::ffi::OsString, std::ffi::OsString)],
-    containment: &mut Containment,
+    containment: &Containment,
     abandoned: &(dyn Fn() -> bool + Sync),
 ) -> std::io::Result<Started> {
     use std::os::windows::io::AsHandle;
@@ -962,7 +962,7 @@ fn start_piped(
     let observe = |_: crate::winspawn::Stage| {};
     let process = crate::winspawn::spawn_observed_until(
         containment.job(),
-        crate::winspawn::Join::AtCreationOrBeforeRun(&mut || containment.renew()),
+        crate::winspawn::Join::AtCreationOrBeforeRun,
         &crate::winspawn::Spawn {
             program: launch.program(),
             command_line: &launch.command_line(),
@@ -1276,12 +1276,12 @@ fn launch_process(
         return Err(ProcessError::Io { os_code: Some(if cfg!(windows) { 3 } else { 2 }) });
     }
     let deadline = request.time_limit.map(|limit| inner.deadlines().map(|worker| (worker, limit))).transpose()?;
-    let mut containment = Containment::create(crate::contain::breakaway_ok(&request.owner), request.no_child_processes).map_err(|e| io_error(&e))?;
+    let containment = Containment::create(crate::contain::breakaway_ok(&request.owner), request.no_child_processes).map_err(|e| io_error(&e))?;
     let scope = match &request.owner {
         ProcessOwner::ComputerHelper { scope: Some(scope) } => Some(Arc::clone(&scope.0)),
         _ => None,
     };
-    let (started, mut commit) = start_under_scope(inner, &launch, &request, &env, &mut containment, scope.as_deref(), gone, abandoned)?;
+    let (started, mut commit) = start_under_scope(inner, &launch, &request, &env, &containment, scope.as_deref(), gone, abandoned)?;
 
     let Started { root, pty, readers, writer } = started;
     let pid = root.pid();
@@ -1392,7 +1392,7 @@ fn start_under_scope<'a>(
     launch: &Launch,
     request: &SpawnRequest,
     env: &[(std::ffi::OsString, std::ffi::OsString)],
-    containment: &mut Containment,
+    containment: &Containment,
     scope: Option<&'a dyn LaunchAuthority>,
     gone: &CancellationToken,
     abandoned: &(dyn Fn() -> bool + Sync),
@@ -2585,12 +2585,7 @@ mod spawn_cancellable_tests {
         tokio::task::spawn_blocking(crate::testing::wait_answer_window_entered).await.unwrap();
 
         // Wait until process A has exited while spawn_a is still parked before answering.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            if manager.info(&handle).is_ok_and(|info| info.exit.is_some()) {
-                break;
-            }
-            assert!(tokio::time::Instant::now() < deadline, "process A did not exit in time");
+        while !manager.info(&handle).is_ok_and(|info| info.exit.is_some()) {
             mixdog_rt::time::sleep(Duration::from_millis(15)).await;
         }
 

@@ -2717,7 +2717,12 @@ askpassHelper?: string, };
  * `BrowserCommandTiming`. Both timings are diagnostics: the core writes them to its agent trace (`browser_timing` rows)
  * and never shows them to the model.
  */
-export type HostCommandParams = { action: string, input?: JsonValue, threadId?: ThreadId, };
+export type HostCommandParams = { action: string, input?: JsonValue, threadId?: ThreadId,
+/**
+ * Set by the core of the desktop's own PC on an action it asks for itself (a secret's page, a saved login), and never on a
+ * command it forwards: the desktop runs such an action only with it.
+ */
+internal?: boolean, };
 
 /**
  * What became of an `appInput`.
@@ -3270,7 +3275,7 @@ endpoint?: string, token?: string, };
  * Publishes desktop-owned state into section `hostState`: `{key, value}`, the value's shape
  * picked by the key.
  */
-export type HostStateSetParams = { "key": "browserTabs", "value": JsonValue } | { "key": "browserImport", "value": JsonValue } | { "key": "browserDialogApprovalSessions", "value": Array<string> } | { "key": "visualize", "value": VisualizeHostValue } | { "key": "displayPreferences", "value": JsonValue } | { "key": "windowFocus", "value": WindowFocusValue };
+export type HostStateSetParams = { "key": "browserTabs", "value": JsonValue } | { "key": "browserImport", "value": JsonValue } | { "key": "browserDialogApprovalSessions", "value": Array<string> } | { "key": "loginTakeover", "value": JsonValue } | { "key": "visualize", "value": VisualizeHostValue } | { "key": "displayPreferences", "value": JsonValue } | { "key": "windowFocus", "value": WindowFocusValue };
 
 export type HostSystemProxyResolveParams = { url: string, };
 
@@ -3420,6 +3425,11 @@ modelProxy?: boolean,
  * connection (Node's phone mailbox, `remote-streaming-mailbox.ts`). A client without it gets every frame.
  */
 feedRanges?: boolean,
+/**
+ * Folds a section update that tells a list's changed rows (`patch`) on the value it holds. A client without it gets every
+ * value whole.
+ */
+sectionPatches?: boolean,
 /**
  * What this connection shows of a tool's output (a phone). The core sends the rows of `thread/snapshot`, `thread/window/changed`,
  * `thread/transcript/changed` and the feed's item events with each tool output already cut to it, and says on the row how long
@@ -3645,7 +3655,12 @@ export type ItemNotificationParams = { threadId: ThreadId, turnId: TurnId, item:
  *
  * Absent: the view is unchanged. `null`: the room shows no activity now (the clear travels with its row).
  */
-roomView?: ThreadRoomView | null, };
+roomView?: ThreadRoomView | null,
+/**
+ * On the first `item/completed` of a stored record: the streamed texts the record took that it tells no row of
+ * ([`TranscriptUnit::texts`]).
+ */
+texts?: Array<ItemId>, };
 
 export type ItemStatus = "inProgress" | "completed" | "failed" | "declined" | "interrupted";
 
@@ -4418,7 +4433,12 @@ export type NewTaskDraft = { projectPath?: string, route?: ModelSelection, workf
 /**
  * Today's `DesktopNewTaskWorktree`.
  */
-worktree?: JsonValue, };
+worktree?: JsonValue,
+/**
+ * The name the user gave the draft: the task is created with it as the user's own title (`thread/name/set`'s), which no
+ * generated title replaces. Blank is no name.
+ */
+title?: string, };
 
 /**
  * One device's preferences (this PC under device id `pc`, a paired device under its client id).
@@ -5004,7 +5024,11 @@ export type ProjectFsPreviewFileParams = { root: string, rel: string,
 /**
  * A paired device's one-file grant, as on `projectFs/readText`.
  */
-accessToken?: string, };
+accessToken?: string,
+/**
+ * An HTML page as a paired phone builds it, instead of what the file is: `{known?, first?}` answers its text, `{ranges}` pieces of its file, `{assets, room}` many of the files it names (`visualize_pane::project_page`, `project_assets`).
+ */
+page?: JsonValue, };
 
 /**
  * Params of `projectFs/previewRange`: one bounded window of a previewable file (Node's `previewProjectFileRange`).
@@ -6076,6 +6100,37 @@ export type SearchUpdatedParams = { sessionId: SearchSessionId, query: string, f
 export type SectionName = "config" | "projects" | "agentPool" | "agents" | "botOrder" | "presets" | "modelCatalog" | "workflows" | "webSearch" | "toolModules" | "providerSetup" | "providerAccounts" | "usage" | "hostShellJobs" | "terminalActivity" | "terminalTabs" | "remote" | "notice" | "update" | "hostState" | "computer" | "approvalInbox" | "core" | "coreHealth" | "migration" | "catalogIndex" | "reviewDiff" | "gitStatus" | "lspStatus" | "lspDiagnostics" | "mediaJobs" | "ports" | "connections";
 
 /**
+ * The change of a section whose value is a list of objects, told as its rows. It applies to the value of revision `base` alone:
+ * a client that holds another one takes nothing of it and attaches the feed again for the whole value.
+ */
+export type SectionPatch = { base: number,
+/**
+ * The new list, each row as its index in the base list, `null` for a new one. Absent: the base list's rows in their order.
+ */
+order?: Array<number | null>,
+/**
+ * The rows that changed, and every new one.
+ */
+rows: Array<SectionRowPatch>, };
+
+/**
+ * One row of a [`SectionPatch`].
+ */
+export type SectionRowPatch = {
+/**
+ * Its index in the new list.
+ */
+at: number,
+/**
+ * The members that changed, each whole; a new row's every member.
+ */
+set: { [key in string]?: JsonValue },
+/**
+ * The members the row no longer has.
+ */
+unset?: Array<string>, };
+
+/**
  * Value above `INLINE_MAX` is replaced by a stub; the client pages the detail
  * with the section's list method.
  */
@@ -6088,14 +6143,18 @@ stub: boolean, };
 /**
  * Params of every section notification:
  * `{"section", "key", "revision", "value"}` or `{…, "removed": true}` or
- * `{…, "stub": {count, stub:true}}`. Exactly one of `value`, `removed`, `stub`.
+ * `{…, "stub": {count, stub:true}}` or `{…, "patch": {base, …}}`. Exactly one of `value`, `removed`, `stub`, `patch`.
  * The client keeps `(section,key)` iff `revision` is greater than the stored one.
  */
 export type SectionUpdate = { section: SectionName, key?: string,
 /**
  * Per `(section,key)`, strictly increasing.
  */
-revision: number, value?: JsonValue, removed?: boolean, stub?: SectionStub, };
+revision: number, value?: JsonValue, removed?: boolean, stub?: SectionStub,
+/**
+ * Only to a connection that announced `sectionPatches` at initialize, and never in a snapshot.
+ */
+patch?: SectionPatch, };
 
 /**
  * Core capabilities (D6: office and JS skills are unavailable without Node).
@@ -7846,7 +7905,14 @@ position: string, items: Array<ThreadItem>,
  * position is not made of it, and positions are never parsed or compared for order. Absent from a unit that
  * states none.
  */
-ordinal?: number, };
+ordinal?: number,
+/**
+ * The streamed texts the record took that `items` shows no row of, by the item ids they streamed under
+ * (`item/started`, `item/agentMessage/delta`): a blank one, or any of a message whose stored text its streamed parts
+ * no longer cut (a redacted one is a single row, under the first part's id). With the ids of `items` these are every
+ * text the record took: a client lets go of those and of no other. Absent when there is none.
+ */
+texts?: Array<ItemId>, };
 
 /**
  * Params of `transfer/abort`.

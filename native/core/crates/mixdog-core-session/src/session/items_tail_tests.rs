@@ -123,6 +123,9 @@ impl ThreadStore for DefaultTail {
     fn read_header(&self, lane: &InLane<InteractiveIo>, id: &ThreadId) -> Result<mixdog_store::schema::record::Header, CoreError> {
         self.0.read_header(lane, id)
     }
+    fn queued_ids(&self, lane: &InLane<InteractiveIo>, id: &ThreadId) -> Result<Vec<String>, CoreError> {
+        self.0.queued_ids(lane, id)
+    }
     fn read_log_id(&self, lane: &InLane<InteractiveIo>, id: &ThreadId) -> Result<String, CoreError> {
         self.0.read_log_id(lane, id)
     }
@@ -146,6 +149,14 @@ impl ThreadStore for DefaultTail {
     }
     fn undo_history(&self, lane: &InLane<InteractiveIo>, id: &ThreadId, shown: &str) -> Result<super::seams::StoredUndoRead, CoreError> {
         self.0.undo_history(lane, id, shown)
+    }
+    fn own_messages(
+        &self,
+        lane: &InLane<InteractiveIo>,
+        id: &ThreadId,
+        span: mixdog_store::sqlite::rewind::MessageSpan,
+    ) -> Result<super::seams::StoredMessages, CoreError> {
+        self.0.own_messages(lane, id, span)
     }
     /// The seam's own default with the store's marks: the whole history read, then cut to its newest rows.
     fn history_tail_decor(
@@ -1220,6 +1231,7 @@ async fn incremental_walk_restarts_cleanly_when_history_revision_changes() {
                 reaches_end: true,
                 named: 1,
                 iids: Vec::new(),
+                texts: Vec::new(),
                 boundaries: Vec::new(),
                 oldest_edge: Some(Edge { iid: "old-tail".into(), ordinal: Some(10) }),
                 newest_edge: Some(Edge { iid: "old-tail".into(), ordinal: Some(10) }),
@@ -1238,6 +1250,7 @@ async fn incremental_walk_restarts_cleanly_when_history_revision_changes() {
                 reaches_end: false,
                 named: 1,
                 iids: Vec::new(),
+                texts: Vec::new(),
                 boundaries: Vec::new(),
                 oldest_edge: Some(Edge { iid: "stale-prefix".into(), ordinal: Some(1) }),
                 newest_edge: Some(Edge { iid: "old-tail".into(), ordinal: Some(10) }),
@@ -1256,6 +1269,7 @@ async fn incremental_walk_restarts_cleanly_when_history_revision_changes() {
                 reaches_end: true,
                 named: 1,
                 iids: Vec::new(),
+                texts: Vec::new(),
                 boundaries: Vec::new(),
                 oldest_edge: Some(Edge { iid: "new-1".into(), ordinal: Some(1) }),
                 newest_edge: Some(Edge { iid: "new-2".into(), ordinal: Some(2) }),

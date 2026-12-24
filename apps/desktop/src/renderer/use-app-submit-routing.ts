@@ -5,106 +5,17 @@ import type {
   DesktopSubmitOptions,
   SessionSnapshot,
 } from '../shared/contract';
-import { normalizeSessionTitle, promptTitle } from '../shared/session-title.mjs';
-import {
-  cleanSessionPreview,
-  isSessionPreviewNoise,
-  sessionMessageText,
-} from '../shared/core-src/runtime/agent/orchestrator/runtime-core/session-text.mjs';
-import type { PendingSessionRename } from './app-session-catalog';
-import { STORE_REFRESH_MIN_GAP_MS } from './remote-roster-feed';
+import { promptTitle } from '../shared/session-title.mjs';
 import { displaySessionTitle } from './session-display-title';
 import type { NavigationSelection } from './navigation';
 import type { PaneLeaf } from './pane-layout';
 import { asRecord, navigationKey } from './text-format';
 import { noteDraftPromotion } from './composer-draft';
-import { retainDraftTitles, takeDraftTitle } from './draft-title-store';
 import { submittedDraftRoute } from './draft-pane-prefs-store';
 import type { ResolvedDraftPrefs } from './use-draft-pane-preferences';
 import { sendDraftWithWorktreeIntent } from './worktree-branch-model';
 
 const MAX_CACHED_SUBMIT_ENTRIES = 32;
-
-/** Covers the catalog refresh debounce, min-gap throttle and the post-commit refresh round-trip. */
-export const COMMITTED_FALLBACK_MASK_MS = STORE_REFRESH_MIN_GAP_MS * 5;
-
-const DEFAULT_FALLBACK_TITLE = 'Untitled session';
-const CORE_TITLE_MAX = 32;
-const ATTACHMENT_TAGS = 'file|attachment|document|image|video|pdf';
-// The core's `\b` is Unicode-aware: a tag name followed by any letter is not the tag.
-const TAG_END = '(?![\\p{L}\\p{N}_])';
-const ATTACHMENT_BLOCK = new RegExp(`<(${ATTACHMENT_TAGS})${TAG_END}[^>]*>[\\s\\S]*?<\\/\\1\\s*>`, 'giu');
-const ATTACHMENT_SELF_CLOSING = new RegExp(`<(?:${ATTACHMENT_TAGS})${TAG_END}[^>]*\\/>`, 'giu');
-const ATTACHMENT_UNTERMINATED = new RegExp(`<(?:${ATTACHMENT_TAGS})${TAG_END}[^>]*>[\\s\\S]*$`, 'iu');
-const MEDIA_MARKER = /\[(?:Image|Video|File)(?:\s*#?\d+)?(?::[^\]\r\n]*)?\]/gi;
-const REFERENCE_FILES = /^\s*reference files:/i;
-const UNUSABLE_TITLE = /^(?:untitled(?:\s+session)?|\[(?:image|video|file)\])$/i;
-const THINK_BLOCK = /<think>[\s\S]*?<\/think>\s*/gi;
-const TITLE_EDGES = /^["'`#*\s]+|["'`\s.]+$/g;
-const MEANINGFUL = /[\p{L}\p{N}]/u;
-const graphemeSegmenter =
-  typeof Intl !== 'undefined' && 'Segmenter' in Intl ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : null;
-
-function graphemes(text: string): string[] {
-  return graphemeSegmenter ? Array.from(graphemeSegmenter.segment(text), (part) => part.segment) : Array.from(text);
-}
-
-/** Mirror of the core's `prefix_within`: whole graphemes within `limit` UTF-16 units. */
-function prefixWithin(text: string, limit: number): string {
-  let head = '';
-  for (const piece of graphemes(text)) {
-    if (head.length + piece.length > limit) break;
-    head += piece;
-  }
-  return head;
-}
-
-/** Mirror of the core's `compact_with(value, 32)`. */
-function coreCompactTitle(value: string): string {
-  const line =
-    value
-      .replace(THINK_BLOCK, '')
-      .split('\n')
-      .map((entry) => entry.replace(/\r$/, '').trim().replace(TITLE_EDGES, ''))
-      .find((entry) => entry) || '';
-  const text = cleanSessionPreview(line, Math.max(CORE_TITLE_MAX * 4, 128));
-  if (!MEANINGFUL.test(text)) return '';
-  if (text.length <= CORE_TITLE_MAX) return text;
-  const clipped = prefixWithin(text, CORE_TITLE_MAX - 1);
-  const boundary = clipped.lastIndexOf(' ');
-  const head = boundary >= Math.floor(CORE_TITLE_MAX * 0.6) ? clipped.slice(0, boundary) : clipped;
-  return `${head.trimEnd()}…`;
-}
-
-/** Mirror of the core's `fallback_title_from_text`. */
-function coreFallbackTitle(raw: string): string {
-  if (!raw || REFERENCE_FILES.test(raw)) return '';
-  const prose = raw
-    .replace(ATTACHMENT_BLOCK, ' ')
-    .replace(ATTACHMENT_SELF_CLOSING, ' ')
-    .replace(ATTACHMENT_UNTERMINATED, ' ')
-    .replace(MEDIA_MARKER, ' ');
-  if (isSessionPreviewNoise(prose)) return '';
-  const title = coreCompactTitle(cleanSessionPreview(prose, 4_000));
-  return title.trim() && !UNUSABLE_TITLE.test(title.trim()) ? title : '';
-}
-
-/** Every title the core or this renderer may give the session from its first prompt, also as the catalog shows it. */
-export function fallbackTitlesFor(content: DesktopPromptContent, displayText = ''): string[] {
-  const core = [coreFallbackTitle(sessionMessageText(content)), coreFallbackTitle(displayText)].filter(Boolean);
-  const titles = [
-    promptTitle(content, displayText),
-    ...core.flatMap((title) => [title, normalizeSessionTitle(title, '')]),
-    DEFAULT_FALLBACK_TITLE,
-  ];
-  return [...new Set(titles.filter(Boolean))];
-}
-
-/** The expiry timer of a committed draft title; tests replace it. */
-export const committedMaskTimer = {
-  set: (callback: () => void, ms: number): unknown => setTimeout(callback, ms),
-  clear: (handle: unknown): void => clearTimeout(handle as ReturnType<typeof setTimeout>),
-};
 
 /** Drops insertion-oldest entries beyond the cap; `keep` is never evicted. */
 function evictOldest(map: Map<string, unknown>, keep?: string): void {
@@ -129,55 +40,6 @@ function cachedSubmit(cache: Map<string, SubmitFn>, key: string, make: SubmitFn)
   return fn;
 }
 
-/** Saves a draft's user title as the created session's name (`thread/name/set`),
- *  which the core keeps over its own titles from then on. While the save is in
- *  flight `pendingRenames` masks fallback pushes; once committed it stays active
- *  only against stale fallback rows until the catalog echoes the saved title
- *  (or a newer rename from another device). On failure it clears and refreshes. */
-function lockCreatedSessionTitle(
-  host: NonNullable<Window['mixdogDesktop']>,
-  sessionId: string,
-  title: string,
-  fallbackTitles: readonly string[],
-  pendingRenames?: MutableRefObject<Map<string, PendingSessionRename>>,
-  refreshSessions?: () => Promise<unknown>
-): void {
-  const pending: PendingSessionRename = { title, fallbackTitle: fallbackTitles[0], fallbackTitles };
-  pendingRenames?.current.set(sessionId, pending);
-  void Promise.resolve()
-    .then(async () => {
-      try {
-        await host.renameSession(sessionId, title);
-      } catch {
-        if (pendingRenames?.current.get(sessionId) === pending) {
-          pendingRenames.current.delete(sessionId);
-          try {
-            await refreshSessions?.();
-          } catch {
-            // Best-effort reprojection back to the core's actual title.
-          }
-        }
-        return;
-      }
-      if (!pendingRenames || pendingRenames.current.get(sessionId) === pending) {
-        pending.committed = true;
-        pending.committedUntil = Date.now() + COMMITTED_FALLBACK_MASK_MS;
-        const expiry = committedMaskTimer.set(() => {
-          if (pendingRenames?.current.get(sessionId) !== pending) return;
-          pendingRenames.current.delete(sessionId);
-          void refreshSessions?.().catch(() => undefined);
-        }, COMMITTED_FALLBACK_MASK_MS);
-        pending.cancelExpiry = () => committedMaskTimer.clear(expiry);
-        try {
-          await refreshSessions?.();
-        } catch {
-          // The persisted optimistic title remains authoritative if reconciliation is unavailable.
-        }
-      }
-    })
-    .catch(() => undefined);
-}
-
 export function useAppSubmitRouting({
   selectionRef,
   focusedLeafIdRef,
@@ -188,8 +50,8 @@ export function useAppSubmitRouting({
   clearNewTaskPreferences,
   setNewTaskDeferred,
   stageCreatedSession,
-  pendingRenames,
-  refreshSessions,
+  forgetDraftName,
+  freezeDraftName,
   activateSelection,
   promoteSelectionInLeaf,
   registerWorkspaceSelection,
@@ -204,8 +66,8 @@ export function useAppSubmitRouting({
   clearNewTaskPreferences(target?: NavigationSelection): void;
   setNewTaskDeferred(value: boolean): void;
   stageCreatedSession(session: DesktopSessionSummary): void;
-  pendingRenames?: MutableRefObject<Map<string, PendingSessionRename>>;
-  refreshSessions?(): Promise<unknown>;
+  forgetDraftName(draft: NavigationSelection): void;
+  freezeDraftName(draft: NavigationSelection, frozen: boolean): void;
   activateSelection(selection: NavigationSelection, title: string, replaceKey?: string): void;
   promoteSelectionInLeaf(leafId: string, selection: NavigationSelection, replaceKey?: string): void;
   registerWorkspaceSelection(selection: NavigationSelection, title: string, replaceKey?: string): void;
@@ -235,15 +97,11 @@ export function useAppSubmitRouting({
   // Drafts whose session is minted; their mapping is retired once the draft tab leaves every pane.
   const endedDrafts = useRef(new Set<string>());
   useEffect(() => {
-    const draftOpen = (draftKey: string) =>
-      paneLeavesRef.current.some((leaf) => leaf.tabs.some((tab) => navigationKey(tab) === draftKey));
     for (const draftKey of endedDrafts.current) {
-      if (draftOpen(draftKey)) continue;
+      if (paneLeavesRef.current.some((leaf) => leaf.tabs.some((tab) => navigationKey(tab) === draftKey))) continue;
       endedDrafts.current.delete(draftKey);
       draftSubmissions.current.delete(draftKey);
     }
-    // A closed draft takes its title with it once no creation is still in flight for it.
-    retainDraftTitles((draftKey) => draftOpen(draftKey) || draftSubmissions.current.has(draftKey));
   });
   // biome-ignore lint/correctness/useExhaustiveDependencies: refs and stable setters are read at call time; the listed callbacks are the only inputs that change the identity
   const submitFromRoute = useCallback(
@@ -270,8 +128,8 @@ export function useAppSubmitRouting({
         navigationKey(selectionRef.current) === draftKey;
       let startedSessionId = '';
       let accepted: unknown;
-      // The title the user gave the draft before sending: it names the session.
-      let draftTitle = '';
+      // The name the task starts with; renaming the draft waits until the send settles.
+      let sentTitle = '';
       const submittedProjectPath =
         routeSelection.kind === 'new' ? effectiveDraftProjectPath(draftPrefs?.projectPath || '') : '';
       if (routeSelection.kind === 'new') {
@@ -281,6 +139,8 @@ export function useAppSubmitRouting({
         // prompt joins that engine queue instead of minting a second session.
         if (draftSessionId) return await host.submitToSession(draftSessionId, content, options);
         const settleDraftSession = claimDraftSubmission(draftKey);
+        freezeDraftName(routeSelection, true);
+        sentTitle = resolvedDraftPrefsFor(draftPrefsKey).title || '';
         // The draft's "Worktree" choice rides with its first prompt; it is
         // given back when the task was not started, so a retry keeps it.
         try {
@@ -291,6 +151,7 @@ export function useAppSubmitRouting({
               ...(draftPrefs?.workflow?.id ? { workflowId: draftPrefs.workflow.id } : {}),
               ...(draftPrefs?.orchestrationMode ? { orchestrationMode: draftPrefs.orchestrationMode } : {}),
               ...(choice ? { worktree: choice } : {}),
+              ...(sentTitle ? { title: sentTitle } : {}),
             })
           )) ?? { accepted: false, sessionId: '', snapshot: null };
           accepted = result.accepted;
@@ -306,26 +167,16 @@ export function useAppSubmitRouting({
             seedCreatedSessionLane(startedSessionId, result.snapshot);
             // The composer of this draft hands its late chips to exactly this session.
             noteDraftPromotion(draftPrefsKey, startedSessionId);
-            draftTitle = takeDraftTitle(draftKey);
-            // A user title locks the session's name: the core's auto-titling never replaces it.
-            if (draftTitle) {
-              lockCreatedSessionTitle(
-                host,
-                startedSessionId,
-                draftTitle,
-                fallbackTitlesFor(content, options?.displayText || ''),
-                pendingRenames,
-                refreshSessions
-              );
-            }
+            // The name went to the task; the draft key may be reused (the "default" draft).
+            forgetDraftName(routeSelection);
           }
           if (result.accepted && draftStillSelected()) {
             clearNewTaskPreferences(routeSelection);
             setNewTaskDeferred(false);
           }
         } finally {
+          freezeDraftName(routeSelection, false);
           settleDraftSession(startedSessionId);
-          if (!startedSessionId && !draftRouteStillExists()) takeDraftTitle(draftKey);
         }
       } else if (routeSelection.kind === 'session') {
         accepted = await host.submitToSession(routeSelection.id, content, options);
@@ -336,7 +187,7 @@ export function useAppSubmitRouting({
         if (routeSelection.kind === 'new' && draftRouteStillExists()) {
           if (startedSessionId) {
             const preview = promptTitle(content, options?.displayText || '') || 'New task';
-            const title = draftTitle || preview;
+            const title = sentTitle || preview;
             const sessionSelection = { kind: 'session', id: startedSessionId } as const;
             const submittedAt = Number(options?.submittedAt);
             const activityAt = Number.isFinite(submittedAt) && submittedAt > 0 ? submittedAt : Date.now();
@@ -377,8 +228,9 @@ export function useAppSubmitRouting({
       clearNewTaskPreferences,
       effectiveDraftProjectPath,
       promoteSelectionInLeaf,
-      refreshSessions,
       registerWorkspaceSelection,
+      forgetDraftName,
+      freezeDraftName,
       resolvedDraftPrefsFor,
       stageCreatedSession,
     ]

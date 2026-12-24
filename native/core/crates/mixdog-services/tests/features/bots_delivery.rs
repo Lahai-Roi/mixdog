@@ -11,7 +11,7 @@ use mixdog_services::bots::delivery::env::{
     DeliveryConfig, HomeAgent, HomeDirectory, HomeThreads, LiveSlot, Presence, RetryTimer, RoomRelay, ThreadSnapshot, WakeFollow,
 };
 use mixdog_services::bots::delivery::home::{AgentHomeDelivery, TaskReport};
-use mixdog_services::bots::delivery::queue::{AddOptions, Handoffs, QUEUE_CAPS, RoutineResultQueue};
+use mixdog_services::bots::delivery::queue::{Handoffs, QUEUE_CAPS, RoutineResultQueue};
 use mixdog_services::bots::delivery::rows::message_id_of;
 use mixdog_services::bots::live::{LiveSurface, WakeOptions, WakeTurn};
 use mixdog_services::bots::state_json::StateJson;
@@ -362,7 +362,7 @@ async fn an_agent_message_needs_a_run_id_and_text() {
 #[tokio::test(start_paused = true)]
 async fn a_finished_task_report_posts_and_wakes_the_agent_once() {
     let r = rig();
-    assert_eq!(r.delivery.enqueue_task("critic", &report("t1", "done")).await.unwrap(), CRITIC);
+    assert_eq!(r.delivery.enqueue_task("critic", &report("t1", "done")).await.unwrap(), (CRITIC.to_owned(), true));
     r.quiesce(CRITIC).await;
     assert_eq!(r.posted(CRITIC), vec![message_id_of("t1")]);
     let wakes = r.wakes();
@@ -378,11 +378,11 @@ async fn a_finished_task_report_posts_and_wakes_the_agent_once() {
 #[tokio::test(start_paused = true)]
 async fn progress_lines_post_and_wake_nobody() {
     let r = rig();
-    for (n, status) in ["started", "working", "blocked"].into_iter().enumerate() {
+    for (n, status) in ["started", "blocked"].into_iter().enumerate() {
         r.delivery.enqueue_task("critic", &report(&format!("p{n}"), status)).await.unwrap();
     }
     r.quiesce(CRITIC).await;
-    assert_eq!(r.posted(CRITIC).len(), 3);
+    assert_eq!(r.posted(CRITIC).len(), 2);
     assert!(r.wakes().is_empty());
 }
 
@@ -463,6 +463,38 @@ async fn what_an_earlier_process_left_queued_is_drained_when_the_next_one_recove
     assert_eq!(r.posted(CRITIC), vec![message_id_of("r1")]);
 }
 
+/// What 1.5.8 left behind: a progress row it had posted but not dequeued, one still queued, and the watch of their send. Each row is in the chat once
+/// and wakes nobody, and the send's end follows once.
+#[tokio::test(start_paused = true)]
+async fn the_progress_rows_an_earlier_version_left_are_posted_once_and_the_sends_end_follows() {
+    let r = rig();
+    let progress = |run_id: &str| {
+        json!({
+            "runId": run_id, "kind": "agent-task", "taskSessionId": "sess_task_1", "title": "Task", "status": "working", "summary": "all done",
+            "text": "all done", "roundTrip": false, "at": T0,
+        })
+    };
+    let (posted, queued, end) = ("sess_task_1_progress_a1", "sess_task_1_progress_a2", "sess_task_1_a2_end");
+    let left = json!({
+        "homes": { CRITIC: [progress(posted), progress(queued)] },
+        "watches": { "w1": { "runId": "w1", "agentId": "critic", "homeSessionId": CRITIC, "taskSessionId": "sess_task_1", "title": "Task", "progressed": "a2" } },
+    });
+    std::fs::write(r.dir.path().join("routine-results.json"), left.to_string()).unwrap();
+    let row = json!({"role": "user", "content": "all done", "meta": {"transcript": {"messageId": message_id_of(posted)}}});
+    r.world.threads.lock().unwrap().insert(CRITIC.to_owned(), vec![row]);
+    assert_eq!(r.delivery.recover().await.unwrap(), vec![CRITIC.to_owned()]);
+    r.quiesce(CRITIC).await;
+    assert_eq!(r.posted(CRITIC), vec![message_id_of(posted), message_id_of(queued)]);
+    assert!(r.wakes().is_empty());
+
+    let ending = TaskReport { watch_id: "w1".to_owned(), ..report(end, "completed") };
+    assert!(r.delivery.enqueue_task("critic", &ending).await.unwrap().1);
+    assert!(!r.delivery.enqueue_task("critic", &ending).await.unwrap().1);
+    r.quiesce(CRITIC).await;
+    assert_eq!(r.posted(CRITIC), vec![message_id_of(posted), message_id_of(queued), message_id_of(end)]);
+    assert_eq!((r.queued(CRITIC).await, r.wakes().len()), (0, 1));
+}
+
 #[tokio::test(start_paused = true)]
 async fn rows_that_wake_nobody_are_posted_before_the_next_turn_takes_its_prompt() {
     let r = rig();
@@ -487,13 +519,13 @@ async fn a_task_report_of_a_run_still_queued_folds_its_sends_and_new_files_into_
     let r = rig();
     let first = json!({"kind": "agent-task", "runId": "t1", "sendId": "s1", "files": [{"path": "a", "id": "f1"}]});
     let second = json!({"kind": "agent-task", "runId": "t1", "sendId": "s2", "files": [{"path": "a"}, {"path": "b", "id": "f2"}]});
-    r.queue.add("home", first, AddOptions::default()).await.unwrap();
-    r.queue.add("home", second.clone(), AddOptions::default()).await.unwrap();
+    r.queue.add("home", first, Vec::new()).await.unwrap();
+    r.queue.add("home", second.clone(), Vec::new()).await.unwrap();
     let rows = r.queue.items("home").await.unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["sendIds"], json!(["s1", "s2"]));
     assert_eq!(rows[0]["files"], json!([{"path": "a", "id": "f1"}, {"path": "b"}]));
-    r.queue.add("home", second, AddOptions::default()).await.unwrap();
+    r.queue.add("home", second, Vec::new()).await.unwrap();
     assert_eq!(r.queue.items("home").await.unwrap(), rows, "a replayed send adds nothing");
 }
 
@@ -502,7 +534,7 @@ async fn a_round_trip_end_counts_per_target_and_a_send_outside_a_bot_turn_counts
     let r = rig();
     for (run_id, hop) in [("t1", 2), ("t2", 2), ("t3", 0)] {
         let item = json!({"kind": "agent-task", "runId": run_id, "roundTrip": true, "taskSessionId": "sess_a", "hop": hop});
-        r.queue.add("home", item, AddOptions::default()).await.unwrap();
+        r.queue.add("home", item, Vec::new()).await.unwrap();
     }
     let rounds: Vec<f64> = r.queue.items("home").await.unwrap().iter().map(|row| row["round"].as_f64().unwrap()).collect();
     assert_eq!(rounds, [1.0, 2.0, 0.0]);
@@ -512,25 +544,45 @@ async fn a_round_trip_end_counts_per_target_and_a_send_outside_a_bot_turn_counts
 async fn the_users_own_message_in_a_home_starts_its_round_trips_over() {
     let r = rig();
     let trip = |run_id: &str| json!({"kind": "agent-task", "runId": run_id, "roundTrip": true, "taskSessionId": "sess_a", "hop": 2});
-    r.queue.add("home", trip("t1"), AddOptions::default()).await.unwrap();
-    r.queue.add("home", trip("t2"), AddOptions::default()).await.unwrap();
+    r.queue.add("home", trip("t1"), Vec::new()).await.unwrap();
+    r.queue.add("home", trip("t2"), Vec::new()).await.unwrap();
     r.delivery.reset_rounds("home").await.unwrap();
-    r.queue.add("home", trip("t3"), AddOptions::default()).await.unwrap();
+    r.queue.add("home", trip("t3"), Vec::new()).await.unwrap();
     let rounds: Vec<f64> = r.queue.items("home").await.unwrap().iter().map(|row| row["round"].as_f64().unwrap()).collect();
     assert_eq!(rounds, [1.0, 2.0, 1.0]);
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_add_notes_the_progressed_turn_and_drops_the_named_watches_in_one_write() {
+async fn an_add_drops_only_the_named_watches_in_the_same_write() {
     let r = rig();
     for run_id in ["w1", "w2"] {
         let watch = json!({"runId": run_id, "agentId": "critic", "homeSessionId": "home", "taskSessionId": "sess_a", "title": "Task"});
         r.queue.watch(watch, Vec::new()).await.unwrap();
     }
     let item = json!({"kind": "agent-message", "runId": "x", "text": "hi"});
-    let options = AddOptions { progressed: Some(("w1".to_owned(), "turn1".to_owned())), unwatch: vec!["w2".to_owned()], ..AddOptions::default() };
-    r.queue.add("home", item, options).await.unwrap();
+    r.queue.add("home", item, vec!["w2".to_owned()]).await.unwrap();
     let watches = r.queue.watches().await.unwrap();
     assert_eq!(watches.len(), 1);
-    assert_eq!((watches[0]["runId"].as_str(), watches[0]["progressed"].as_str()), (Some("w1"), Some("turn1")));
+    assert_eq!(watches[0]["runId"], "w1");
+}
+
+/// A report that ends a send is queued only while that send's watch is stored, and consumes it in the same write: of two
+/// deliveries racing for one watch (the session's own report and its turn's end) exactly one is queued, and nothing after.
+#[tokio::test(start_paused = true)]
+async fn a_final_report_is_queued_once_while_its_watch_is_stored() {
+    let r = rig();
+    let watch = json!({"runId": "w1", "agentId": "critic", "homeSessionId": CRITIC, "taskSessionId": "sess_task_1", "title": "Task"});
+    r.queue.watch(watch, Vec::new()).await.unwrap();
+    let ending = |run_id: &str| TaskReport { watch_id: "w1".to_owned(), ..report(run_id, "completed") };
+    let (explicit, automatic) = (ending("sess_task_1_explicit_end"), ending("sess_task_1_turn_end"));
+    let (first, second) = tokio::join!(r.delivery.enqueue_task("critic", &explicit), r.delivery.enqueue_task("critic", &automatic));
+    let queued = [first.unwrap().1, second.unwrap().1];
+    assert_eq!(queued.iter().filter(|queued| **queued).count(), 1, "{queued:?}");
+    assert!(r.queue.watches().await.unwrap().is_empty(), "the queued one consumed the watch");
+    assert_eq!(r.delivery.enqueue_task("critic", &ending("sess_task_1_late_end")).await.unwrap(), (CRITIC.to_owned(), false));
+    assert_eq!(
+        r.delivery.enqueue_task("critic", &report("started", "started")).await.unwrap(),
+        (CRITIC.to_owned(), true),
+        "a report ending no send claims nothing"
+    );
 }

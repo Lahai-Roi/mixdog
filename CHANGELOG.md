@@ -5,6 +5,113 @@ the Unreleased section is empty, and stamps it with the released version.
 
 ## Unreleased
 
+## v1.5.9 - 2026-12-24
+
+This release lets you sign in to websites inside the app while an agent works, keeps chats and panels steady as content arrives, and opens large pages on phones in about a second.
+
+### New features
+
+- **Sign in inside the app** — Added signing in from the app’s browser panel when an agent asks: sign in on the page and press Done to continue, pick a saved account or enter one in the card, or finish from a phone or for a remotely connected PC (#680).
+- **Message list** — Added a list beside desktop chats showing your messages. Click one to jump, or press `Alt+Up`/`Alt+Down` (`Cmd+Option+Up`/`Cmd+Option+Down` on macOS) (#600).
+- **Name new tasks** — Added naming a New task before its first message, from the tab menu or header on desktop and phones (#671, #674, thanks @Lahai-Roi).
+- **Harness edits via Mixy** — Added support for asking Mixy to read and edit Harness configuration instructions, plus Mixy’s own instructions and persona (#673).
+- **Live model lists** — Added automatic model list refreshes so new models appear in open pickers without restarting.
+
+### Changes
+
+- Changed task sessions started by a bot to report back only once, after all background commands for that request finish (#640, #681).
+- Changed the to-do list to hold only the steps the current request needs, up to 12.
+- Changed picture, video, speech, and music creation to keep running when you send another message; the result appears in the chat when it’s done.
+- Changed large pages and visualizations on phones to show their beginning first while loading the rest (5 MB on 4 Mbps: ~0.5 s instead of 9 s).
+- Changed the phone app to open its saved page immediately, show the conversation before the chat list, and load fewer files for the first screen.
+- Changed the phone app to switch to a new version only when you tap Update, instead of reloading by itself.
+- Changed viewing your PC’s screen or built-in browser from a phone to stay current on slow connections and stop when you leave.
+- Changed approvals, typing, and Stop on phones to stay responsive while large files transfer.
+- Adjusted long replies, typing, switching chats, and dragging dividers to redraw less for a smoother screen.
+- Adjusted multi-agent runs to use less processor time and avoid redrawing whole long conversations or the agent and command lists every second.
+- Changed the chat status after 30 quiet seconds from “No new response” to “Still thinking”.
+- Adjusted tool-free replies to show only time and Copy. Also removed background frames from icon buttons in goal cards, phone pairing, server ports, and Studio.
+- Changed agents to ask first instead of using saved accounts on their own when Auto login is off.
+- Changed automatic Chrome import to no longer overwrite sign-ins you made in the app.
+- Changed PC access, which handles administrator prompts from a phone, so it can no longer be newly turned on. PCs that already have it on keep working.
+- Changed the Usage panel to list the account in use first (#686).
+- Changed phone connections that start over a relay server to switch automatically to a direct connection once available.
+- Changed Studio to count jobs that run at once for each provider: up to 10 on Dreamina, 8 on OpenAI, Gemini, xAI and NanoGPT, and 4 on others.
+- Changed bot chats to show copy, cancel, “Send now” and the time on one line under a message you sent, and removed the name of the sending device in every conversation.
+- Adjusted conversations to redraw only the lines that change while a reply arrives or a tool runs, so long conversations weigh less on the app.
+- Changed moving visualizations to draw apart from the app’s window, so typing beside one no longer stutters.
+
+### Bug fixes
+
+- Fixed chats, the sidebar, tab titles, file previews, Changes, and settings jumping as content arrived or panes resized.
+- Fixed undoing and then redoing in the file editor garbling a file after it reloaded from disk with different line endings.
+- Fixed text in the message box shaking up and down while typing Korean (#679).
+- Fixed OAuth usage stalling while filling in missing costs and showing outdated provider limits. Errors now show a message with Retry instead of staying stuck loading.
+- Fixed the PC going to sleep while work ran, and the taskbar not flashing when a background reply finished.
+- Fixed the built-in browser freezing the app on pages with endless console output, and crashing when closing a tab or popup (#672, #676).
+- Fixed the macOS title bar’s host selector sitting behind the window buttons (#677).
+- Fixed unfolded foldable phones staying in phone layout and losing the saved sidebar (#670).
+- Fixed duplicate notifications when a task finished a request from another session (#675).
+- Fixed progress messages written between tool calls on Claude Opus 5.5 and 5.6, as well as replies to messages sent while Mixdog was working, staying hidden instead of appearing in the conversation. They now appear during the turn, afterwards, when reopening the chat, and when copying a reply.
+- Fixed models repeatedly mentioning the automatic to-do list reminder in their replies.
+- Fixed external (ACP) agents hanging on a message sent at the end of a turn and closing tool cards without saving them (#670).
+- Fixed `gh` commands that comment, review, merge, or delete on GitHub bypassing approval checks, even when wrapped in quotes or escapes (#670).
+- Fixed saving and searching memories timing out while the local memory model was busy.
+- Fixed a chat name set during its first reply being overwritten by the automatic title (#670).
+- Fixed compaction applying an outdated summary after a new turn started, or failing on a very large message (#670).
+- Fixed switching to a fallback model stalling when one account was out of quota and another was signed out (#670).
+- Fixed cancelling a background command showing as confirmed before the command actually ended (#670).
+- Fixed MCP tool calls timing out on a busy PC even after the answer arrived.
+- Fixed goals stopping instead of advancing when a background command finished after an undo.
+- Fixed charts and diagrams appearing blank in Visualize tabs on phones, and pages embedded in a page showing “Unauthorized.”
+- Fixed an outdated phone app staying stuck on its loading screen.
+- Fixed returning to the phone app loading slowly or starting the connection over while catching up; it now fetches only the latest state and shows it much sooner.
+- Fixed the desktop app freezing briefly when the disk was slow.
+- Fixed “Waiting on agents” counting follow-ups as extra agents or lingering after a restart. Also fixed wrapping agent status labels and a flashing model picker scrollbar.
+- Fixed Antigravity filling the disk with a new session file each time its model list was read; leftovers are cleared in the background (#682).
+- Fixed ordinary models such as GPT-6-Luna and GPT-6.1-Terra missing from the OpenAI API model list once their Healthcare versions were released (#683).
+- Fixed the background process shutting down and interrupting every running task when the disk was full. If space runs out while saving, a file open in the editor or a visualization being restored now keeps its previous content instead of being damaged.
+- Fixed the “Mixdog needs to recover” window appearing while the app was working, when a page in Visualize was slow.
+- Fixed misaligned Cancel and Send now buttons under waiting messages. Also fixed the phone sidebar stuttering while closing.
+- Fixed a gap that could let saved passwords be read by a path outside the app.
+- Fixed Google refusing sign-in in the built-in browser.
+- Fixed some sign-ins being left out when importing from Chrome. After updating, press Import once.
+- Fixed saved sign-ins not being found for addresses starting with `www.`.
+- Fixed missing icons for sites such as Google, Naver, and Notion.
+- Fixed blank preview pictures of web pages and visualizations.
+- Fixed the first tap being ignored right after opening a side panel on Android.
+- Fixed “Cancel unconfirmed” staying after an agent was cancelled (#684).
+- Fixed mouse side buttons pressed outside the window switching chats.
+- Fixed hidden visualization pages using memory and PC resources; they now unload after about 10 seconds and return to the same spot with typed text kept.
+- Fixed an agent possibly not knowing about changed files in the repository when a new chat started.
+- Fixed tapping a notification in the iPhone app not opening its chat, and its Allow and Deny buttons doing nothing.
+- Fixed automatic compaction turning itself off during long tasks that read and search without editing files.
+- Fixed Usage estimating the value of 1% of a plan and its converted total far too low after a single small step; both are now calculated from the whole period’s use.
+- Fixed `mixdog exec` ending with the earlier reply instead of waiting for a background command to finish; the follow-up reply is now returned as the final answer.
+- Fixed Windows paths in replies (such as `C:\Users\me\.config`) losing backslashes or failing to open when clicked, including folders with spaces.
+- Fixed shared-folder addresses (such as `\\server\share`) in replies being contacted automatically; for safety, they now open only when clicked.
+- Fixed links, code, status, and changed-line counts being hard to read with a light skin on a dark theme. “New” and version labels on previews are now readable too.
+- Fixed warning and error notices lacking a background over skin pictures. In a light theme, skin pictures now appear on Windows 10, older Windows 11, macOS, and Linux too.
+- Fixed voice input in the Android app cutting off the end of a recording. Recording now starts the moment your finger touches the button so the first word is cut off less, music pauses while recording, and what you said so far is still transcribed if a call comes in or you leave the app.
+- Fixed long running commands above the message box wrapping onto two lines and running together in a narrow window or on phones; each command now stays on one line.
+- Fixed compaction dropping older content without writing a summary, especially for agents that had read many files.
+- Fixed the conversation shifting up and dropping back down right after sending a message or when a sub-agent’s report arrived during a reply.
+- Fixed an open Studio tab in the background making typing and clicking lag, and thumbnail creation holding original pictures in memory.
+- Fixed the terminal going blank after a graphics reset; it now keeps its text and continues working.
+- Fixed `Ctrl+W` and `Ctrl+Q` closing the conversation in view when session tabs are set to a single tab.
+- Fixed answers to question cards far up in a long conversation appearing late instead of right away.
+- Fixed agent hand-off lines appearing on the wrong row after sending a message while an agent was working.
+- Fixed Dreamina jobs failing when a finished picture’s download failed; they now fetch it again without a second charge, say why a job was refused, and cancel in batches.
+- Fixed the conversation dropping at once when a reply ends or is stopped, or when a bot goes on with another message.
+- Fixed tool lines disappearing and coming back, which made the conversation jump.
+- Fixed the count in tool lines shaking up and down each time a tool ran.
+- Fixed links, tables and code turning back into plain text for a moment while a reply arrives.
+- Fixed the app pausing for a moment when a conversation with a long reply opens.
+- Fixed a login page staying as it was after importing sign-ins from Chrome; it now opens again at the page you were going to.
+- Fixed terminals and commands not starting on Windows while PowerShell 7 from the Microsoft Store is already running (#689).
+- Fixed the Goal pausing when a message waiting behind a running turn was sent with “Send now” (#691).
+- Fixed a session staying idle instead of carrying on with its work after the agent it was waiting for finished (#688).
+
 ## v1.5.8 - 2026-12-20
 
 Mixdog’s improved agent harness lets you customize every harness prompt in Settings and reuses more cached text for a higher prompt cache hit rate.

@@ -26,7 +26,6 @@ pub(super) struct Carry<'a> {
     pub(super) config: Option<&'a RunConfig>,
     pub(super) clock: &'a Arc<dyn Clock>,
     pub(super) blobs: &'a Arc<dyn mixdog_agent::compact::blob_reads::BlobReads>,
-    pub(super) guards: &'a Arc<dyn TurnGuards>,
     /// The stored rows were rebound to a changed prefix and are written with the input.
     pub(super) rebound: bool,
     pub(super) rebind_owed: bool,
@@ -68,16 +67,15 @@ pub(super) async fn carry_turn(carry: Carry<'_>) -> Result<(Value, bool), RunOut
         config,
         clock,
         blobs,
-        guards,
         rebound,
         rebind_owed,
     } = carry;
     // `backfillFallbackSessionTitle` (`precommitUserTurn`, `ask-turn-execute.mjs`): a titleless session is named
     // from the earliest human turn of its history, else this turn's prompt (an injected turn never names it),
-    // before the first save.
+    // before the first save. The change is computed from the header the turn assembled on: a title the user gave since is kept.
     let prompt = typed_prompt(&input_body);
     if let Some(change) = mixdog_core_session::session::session_title::fallback_title_change(header, prior, prompt.as_ref(), clock.now_ms())
-        && port.save_header(change).await.is_err()
+        && port.save_fallback_title(change).await.is_err()
     {
         return Err(failed("the session's title could not be saved", Value::Null));
     }
@@ -136,11 +134,6 @@ pub(super) async fn carry_turn(carry: Carry<'_>) -> Result<(Value, bool), RunOut
     };
     if let Some(config) = config {
         stamp_outgoing_effort(&mut carried, config);
-    }
-    // Told means sent: the one point where the start reminder is on the outgoing message, built now or retained from the
-    // failed attempt. A retained message stored without it (an older build) leaves the ten-call reminder to fire.
-    if mixdog_core_run::run_host::guards::carries_todo_start(&carried) {
-        guards.note_creation_told();
     }
     if rebound {
         let mut sent = rejoined(stored_ids, prior);

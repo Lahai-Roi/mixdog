@@ -1,5 +1,6 @@
 //! What a released change tells clients: the notes it derives and the frames and cell they are published in.
 
+use super::super::transcript::transcript_rows::texts_unshown;
 use super::*;
 
 impl SessionActor {
@@ -34,7 +35,7 @@ impl SessionActor {
                             }
                             self.track_active_tool(update);
                             if let Some(merged) = self.acked.shown_for(update) {
-                                notes.push(item_completed(&self.id, row, &merged));
+                                notes.push(item_completed(&self.id, row, &merged, Vec::new()));
                             }
                         }
                     }
@@ -55,7 +56,13 @@ impl SessionActor {
                                 };
                                 notes.push(Note::new(
                                     "item/completed",
-                                    &ItemNotificationParams { thread_id: self.id.clone(), turn_id, item: (*merged).clone(), room_view: None },
+                                    &ItemNotificationParams {
+                                        thread_id: self.id.clone(),
+                                        turn_id,
+                                        item: (*merged).clone(),
+                                        room_view: None,
+                                        texts: Vec::new(),
+                                    },
                                 ));
                             }
                         }
@@ -65,7 +72,10 @@ impl SessionActor {
                                 ThreadItem::TurnEnd { meta, .. } => meta.turn_id.clone().unwrap_or_else(|| TurnId::from("")),
                                 _ => TurnId::from(""),
                             };
-                            notes.push(Note::new("item/completed", &ItemNotificationParams { thread_id: self.id.clone(), turn_id, item, room_view: None }));
+                            notes.push(Note::new(
+                                "item/completed",
+                                &ItemNotificationParams { thread_id: self.id.clone(), turn_id, item, room_view: None, texts: Vec::new() },
+                            ));
                         }
                         _ => continue,
                     }
@@ -81,10 +91,11 @@ impl SessionActor {
             && let Record::Item(row) = &**record
             && row.visible
         {
+            let mut texts = texts_unshown(row, display.iter_shown().filter_map(ShownRef::into_item));
             for shown in display.iter_shown() {
                 let ShownRef::Item(item, _) = shown else { continue };
                 let told = self.acked.window.iter().find(|held| held.item.id() == item.id()).map_or(item, |held| held.item.as_ref());
-                notes.push(item_completed(&self.id, row, told));
+                notes.push(item_completed(&self.id, row, told, std::mem::take(&mut texts)));
             }
         }
     }
@@ -157,7 +168,12 @@ impl SessionActor {
                 }
                 _ => {}
             },
-            Change::Section(section) => notes.push(self.section_note(section)),
+            Change::Section(section) => {
+                // A held start is told by the runtime's next note, whatever that one is of: the view then turns busy.
+                let figures = matches!(section, Section::Spinner(fields) if fields.keys().all(|key| LIVE_FIGURES.contains(&key.as_str())))
+                    && !self.runtime_held.load(SeqCst);
+                notes.push(Note { figures, ..self.section_note(section) });
+            }
             _ => {}
         }
     }
@@ -248,6 +264,11 @@ impl SessionActor {
             Effect::ItemAck(tx) | Effect::MarkAck(tx) => {
                 let _ = tx.send(Ok(()));
             }
+            // A stop that came while the request was being saved closes it: its card is never shown.
+            Effect::PublishApproval(request)
+                if mixdog_core_base::approvals::parse_id(&request.id)
+                    .and_then(|aid| self.book.open_request(aid))
+                    .is_some_and(|(turn, ask)| !self.asks_for(turn, ask)) => {}
             Effect::PublishApproval(request) => {
                 self.deps.server_requests.publish(request);
                 // `approveToolRequest` sets the spinner's `tool-approval` before `requestToolApproval` (turn.mjs:295-296): the
@@ -261,6 +282,7 @@ impl SessionActor {
                 self.publish_frame(flushed);
             }
             Effect::Resolved(aid, resolution) => {
+                self.hold_handover(aid, &resolution);
                 self.book.resolved(aid, &resolution);
                 self.deps.server_requests.resolved(&aid.request_id(), resolved_frame(&self.id, aid, &resolution));
             }
@@ -368,7 +390,7 @@ impl SessionActor {
         let structure_changed = structure_changed || !previews.is_empty();
         notes.extend(previews);
         let params = mixdog_app_protocol::v2::thread::ThreadFrameParams { thread_id: self.id.clone(), structure_changed };
-        notes.push(Note::new("thread/frame", &params));
+        notes.push(Note::new(FRAME_NOTE, &params));
     }
 
     /// The provisional cards whose streamed arguments changed since the last frame, each as its `item/started` with a bounded
@@ -376,7 +398,7 @@ impl SessionActor {
     /// own start is still in the outbox waits for it: told first, it would stand above the text released before it.
     pub(super) fn tool_args_shown(&mut self) -> Vec<Note> {
         let (live, told) = (&self.projected.live, &self.acked.live);
-        let changed = self.tool_args.take_changed(|item| provisional_card(live, item).is_some(), |item| provisional_card(told, item).is_some());
+        let changed = self.tool_args.take_changed(|item| provisional_card(live, item).is_some(), |item| previewed_card(live, told, item).is_some());
         changed
             .into_iter()
             .filter_map(|(item, preview)| {
@@ -385,7 +407,7 @@ impl SessionActor {
                 if let ThreadItem::ToolCall { input, .. } = &mut shown {
                     *input = preview;
                 }
-                let params = ItemNotificationParams { thread_id: self.id.clone(), turn_id: card.turn.clone(), item: shown, room_view: None };
+                let params = ItemNotificationParams { thread_id: self.id.clone(), turn_id: card.turn.clone(), item: shown, room_view: None, texts: Vec::new() };
                 Some(Note::new("item/started", &params))
             })
             .collect()
@@ -393,6 +415,7 @@ impl SessionActor {
 
     /// What a started call shows of its streaming arguments, for its card while it is a provisional one the session shows.
     pub(super) fn on_tool_args(&mut self, turn: &TurnId, item: mixdog_core_api::ids::ItemId, preview: Value) {
+        let item = self.projected.live.iter().find(|live| live.name.as_ref() == Some(&item)).map_or(item, |live| live.item.id().clone());
         if !self.active(turn) || provisional_card(&self.projected.live, &item).is_none() {
             return;
         }
@@ -411,7 +434,7 @@ impl SessionActor {
             items
                 .iter()
                 .map(|item| match self.tool_args.current(item.id()) {
-                    Some(preview) if provisional_card(&self.acked.live, item.id()).is_some() => {
+                    Some(preview) if previewed_card(&self.projected.live, &self.acked.live, item.id()).is_some() => {
                         let mut shown = (**item).clone();
                         if let ThreadItem::ToolCall { input, .. } = &mut shown {
                             *input = preview.clone();
@@ -441,22 +464,26 @@ impl SessionActor {
             .collect();
         self.seq += frames.len() as u64;
         let now = self.deps.clock.now_ms();
-        let streaming_only = !notes.is_empty() && notes.iter().all(|note| STREAMING_DELTAS.contains(&note.method));
+        let streaming_only = !notes.is_empty() && notes.iter().all(|note| note.figures || STREAMING_NOTES.contains(&note.method));
+        // The view shows the header's list row, and no frame tells of a header that moved: it is shown at once.
+        let header_shown = self.shown_row.as_ref().is_some_and(|(of, ..)| std::ptr::eq(of.as_ptr(), Arc::as_ptr(&self.acked.header)));
         if streaming_only
+            && header_shown
             && self.feed.defers()
             && self.deferred_frames + frames.len() <= VIEW_DEFER_FRAMES
-            && now.saturating_sub(self.view_built_ms) < VIEW_DEFER_MS
+            && (!self.feed.followed() || now.saturating_sub(self.view_built_ms) < VIEW_DEFER_MS)
         {
             self.deferred_frames += frames.len();
+            // Before the text is out: a client that read it finds it in the view it asks for next.
+            if notes.iter().any(|note| note.method != FRAME_NOTE) {
+                self.cell.view_behind.store(true, SeqCst);
+            }
             // The actor is the feed's only producer and assigns contiguous seqs.
             let _ = self.feed.publish_deferred(&frames);
         } else {
-            let view = Arc::new(self.view());
-            self.cell.view.store(view.clone());
+            let view = self.swap_view();
             // The actor is the feed's only producer and assigns contiguous seqs.
             let _ = self.feed.publish(&frames, Some(view));
-            self.deferred_frames = 0;
-            self.view_built_ms = now;
             // The history change is out: no frame of the new lineage is delivered by a grant of the old one.
             if let Some(cut) = self.rebase_cut.take() {
                 self.rebase_grants(cut);

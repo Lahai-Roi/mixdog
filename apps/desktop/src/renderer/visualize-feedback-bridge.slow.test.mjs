@@ -86,7 +86,13 @@ async function userEvent(node, event) {
   await act(async () => jsdomUtils.implForWrapper(node)._dispatch(impl));
 }
 const mouse = (type, init = {}) => new window.MouseEvent(type, { bubbles: true, cancelable: true, button: 0, ...init });
-const userClick = (node, init) => userEvent(node, mouse('click', init));
+const userClick = (node, init) => {
+  assert.ok(
+    node.matches('[data-trusted-click]'),
+    'a control that needs the user’s own click says so (touch-gestures.ts)'
+  );
+  return userEvent(node, mouse('click', init));
+};
 /** A trusted drag from one point to another (the click that follows included). */
 async function userDrag(node, [x1, y1], [x2, y2]) {
   await userEvent(node, mouse('pointerdown', { clientX: x1, clientY: y1 }));
@@ -239,6 +245,8 @@ test('a gesture main saw in that pane queues one choice directly; a burst after 
 });
 
 test('without a gesture the panel asks: only a trusted click on its own button queues the choice', async (t) => {
+  let now = Math.ceil(performance.now());
+  t.mock.method(performance, 'now', () => now);
   const { host, fromPage } = await mount(t, false);
   // The user is typing in the composer; the page proposes on its own.
   await fromPage(choice);
@@ -256,7 +264,7 @@ test('without a gesture the panel asks: only a trusted click on its own button q
 
   // A paired remote client has no gesture source at all: same bar, same rule.
   window.mixdogDesktop.visualizeConsumeGesture = undefined;
-  await new Promise((resolve) => setTimeout(resolve, VISUALIZE_PROPOSAL_MIN_INTERVAL_MS));
+  now += VISUALIZE_PROPOSAL_MIN_INTERVAL_MS;
   await fromPage({ ...choice, group: 'theme', choice: 'dark', label: 'Dark' });
   assert.match(bar(host).textContent, /Choose Dark\?/);
   await userClick(buttons(host)[0]);
@@ -264,6 +272,8 @@ test('without a gesture the panel asks: only a trusted click on its own button q
 });
 
 test('a proposal flood updates the bar at most once per interval, and Cancel resets the page marks', async (t) => {
+  let now = Math.ceil(performance.now());
+  t.mock.method(performance, 'now', () => now);
   const { host, fromPage, toPage } = await mount(t, false);
   await fromPage(choice);
   const before = toPage.length;
@@ -275,7 +285,7 @@ test('a proposal flood updates the bar at most once per interval, and Cancel res
   );
 
   // Past the interval the latest proposal replaces the bar.
-  await new Promise((resolve) => setTimeout(resolve, VISUALIZE_PROPOSAL_MIN_INTERVAL_MS));
+  now += VISUALIZE_PROPOSAL_MIN_INTERVAL_MS;
   await fromPage({ ...choice, choice: 'a', label: 'One column' });
   assert.match(bar(host).textContent, /One column/);
   assert.equal(host.querySelectorAll('.visualize-choice-confirm').length, 1, 'one bar per pane');

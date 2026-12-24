@@ -83,7 +83,7 @@ pub(super) fn spawn_acp_steering(
             return SteeringStep::Idle;
         };
         let stable_id = entry.queued_ids.first().map(|id| id.as_str().to_owned()).unwrap_or_else(|| qid.as_str().to_owned());
-        let Ok(armed) = permit.try_arm(vec![cancel.clone(), session.gone().clone()]) else {
+        let Ok(armed) = permit.try_arm(vec![cancel.clone(), session.gone().clone(), turn_end.clone()]) else {
             return SteeringStep::Idle;
         };
         if armed.journal_intent().await.is_err() {
@@ -208,6 +208,7 @@ pub(super) async fn run_inner(
         launched_rows,
         progress_rx,
         stop,
+        taken_over: reply.taken_over.clone(),
         pending_prompt_ack,
         send_now_cancelling: None,
         steering_fallback: false,
@@ -421,6 +422,7 @@ pub(super) struct TurnLoop {
     pub(super) launched_rows: tokio::sync::mpsc::UnboundedReceiver<LaunchedResult>,
     pub(super) progress_rx: Option<watch::Receiver<RunProgress>>,
     pub(super) stop: CancellationToken,
+    pub(super) taken_over: CancellationToken,
     pub(super) pending_prompt_ack: Option<PendingPromptAck>,
     pub(super) send_now_cancelling: Option<mixdog_core_api::ids::QueuedId>,
     pub(super) steering_fallback: bool,
@@ -437,6 +439,7 @@ impl TurnLoop {
     /// Cancels the prompt for the queued entry `qid`, which the outer loop then sends alone.
     pub(super) fn send_now(&mut self, reply: &mut Reply<'_>, qid: mixdog_core_api::ids::QueuedId) {
         self.send_now_cancelling = Some(qid);
+        self.taken_over.cancel();
         self.stop.cancel();
         let session = reply.session;
         reply.cancel_wait.send(session);

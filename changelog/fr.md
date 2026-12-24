@@ -5,6 +5,113 @@ la section Unreleased est vide, et l'estampille avec la version publiée.
 
 ## Unreleased
 
+## v1.5.9 - 2026-12-24
+
+Cette version vous permet de vous connecter aux sites web dans l’application pendant qu’un agent travaille, garde les discussions et les panneaux stables à l’arrivée du contenu et ouvre les grandes pages sur téléphone en une seconde environ.
+
+### Nouvelles fonctionnalités
+
+- **Connexion dans l’application** — Ajout de la connexion depuis le panneau navigateur de l’application lorsqu’un agent le demande : connectez-vous sur la page et appuyez sur « Terminé » pour continuer, choisissez un compte enregistré ou saisissez-le dans la carte, ou terminez depuis un téléphone ou pour un PC connecté à distance (#680).
+- **Liste des messages** — Ajout d’une liste de vos messages à côté des discussions sur ordinateur. Cliquez sur un message pour y accéder directement, ou appuyez sur `Alt+Up`/`Alt+Down` (`Cmd+Option+Up`/`Cmd+Option+Down` sur macOS) (#600).
+- **Nommer les nouvelles tâches** — Ajout de la possibilité de nommer une « Nouvelle tâche » avant son premier message, depuis le menu d’onglet ou l’en-tête sur ordinateur et téléphone (#671, #674, thanks @Lahai-Roi).
+- **Modification du harness via Mixy** — Ajout de la possibilité de demander à Mixy de lire et modifier les instructions de Configuration du harness, ainsi que les instructions et la personnalité de Mixy (#673).
+- **Listes de modèles en direct** — Ajout de l’actualisation automatique des listes de modèles afin que les nouveaux modèles apparaissent dans les sélecteurs ouverts sans redémarrer.
+
+### Modifications
+
+- Les sessions de tâches lancées par un bot ne renvoient plus leur résultat qu’une seule fois, une fois toutes les commandes en arrière-plan de cette demande terminées (#640, #681).
+- La liste de tâches ne contient désormais que les étapes nécessaires à la demande en cours, jusqu’à 12 au maximum.
+- La création d’images, de vidéos, de voix et de musique continue même lorsque vous envoyez un autre message ; le résultat s’affiche dans la discussion dès qu’il est prêt.
+- Sur téléphone, les grandes pages et les visualisations affichent d’abord leur début pendant que le reste se charge (5 Mo à 4 Mbit/s : ~0.5 s au lieu de 9 s).
+- L’application téléphone ouvre immédiatement sa page enregistrée, affiche la discussion avant la liste des discussions et charge moins de fichiers pour le premier écran.
+- L’application téléphone ne passe à une nouvelle version que lorsque vous appuyez sur « Mettre à jour », au lieu de se recharger toute seule.
+- L’affichage de l’écran du PC ou du navigateur intégré depuis un téléphone reste à jour sur les connexions lentes et s’arrête dès que vous quittez la vue.
+- Sur téléphone, les approbations, la saisie et « Arrêter » restent réactifs pendant le transfert de fichiers volumineux.
+- L’affichage se redessine moins souvent lors des réponses longues, de la saisie, du changement de discussion et du déplacement des séparateurs pour un rendu plus fluide.
+- Les exécutions multi-agents consomment moins de temps processeur et évitent de redessiner chaque seconde des discussions longues entières ou les listes d’agents et de commandes.
+- Après 30 secondes sans réponse, l’état de la discussion affiche désormais « Réflexion toujours en cours » au lieu de « Pas de nouvelle réponse ».
+- Les réponses sans outil n’affichent plus que l’heure et « Copier ». Les cadres d’arrière-plan des boutons d’icônes ont également été supprimés dans les cartes d’objectifs, l’appairage du téléphone, les ports du serveur et Studio.
+- Lorsque « Connexion automatique » est désactivée, les agents demandent d’abord au lieu d’utiliser seuls les comptes enregistrés.
+- L’importation automatique depuis Chrome n’écrase plus les connexions effectuées dans l’application.
+- « Accès au PC », qui gère les invites d’administrateur depuis un téléphone, ne peut plus être activé pour la première fois. Les PC sur lesquels il est déjà activé continuent de fonctionner.
+- Le panneau « Utilisation » affiche désormais le compte en cours d’utilisation en premier (#686).
+- Les connexions depuis un téléphone qui démarrent via un serveur relais basculent désormais automatiquement vers une connexion directe dès qu’elle est disponible.
+- Studio compte désormais les tâches simultanées par fournisseur : jusqu’à 10 sur Dreamina, 8 sur OpenAI, Gemini, xAI et NanoGPT, et 4 sur les autres.
+- Dans les discussions avec un bot, « Copier », « Annuler », « Envoyer maintenant » et l’heure tiennent désormais sur une seule ligne sous un message envoyé, et le nom de l’appareil émetteur n’apparaît plus dans aucune discussion.
+- Les discussions ne redessinent désormais que les lignes qui changent pendant l’arrivée d’une réponse ou l’exécution d’un outil, ce qui allège les longues discussions dans l’application.
+- Les visualisations animées sont désormais dessinées séparément de la fenêtre de l’application, afin que la saisie à côté ne saccade plus.
+
+### Corrections de bugs
+
+- Les discussions, la barre latérale, les titres d’onglets, les aperçus de fichiers, Modifications et les réglages sautaient à l’arrivée du contenu ou au redimensionnement des panneaux.
+- Dans l’éditeur de fichiers, annuler puis rétablir corrompait un fichier après son rechargement depuis le disque avec des fins de ligne différentes.
+- Le texte tremblait verticalement dans le champ de message lors de la saisie en coréen (#679).
+- L’utilisation OAuth se bloquait en complétant des coûts manquants et affichait des limites de fournisseur obsolètes. Les erreurs affichent désormais un message avec « Réessayer » au lieu de rester bloquées sur le chargement.
+- Le PC se mettait en veille pendant une tâche en cours et la barre des tâches ne clignotait pas à la fin d’une réponse en arrière-plan.
+- Le navigateur intégré figeait l’application sur les pages produisant une sortie console sans fin et la faisait planter à la fermeture d’un onglet ou d’une fenêtre contextuelle (#672, #676).
+- Dans la barre de titre macOS, le sélecteur d’hôte passait derrière les boutons de fenêtre (#677).
+- Les téléphones pliables dépliés restaient en disposition téléphone et perdaient la barre latérale enregistrée (#670).
+- Des notifications en double apparaissaient lorsqu’une tâche terminait une demande provenant d’une autre session (#675).
+- Les messages d’avancement rédigés entre les appels d’outils sur Claude Opus 5.5 et 5.6, ainsi que les réponses aux messages envoyés pendant que Mixdog travaillait, restaient masqués au lieu d’apparaître dans la discussion. Ils restent désormais visibles pendant le tour, après, à la réouverture de la discussion et lors de la copie d’une réponse.
+- Les modèles mentionnaient de façon répétée dans leurs réponses le rappel automatique concernant la liste de tâches pendant qu’ils travaillaient.
+- Les agents externes (ACP) se bloquaient sur un message envoyé en fin de tour et fermaient les cartes d’outils sans les enregistrer (#670).
+- Les commandes `gh` permettant de commenter, réviser, fusionner ou supprimer sur GitHub contournaient les contrôles d’approbation, même entourées de guillemets ou de caractères d’échappement (#670).
+- L’enregistrement et la recherche dans la mémoire expiraient lorsque le modèle de mémoire local était occupé.
+- Un nom de discussion défini pendant sa première réponse était écrasé par le titre automatique (#670).
+- Le compactage appliquait un résumé obsolète après le début d’un nouveau tour ou échouait sur un message très volumineux (#670).
+- Le passage à un modèle de secours se bloquait lorsqu’un compte n’avait plus de quota et qu’un autre était déconnecté (#670).
+- L’annulation d’une commande en arrière-plan apparaissait comme confirmée avant que la commande ne soit réellement terminée (#670).
+- Sur un PC chargé, les appels d’outils MCP expiraient même après réception de la réponse.
+- Les objectifs s’arrêtaient au lieu de progresser lorsqu’une commande en arrière-plan se terminait après une annulation.
+- Les graphiques et diagrammes apparaissaient vides dans les onglets « Visualiser » sur téléphone, et les pages intégrées dans une autre page affichaient « Unauthorized. ».
+- Une ancienne version de l’application téléphone restait bloquée sur son écran de chargement.
+- Le retour dans l’application téléphone chargeait lentement ou relançait la connexion pendant la mise à jour ; elle ne récupère désormais que le dernier état et l’affiche bien plus vite.
+- L’application de bureau se figeait brièvement lorsque le disque était lent.
+- « En attente d’agents » comptait les relances comme des agents supplémentaires ou persistait après un redémarrage. Les libellés d’état d’agent qui passaient à la ligne et la barre de défilement clignotante du sélecteur de modèle ont aussi été corrigés.
+- Antigravity remplissait le disque avec un nouveau fichier de session à chaque lecture de sa liste de modèles ; les fichiers restants sont nettoyés en arrière-plan (#682).
+- Des modèles courants tels que GPT-6-Luna et GPT-6.1-Terra manquaient dans la liste de modèles OpenAI API une fois leurs versions Healthcare publiées (#683).
+- Le processus en arrière-plan s’arrêtait et interrompait toutes les tâches en cours lorsque le disque était plein. Si l’espace vient à manquer pendant l’enregistrement, un fichier ouvert dans l’éditeur ou une visualisation en cours de restauration conserve son contenu précédent au lieu d’être endommagé.
+- La fenêtre « Récupération nécessaire » apparaissait alors que l’application fonctionnait normalement lorsqu’une page dans « Visualiser » était lente.
+- Les boutons « Annuler » et « Envoyer maintenant » étaient mal alignés sous les messages en attente. La barre latérale sur téléphone saccadait également à la fermeture.
+- Correction d’une faille qui pouvait permettre de lire des mots de passe enregistrés depuis un chemin extérieur à l’application.
+- Google refusait la connexion dans le navigateur intégré.
+- Certains identifiants étaient omis lors de l’importation depuis Chrome. Après la mise à jour, appuyez une fois sur « Importer ».
+- Les connexions enregistrées étaient introuvables pour les adresses commençant par `www.`.
+- Les icônes de sites tels que Google, Naver et Notion étaient manquantes.
+- Les images d’aperçu des pages web et des visualisations apparaissaient vides.
+- Sur Android, le premier appui juste après l’ouverture d’un panneau latéral était ignoré.
+- « Annulation non confirmée » restait affiché après l’annulation d’un agent (#684).
+- Les boutons latéraux de la souris pressés en dehors de la fenêtre changeaient de discussion.
+- Les pages de visualisation masquées consommaient de la mémoire et des ressources du PC ; elles se déchargent désormais après environ 10 secondes et reviennent au même endroit en conservant le texte saisi.
+- Un agent pouvait ignorer les fichiers modifiés dans le dépôt au démarrage d’une nouvelle discussion.
+- Dans l’application iPhone, appuyer sur une notification n’ouvrait pas sa discussion, et ses boutons « Autoriser » et « Refuser » ne faisaient rien.
+- Le compactage automatique se désactivait de lui-même lors de longues tâches de lecture et de recherche sans modification de fichiers.
+- Dans Utilisation, la valeur estimée de 1 % d’un forfait et le total converti qui en découle pouvaient être beaucoup trop bas après une petite étape isolée ; les deux reposent désormais sur l’utilisation de toute la période.
+- `mixdog exec` se terminait sur la réponse précédente au lieu d’attendre la fin d’une commande en arrière-plan ; la réponse suivante devient désormais la réponse finale.
+- Les chemins Windows dans les réponses (comme `C:\Users\me\.config`) perdaient des barres obliques inverses ou ne s’ouvraient pas au clic, y compris pour les dossiers contenant des espaces.
+- Par mesure de sécurité, les adresses de dossiers partagés (comme `\\server\share`) figurant dans les réponses ne sont plus contactées automatiquement ; elles ne s’ouvrent que lorsque vous cliquez dessus.
+- Avec un habillage clair sur un thème sombre, les liens, le code, l’état et les compteurs de lignes modifiées étaient difficiles à lire. Les étiquettes « Nouveau » et de version sur les aperçus sont désormais lisibles elles aussi.
+- Les avis d’avertissement et d’erreur manquaient d’un fond sur une image d’habillage. Avec un thème clair, l’image d’habillage apparaît désormais aussi sur Windows 10, les anciennes versions de Windows 11, macOS et Linux.
+- La dictée vocale dans l’application Android ne coupe plus la fin de l’enregistrement. L’enregistrement démarre désormais dès que le doigt touche le bouton afin que le premier mot soit moins souvent coupé, la musique se met en pause pendant l’enregistrement et, si un appel arrive ou que vous quittez l’application, ce qui a déjà été dit reste transcrit.
+- Dans une fenêtre étroite ou sur téléphone, la liste des commandes en cours au-dessus du champ de message renvoyait les commandes longues sur deux lignes jusqu’à coller les éléments voisins ; chaque commande tient désormais sur une seule ligne.
+- Lors du compactage d’une discussion, en particulier pour les agents ayant lu de nombreux fichiers, le contenu plus ancien pouvait disparaître sans qu’un résumé soit rédigé.
+- Juste après l’envoi d’un message, ou lorsqu’un rapport de sous-agent arrivait pendant la rédaction d’une réponse, la discussion montait puis redescendait.
+- Un onglet Studio ouvert en arrière-plan faisait ralentir la saisie et les clics, et la création de vignettes conservait les images d’origine en mémoire.
+- Le terminal devenait vide après une réinitialisation graphique ; il conserve désormais son texte et continue de fonctionner.
+- `Ctrl+W` et `Ctrl+Q` fermaient la discussion affichée lorsque les onglets de session étaient réglés sur « Onglet unique ».
+- Les réponses aux cartes de questions situées loin en haut d’une longue discussion apparaissaient avec du retard au lieu de s’afficher immédiatement.
+- Les lignes de passation entre agents apparaissaient au mauvais endroit après l’envoi d’un message pendant qu’un agent travaillait.
+- Les tâches Dreamina échouaient lorsque le téléchargement d’une image terminée échouait ; elles la récupèrent désormais à nouveau sans nouvelle facturation, indiquent pourquoi une tâche a été refusée et gèrent l’annulation par lot.
+- La discussion s’affaissait d’un coup lorsqu’une réponse se terminait ou était arrêtée, ou lorsqu’un bot enchaînait avec un autre message.
+- Les lignes d’outils disparaissaient puis réapparaissaient, faisant sauter la discussion.
+- Le compteur dans les lignes d’outils tremblait verticalement à chaque exécution d’un outil.
+- Les liens, tableaux et blocs de code redevenaient brièvement du texte brut pendant l’arrivée d’une réponse.
+- L’application marquait une courte pause à l’ouverture d’une discussion contenant une longue réponse.
+- Une page de connexion restait inchangée après l’importation des identifiants depuis Chrome ; elle rouvre désormais la page vers laquelle vous alliez.
+- Les terminaux et les commandes ne démarraient pas sous Windows lorsque PowerShell 7 du Microsoft Store était déjà en cours d’exécution (#689).
+- L’objectif se mettait en pause lorsqu’un message en attente était envoyé avec « Envoyer maintenant » pendant une tâche (#691).
+- Une session qui attendait un agent restait à l’arrêt au lieu de reprendre son travail une fois celui-ci terminé (#688).
+
 ## v1.5.8 - 2026-12-20
 
 Le harness d’agents amélioré de Mixdog permet de personnaliser tous ses prompts dans Réglages et réutilise davantage de texte en cache pour augmenter le taux de succès du cache de prompt.

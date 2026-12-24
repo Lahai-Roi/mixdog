@@ -10,6 +10,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useReducer,
   useRef,
@@ -65,6 +66,7 @@ import { showErrorToast } from './desktop-toasts';
 import { MixyEmptyState, useMixyFirstPane } from './mixy-first';
 import { isAgentChatSession } from './agent-chat-mode';
 import { agentHomeSessionId } from '../shared/core-src/runtime/agent/orchestrator/session/agent-home.mjs';
+import { catchUpClocks } from './use-clock';
 import { agentPoolStore } from './agent-activity-model';
 import type { AgentActivityNode } from './agent-activity-model';
 
@@ -341,6 +343,9 @@ function useAgentSessionExpansion(
     window.addEventListener(AGENT_GROUP_EXPANSION_EVENT, setAllExpanded);
     return () => window.removeEventListener(AGENT_GROUP_EXPANSION_EVENT, setAllExpanded);
   }, [allGroups, hiddenOwnerIds]);
+  // A fold moves what stands below it into sight.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the folds are the trigger
+  useLayoutEffect(catchUpClocks, [expandedSessionIds]);
   const autoOpened = useRef<Set<string>>(new Set());
   useEffect(() => {
     const waiting = new Set(

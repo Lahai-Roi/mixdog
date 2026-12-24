@@ -59,8 +59,13 @@ async function serve(next: () => Promise<any>, send: (frame: unknown) => Promise
   assert.equal((await next()).method, 'initialized');
   const resume = await next();
   assert.equal(resume.method, 'thread/resume');
+  await sendResumed(resume.id, send);
+}
+
+/** The answer to a thread resume: its snapshot and two items. */
+async function sendResumed(id: unknown, send: (frame: unknown) => Promise<void> | void): Promise<void> {
   await send({
-    id: resume.id,
+    id,
     result: { thread, subscription: { id: 'sub', mode: 'snapshot', epoch: 'e1', startSeq: 11 } },
   });
   await send({ method: 'thread/snapshot', params: { thread, items: [], state: { title: 'T' } }, feed: feed(10) });
@@ -474,16 +479,18 @@ test('initialize refusal preserves which side is out of date without retrying', 
       true,
       'the phone is offered approvals of conversations it has not opened, as a desktop window is'
     );
+    assert.equal(init.params.capabilities.sectionPatches, true, 'the phone folds a list told as its changed rows');
+    const serverVersion = reason === 'clientOutdated' ? '3.0.0' : '1.0.0';
     await far.send({
       id: init.id,
       error: {
         code: -32600,
         message: 'Version refused',
-        data: { reason, clientVersion: '2.0.0', serverVersion: reason === 'clientOutdated' ? '3.0.0' : '1.0.0' },
+        data: { reason, clientVersion: '2.0.0', serverVersion },
       },
     });
     await rejected;
-    assert.deepEqual(states, [{ state: 'connecting' }, { state: 'update-required', reason }]);
+    assert.deepEqual(states, [{ state: 'connecting' }, { state: 'update-required', reason, serverVersion }]);
   }
 });
 
@@ -619,32 +626,41 @@ const refusedSocket = (): RelaySocket => {
   return ws;
 };
 
-test('a wake before the first connection cuts the redial wait short', async () => {
+test('a wake before the first connection cuts the redial wait short', async (t) => {
   const identity = await generateRelayE2EEServerIdentity();
   const controller = new AbortController();
   let made = 0;
+  let waiting = false;
+  const redialed = signal((count: number) => count === 3);
   let link: { wake(): boolean } | undefined;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const pending = connectPhone({
     deviceId: 'dev',
     version: options.clientInfo.version,
     pairing: () => relayE2EEPairingMaterial(identity),
     socketUrl: () => 'wss://relay.invalid/d/dev',
     createSocket: () => {
-      made++;
+      redialed.hear(++made);
       return refusedSocket();
     },
     signal: controller.signal,
     random: () => 0.5,
     onConnection: () => undefined,
+    redialIn: () => {
+      waiting = true;
+    },
     linked: (l) => {
       link = l;
     },
   });
-  await new Promise((r) => setTimeout(r, 30));
+  while (!waiting) {
+    t.mock.timers.tick(1);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
   assert.equal(made, 2, 'the next dial is waiting out a backoff of hundreds of ms');
+  // The backoff never elapses by itself: only the wake can bring the third dial.
   link!.wake();
-  await new Promise((r) => setTimeout(r, 30));
-  assert.ok(made >= 3, 'the wake released the wait');
+  await redialed.happened;
   controller.abort();
   await assert.rejects(pending);
 });
@@ -653,6 +669,7 @@ test('each redial wait is announced with its length; an immediate retry is not',
   const identity = await generateRelayE2EEServerIdentity();
   const controller = new AbortController();
   const waits: number[] = [];
+  const announced = signal();
   let made = 0;
   const pending = connectPhone({
     deviceId: 'dev',
@@ -666,9 +683,12 @@ test('each redial wait is announced with its length; an immediate retry is not',
     signal: controller.signal,
     random: () => 0.5,
     onConnection: () => undefined,
-    redialIn: (ms) => waits.push(ms),
+    redialIn: (ms) => {
+      waits.push(ms);
+      announced.hear();
+    },
   });
-  await new Promise((r) => setTimeout(r, 30));
+  await announced.happened;
   assert.equal(made, 2, 'the first retry of the outage left at once');
   // createRedialSchedule: the second wait is drawn from [REDIAL_MIN_MS, 2 × REDIAL_MIN_MS]; random 0.5 is its middle.
   assert.deepEqual(waits, [750]);
@@ -1541,6 +1561,9 @@ test('link.wake({ recycle }) is quiet only when no call is in flight, matching r
         } else if (frame.method === 'thread/list') {
           callSent();
           return;
+        } else if (frame.method === 'thread/resume') {
+          // Anything else would end the leg as a failed restore, at times before the recycle does.
+          await sendResumed(frame.id, legs[1].send);
         } else if (frame.id !== undefined && frame.method !== 'initialized') {
           await legs[1].send({ id: frame.id, result: {} });
         }

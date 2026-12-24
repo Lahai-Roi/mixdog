@@ -60,4 +60,26 @@ impl mixdog_exthost::PaneFiles for WorkspacePaneFiles {
         let shown = mixdog_workspace::media_lease::PaneHold { pane: shown.pane, shown: shown.shown };
         self.0.visualize_pane_file(req, scope_of(scope), index, shown).await
     }
+
+    async fn page(
+        &self,
+        req: &CoreRequest,
+        scope: mixdog_exthost::PaneScope,
+        index: usize,
+        ask: mixdog_exthost::PageAsk,
+    ) -> Result<serde_json::Value, CoreError> {
+        let ask = mixdog_workspace::visualize_pane::PageAsk { known: ask.known, first: ask.first, ranges: ask.ranges };
+        self.0.visualize_pane_page(req, scope_of(scope), index, ask).await
+    }
+
+    async fn assets(
+        &self,
+        req: &CoreRequest,
+        scope: mixdog_exthost::PaneScope,
+        asks: Vec<mixdog_exthost::AssetAsk>,
+        room: u64,
+    ) -> Result<serde_json::Value, CoreError> {
+        let asks = asks.into_iter().map(|ask| mixdog_workspace::visualize_pane::AssetAsk { rel: ask.rel, most: ask.most, known: ask.known }).collect();
+        self.0.visualize_pane_assets(req, scope_of(scope), asks, room).await
+    }
 }

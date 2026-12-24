@@ -21,7 +21,15 @@ window.HTMLElement.prototype.scrollIntoView = () => {};
 
 const { default: React, act } = await import('react');
 const { createRoot } = await import('react-dom/client');
-const { handoffLinesAt, taskReportHidden, taskWaitEndedAt, taskWaitPromptAt } = await import('./agent-chat-place.ts');
+const {
+  handoffLinesAt,
+  handoffVariantAt,
+  taskReportHidden,
+  taskWaitEndedAt,
+  taskWaitPromptAt,
+  visitChangedHandoffVariants,
+} = await import('./agent-chat-place.ts');
+const { noteCarried } = await import('./list-carry.ts');
 const { AgentHandoffBlock, AgentTaskLine, HandoffQuestionsContext, TaskWaitStateContext } = await import(
   './agent-task-line.tsx'
 );
@@ -484,5 +492,37 @@ test('a task report going from its waiting line to its card eases between them i
     window.HTMLElement.prototype.getBoundingClientRect = own;
     await act(async () => root.unmount());
     host.remove();
+  }
+});
+
+test('the rows named between two lists are those whose variant changed, carried on or read anew', () => {
+  const wait = (key, sessionId) => ({
+    _tag: 'AssistantPart',
+    key,
+    turnKey: key,
+    item: { kind: 'notice', id: key, routine: { kind: 'task', sessionId, status: 'blocked' } },
+  });
+  const later = { ...reply, key: 'a2', item: { ...reply.item, id: 'a2' } };
+  const start = [wait('w1', B), round('r1', send('c1', A, 's1')), reply];
+  // The wait asked again hides the one above; the newer reply takes the line; an end changes neither.
+  const steps = [
+    [[...start, wait('w2', B)], [0]],
+    [[...start, wait('w2', B), later], [2, 4]],
+    [[...start, wait('w2', B), later, report(A, 's1')], []],
+  ];
+  for (const carriedOn of [true, false]) {
+    let before = [...start];
+    for (const [rows, expected] of steps) {
+      const after = [...rows];
+      if (carriedOn) noteCarried(after, before, before.length);
+      const named = [];
+      visitChangedHandoffVariants(before, after, (index) => named.push(index));
+      named.sort((a, b) => a - b);
+      assert.deepEqual(named, expected);
+      const same = (at) => handoffVariantAt(before, at) === handoffVariantAt(after, at);
+      const differ = after.flatMap((_, at) => (same(at) ? [] : [at]));
+      assert.deepEqual(named, differ);
+      before = after;
+    }
   }
 });

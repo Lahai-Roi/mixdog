@@ -647,9 +647,18 @@ test('TranscriptList marks entry and flow layout ready on a clamped 1.8px residu
   assert.equal(rowRectCalls.size, 5);
   assert.equal(streamingSelectorCalls.size, 5);
   assert.equal(pendingSelectorCalls.size, 5);
-  assert.ok([...rowRectCalls.values()].every((count) => count === 1), 'each row rect read once per readiness pass');
-  assert.ok([...streamingSelectorCalls.values()].every((count) => count === 1), 'streaming selector checked once per row');
-  assert.ok([...pendingSelectorCalls.values()].every((count) => count === 1), 'pending selector checked once per row');
+  assert.ok(
+    [...rowRectCalls.values()].every((count) => count === 1),
+    'each row rect read once per readiness pass'
+  );
+  assert.ok(
+    [...streamingSelectorCalls.values()].every((count) => count === 1),
+    'streaming selector checked once per row'
+  );
+  assert.ok(
+    [...pendingSelectorCalls.values()].every((count) => count === 1),
+    'pending selector checked once per row'
+  );
 });
 
 test('TranscriptList reading scroll reads live anchors before mutating minHeight, and MutationObserver skips fade-only style writes and readiness scans when ready', async (t) => {
@@ -679,7 +688,7 @@ test('TranscriptList reading scroll reads live anchors before mutating minHeight
       configurable: true,
       get: () => scrollTop,
       set: (value) => {
-        scrollTop = value;
+        scrollTop = Math.min(value, scrollHeight - 200);
       },
     },
   });

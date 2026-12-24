@@ -93,7 +93,7 @@ async fn a_plan_the_agent_tells_leaves_its_time_running_to_its_next_call() {
 async fn a_call_made_again_of_a_tool_still_running_is_out_of_the_agents_time_until_its_answer_is_sent() {
     let (world, tools) = handing_in(World::build(&[], |preset, _| preset.quirks.mcp_call_deadline = Some(Duration::from_secs(2))));
     let call = format!(r#"tool {SLOW} {{"step":1}}"#);
-    let first = tools.prompt(&world, &Surface::default(), &call).await;
+    let first = tools.prompt_past_the_deadline(&world, &Surface::default(), &call).await;
     assert!(completed_text(&first).contains("task_id: "), "the call goes on as a task: {first:?}");
 
     let (surface, clock) = (Surface::default(), Arc::new(std::sync::atomic::AtomicI64::new(0)));
@@ -242,6 +242,7 @@ async fn a_file_backed_tool_image_reaches_an_image_capable_agent_and_omits_for_a
             failures: None,
             repeat: Default::default(),
             cancel: CancellationToken::new(),
+            signal: None,
             slot: None,
             asks: None,
             limits: None,
@@ -335,7 +336,7 @@ async fn a_call_still_running_near_the_agents_deadline_goes_on_as_a_task_whose_e
     let (world, tools) = handing_in(World::build(&[], |preset, _| preset.quirks.mcp_call_deadline = Some(Duration::from_secs(2))));
     let surface = Surface::default();
     let call = format!(r#"tool {SLOW} {{"step":1}}"#);
-    let end = tools.prompt(&world, &surface, &call).await;
+    let end = tools.prompt_past_the_deadline(&world, &surface, &call).await;
     let told = completed_text(&end).strip_prefix("result:").expect("an answer that is no error").to_owned();
     let task = told.lines().find_map(|line| line.strip_prefix("task_id: ")).expect("the task").to_owned();
     assert_eq!(told, mixdog_acp::mcp::kept(SLOW, &task));
@@ -370,6 +371,46 @@ async fn a_call_still_running_near_the_agents_deadline_goes_on_as_a_task_whose_e
     assert!(got.ends_with(r#"slow ended with {"step":1}"#), "{got}");
 }
 
+/// A generation that outlasts the agent's deadline for it goes on as one task whoever asks for that first, the agent's deadline
+/// or, later, the tool's own wait: its end is delivered once, with its result, and a cancel of the task stops the generation.
+#[tokio::test]
+async fn a_generation_past_the_agents_deadline_is_one_task_with_one_notice_and_its_cancel_stops_it() {
+    for cancels in [false, true] {
+        let (world, tools) = handing_in(World::build(&[], |preset, _| preset.quirks.mcp_call_deadline = Some(Duration::from_secs(2))));
+        let call = r#"tool media {"action":"generate","kind":"image","prompt":"a red fox"}"#;
+        let end = tools.prompt_past_the_deadline(&world, &Surface::default(), call).await;
+        let told = completed_text(&end);
+        let task = told.lines().find_map(|line| line.strip_prefix("task_id: ")).unwrap_or_else(|| panic!("no task: {told}")).to_owned();
+        let (wait_over, stopped) = &tools.generation;
+        wait_over.cancel();
+        let again = tools.prompt(&world, &Surface::default(), call).await;
+        assert_eq!(completed_text(&again), format!("result:{}", mixdog_acp::mcp::kept_again("media", &task)));
+        if cancels {
+            tools.prompt(&world, &Surface::default(), &format!(r#"tool task {{"action":"cancel","task_id":"{task}"}}"#)).await;
+            within("the generation's stop", stopped.cancelled()).await;
+        } else {
+            tools.release.add_permits(1);
+        }
+        within("the task's end", tools.board.wait_terminal(&task)).await;
+        let listed = AgentTasks::list(&tools.board, &thread());
+        let [row] = listed.as_slice() else { panic!("one task: {listed:?}") };
+        assert_eq!((row.operation.as_str(), row.status.as_str()), ("media", if cancels { "cancelled" } else { "completed" }));
+        if !cancels {
+            within("the delivery", async {
+                while tools.delivered.0.lock().unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await;
+            let delivered = tools.delivered.0.lock().unwrap().clone();
+            let [(_, _, of, _, notification)] = delivered.as_slice() else { panic!("one notice: {delivered:?}") };
+            assert_eq!(of, &task);
+            assert!(notification.contains("media ended with "), "{notification}");
+            assert!(!stopped.is_cancelled(), "the generation was stopped");
+        }
+    }
+}
+
 /// When `ask_user` hits `mcp_call_deadline` and hands off to a background task, its provisional tool row carries
 /// `meta.backgroundPending: true` so the transcript keeps the question card open; once the background call finishes,
 /// `settle_detached_result` amends that exact provisional row id with the real result before releasing the call.
@@ -377,7 +418,7 @@ async fn a_call_still_running_near_the_agents_deadline_goes_on_as_a_task_whose_e
 async fn backgrounded_ask_user_marks_pending_and_settles_provisional_row_on_completion() {
     let (world, tools) = handing_in(World::build(&[], |preset, _| preset.quirks.mcp_call_deadline = Some(Duration::from_secs(2))));
     let surface = Surface::default();
-    let end = tools.prompt(&world, &surface, r#"tool ask_user {"question":"Push now?"}"#).await;
+    let end = tools.prompt_past_the_deadline(&world, &surface, r#"tool ask_user {"question":"Push now?"}"#).await;
     let told = completed_text(&end).strip_prefix("result:").expect("an answer that is no error").to_owned();
     let task = told.lines().find_map(|line| line.strip_prefix("task_id: ")).expect("the task").to_owned();
     assert_eq!(told, mixdog_acp::mcp::kept_user_input("ask_user", &task));
@@ -429,7 +470,7 @@ async fn backgrounded_ask_user_blocks_same_turn_followup_tools_and_cross_turn_ta
     let (world, tools) = handing_in(World::build(&[], |preset, _| preset.quirks.mcp_call_deadline = Some(Duration::from_secs(2))));
     let surface = Surface::default();
     let turn = r#"calls ask_user {"question":"Push now?"} ;; read {"path":"a.txt"} ;; task {"action":"cancel","task_id":"$TASK"}"#;
-    let end = tools.prompt(&world, &surface, turn).await;
+    let end = tools.prompt_past_the_deadline(&world, &surface, turn).await;
     let said = completed_text(&end);
     let listed = AgentTasks::list(&tools.board, &thread());
     let [task] = listed.as_slice() else { panic!("one ask_user task: {listed:?}") };
@@ -466,7 +507,7 @@ async fn a_call_gone_on_as_a_task_leaves_the_turns_later_calls_free_and_a_cancel
     let (world, tools) = handing_in(World::build(&[], |preset, _| preset.quirks.mcp_call_deadline = Some(Duration::from_secs(2))));
     let surface = Surface::default();
     let turn = format!(r#"calls {SLOW} {{}} ;; read {{"path":"a.txt"}} ;; task {{"action":"cancel","task_id":"$TASK"}}"#);
-    let end = tools.prompt(&world, &surface, &turn).await;
+    let end = tools.prompt_past_the_deadline(&world, &surface, &turn).await;
     let said = completed_text(&end);
     let listed = AgentTasks::list(&tools.board, &thread());
     let [task] = listed.as_slice() else { panic!("one task: {listed:?}") };
@@ -492,7 +533,7 @@ async fn a_call_gone_on_as_a_task_leaves_the_turns_later_calls_free_and_a_cancel
 #[tokio::test]
 async fn a_call_gone_on_as_a_task_keeps_the_images_of_its_result() {
     let (world, tools) = handing_in(World::build(&[], |preset, _| preset.quirks.mcp_call_deadline = Some(Duration::from_secs(2))));
-    let end = tools.prompt(&world, &Surface::default(), &format!(r#"tool {SLOW} {{"picture":true}}"#)).await;
+    let end = tools.prompt_past_the_deadline(&world, &Surface::default(), &format!(r#"tool {SLOW} {{"picture":true}}"#)).await;
     let task = completed_text(&end).lines().find_map(|line| line.strip_prefix("task_id: ")).expect("the task").to_owned();
     tools.release.add_permits(1);
     within("the call's end", tools.board.wait_terminal(&task)).await;
@@ -511,7 +552,7 @@ async fn a_call_gone_on_as_a_task_keeps_the_images_of_its_result() {
 #[tokio::test]
 async fn a_call_gone_on_as_a_task_that_ends_with_no_output_is_delivered_without_its_stored_form() {
     let (world, tools) = handing_in(World::build(&[], |preset, _| preset.quirks.mcp_call_deadline = Some(Duration::from_secs(2))));
-    let end = tools.prompt(&world, &Surface::default(), &format!(r#"tool {SLOW} {{"silent":true}}"#)).await;
+    let end = tools.prompt_past_the_deadline(&world, &Surface::default(), &format!(r#"tool {SLOW} {{"silent":true}}"#)).await;
     let task = completed_text(&end).lines().find_map(|line| line.strip_prefix("task_id: ")).expect("the task").to_owned();
     tools.release.add_permits(1);
     within("the call's end", tools.board.wait_terminal(&task)).await;

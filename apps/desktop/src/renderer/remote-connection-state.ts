@@ -152,6 +152,29 @@ export function isRemoteConnectionInterruptedError(error: unknown): boolean {
   return (error as { code?: unknown } | null)?.code === REMOTE_CONNECTION_INTERRUPTED_CODE;
 }
 
+/** What `ask` answers, asked again once the connection is back each time it is lost under it; `signal` ends the wait. */
+export async function onceConnected<T>(ask: () => Promise<T>, signal: AbortSignal): Promise<T> {
+  for (;;) {
+    try {
+      return await ask();
+    } catch (error) {
+      if (!isRemoteConnectionInterruptedError(error)) throw error;
+    }
+    // A newer connection may have synced before the interruption surfaced.
+    if (currentRemoteConnectionState() !== 'connected' && !signal.aborted)
+      await new Promise<void>((resolve) => {
+        const settle = (): void => {
+          window.removeEventListener(REMOTE_CONNECTION_READY_EVENT, settle);
+          signal.removeEventListener('abort', settle);
+          resolve();
+        };
+        window.addEventListener(REMOTE_CONNECTION_READY_EVENT, settle);
+        signal.addEventListener('abort', settle);
+      });
+    signal.throwIfAborted();
+  }
+}
+
 export function shouldRunRemoteHeartbeat(visibilityState: DocumentVisibilityState): boolean {
   return visibilityState === 'visible';
 }
@@ -180,6 +203,17 @@ export function setRemoteConnectionState(state: RemoteConnectionState): void {
   window.dispatchEvent(new window.Event(REMOTE_CONNECTION_STATE_EVENT));
 }
 
+/** The session goes on without a relay leg while its next is dialed (`lost`), or is carried again: the state stays as it is, but
+ *  the link to the PC is down meanwhile. */
+export function markRemoteLegLost(lost: boolean): void {
+  if (typeof document === 'undefined' || typeof window === 'undefined') return;
+  const data = document.documentElement.dataset;
+  if ((data.mixdogRemoteLeg === 'lost') === lost) return;
+  if (lost) data.mixdogRemoteLeg = 'lost';
+  else delete data.mixdogRemoteLeg;
+  window.dispatchEvent(new window.Event(REMOTE_CONNECTION_STATE_EVENT));
+}
+
 export function clearRemoteConnectionState(): void {
   if (typeof document === 'undefined' || typeof window === 'undefined') return;
   if (currentRemoteConnectionState() === null && !document.documentElement.dataset.mixdogRemotePhase) return;
@@ -188,6 +222,7 @@ export function clearRemoteConnectionState(): void {
   delete document.documentElement.dataset.mixdogRemoteError;
   delete document.documentElement.dataset.mixdogRemoteDesktop;
   delete document.documentElement.dataset.mixdogRemoteSync;
+  delete document.documentElement.dataset.mixdogRemoteLeg;
   delete document.documentElement.dataset.mixdogRemoteRedialAt;
   window.dispatchEvent(new window.Event(REMOTE_CONNECTION_STATE_EVENT));
 }
@@ -217,13 +252,15 @@ export function markRemoteApprovalReason(reason: 'no-token' | 'no-key' | 'not-in
 }
 
 /** Whether the link to the PC is down — the only thing the calm "Connecting…"
- *  indicator counts toward. Every redial ('connecting', 'reconnecting') is;
- *  a view sync on a socket that is up is not — the transcript on screen stays
- *  readable — until that sync has failed. A cold boot has nothing on screen
- *  yet, so its sync counts too. */
+ *  indicator counts toward. Every redial ('connecting', 'reconnecting', a
+ *  session's next leg) is; a view sync on a socket that is up is not — the
+ *  transcript on screen stays readable — until that sync has failed. A cold
+ *  boot has nothing on screen yet, so its sync counts too. */
 export function isRemoteConnectionOutage(boot: boolean): boolean {
   const state = currentRemoteConnectionState();
+  if (state === null) return false;
   if (state === 'reconnecting' || state === 'connecting') return true;
+  if (document.documentElement.dataset.mixdogRemoteLeg === 'lost') return true;
   if (state === 'syncing') return boot || document.documentElement.dataset.mixdogRemoteSync === 'failed';
   return false;
 }
@@ -256,4 +293,28 @@ export function subscribeRemoteConnectionState(listener: () => void): () => void
   const target = window;
   target.addEventListener(REMOTE_CONNECTION_STATE_EVENT, listener);
   return () => target.removeEventListener(REMOTE_CONNECTION_STATE_EVENT, listener);
+}
+
+/** Calls `listener` when what failed for want of the PC can be asked again: the link is up after an outage (a resumed session
+ *  dispatches no ready event), or the page is shown again with the link up (its timers ran out while it was frozen). */
+export function subscribeRemoteReturn(listener: () => void): () => void {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return () => {};
+  const page = document;
+  const linkUp = (): boolean => currentRemoteConnectionState() === 'connected' && !isRemoteConnectionOutage(false);
+  let down = !linkUp();
+  const stateChanged = (): void => {
+    if (isRemoteConnectionOutage(false)) down = true;
+    if (!down || !linkUp()) return;
+    down = false;
+    listener();
+  };
+  const shown = (): void => {
+    if (page.visibilityState === 'visible' && linkUp()) listener();
+  };
+  const unsubscribe = subscribeRemoteConnectionState(stateChanged);
+  page.addEventListener('visibilitychange', shown);
+  return () => {
+    unsubscribe();
+    page.removeEventListener('visibilitychange', shown);
+  };
 }

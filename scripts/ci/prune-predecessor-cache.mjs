@@ -26,6 +26,7 @@ const HEX_HASH = '[0-9a-f]{16,}';
 export const CACHE_FAMILIES = [
   // release-gate.yml
   /^(computer-cargo-(?:Linux|macOS|Windows)-)/i,
+  /^(computer-exe-(?:Linux|macOS|Windows)-)/i,
   /^(desktop-out-v8-)/i,
   /^(electron-(?:Linux|macOS|Windows)-(?:X64|ARM64)-)/i,
   /^(main-native-cargo-(?:Linux|macOS|Windows)-(?:X64|ARM64)-)/i,
@@ -41,6 +42,7 @@ export const CACHE_FAMILIES = [
   /^(mixdogd-dev-(?:linux|macos|windows)-(?:X64|ARM64)-nonshipping-)/i,
   /^(mixdogd-deps-(?:linux|macos|windows)-(?:X64|ARM64)-)/i,
   /^(core-clippy-(?:linux|macos|windows)-(?:X64|ARM64)-)/i,
+  /^(core-lint-units-(?:linux|macos|windows)-(?:X64|ARM64)-)/i,
   /^(mixdogd-release-(?:linux|macos|windows)-(?:X64|ARM64)-shipping-)/i,
   /^(core-release-(?:linux|macos|windows)-(?:X64|ARM64)-(?:shipping|nolto)-)/i,
   // dependency-audit.yml
@@ -50,7 +52,7 @@ export const CACHE_FAMILIES = [
   // graph-release.yml
   /^(graph-cargo-(?:Linux|macOS|Windows)-(?:X64|ARM64)-)/i,
   /^(graph-deps-v1-(?:darwin|linux|win32)-(?:x64|arm64)-)/i,
-  // desktop-package.yml (small compiled native helpers + Windows TrustedSigning module)
+  // desktop-package.yml (small compiled native helpers, the Intel node_modules + Windows TrustedSigning module)
   new RegExp(`^(desktop-browser-import-v1-(?:x64|arm64)-.+)-${HEX_HASH}$`, 'i'),
   new RegExp(`^(desktop-secure-desktop-v1-(?:x64|arm64)-.+)-${HEX_HASH}-signer-[0-9a-f]+$`, 'i'),
   new RegExp(`^(desktop-window-library-v2-(?:x64|arm64)-.+)-${HEX_HASH}$`, 'i'),
@@ -59,7 +61,15 @@ export const CACHE_FAMILIES = [
     'i'
   ),
   new RegExp(`^(desktop-computer-native-v1-(?:darwin|win32|linux)-(?:x64|arm64)-.+)-rust[^-]+-${HEX_HASH}$`, 'i'),
+  new RegExp(
+    `^(desktop-node-modules-v1-.+-(?:darwin|win32|linux)-(?:x64|arm64))-(?:dependency-lock-v\\d+-)?${HEX_HASH}$`,
+    'i'
+  ),
   /^(trusted-signing-module-v1-)/i,
+  // release.yml (stage-relay)
+  /^(relay-web-precompress-v1-)/i,
+  // mobile-android.yml
+  /^(gradle-android-v1-(?:Linux|macOS|Windows)-)/i,
   // .github/actions/office-runtime/action.yml (Linux .deb cache used by linux-desktop-verify.yml)
   /^(office-debs-v1-(?:X64|ARM64)-)/i,
 ];

@@ -2,7 +2,7 @@
 
 use super::*;
 
-pub(super) const MAX_PLAN_ITEMS: usize = 50;
+pub(super) const MAX_PLAN_ITEMS: usize = mixdog_tools::state::todo::MAX_MIRRORED_ITEMS;
 
 pub(super) const MAX_PLAN_ITEM_CHARS: usize = 200;
 
@@ -183,7 +183,7 @@ impl Reply<'_> {
             self.commit_assistant(surface.as_ref(), item, &text, vec![(id.clone(), name, arguments)]).await?;
             self.mark(CallMark::ToolCall).await;
             if !self.calls_open() {
-                self.seal_appended();
+                self.batch_opened();
             }
             self.order.push(agent_id.clone());
             self.calls.insert(agent_id.clone(), Call { id, tool, closed: false, opened_as_media, edit_credited: false });
@@ -265,7 +265,6 @@ impl Reply<'_> {
     pub(super) async fn close_call(&mut self, surface: &dyn TurnSurface, agent_id: &str, instead: Option<(&str, bool)>) -> Result<(), RunError> {
         let (call_id, failed, pictures, prompt_aspect, fallback_text, diff, is_edit) = {
             let Some(call) = self.calls.get_mut(agent_id) else { return Ok(()) };
-            call.closed = true;
             // Embed `picture_result` directly on this call only when its assistant card was opened as `media`;
             // otherwise let `show_pictures` emit a standalone `media` artifact card once.
             let embed_media = instead.is_none() && call.opened_as_media && call.tool.status != "failed";
@@ -296,6 +295,9 @@ impl Reply<'_> {
         let row = rows::tool_result(new_item_id(), &call_id, result, failed, diff.clone());
         self.result_told(diff);
         surface.commit(row).await?;
+        if let Some(call) = self.calls.get_mut(agent_id) {
+            call.closed = true;
+        }
         self.show_late_pictures(agent_id, rest, &prompt, aspect.as_deref()).await
     }
 
@@ -327,7 +329,7 @@ impl Reply<'_> {
                     mixdog_rt::carry_task_locals(async move {
                         let outcome = tokio::select! {
                             biased;
-                            outcome = calls.call_by(call, None) => Some(outcome),
+                            outcome = calls.mirror_plan(call) => Some(outcome),
                             () = gone.cancelled() => None,
                             () = stop.cancelled() => None,
                         };

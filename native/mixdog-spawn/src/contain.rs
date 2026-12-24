@@ -197,7 +197,6 @@ mod imp {
         /// handle names the job this process itself runs in.
         job: RwLock<HANDLE>,
         breakaway_ok: bool,
-        no_child_processes: bool,
         watch: Option<(usize, Arc<Notify>)>,
         /// Process handles captured immediately before `TerminateJobObject`. Windows zeroes `ActiveProcesses` before
         /// closing terminated processes' handle tables and locks, so the job is not treated as empty until every
@@ -237,20 +236,7 @@ mod imp {
                 return Err(error);
             }
             let watch = associate_port(job);
-            Ok(Self {
-                job: RwLock::new(job),
-                breakaway_ok,
-                no_child_processes,
-                watch,
-                terminating: Mutex::new(Vec::new()),
-                unverified_kill: AtomicBool::new(false),
-            })
-        }
-
-        /// Replaces this job, which refused its first process, with an empty one of the same limits.
-        pub(crate) fn renew(&mut self) -> io::Result<HANDLE> {
-            *self = Self::create(self.breakaway_ok, self.no_child_processes)?;
-            Ok(self.job())
+            Ok(Self { job: RwLock::new(job), breakaway_ok, watch, terminating: Mutex::new(Vec::new()), unverified_kill: AtomicBool::new(false) })
         }
 
         fn handle(&self) -> RwLockReadGuard<'_, HANDLE> {
@@ -782,10 +768,17 @@ mod tests {
     /// The gentle stop is SIGTERM and a child that ignores it lives; the forced one is SIGKILL.
     #[test]
     fn terminate_is_sigterm_and_kill_is_sigkill() {
-        let mut child = std::process::Command::new("sh").args(["-c", "trap '' TERM; while :; do sleep 1; done"]).process_group(0).spawn().unwrap();
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "trap '' TERM; echo trapped; while :; do sleep 1; done"])
+            .process_group(0)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
         let containment = Containment::create(false, false).unwrap();
         containment.adopt(child.id());
-        std::thread::sleep(Duration::from_millis(300));
+        let mut said = String::new();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(child.stdout.as_mut().unwrap()), &mut said).unwrap();
+        assert_eq!(said, "trapped\n");
         containment.terminate();
         std::thread::sleep(Duration::from_millis(300));
         assert!(child.try_wait().unwrap().is_none(), "a child that ignores SIGTERM is still there");

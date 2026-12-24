@@ -105,6 +105,7 @@ function shapeOf(row: TranscriptRowModel, text: string): string {
   switch (row._tag) {
     case 'TurnGap':
     case 'Thinking':
+    case 'BandRest':
       return row._tag;
     case 'UserMessage': {
       let lines = 1;
@@ -156,6 +157,7 @@ export function deterministicRowBasePrior(
 ): number | null {
   if (!row || surface !== 'coding') return null;
   if (row._tag === 'Thinking') return TRANSCRIPT_THINKING_ROW_PX;
+  if (row._tag === 'BandRest') return TRANSCRIPT_BAND_LEAD_PX;
   if (row._tag === 'AssistantPart' && row.live === true) return TRANSCRIPT_LIVE_ASSISTANT_ROW_PX;
   if (row._tag === 'ToolActivity') return TRANSCRIPT_COLLAPSED_TOOL_ROW_PX;
   return null;
@@ -171,6 +173,7 @@ export function transcriptRowInitialPrior(
   const base = deterministicRowBasePrior(row, surface);
   if (base === null || !row) return null;
   const before = index > 0 ? rows[index - 1] : undefined;
+  if (row._tag === 'BandRest') return base + (before?.key === row.under ? 0 : TRANSCRIPT_THINKING_ROW_PX);
   const previous = before?._tag;
   const leadsBand = previous === 'AssistantPart' || previous === 'ToolActivity';
   const partAbove = previous === 'AssistantPart' || previous === 'ToolActivity' || previous === 'Error';

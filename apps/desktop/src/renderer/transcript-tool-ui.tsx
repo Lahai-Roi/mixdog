@@ -29,6 +29,7 @@ import React, {
   useSyncExternalStore,
   type ReactNode,
 } from 'react';
+import type { LiveShellOutput } from './desktop-snapshot-store';
 import type { TranscriptItem } from './desktop-types';
 import { BrowserPeekLine, SavedSignInLines, browserOpenedPage } from './browser-peek-line';
 import {
@@ -52,6 +53,7 @@ import {
   type ToolActivityTerminalRun,
 } from './transcript-tool-core';
 import { t } from './i18n';
+import { registerIdleReclaim } from './idle-reclaim';
 import { localizeToolHeaderFailure } from './transcript-tool-result';
 import { preloadMarkdownBody } from './markdown-body-loader';
 import { LocalPathMention, openWebLinkInSystemBrowser, webLinkMenu } from './MarkdownLink';
@@ -163,6 +165,33 @@ function toolActivityDisclosureKey(items: readonly TranscriptItem[], scope: stri
   return id ? `${scope}:${viewKey}:tool-activity:${id}` : '';
 }
 
+/** Conversations on screen or kept mounted, by how many views hold them, and those the last view has left since the last
+ *  idle reclaim. A new visit starts from the defaults anyway, so what a left one opened is kept for nothing. */
+const disclosureHolders = new Map<string, number>();
+const leftDisclosureScopes = new Set<string>();
+
+export function holdToolDisclosureScope(scope: string): () => void {
+  disclosureHolders.set(scope, (disclosureHolders.get(scope) ?? 0) + 1);
+  leftDisclosureScopes.delete(scope);
+  return () => {
+    const left = (disclosureHolders.get(scope) ?? 1) - 1;
+    if (left > 0) disclosureHolders.set(scope, left);
+    else {
+      disclosureHolders.delete(scope);
+      leftDisclosureScopes.add(scope);
+    }
+  };
+}
+
+registerIdleReclaim(() => {
+  for (const scope of leftDisclosureScopes) resetToolDisclosureScope(scope);
+  leftDisclosureScopes.clear();
+});
+
+export function toolDisclosureCount(): number {
+  return toolDisclosureStates.size;
+}
+
 /** Open state remembered per disclosure key across virtualized remounts. The
  *  transcript row's ResizeObserver picks up the height a flip changes.
  *  `chosen` is false while the row only follows `defaultOpen`. */
@@ -257,9 +286,11 @@ interface ToolActivityGroupProps {
   disclosureScope?: string;
   /** The turn the group belongs to; scopes what is asked once per task. */
   turnKey?: string;
-  /** Live trailing output reported by the currently running shell call. */
-  liveOutput?: string;
+  /** Live trailing output reported by the currently running shell call: its row alone hears it. */
+  liveOutput?: LiveShellOutput;
 }
+
+const NO_OUTPUT: LiveShellOutput = { get: () => '', subscribe: () => () => undefined };
 
 function foldCarriageReturns(line: string): string {
   if (!line.includes('\r')) return line;
@@ -287,7 +318,7 @@ export function liveTailLines(text: string | undefined, maxLines = 5): string {
 function sameToolActivityGroupProps(previous: ToolActivityGroupProps, next: ToolActivityGroupProps): boolean {
   if ((previous.disclosureScope ?? '') !== (next.disclosureScope ?? '')) return false;
   if ((previous.turnKey ?? '') !== (next.turnKey ?? '')) return false;
-  if ((previous.liveOutput ?? '') !== (next.liveOutput ?? '')) return false;
+  if (previous.liveOutput !== next.liveOutput) return false;
   if (previous.items === next.items) return true;
   return (
     previous.items.length === next.items.length && previous.items.every((item, index) => item === next.items[index])
@@ -300,33 +331,6 @@ function toolItemStartedAt(item: TranscriptItem): number {
   const ready = desktopToolActivityCategory(item.name, item.args) === 'Patch' && item.inputReadyAt;
   const value = Number(ready || item.startedAt || item.at || 0);
   return Number.isFinite(value) && value > 0 ? value : 0;
-}
-
-function ToolNumber({ value }: { value: string }) {
-  const previous = useRef(value);
-  const outgoing = useRef<HTMLSpanElement>(null);
-  useLayoutEffect(() => {
-    if (previous.current !== value && outgoing.current) outgoing.current.dataset.previous = previous.current;
-    previous.current = value;
-  }, [value]);
-  return (
-    <span className="tool-number" key={value}>
-      <span ref={outgoing} aria-hidden="true" />
-      <span>{value}</span>
-    </span>
-  );
-}
-
-function rollingToolText(text: string, name = ''): ReactNode {
-  const nameAt = name ? text.indexOf(name) : -1;
-  const parts: ReactNode[] = [];
-  let start = 0;
-  for (const match of text.matchAll(/\d+/g)) {
-    if (nameAt >= 0 && match.index >= nameAt && match.index < nameAt + name.length) continue;
-    parts.push(text.slice(start, match.index), <ToolNumber key={match.index} value={match[0]} />);
-    start = match.index + match[0].length;
-  }
-  return start ? [...parts, text.slice(start)] : text;
 }
 
 function ToolSummaryTitle({ summary }: { summary: ReturnType<typeof toolActivitySummaryParts> }) {
@@ -344,9 +348,7 @@ function ToolSummaryTitle({ summary }: { summary: ReturnType<typeof toolActivity
   return (
     <span className="tool-title tool-activity-title" title={label}>
       <b ref={title}>
-        {summary.phrases.length
-          ? summary.phrases.map(({ key, text, name }) => <span key={key}>{rollingToolText(text, name)}</span>)
-          : label}
+        {summary.phrases.length ? summary.phrases.map(({ key, text }) => <span key={key}>{text}</span>) : label}
       </b>
     </span>
   );
@@ -439,12 +441,8 @@ function ToolDiffCounts({ counts }: { counts: LineCounts | null }) {
       role="img"
       aria-label={t('Lines changed: +{{additions}} −{{deletions}}', counts)}
     >
-      <i aria-hidden="true">
-        +<ToolNumber value={String(counts.additions)} />
-      </i>
-      <em aria-hidden="true">
-        −<ToolNumber value={String(counts.deletions)} />
-      </em>
+      <i aria-hidden="true">+{counts.additions}</i>
+      <em aria-hidden="true">−{counts.deletions}</em>
     </span>
   );
 }
@@ -690,7 +688,7 @@ function ToolActivityDetails({
   disclosureKey: string;
   mode: ToolActivityExpansion;
   scope: string;
-  liveOutput?: string;
+  liveOutput?: LiveShellOutput;
 }) {
   const contentId = useId();
   // Match the group's live shell tail to the latest running shell call when the item carries no per-call tail of its own.
@@ -1374,7 +1372,7 @@ function ToolActivityItemRow({
   defaultOpen: boolean;
   contentId: string;
   scope: string;
-  liveOutput?: string;
+  liveOutput?: LiveShellOutput;
 }) {
   const [open, onToggle, chosen, keepOpen] = useRememberedDisclosure(disclosureKey, defaultOpen);
   const fullOutput = useFullToolOutput(scope, shownItem, open);
@@ -1427,7 +1425,10 @@ function ToolActivityItemRow({
   const previewing = previewedRef.current;
   const resolvedPreview =
     rendered && presentation.hasDetails ? resolveToolActivityPreviewState(presentation, previewing) : null;
-  const liveTail = presentation.pending && presentation.command ? liveTailLines(item.liveOutput || liveOutput, 5) : '';
+  // Heard only while the row shows it: a closed row does not draw again for each line.
+  const { get, subscribe } = (resolvedPreview && !item.liveOutput && liveOutput) || NO_OUTPUT;
+  const heardOutput = useSyncExternalStore(subscribe, get, get);
+  const liveTail = presentation.pending && presentation.command ? liveTailLines(item.liveOutput || heardOutput, 5) : '';
   const terminalRun = useMemo(() => desktopToolActivityTerminalRuns([item], scope)[0], [item, scope]);
   // What the body shows: a preview lifted or put back, a running command's tail changing (a line more, or one growing
   // until it wraps), its result or its whole output arriving each ease the body to its new height.

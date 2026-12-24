@@ -1,6 +1,17 @@
 import { Columns3, ListTree, Maximize2, MessageSquarePlus, SlidersHorizontal, X } from 'lucide-react';
-import { type ReactNode, type RefObject, useCallback, useEffect, useRef, useState } from 'react';
+import {
+  type ReactNode,
+  type RefObject,
+  type SyntheticEvent,
+  useCallback,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react';
 
+import { IDLE_RELEASE_MS } from '../main/browser/tab-policy';
 import type { DesktopApi } from '../shared/contract';
 import { type VisualizePaneView, visualizeProblemLocation } from '../shared/visualize';
 import { visualizePaneMarks } from '../shared/visualize-annotations';
@@ -13,7 +24,19 @@ import { announceVisualizeCommentMode, useVisualizeFeedbackBridge, VisualizeComm
 import { startElementPin, useVisualizeInspection, VisualizeElements } from './VisualizeElements';
 import { VisualizeTweaksDrawer } from './VisualizeTweaks';
 import { useVisualizeTweaksRevision, visualizeTabHasTweaks } from './visualize-tweaks-store';
-import { DockHeaderRow } from './pane-dock-chrome';
+import { DockHeaderRow, PaneDockExpandContext } from './pane-dock-chrome';
+import { useMainPanelCovered } from './expanded-surface-flag';
+import { EntryOnScreenContext } from './use-session-entry-trace';
+import { holdsCommentText, useUnseenRelease, VISUALIZE_UNSEEN_MS } from './visualize-live-frames';
+import {
+  hasKeptCommentDraft,
+  rememberVisualizePage,
+  visualizePageKey,
+  visualizePagePicture,
+  visualizePageRecord,
+} from './visualize-page-memory';
+import { keepVisualizePagePicture } from './visualize-page-picture';
+import { releaseVisualizeProposals } from './visualize-feedback-gate';
 import { markTabStripFades, scrollTabStripByWheel } from './tab-strip-fades';
 import { InlinePaneContent } from './VisualizeInline';
 import { useVisualizePanelExtras } from './VisualizePanelExtras';
@@ -66,8 +89,10 @@ function problemOrigin(tab: VisualizeTab, problem: NonNullable<VisualizeTab['pro
     .join(' ');
 }
 
-/** How many tabs keep their page mounted: the shown one and the ones viewed
- *  just before it, so switching among them never reloads a page. */
+/** How many tabs keep their body mounted: the shown one and the ones viewed
+ *  just before it, so switching among them does not reload a page whose files
+ *  did not change. Their page frames count toward the window's own cap and go
+ *  soon after they were last seen (visualize-live-frames.ts). */
 export const VISUALIZE_KEPT_TABS = 4;
 
 /** The tabs to keep mounted: `shown` first, then the recently viewed ones. */
@@ -75,6 +100,9 @@ export function visualizeKeptTabs(shown: string, recent: readonly string[]): str
   const ids = shown ? [shown, ...recent.filter((id) => id !== shown)] : [...recent];
   return ids.slice(0, VISUALIZE_KEPT_TABS);
 }
+
+/** How long a kept body's pages go on, loaded and on screen, before it rests: time to paint once, so they come back whole. */
+export const VISUALIZE_REST_MS = 1000;
 
 /** A split-view cell's tooltip: its file name, behind "vN" for a kept version
  *  (and "Live" beside one when comparing), then the full target. */
@@ -143,6 +171,7 @@ function visualizePaneContent({
   asPageImages,
   onPagesUnavailable,
   onReady,
+  onPlaced,
 }: {
   sessionId: string;
   shown: VisualizeTab;
@@ -154,6 +183,7 @@ function visualizePaneContent({
   asPageImages: boolean;
   onPagesUnavailable(): void;
   onReady?(revision: number): void;
+  onPlaced?(): void;
 }): { content: ReactNode; buffered: boolean; showSource: boolean; viewerFrame: boolean } {
   const showSource = live && sourceOn && visualizePaneHasSource(pane);
   if (live && shown.missing) {
@@ -242,6 +272,7 @@ function visualizePaneContent({
           marks={visualizePaneMarks(shown.annotations, index)}
           asPages={asPageImages}
           onPagesUnavailable={onPagesUnavailable}
+          onPlaced={onPlaced}
         />
       ),
       buffered,
@@ -257,12 +288,41 @@ function visualizePaneContent({
         revision={shown.revision}
         networkAllowed={shown.networkAllowed === true}
         onReady={onReady}
+        memory={{ pane: `${sessionId}\0${shown.id}\0${index}`, onPlaced }}
       />
     ),
     buffered: pane.kind === 'html' || pane.kind === 'pdf' || pane.kind === 'document',
     showSource,
     viewerFrame: visualizeViewerFrame(pane.kind, false),
   };
+}
+
+/** How long a page may take to come back before it is shown however far it got: a frame's own reveal gives up then too. */
+const LAST_PICTURE_MS = 8_000;
+
+/** The page as it was last seen, over its frame until that has painted at its place: the kept picture, else the card's. */
+function VisualizeLastPicture({
+  pageKey,
+  card,
+  onGiveUp,
+}: {
+  pageKey: string;
+  card: string | undefined;
+  onGiveUp(): void;
+}) {
+  const [kept] = useState(() => visualizePagePicture(pageKey));
+  const picture = kept ?? card;
+  const giveUp = useRef(onGiveUp);
+  giveUp.current = onGiveUp;
+  useEffect(() => {
+    const timer = setTimeout(() => giveUp.current(), LAST_PICTURE_MS);
+    return () => clearTimeout(timer);
+  }, []);
+  return (
+    <div className="visualize-last-picture" aria-hidden="true">
+      {picture ? <img src={picture} alt="" draggable={false} /> : null}
+    </div>
+  );
 }
 
 /** One pane of a kept tab: its content plus the split's name chip and enlarge button. */
@@ -280,6 +340,8 @@ function VisualizePaneCell({
   commenting,
   zoom,
   showSolo,
+  returning,
+  onPlaced,
 }: {
   sessionId: string;
   shown: VisualizeTab;
@@ -294,6 +356,9 @@ function VisualizePaneCell({
   commenting: boolean;
   zoom: VisualizeZoom;
   showSolo(index: number | null): void;
+  /** Its page was let go and is not back at its place yet. */
+  returning: boolean;
+  onPlaced(): void;
 }) {
   // In the split, a click on a pane shows it alone — not while
   // commenting or reading source, and not on media (their controls
@@ -303,6 +368,20 @@ function VisualizePaneCell({
   // A shown image takes its own touches (pinch, pan, double tap); while
   // commenting the comment layer has them.
   const [paneContent, setPaneContent] = useState<HTMLDivElement | null>(null);
+  const pageKey = visualizePageKey(sessionId, shown.id, index, pane);
+  // The pane's own scroll around a zoomed page or picture.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: put back once, as the pane is made
+  useLayoutEffect(() => {
+    const record = paneContent && visualizePageRecord(pageKey);
+    if (!record) return;
+    paneContent.scrollLeft = record.left;
+    paneContent.scrollTop = record.top;
+  }, [paneContent]);
+  // Its picture is taken as the pointer leaves the page, on its way to whatever hides it.
+  const keepPicture = () => {
+    const frame = pane.kind === 'html' && live && !commenting ? paneContent?.querySelector('iframe') : null;
+    if (frame && paneContent) void keepVisualizePagePicture(pageKey, frame, paneContent);
+  };
   const touchZoom = live && !commenting && !showSource && pane.kind === 'image';
   useImagePaneTouch(paneContent, touchZoom, zoom);
   useViewerZoomOwner(
@@ -321,6 +400,7 @@ function VisualizePaneCell({
       data-visualize-pane={index}
       title={split ? visualizePaneTitle(shown, pane) : undefined}
       onClick={clickToSolo ? () => showSolo(index) : undefined}
+      onPointerLeave={keepPicture}
     >
       {split ? (
         <button type="button" className="visualize-pane-chip" aria-label={aloneLabel} onClick={showAlone}>
@@ -333,7 +413,16 @@ function VisualizePaneCell({
           <Maximize2 size={16} aria-hidden="true" />
         </button>
       ) : null}
-      <div ref={setPaneContent} className="visualize-pane-content" data-touch-zoom={touchZoom ? '' : undefined}>
+      <div
+        ref={setPaneContent}
+        className="visualize-pane-content"
+        data-touch-zoom={touchZoom ? '' : undefined}
+        onScroll={(event) => {
+          const { target, currentTarget } = event;
+          if (target !== currentTarget) return;
+          rememberVisualizePage(pageKey, { left: currentTarget.scrollLeft, top: currentTarget.scrollTop });
+        }}
+      >
         <div
           className="visualize-zoom-layer"
           style={visualizeZoomStyle(live && !viewerFrame ? zoom.scale : 1, pane.kind)}
@@ -351,6 +440,9 @@ function VisualizePaneCell({
           />
         )}
       </div>
+      {returning && live ? (
+        <VisualizeLastPicture key={pageKey} pageKey={pageKey} card={shown.thumbnail} onGiveUp={onPlaced} />
+      ) : null}
     </div>
   );
 }
@@ -595,6 +687,11 @@ function useVisualizeCommentMode(sessionId: string, tab: VisualizeTab | null, bo
   const [comment, setComment] = useState(false);
   // biome-ignore lint/correctness/useExhaustiveDependencies: sessionId is the reset trigger
   useEffect(() => setComment(false), [sessionId]);
+  // A comment left half-written on this tab's page is still open on it.
+  const tabId = tab?.id ?? '';
+  useEffect(() => {
+    if (tabId && hasKeptCommentDraft(sessionId, tabId)) setComment(true);
+  }, [sessionId, tabId]);
   const commentKinds = (tab?.panes ?? []).filter((pane) => visualizeCommentKind(pane.kind)).map((pane) => pane.kind);
   const commentable = commentKinds.length > 0;
   // The mode explains itself once, as a toast; no bar stays under the header.
@@ -714,12 +811,62 @@ function useVisualizeSoloKeys({
   }, [active, solo, sessionId, tabId, paneCount]);
 }
 
+/** Whether a kept body (`kept`) rests: out of the pane's clip its pages get no frames, so what they animate unseen costs
+ *  nothing. It rests once every frame mounted in it now has loaded and had its time to paint, and each later load starts
+ *  that over. `restingTabs` tells the pane which do (useShownTab). */
+function useBodyRest(id: string, kept: boolean, revision: number, restingTabs: Set<string>) {
+  const body = useRef<HTMLDivElement | null>(null);
+  const [loadedFrames] = useState(() => new WeakSet<Element>());
+  const [loads, setLoads] = useState(0);
+  const [rested, setRested] = useState(false);
+  const onScreen = useSurfaceActive();
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a load or a new revision paints before it rests again
+  useEffect(() => {
+    if (!kept || !onScreen) return undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const wait = () => {
+      clearTimeout(timer);
+      if (document.hidden) return;
+      timer = setTimeout(() => {
+        const frames = [...(body.current?.querySelectorAll('iframe') ?? [])];
+        if (frames.every((frame) => loadedFrames.has(frame))) setRested(true);
+      }, VISUALIZE_REST_MS);
+    };
+    wait();
+    document.addEventListener('visibilitychange', wait);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener('visibilitychange', wait);
+      setRested(false);
+    };
+  }, [kept, onScreen, revision, loads]);
+  const onLoadCapture = useCallback(
+    (event: SyntheticEvent) => {
+      const frame = event.target as Element;
+      if (frame.tagName !== 'IFRAME') return;
+      loadedFrames.add(frame);
+      setLoads((count) => count + 1);
+    },
+    [loadedFrames]
+  );
+  const resting = kept && rested;
+  useLayoutEffect(() => {
+    if (!resting) return undefined;
+    restingTabs.add(id);
+    return () => void restingTabs.delete(id);
+  }, [id, resting, restingTabs]);
+  return { body, resting, onLoadCapture };
+}
+
 /** One kept tab body: reports `action: 'ready'` over IPC once every desktop
  *  buffered pane frame has loaded or swapped to `shown.revision`. */
 function VisualizeTabBody({
   sessionId,
   shown,
   live,
+  waking,
+  restingTabs,
+  unload,
   panelActive,
   solo,
   stacked,
@@ -736,6 +883,11 @@ function VisualizeTabBody({
   sessionId: string;
   shown: VisualizeTab;
   live: boolean;
+  /** About to be shown: still under the shown body, drawing again. */
+  waking: boolean;
+  restingTabs: Set<string>;
+  /** Lets go of the pages of the tab (useKeptTabs). */
+  unload(id: string): void;
   panelActive: boolean;
   solo: number | null;
   stacked: boolean;
@@ -779,6 +931,19 @@ function VisualizeTabBody({
       ?.catch(() => {});
   }, []);
 
+  // The panes whose page was let go and is on its way back: under its last picture until it is at its place.
+  const [returning, setReturning] = useState<ReadonlySet<string>>(
+    () =>
+      new Set(
+        shown.panes.flatMap((pane, index) => {
+          const key = visualizePageKey(sessionId, shown.id, index, pane);
+          return visualizePageRecord(key) ? [key] : [];
+        })
+      )
+  );
+  const placed = (key: string) =>
+    setReturning((current) => (current.has(key) ? new Set([...current].filter((one) => one !== key)) : current));
+
   const bufferedIndices: number[] = [];
   const items = shown.panes.map((pane, index) => {
     const paneKey = remoteDocumentPaneKey(sessionId, shown, index);
@@ -799,6 +964,7 @@ function VisualizeTabBody({
             readyRevisions.current.set(index, revision);
             maybeReportReady();
           },
+      onPlaced: () => placed(visualizePageKey(sessionId, shown.id, index, pane)),
     });
     if (!remoteSource && item.buffered) bufferedIndices.push(index);
     return { pane, index, ...item };
@@ -817,12 +983,36 @@ function VisualizeTabBody({
   useEffect(() => {
     maybeReportReady();
   }, [live, shown.id, shown.revision, bufferedKey, maybeReportReady]);
+  // A paired device's frame loads before its page is read, and only its own pane learns when that page has painted.
+  const kept = !live && !waking && !remoteSource;
+  const { body, resting, onLoadCapture } = useBodyRest(shown.id, kept, shown.revision, restingTabs);
+  // A minimized window, or one behind another app's, still counts as showing its tab: it is what the user comes back to.
+  const onScreen = useSurfaceActive();
+  // A picture, a player or a document viewer runs none of the agent's code; the viewer does not tell its place either.
+  const runs = shown.panes.some((pane) => pane.kind === 'html' || pane.inline);
+  const release = useCallback(() => unload(shown.id), [unload, shown.id]);
+  useUnseenRelease({
+    body,
+    seen: (live || waking) && onScreen,
+    after: runs ? VISUALIZE_UNSEEN_MS : IDLE_RELEASE_MS,
+    unload: release,
+  });
+  // A choice still asked about goes with the page that made it: it holds that page's frame.
+  useEffect(() => () => releaseVisualizeProposals(sessionId, shown.id), [sessionId, shown.id]);
+  const attach = useCallback(
+    (element: HTMLDivElement | null) => {
+      body.current = element;
+      if (live) setBody(element);
+    },
+    [body, live, setBody]
+  );
 
   return (
     <div
-      ref={live ? setBody : undefined}
+      ref={attach}
+      onLoadCapture={onLoadCapture}
       className={`visualize-body${shownStacked ? ' is-stacked' : ''}${shown.compare && shownCount > 2 && !shownStacked && shownSolo === null ? ' is-compare-grid' : ''}${shownSolo === null ? '' : ' is-solo'}`}
-      data-kept={live ? undefined : ''}
+      data-kept={live ? undefined : resting ? 'resting' : ''}
       aria-hidden={live ? undefined : true}
       inert={live ? undefined : true}
       data-visualize-body={live ? '' : undefined}
@@ -848,6 +1038,10 @@ function VisualizeTabBody({
           commenting={live && commenting}
           zoom={zoom}
           showSolo={showSolo}
+          returning={
+            buffered && pane.kind === 'html' && returning.has(visualizePageKey(sessionId, shown.id, index, pane))
+          }
+          onPlaced={() => placed(visualizePageKey(sessionId, shown.id, index, pane))}
         />
       ))}
     </div>
@@ -861,6 +1055,9 @@ function VisualizeBodies({
   sessionId,
   keptTabs,
   activeId,
+  wakingId,
+  restingTabs,
+  unload,
   panelActive,
   solo,
   stacked,
@@ -879,6 +1076,10 @@ function VisualizeBodies({
   keptTabs: VisualizeTab[];
   /** '' while `notice` stands in for the active tab (its body then stays mounted, kept). */
   activeId: string;
+  /** The tab about to be shown (useShownTab), or the shown one. */
+  wakingId: string;
+  restingTabs: Set<string>;
+  unload(id: string): void;
   panelActive: boolean;
   solo: number | null;
   stacked: boolean;
@@ -902,6 +1103,9 @@ function VisualizeBodies({
           sessionId={sessionId}
           shown={shown}
           live={shown.id === activeId}
+          waking={shown.id === wakingId}
+          restingTabs={restingTabs}
+          unload={unload}
           panelActive={panelActive}
           solo={solo}
           stacked={stacked}
@@ -920,25 +1124,86 @@ function VisualizeBodies({
   );
 }
 
-/** The shown tab and the last ones viewed before it, which stay mounted (hidden). */
-function useKeptTabs(tabs: VisualizeTab[], tabId: string): VisualizeTab[] {
-  const [recentTabs, setRecentTabs] = useState<string[]>([]);
+/** The tab to show: `wanted`, or, while its resting body wakes, the one shown before it. A page that rested draws its first frame
+ *  one after its body is back in the clip; shown at once, the pane would be blank for it. */
+function useShownTab(
+  sessionId: string,
+  tabs: VisualizeTab[],
+  wanted: VisualizeTab | null,
+  restingTabs: Set<string>
+): VisualizeTab | null {
+  const keyOf = (tab: VisualizeTab | null) => (tab ? `${sessionId}\0${tab.id}` : '');
+  const wantedKey = keyOf(wanted);
+  const [state, setState] = useState({ shown: wantedKey, waking: '' });
+  const before = tabs.find((tab) => keyOf(tab) === state.shown);
+  let next = state;
+  if (state.shown !== wantedKey && state.waking !== wantedKey) {
+    // A hidden window runs no animation frames to wake it in, and shows no blank one.
+    const wakes = before && wanted && restingTabs.has(wanted.id) && !document.hidden;
+    next = wakes ? { shown: state.shown, waking: wantedKey } : { shown: wantedKey, waking: '' };
+  } else if (state.shown === wantedKey && state.waking) next = { shown: wantedKey, waking: '' };
+  if (next !== state) setState(next);
+  const { waking } = next;
+  useEffect(() => {
+    if (!waking) return undefined;
+    let frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => setState({ shown: waking, waking: '' }));
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [waking]);
+  return waking && before ? before : wanted;
+}
+
+/** A recently viewed tab: its pages are at `revision`, or were when they were `unloaded`. */
+interface RecentTab {
+  id: string;
+  revision: number;
+  unloaded: boolean;
+}
+
+/** The shown tab and the last ones viewed before it, which stay mounted (hidden) until `unload`, or until their content
+ *  changes while they are not among `seen`; being seen mounts them again. */
+function useKeptTabs(
+  tabs: VisualizeTab[],
+  tabId: string,
+  seen: readonly string[],
+  body: HTMLElement | null
+): { keptTabs: VisualizeTab[]; unload(id: string): void } {
+  const [recentTabs, setRecentTabs] = useState<RecentTab[]>([]);
   const keptIds = visualizeKeptTabs(
     tabId,
-    recentTabs.filter((id) => tabs.some((candidate) => candidate.id === id))
+    recentTabs.map(({ id }) => id).filter((id) => tabs.some((candidate) => candidate.id === id))
   );
-  const keptKey = keptIds.join('\n');
-  // biome-ignore lint/correctness/useExhaustiveDependencies: keptKey carries keptIds
-  useEffect(() => setRecentTabs(keptIds), [keptKey]);
+  const kept = keptIds.flatMap((id) =>
+    tabs
+      .filter((candidate) => candidate.id === id)
+      .map(({ revision, panes }): RecentTab => {
+        const before = recentTabs.find((recent) => recent.id === id);
+        if (!before || seen.includes(id)) return { id, revision, unloaded: false };
+        if (before.revision === revision) return before;
+        // The host waits for a static pane's report of each new render.
+        const reports = panes.some((pane) => pane.kind === 'inline');
+        return { id, revision, unloaded: !reports && !(id === tabId && holdsCommentText(body)) };
+      })
+  );
+  // Set while rendering: a page that goes never starts on its new revision.
+  if (JSON.stringify(kept) !== JSON.stringify(recentTabs)) setRecentTabs(kept);
+  const unload = useCallback(
+    (id: string) =>
+      setRecentTabs((current) => current.map((recent) => (recent.id === id ? { ...recent, unloaded: true } : recent))),
+    []
+  );
+  const loadedIds = kept.filter(({ unloaded }) => !unloaded).map(({ id }) => id);
   // Mount order, never the viewing or the state's order (an agent's reopen
   // moves its tab last): a moved iframe would reload.
   const mounted = useRef<string[]>([]);
-  const stay = mounted.current.filter((id) => keptIds.includes(id));
+  const stay = mounted.current.filter((id) => loadedIds.includes(id));
   mounted.current = [
     ...stay,
-    ...tabs.filter((candidate) => keptIds.includes(candidate.id) && !stay.includes(candidate.id)).map(({ id }) => id),
+    ...tabs.filter((candidate) => loadedIds.includes(candidate.id) && !stay.includes(candidate.id)).map(({ id }) => id),
   ];
-  return mounted.current.flatMap((id) => tabs.filter((candidate) => candidate.id === id));
+  const keptTabs = mounted.current.flatMap((id) => tabs.filter((candidate) => candidate.id === id));
+  return { keptTabs, unload };
 }
 
 /** Remembers whether the session's panel is on screen, and closes the panel
@@ -977,7 +1242,9 @@ export function VisualizePane({ sessionId, active, onClose }: { sessionId: strin
   const state = useVisualizeState(sessionId);
   // Present only on a paired remote client.
   const remoteSource = window.mixdogDesktop?.visualizePaneSource;
-  const tab = state.tabs.find((candidate) => candidate.id === state.active) ?? state.tabs.at(-1) ?? null;
+  const wanted = state.tabs.find((candidate) => candidate.id === state.active) ?? state.tabs.at(-1) ?? null;
+  const [restingTabs] = useState(() => new Set<string>());
+  const tab = useShownTab(sessionId, state.tabs, wanted, restingTabs);
   const tabId = tab?.id ?? '';
   // A chat card's file that is gone: said in place of the active tab, named in full by the tooltip.
   const missing = useVisualizeMissingTarget(sessionId);
@@ -1013,7 +1280,12 @@ export function VisualizePane({ sessionId, active, onClose }: { sessionId: strin
   const visiblePanes = solo === null ? paneCount : 1;
   const stacked = tab ? visualizePanesStacked(bodyWidth, visiblePanes) : false;
 
-  const keptTabs = useKeptTabs(state.tabs, tabId);
+  const ownDockExpanded = useContext(PaneDockExpandContext)?.expanded === true;
+  const covered = useMainPanelCovered() && !ownDockExpanded;
+  const cellShown = useContext(EntryOnScreenContext);
+  const onScreen = useSurfaceActive() && cellShown && active && !covered;
+  const seenTabs = onScreen && !missing ? [tabId, wanted?.id ?? ''] : [];
+  const { keptTabs, unload } = useKeptTabs(state.tabs, tabId, seenTabs, body);
 
   // Remote PDF / Office panes that fell back from rasterized page images to
   // Chromium's built-in viewer frame, keyed by session/tab/revision/pane.
@@ -1084,9 +1356,8 @@ export function VisualizePane({ sessionId, active, onClose }: { sessionId: strin
       onToggleProblems={toggleProblems}
     />
   );
-  const parentSurfaceActive = useSurfaceActive();
   return (
-    <SurfaceActiveContext.Provider value={parentSurfaceActive && active}>
+    <SurfaceActiveContext.Provider value={onScreen}>
       <section ref={setPanel} className="visualize-pane" aria-label={t('Visualize')} hidden={!active || undefined}>
         <DockHeaderRow
           className="session-diff-header"
@@ -1121,6 +1392,9 @@ export function VisualizePane({ sessionId, active, onClose }: { sessionId: strin
             sessionId={sessionId}
             keptTabs={keptTabs}
             activeId={missing ? '' : tab.id}
+            wakingId={wanted?.id ?? ''}
+            restingTabs={restingTabs}
+            unload={unload}
             panelActive={active}
             solo={solo}
             stacked={stacked}

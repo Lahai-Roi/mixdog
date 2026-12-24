@@ -5,7 +5,7 @@ import { ipcErrorEnvelope } from '../shared/coded-error';
 import { translateNativeUi } from './native-ui';
 import type { DesktopService } from './desktop-service-contract';
 import type { DesktopSettingsStore } from './settings-store';
-import type { BrowserIpcHost, BrowserLoginIpcHost } from './ipc-browser';
+import type { BrowserIpcHost, BrowserTakeoverIpcHost } from './ipc-browser';
 import type { ProtocolConnection } from './protocol/connection';
 import type { ComputerIpcHost } from './ipc-computer';
 import { registerPaneLayoutIpc } from './ipc-pane-layout';
@@ -34,6 +34,7 @@ import type { ConnectionKind } from './connections/contract';
 import { connectionFeatureGate } from './connections/feature-gates';
 import { requiredAttachmentFile } from './ipc-validation';
 import { LAZY_IPC_CHANNELS } from './ipc-lazy-channels';
+import { LocalAccessDeniedError } from './local-access-denied';
 
 /** The ipcMain surface one window's registration uses: Electron's ipcMain or
  *  that window's connection-router scope (connections/ipc-router). */
@@ -64,8 +65,8 @@ interface DesktopIpcDependencies {
   };
   /** Browser Use pane: local profile import without renderer-visible secrets. */
   browserHost?: BrowserIpcHost;
-  /** Login takeovers' sign-in windows (this PC's window only). */
-  browserLogin?: BrowserLoginIpcHost;
+  /** The pages open browser takeovers hand over (this PC's window only). */
+  browserTakeovers?: BrowserTakeoverIpcHost;
   /** Resolves an in-app browser approval dialog. */
   decideBrowserApproval?: (
     sender: Electron.WebContents,
@@ -241,10 +242,20 @@ function createWindowFileAccess({
       : selectedFiles.requireGrant(accessToken, projectPath, relPath);
   // A chat link opens wherever it is, so main hands back the file's folder as
   // its root instead of a one-off grant. The picker and drop keep their grants.
-  const describeLocalPaths = async (value: unknown, _sessionId?: unknown, options?: unknown) =>
-    server
-      ? (await server).files.grants.describe(value)
-      : selectedFiles.describe(value, (options as { chatLink?: unknown } | undefined)?.chatLink !== true);
+  const describeLocalPaths = async (value: unknown, _sessionId?: unknown, options?: unknown) => {
+    if (server) return (await server).files.grants.describe(value);
+    const { chatLink, allowNetwork } = (options ?? {}) as { chatLink?: unknown; allowNetwork?: unknown };
+    // Windows offers the user's sign-in to a server it stats a file on: only the user's own open goes there.
+    if (
+      chatLink === true &&
+      allowNetwork !== true &&
+      Array.isArray(value) &&
+      value.some((path) => typeof path === 'string' && /^\s*[\\/]{2}/.test(path))
+    ) {
+      throw new LocalAccessDeniedError('A link to a server opens only when you click it.');
+    }
+    return selectedFiles.describe(value, chatLink !== true);
+  };
   const stagingOwner = {};
   const stageAttachment = server
     ? async (dataUrl: unknown, name: unknown) => {
@@ -283,7 +294,7 @@ export function registerDesktopIpc(
     previewNotificationSound,
     egoRemote,
     browserHost,
-    browserLogin,
+    browserTakeovers,
     decideBrowserApproval,
     updater,
     computer,
@@ -364,7 +375,7 @@ export function registerDesktopIpc(
     (await import('./ipc-browser')).registerBrowserIpc({
       handle: register,
       browserHost,
-      browserLogin,
+      browserTakeovers,
       decideApproval: decideBrowserApproval,
     })
   );

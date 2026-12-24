@@ -11,15 +11,19 @@
 use std::path::Path;
 use std::path::PathBuf;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::Value;
 use serde_json::json;
 use sha2::Digest;
 use sha2::Sha256;
 
+use crate::error::Reason;
 use crate::error::WsError;
 use crate::error::WsResult;
 use crate::ident::mtime_ms;
 use crate::inplace::open_authorized_ro;
+use crate::lanes::run_fallible;
 use crate::nodeerr::AtPath;
 use crate::pageserver::policy::page_asset_type;
 use crate::pathguard::canonical;
@@ -27,11 +31,26 @@ use crate::pathguard::comparable;
 use crate::pathguard::project_entry_path;
 use crate::pathguard::resolve;
 use crate::preview::file_preview_type;
+use crate::preview::previewed;
 use crate::preview::read_window;
+use crate::preview::window;
 
 /// Largest HTML page file hashed into a `contentId` for client caching; larger pages still open without a content identity
 /// (skipping the client page cache).
 pub const PAGE_MAX_BYTES: u64 = 4 * 1024 * 1024;
+/// Largest HTML page a phone holds (`REMOTE_PREVIEW_MAX_BYTES`): the most [`page`] reads.
+const PAGE_READ_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// The most pieces of a page one [`page`] call names: as many as the parts of the largest page leave between them.
+const PAGE_PIECES_MAX: usize = PAGE_READ_MAX_BYTES as usize / PART_MIN_BYTES + 1;
+/// The most page text one [`page`] answer carries, its large inline data left out.
+const PAGE_TEXT_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// A `data:` body from this length on is left out of the page's text and read on its own.
+const PART_MIN_BYTES: usize = 16 * 1024;
+/// How much of a picture's start is read for its size.
+const HEAD_BYTES: u64 = 64 * 1024;
+/// The most files one [`assets`] call names, and the most bytes its answer carries.
+pub const ASSETS_MAX: usize = 256;
+const ASSETS_MAX_BYTES: u64 = 4 * 1024 * 1024;
 const NOT_IN_TAB: &str = "This file is not part of the visualize tab.";
 const UNSUPPORTED: &str = "This file type does not support an in-app preview.";
 
@@ -205,24 +224,272 @@ pub fn range(scope: &PaneScope, rel: &str, offset: u64, length: u64) -> WsResult
 
 use mixdog_js::hex_encode as hex;
 
-/// `visualizePaneFile`: what pane `index` loads. The file is the pane's own, relative to its root; an HTML pane also carries the
-/// content identity its page cache is keyed on (`live` or `v<version>`, and the sha-256 of the bytes) when it is within
-/// [`PAGE_MAX_BYTES`]. The media-lane lease of an image, audio or video pane is the service's (`visualize_pane_file`).
-pub fn file(scope: &PaneScope, index: usize) -> WsResult<Value> {
+struct OpenPane<'a> {
+    pane: &'a TabPane,
+    rel: String,
+    served: Served,
+    file: std::fs::File,
+}
+
+fn open_pane(scope: &PaneScope, index: usize) -> WsResult<OpenPane<'_>> {
     let pane = scope.panes.get(index).ok_or_else(|| WsError::plain("This visualize pane is closed."))?;
     let root = canonical(&pane.root)?;
     let rel = relative(&root, &pane.path)?;
     let pane_scope = PaneScope { root: pane.root.clone(), panes: scope.panes.clone() };
     let served = served(&pane_scope, &rel)?;
-    let mut opened = open_authorized_ro(&served.absolute, &served.root)?;
-    let meta = opened.file.metadata().at("fstat", &served.absolute)?;
+    let file = open_authorized_ro(&served.absolute, &served.root)?.file;
+    Ok(OpenPane { pane, rel, served, file })
+}
+
+fn content_id(pane: &TabPane, hash: &str) -> String {
+    pane.version.map_or_else(|| format!("live:{hash}"), |version| format!("v{version}:{hash}"))
+}
+
+/// `visualizePaneFile`: what pane `index` loads. The file is the pane's own, relative to its root; an HTML pane also carries the
+/// content identity its page cache is keyed on (`live` or `v<version>`, and the sha-256 of the bytes) when it is within
+/// [`PAGE_MAX_BYTES`]. The media-lane lease of an image, audio or video pane is the service's (`visualize_pane_file`).
+pub fn file(scope: &PaneScope, index: usize) -> WsResult<Value> {
+    let OpenPane { pane, rel, served, mut file } = open_pane(scope, index)?;
+    let meta = file.metadata().at("fstat", &served.absolute)?;
     let mut answer = json!({ "kind": pane.kind, "mime": served.mime, "size": meta.len(), "mtimeMs": mtime_ms(&meta), "rel": rel });
     if pane.kind == "html" && meta.len() <= PAGE_MAX_BYTES {
         let mut bytes = Vec::with_capacity(meta.len() as usize);
-        std::io::Read::read_to_end(&mut std::io::Read::take(&mut opened.file, PAGE_MAX_BYTES + 1), &mut bytes).at("read", &served.absolute)?;
+        std::io::Read::read_to_end(&mut std::io::Read::take(&mut file, PAGE_MAX_BYTES + 1), &mut bytes).at("read", &served.absolute)?;
         if bytes.len() as u64 <= PAGE_MAX_BYTES {
-            let which = pane.version.map_or_else(|| "live".to_owned(), |version| format!("v{version}"));
-            answer["contentId"] = json!(format!("{which}:{}", hex(&Sha256::digest(&bytes))));
+            answer["contentId"] = json!(content_id(pane, &hex(&Sha256::digest(&bytes))));
+        }
+    }
+    Ok(answer)
+}
+
+/// What a phone asks of a page: none of its text when the page is of the identity `known`, its start (`first` bytes from its body
+/// on) with all that describes it, the whole of it without either, or pieces of its file by offset and length (`ranges`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PageAsk {
+    pub known: Option<String>,
+    pub first: Option<u64>,
+    pub ranges: Option<Vec<(u64, u64)>>,
+}
+
+/// The turns of the reads that hold a page whole: one at a time, so however many a device asks for, one page is held and one thread
+/// reads it. A read of pieces takes none.
+pub(crate) struct PageTurns {
+    lane: mixdog_rt::InteractiveIo,
+    turn: std::sync::Arc<tokio::sync::Semaphore>,
+}
+
+impl PageTurns {
+    pub(crate) fn new(lane: mixdog_rt::InteractiveIo) -> Self {
+        Self { lane, turn: std::sync::Arc::new(tokio::sync::Semaphore::new(1)) }
+    }
+
+    /// `read` of `ask` as a job of the lane, which keeps its turn until it ends even when its caller is gone.
+    pub(crate) async fn run(
+        &self,
+        cancel: &tokio_util::sync::CancellationToken,
+        ask: PageAsk,
+        read: impl FnOnce(&PageAsk) -> WsResult<Value> + Send + 'static,
+    ) -> WsResult<Value> {
+        let turn = if ask.ranges.is_some() {
+            None
+        } else {
+            let turn = cancel.run_until_cancelled(self.turn.clone().acquire_owned()).await;
+            turn.ok_or_else(|| WsError::new(Reason::Cancelled, "The request was cancelled."))?.ok()
+        };
+        run_fallible(self.lane, cancel, move || {
+            let _turn = turn;
+            read(&ask)
+        })
+        .await
+    }
+}
+
+/// [`file`] of an HTML pane for a phone that takes the page with it: `version` names the bytes answered, as a range's does, and
+/// `page` with `data` carries the page's text (base64) as far as `ask` goes. In that text every `data:` body of
+/// [`PART_MIN_BYTES`] or more is one token, `page.token` with the part's index and a closing `z`; `page.parts` says where each lies
+/// in the file, names its content and gives a picture's size, so the text is shown before its pictures cross and an unchanged
+/// picture crosses once. A text answered only in part goes on at `page.next` in the file. For all of that the file is read whole;
+/// pieces of it are read alone and answered one after another in `data`.
+pub fn page(scope: &PaneScope, index: usize, ask: &PageAsk) -> WsResult<Value> {
+    let OpenPane { pane, rel, served, file } = open_pane(scope, index)?;
+    page_of(file, &served, (pane.kind.as_str(), rel.as_str()), |hash| content_id(pane, hash), ask)
+}
+
+/// [`page`] of an HTML file a project's preview may serve (`crate::preview::preview_range`), named `shown` as it was asked for.
+pub fn project_page(root: &Path, rel: &str, shown: &str, ask: &PageAsk) -> WsResult<Value> {
+    let served = project_file(root, rel)?;
+    if !served.mime.starts_with("text/html") {
+        return Err(WsError::plain(UNSUPPORTED));
+    }
+    let file = open_authorized_ro(&served.absolute, &served.root)?.file;
+    page_of(file, &served, ("html", shown), |hash| format!("live:{hash}"), ask)
+}
+
+fn project_file(root: &Path, rel: &str) -> WsResult<Served> {
+    let (absolute, mime) = previewed(root, rel)?;
+    Ok(Served { root: root.to_path_buf(), absolute, mime })
+}
+
+fn page_of(mut file: std::fs::File, served: &Served, (kind, rel): (&str, &str), id: impl Fn(&str) -> String, ask: &PageAsk) -> WsResult<Value> {
+    let too_long = file.metadata().at("fstat", &served.absolute)?.len() > PAGE_READ_MAX_BYTES;
+    let whole = if ask.ranges.is_some() || too_long { 0 } else { PAGE_READ_MAX_BYTES };
+    let read = window(&mut file, &served.absolute, 0, whole)?;
+    let mut answer = json!({
+        "kind": kind, "mime": served.mime, "size": read.size, "mtimeMs": read.mtime_ms, "rel": rel, "version": read.version, "assets": true,
+    });
+    if let Some(ranges) = &ask.ranges {
+        let (data, version) = pieces(&mut file, &served.absolute, ranges, read.version)?;
+        answer["data"] = json!(BASE64.encode(data));
+        answer["version"] = json!(version);
+        return Ok(answer);
+    }
+    if (read.bytes.len() as u64) < read.size {
+        return Ok(answer);
+    }
+    let hash = hex(&Sha256::digest(&read.bytes));
+    let id = id(&hash);
+    if ask.known.as_deref() != Some(id.as_str()) {
+        // Named after the page's own hash, a token cannot already stand in the page.
+        let token = format!("mxp{}n", &hash[..24]);
+        let PageText { text, parts, marks } = page_text(&read.bytes, &token);
+        let mut end = ask.first.map_or(text.len(), |first| start_of(&text, usize::try_from(first).unwrap_or(usize::MAX)));
+        if ask.first.is_some() || end <= PAGE_TEXT_MAX_BYTES {
+            // No answer ends within a token.
+            if let Some(mark) = marks.iter().find(|mark| (mark.start..mark.end).contains(&end)) {
+                end = mark.end;
+            }
+            let next = marks.iter().rev().find(|mark| mark.end <= end).map_or(end, |mark| mark.next + end - mark.end);
+            answer["page"] = json!({ "token": token, "parts": parts });
+            if next < read.bytes.len() {
+                answer["page"]["next"] = json!(next);
+            }
+            answer["data"] = json!(BASE64.encode(&text[..end]));
+        }
+    }
+    answer["contentId"] = json!(id);
+    Ok(answer)
+}
+
+/// The pieces `ranges` of the file, one after another as far as it has them, and its version when the last was read.
+fn pieces(file: &mut std::fs::File, absolute: &Path, ranges: &[(u64, u64)], mut version: String) -> WsResult<(Vec<u8>, String)> {
+    let length = ranges.iter().fold(0_u64, |sum, (_, length)| sum.saturating_add(*length));
+    if ranges.len() > PAGE_PIECES_MAX || length > PAGE_TEXT_MAX_BYTES as u64 {
+        return Err(WsError::invalid("ranges is invalid."));
+    }
+    let mut data = Vec::new();
+    for (offset, length) in ranges {
+        let piece = window(file, absolute, *offset, *length)?;
+        data.extend_from_slice(&piece.bytes);
+        version = piece.version;
+    }
+    Ok((data, version))
+}
+
+/// Where the start of a page's `text` ends: `first` bytes from its body on, or at its end when no more than that is left.
+fn start_of(text: &[u8], first: usize) -> usize {
+    static BODY: std::sync::OnceLock<regex::bytes::Regex> = std::sync::OnceLock::new();
+    let body = BODY.get_or_init(|| regex::bytes::Regex::new(r"(?i-u)<body[\s>]").expect("a literal"));
+    let end = body.find(text).map_or(0, |found| found.start()).saturating_add(first).min(PAGE_TEXT_MAX_BYTES);
+    if text.len() <= end.saturating_add(first).min(PAGE_TEXT_MAX_BYTES) { text.len() } else { end }
+}
+
+/// A page's text with every long base64 `data:` body replaced by its token, no further than just past [`PAGE_TEXT_MAX_BYTES`], and
+/// all the parts taken out of the page.
+#[derive(Default)]
+struct PageText {
+    text: Vec<u8>,
+    parts: Vec<Value>,
+    marks: Vec<Mark>,
+}
+
+/// Where a token lies in the text, and where the file goes on after the part it stands for.
+struct Mark {
+    start: usize,
+    end: usize,
+    next: usize,
+}
+
+fn page_text(bytes: &[u8], token: &str) -> PageText {
+    static MARK: std::sync::OnceLock<regex::bytes::Regex> = std::sync::OnceLock::new();
+    let mark = MARK.get_or_init(|| regex::bytes::Regex::new(";base64,").expect("a literal"));
+    let (mut page, mut kept) = (PageText::default(), 0);
+    let add = |text: &mut Vec<u8>, piece: &[u8]| {
+        let room = (PAGE_TEXT_MAX_BYTES + 1).saturating_sub(text.len());
+        text.extend_from_slice(&piece[..piece.len().min(room)]);
+    };
+    for found in mark.find_iter(bytes) {
+        let start = found.end();
+        if start < kept {
+            continue;
+        }
+        let body = &bytes[start..];
+        let coded = body.iter().position(|byte| !(byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/'))).unwrap_or(body.len());
+        let length = coded + body[coded..].iter().take(2).take_while(|byte| **byte == b'=').count();
+        if length < PART_MIN_BYTES {
+            continue;
+        }
+        let body = &body[..length];
+        let mut part = json!({ "offset": start, "length": length, "id": hex(&Sha256::digest(body)) });
+        let head = &body[..length.min(HEAD_BYTES as usize) / 4 * 4];
+        if let Some((width, height)) = BASE64.decode(head).ok().and_then(|head| mixdog_imaging::drawn_size(&head)) {
+            part["width"] = json!(width);
+            part["height"] = json!(height);
+        }
+        add(&mut page.text, &bytes[kept..start]);
+        kept = start + length;
+        if page.text.len() <= PAGE_TEXT_MAX_BYTES {
+            let start = page.text.len();
+            page.text.extend_from_slice(format!("{token}{}z", page.parts.len()).as_bytes());
+            page.marks.push(Mark { start, end: page.text.len(), next: kept });
+        }
+        page.parts.push(part);
+    }
+    add(&mut page.text, &bytes[kept..]);
+    page
+}
+/// One file a page names, as [`assets`] is asked for it: its bytes too when it has at most `most` of them and is not the `known` version.
+#[derive(Clone, Debug)]
+pub struct AssetAsk {
+    pub rel: String,
+    pub most: u64,
+    pub known: Option<String>,
+}
+
+/// `visualizePaneAssets`: many files of a page in one answer, each held to the same checks as [`range`]. `assets[i]` describes the
+/// file asked at `i` (type, size, time, version, a picture's size) or says in `error` why it is not served; the bytes wanted follow
+/// each other in `data` (base64), a file's from its `at`, as far as `room` holds whole files.
+pub fn assets(scope: &PaneScope, asks: &[AssetAsk], room: u64) -> Value {
+    assets_of(asks, room, |ask| served(scope, &ask.rel))
+}
+
+/// [`assets`] of a page of a project, each held to the checks of a preview's range (`crate::preview::preview_range`) under the folder
+/// and name `target` gives it, or its refusal.
+pub fn project_assets(asks: &[AssetAsk], room: u64, target: impl Fn(&AssetAsk) -> WsResult<(PathBuf, String)>) -> Value {
+    assets_of(asks, room, |ask| target(ask).and_then(|(root, rel)| project_file(&root, &rel)))
+}
+
+fn assets_of(asks: &[AssetAsk], room: u64, serve: impl Fn(&AssetAsk) -> WsResult<Served>) -> Value {
+    let room = room.min(ASSETS_MAX_BYTES);
+    let mut data = Vec::new();
+    let mut answer = |ask: &AssetAsk| serve(ask).and_then(|served| asset(&served, ask, room, &mut data));
+    let assets: Vec<Value> = asks.iter().take(ASSETS_MAX).map(|ask| answer(ask).unwrap_or_else(|error| json!({ "error": error.message }))).collect();
+    json!({ "assets": assets, "data": BASE64.encode(&data) })
+}
+
+fn asset(served: &Served, ask: &AssetAsk, room: u64, data: &mut Vec<u8>) -> WsResult<Value> {
+    let mut file = open_authorized_ro(&served.absolute, &served.root)?.file;
+    let picture = served.mime.starts_with("image/");
+    let head = window(&mut file, &served.absolute, 0, if picture { HEAD_BYTES } else { 0 })?;
+    let mut answer = json!({ "mime": served.mime, "size": head.size, "mtimeMs": head.mtime_ms, "version": head.version });
+    if let Some((width, height)) = mixdog_imaging::drawn_size(&head.bytes).filter(|_| picture) {
+        answer["width"] = json!(width);
+        answer["height"] = json!(height);
+    }
+    if (1..=ask.most).contains(&head.size) && ask.known.as_deref() != Some(head.version.as_str()) && data.len() as u64 + head.size <= room {
+        let whole = window(&mut file, &served.absolute, 0, head.size)?;
+        if whole.version == head.version && whole.bytes.len() as u64 == whole.size {
+            answer["at"] = json!(data.len());
+            data.extend_from_slice(&whole.bytes);
         }
     }
     Ok(answer)
@@ -283,6 +550,162 @@ mod tests {
         inline.inline = true;
         let inline = PaneScope { root: root.clone(), panes: vec![inline] };
         assert_eq!(range(&inline, "site/index.html", 0, 10).unwrap_err().message, NOT_IN_TAB);
+    }
+
+    fn png_of(width: u32, height: u32, filler: usize) -> Vec<u8> {
+        let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R'];
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes.resize(bytes.len() + filler, 7);
+        bytes
+    }
+
+    fn data_of(answer: &Value) -> Vec<u8> {
+        BASE64.decode(answer["data"].as_str().unwrap()).unwrap()
+    }
+
+    /// The page comes with its pane: its text with each large inline body named by a token and a part that says where it lies, what
+    /// it is and how large its picture is; a phone that holds the page of this identity is sent none of it.
+    #[test]
+    fn a_page_comes_with_its_pane_without_its_large_inline_data_and_not_at_all_when_known() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = canonical(dir.path()).unwrap();
+        let picture = BASE64.encode(png_of(640, 360, 20_000));
+        let small = BASE64.encode(b"small");
+        let html = format!("<p>안녕</p><img src=\"data:image/png;base64,{picture}\"><img src=\"data:image/png;base64,{small}\"><p>end</p>");
+        std::fs::write(root.join("index.html"), &html).unwrap();
+        let scope = PaneScope { root: root.clone(), panes: vec![pane("html", &root.join("index.html"), &root)] };
+        let answer = page(&scope, 0, &PageAsk::default()).unwrap();
+        assert_eq!(answer["contentId"], file(&scope, 0).unwrap()["contentId"]);
+        assert_eq!(answer["version"], range(&scope, "index.html", 0, 1).unwrap()["version"]);
+        let (token, part) = (answer["page"]["token"].as_str().unwrap(), &answer["page"]["parts"][0]);
+        let text = String::from_utf8(data_of(&answer)).unwrap();
+        assert_eq!(text, html.replace(&picture, &format!("{token}0z")));
+        assert_eq!((part["width"].clone(), part["height"].clone(), part["length"].clone()), (json!(640), json!(360), json!(picture.len())));
+        assert_eq!(answer["page"]["parts"].as_array().unwrap().len(), 1, "a small body stays in the text");
+        let body = range(&scope, "index.html", part["offset"].as_u64().unwrap(), part["length"].as_u64().unwrap()).unwrap();
+        assert_eq!(data_of(&body), picture.as_bytes());
+
+        let known = page(&scope, 0, &PageAsk { known: answer["contentId"].as_str().map(str::to_owned), ..PageAsk::default() }).unwrap();
+        assert_eq!(known["contentId"], answer["contentId"]);
+        assert!(known.get("data").is_none() && known.get("page").is_none(), "{known}");
+    }
+
+    /// A long page's text is answered from its body's start on with all that describes the page, and the file goes on at `next`:
+    /// the text itself up to there, never within a token, and pieces of the file from there make up the whole of it. A text that
+    /// would leave little for a second answer comes at once.
+    #[test]
+    fn a_long_page_is_answered_from_its_start_and_then_in_pieces_of_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = canonical(dir.path()).unwrap();
+        let picture = BASE64.encode(png_of(640, 360, 20_000));
+        let head = format!("<style>{}</style>", "p{}".repeat(1_000));
+        let text = "<p>text</p>".repeat(1_000);
+        let html = format!("{head}<BODY class=a>{text}<img src=\"data:image/png;base64,{picture}\">{text}{text}");
+        std::fs::write(root.join("index.html"), &html).unwrap();
+        let scope = PaneScope { root: root.clone(), panes: vec![pane("html", &root.join("index.html"), &root)] };
+        let ask = |ask: PageAsk| page(&scope, 0, &ask).unwrap();
+        let first = |first: u64| ask(PageAsk { first: Some(first), ..PageAsk::default() });
+        let whole = ask(PageAsk::default());
+        assert!(whole["page"].get("next").is_none());
+        let start = first(2_000);
+        assert_eq!(data_of(&start).len(), head.len() + 2_000, "the head does not count");
+        assert_eq!((&start["page"]["parts"], &start["page"]["next"]), (&whole["page"]["parts"], &json!(head.len() + 2_000)));
+        assert_eq!(data_of(&first(20_000)), data_of(&whole), "less than as much again is left");
+
+        let token = format!("{}0z", start["page"]["token"].as_str().unwrap());
+        let (from, part) = (html.find(&picture).unwrap(), picture.len());
+        for into in [0, 5, token.len()] {
+            let cut = first((from - head.len() + into) as u64);
+            assert_eq!(data_of(&cut), [&html.as_bytes()[..from], token.as_bytes()].concat(), "the token is whole");
+            assert_eq!(cut["page"]["next"], json!(from + part));
+        }
+        let ranges = vec![(1, 3), (from as u64 + part as u64, u64::from(u32::MAX) / 1_024), (html.len() as u64, 5)];
+        let read = ask(PageAsk { ranges: Some(ranges), ..PageAsk::default() });
+        assert_eq!(data_of(&read), [&html.as_bytes()[1..4], &html.as_bytes()[from + part..]].concat());
+        assert_eq!((&read["version"], read.get("contentId"), read.get("page")), (&start["version"], None, None));
+    }
+
+    /// Pieces are read alone: they answer for a file far over what a page read whole may be. What they name together is bounded, and
+    /// a text over the size of one answer comes in no answer whole.
+    #[test]
+    fn pieces_of_a_page_are_read_without_the_rest_of_it_and_within_a_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = canonical(dir.path()).unwrap();
+        let file = root.join("index.html");
+        let scope = PaneScope { root: root.clone(), panes: vec![pane("html", &file, &root)] };
+        let ask = |first: Option<u64>, ranges: Option<Vec<(u64, u64)>>| page(&scope, 0, &PageAsk { known: None, first, ranges });
+        let long = "0123456789abcde\n".repeat(PAGE_TEXT_MAX_BYTES / 16 + 10);
+        std::fs::write(&file, &long).unwrap();
+        assert!(ask(None, None).unwrap().get("data").is_none());
+        let start = ask(Some(1_000), None).unwrap();
+        assert_eq!((data_of(&start).len(), &start["page"]["next"]), (1_000, &json!(1_000)));
+        assert_eq!(data_of(&ask(Some(u64::MAX), None).unwrap()).len(), PAGE_TEXT_MAX_BYTES);
+        let most = PAGE_TEXT_MAX_BYTES as u64;
+        assert_eq!(data_of(&ask(None, Some(vec![(16, most)])).unwrap()), long.as_bytes()[16..16 + PAGE_TEXT_MAX_BYTES]);
+        for refused in [vec![(0, most), (0, 1)], vec![(0, u64::MAX), (0, 1)], vec![(0, 0); PAGE_PIECES_MAX + 1]] {
+            assert!(ask(None, Some(refused)).is_err());
+        }
+
+        std::fs::OpenOptions::new().write(true).open(&file).unwrap().set_len(PAGE_READ_MAX_BYTES + 1).unwrap();
+        assert!(ask(Some(1_000), None).unwrap().get("data").is_none(), "too long to be read whole");
+        assert_eq!(data_of(&ask(None, Some(vec![(0, 4), (PAGE_READ_MAX_BYTES - 1, 9)])).unwrap()), b"0123\0\0");
+    }
+
+    /// Whole pages are read one at a time; pieces wait for none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn whole_pages_are_read_in_turn_and_pieces_beside_them() {
+        let turns = std::sync::Arc::new(PageTurns::new(mixdog_rt::testing::tokens().interactive_io));
+        let (told, mut started) = tokio::sync::mpsc::unbounded_channel();
+        let read = |name: &'static str, ranges: Option<Vec<(u64, u64)>>, held: Option<std::sync::mpsc::Receiver<()>>| {
+            let (turns, told) = (turns.clone(), told.clone());
+            tokio::spawn(async move {
+                let ask = PageAsk { ranges, ..PageAsk::default() };
+                let job = move |_: &PageAsk| {
+                    told.send(name).unwrap();
+                    if let Some(held) = held {
+                        held.recv().unwrap();
+                    }
+                    Ok(json!(name))
+                };
+                turns.run(&tokio_util::sync::CancellationToken::new(), ask, job).await
+            })
+        };
+        let (go, held) = std::sync::mpsc::channel();
+        let first = read("first", None, Some(held));
+        assert_eq!(started.recv().await, Some("first"));
+        let second = read("second", None, None);
+        assert_eq!(read("pieces", Some(Vec::new()), None).await.unwrap().unwrap(), json!("pieces"));
+        assert_eq!((started.recv().await, started.try_recv().ok()), (Some("pieces"), None));
+        go.send(()).unwrap();
+        assert_eq!((first.await.unwrap().unwrap(), second.await.unwrap().unwrap()), (json!("first"), json!("second")));
+    }
+    /// Many files of a page in one answer: the bytes asked for, whole files only and within the room given; a picture's size without
+    /// its bytes; a known version not sent again; a file the tab does not serve refused on its own, as a range read refuses it.
+    #[test]
+    fn a_pages_files_are_answered_together_each_under_the_checks_of_a_range_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = canonical(dir.path()).unwrap();
+        std::fs::write(root.join("index.html"), "<p>hi</p>").unwrap();
+        std::fs::write(root.join("a.css"), "a{}").unwrap();
+        std::fs::write(root.join("b.css"), "b{color:red}").unwrap();
+        std::fs::write(root.join("shot.png"), png_of(1200, 700, 100_000)).unwrap();
+        std::fs::write(root.join("notes.log"), "secret").unwrap();
+        let scope = PaneScope { root: root.clone(), panes: vec![pane("html", &root.join("index.html"), &root)] };
+        let ask = |rel: &str, most: u64, known: Option<&str>| AssetAsk { rel: rel.into(), most, known: known.map(str::to_owned) };
+        let answer = assets(&scope, &[ask("a.css", 100, None), ask("shot.png", 100, None), ask("b.css", 100, None), ask("notes.log", 100, None)], 1_000);
+        let found = &answer["assets"];
+        assert_eq!(data_of(&answer), b"a{}b{color:red}");
+        assert_eq!((found[0]["at"].clone(), found[2]["at"].clone()), (json!(0), json!(3)));
+        assert_eq!((found[1]["width"].clone(), found[1]["height"].clone()), (json!(1200), json!(700)));
+        assert!(found[1].get("at").is_none(), "a picture past the bytes asked for is described, not sent");
+        assert_eq!(found[3], json!({ "error": range(&scope, "notes.log", 0, 10).unwrap_err().message }));
+        assert!(assets(&scope, &[ask("../outside.css", 100, None)], 1_000)["assets"][0]["error"].is_string());
+
+        let known = found[0]["version"].as_str();
+        let again = assets(&scope, &[ask("a.css", 100, known), ask("b.css", 100, None)], 5);
+        assert_eq!(data_of(&again), b"", "one is known, the other over the room given");
+        assert_eq!(again["assets"][0]["version"], found[0]["version"]);
     }
 
     /// What another process renders is the bytes that were authorized: a private copy made through the opened handle holds them

@@ -51,11 +51,15 @@ const openItem = (id, tab, target, at, label) => ({
   completedAt: at + 1,
 });
 
-/** Mounts the cards of each `{ sessionId, items }` side by side. */
-async function mountCards(t, sessions) {
+const resetStores = () => {
   resetVisualizeCardMemory();
   resyncVisualizeStates([]);
   resetVisualizePanelMemory();
+};
+
+/** Mounts the cards of each `{ sessionId, items }` side by side. */
+async function mountCards(t, sessions) {
+  resetStores();
   const { dom, document, root } = installTestDom(t, {
     expose: ['HTMLElement', 'Node', 'Event', 'MouseEvent', 'CustomEvent'],
     rootId: 'root',
@@ -89,8 +93,10 @@ async function mountCards(t, sessions) {
       tile.dataset.visualizeCard,
     ]);
   const card = (sessionId) => document.querySelector(`[data-session="${sessionId}"] .transcript-visualize-turn`);
+  const thumbnail = (sessionId) =>
+    card(sessionId)?.querySelector('.transcript-visualize-thumb img')?.getAttribute('src');
   const unmount = () => act(async () => root.render(null));
-  return { send, tiles, card, mount, unmount };
+  return { send, tiles, card, thumbnail, mount, unmount };
 }
 
 const state = (sessionId, tabs, extra = {}) => ({ sessionId, tabs, active: tabs[0]?.id ?? null, ...extra });
@@ -146,9 +152,7 @@ test('the record outlives the card: a remount, and a fresh renderer that never s
   // A restarted window, or a phone connecting after the turn: nothing was seen
   // running; the state read from the host carries the record.
   await view.unmount();
-  resetVisualizeCardMemory();
-  resyncVisualizeStates([]);
-  resetVisualizePanelMemory();
+  resetStores();
   hydrateVisualizeStates([final]);
   await view.mount();
   assert.deepEqual(view.tiles('gone-fresh'), closed, 'a fresh renderer');
@@ -979,4 +983,91 @@ test('an unkept live reload keeps the newest card on its placeholder until its o
     },
   });
   assert.equal(card(sessionId)?.querySelector('.transcript-visualize-thumb img')?.getAttribute('src'), picV0);
+});
+
+test('a picture drawn without its network is shown but not remembered: a card mounted again asks again', async (t) => {
+  const image = (text) => `data:image/png;base64,${Buffer.from(text).toString('base64')}`;
+  const sessionId = 'offline-picture';
+  const items = [openItem('o-offline', 'v1', TARGET, 100, 'Page')];
+  const { thumbnail, send, mount, unmount } = await mountCards(t, [{ sessionId, items }]);
+  const shown = () => thumbnail(sessionId);
+  const tab = (extra) =>
+    state(sessionId, [tabView('v1', 'Page', TARGET, { version: null, versions: [{ n: 1, at: 1 }], ...extra })]);
+  let answer = { thumbnail: image('asked'), thumbnailOffline: true };
+  let asked = 0;
+  window.mixdogDesktop.visualizeCommand = async ({ action }) => {
+    if (action !== 'thumbnail') return undefined;
+    asked += 1;
+    return answer;
+  };
+  const settle = () => act(async () => new Promise((resolve) => setTimeout(resolve, 20)));
+  // As a paired device: its state carries no picture, only the answer does.
+  await send(sessionId, { state: tab({}) });
+  await settle();
+  assert.deepEqual([shown(), asked], [image('asked'), 1]);
+  // The desktop window is told of the same picture by the tab too: that is no new question.
+  await send(sessionId, {
+    state: tab({ thumbnail: image('asked'), thumbnailVersion: 1, thumbnailOffline: true }),
+  });
+  await settle();
+  assert.deepEqual([shown(), asked], [image('asked'), 1]);
+
+  await unmount();
+  answer = { thumbnail: image('final') };
+  await mount();
+  await settle();
+  assert.deepEqual([shown(), asked], [image('final'), 2]);
+
+  await unmount();
+  answer = undefined;
+  await mount();
+  await settle();
+  assert.deepEqual([shown(), asked], [image('final'), 2], 'the final one is kept');
+});
+
+test('after a restart a card keeps no picture drawn without its network', async (t) => {
+  const picture = `data:image/png;base64,${Buffer.from('bare').toString('base64')}`;
+  const sessionId = 'offline-restart';
+  const items = [openItem('o-offline-restart', 'v1', TARGET, 100, 'Page')];
+  const { thumbnail, send, mount, unmount } = await mountCards(t, [{ sessionId, items }]);
+  const versions = [
+    { n: 1, at: 1 },
+    { n: 2, at: 2 },
+  ];
+  const drawn = { version: null, versions, thumbnail: picture, thumbnailVersion: 2, thumbnailOffline: true };
+  await send(sessionId, { state: state(sessionId, [tabView('v1', 'Page', TARGET, drawn)]) });
+  assert.equal(thumbnail(sessionId), picture);
+  await unmount();
+  resetStores();
+  hydrateVisualizeStates([state(sessionId, [])]);
+  await mount();
+  assert.equal(thumbnail(sessionId), undefined);
+});
+
+test('after a restart a card keeps the picture it last showed, whatever version its turn ended on', async (t) => {
+  const picture =
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==';
+  const sessionId = 'restart-picture';
+  // The turn edited the page after opening it: the open names no version, the turn ended on version 2.
+  const sessions = [{ sessionId, items: [openItem('o-restart', 'v1', TARGET, 100, 'Page')] }];
+  const { thumbnail, send, mount, unmount } = await mountCards(t, sessions);
+  await send(sessionId, {
+    state: state(sessionId, [
+      tabView('v1', 'Page', TARGET, {
+        version: null,
+        versions: [
+          { n: 1, at: 1 },
+          { n: 2, at: 2 },
+        ],
+        thumbnail: picture,
+        thumbnailVersion: 2,
+      }),
+    ]),
+  });
+  assert.equal(thumbnail(sessionId), picture);
+  await unmount();
+  resetStores();
+  hydrateVisualizeStates([state(sessionId, [])]);
+  await mount();
+  assert.equal(thumbnail(sessionId), picture);
 });

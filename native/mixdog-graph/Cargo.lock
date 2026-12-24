@@ -563,7 +563,7 @@ dependencies = [
 
 [[package]]
 name = "mixdog-graph"
-version = "0.1.40"
+version = "0.1.42"
 dependencies = [
  "ast-grep-config",
  "ast-grep-core",
@@ -583,7 +583,7 @@ dependencies = [
  "tree-sitter-objc",
  "tree-sitter-r",
  "tree-sitter-zig",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
  "winresource",
 ]
 

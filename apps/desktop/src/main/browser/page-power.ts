@@ -1,5 +1,6 @@
 import type { WebContents } from 'electron';
 
+import { guestClosing, guestTearingDown } from './guest-teardown';
 import type { BrowserSessionRegistry } from './session-registry';
 import { BACKGROUND_PAGE_IDLE_MS, backgroundPageIdle, FINISHED_TURN_PAGE_IDLE_MS } from './tab-policy';
 
@@ -13,12 +14,14 @@ export function createBrowserPagePower<T extends PowerGuest>(host: {
   isPainted?(guest: T): boolean;
 }) {
   const driving = new Map<T, number>();
+  const holding = new Map<T, number>();
   const running = new WeakMap<T, boolean>();
   const painting = new WeakMap<T, boolean>();
   const stoppedAt = new WeakMap<T, number>();
+  const drives = new WeakMap<T, number>();
 
   const isDriven = (guest: T) => (driving.get(guest) ?? 0) > 0;
-  const isActive = (guest: T) => host.isDisplayed(guest) || isDriven(guest);
+  const isActive = (guest: T) => host.isDisplayed(guest) || isDriven(guest) || holding.has(guest);
   const needsPaint = (guest: T) =>
     (host.isPainted ? host.isPainted(guest) : host.isDisplayed(guest)) || isDriven(guest);
 
@@ -28,9 +31,14 @@ export function createBrowserPagePower<T extends PowerGuest>(host: {
     if (guest.isDestroyed()) return;
     const run = isActive(guest);
     if (running.get(guest) !== run) {
-      running.set(guest, run);
-      if (!run) stoppedAt.set(guest, Date.now());
-      guest.setBackgroundThrottling(!run);
+      if (guestTearingDown(guest)) {
+        // A page that survives its debugger's detach takes the change next turn.
+        if (!guestClosing(guest)) setImmediate(() => refresh(guest));
+      } else {
+        running.set(guest, run);
+        if (!run) stoppedAt.set(guest, Date.now());
+        guest.setBackgroundThrottling(!run);
+      }
     }
     if (!guest.isOffscreen()) return;
     const paint = needsPaint(guest);
@@ -44,6 +52,21 @@ export function createBrowserPagePower<T extends PowerGuest>(host: {
     }
   }
 
+  /** Count one use of the page in `uses` until the returned release is called. */
+  function use(uses: Map<T, number>, guest: T): () => void {
+    uses.set(guest, (uses.get(guest) ?? 0) + 1);
+    refresh(guest);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const remaining = (uses.get(guest) ?? 1) - 1;
+      if (remaining > 0) uses.set(guest, remaining);
+      else uses.delete(guest);
+      refresh(guest);
+    };
+  }
+
   return {
     refresh,
     isActive,
@@ -54,24 +77,20 @@ export function createBrowserPagePower<T extends PowerGuest>(host: {
       stoppedAt.set(guest, Date.now());
       refresh(guest);
     },
-    /** When the page was last displayed or driven (now while it still is). */
+    /** When the page was last displayed, driven or held (now while it still is). */
     lastActiveAt(guest: T): number {
       return isActive(guest) ? Date.now() : (stoppedAt.get(guest) ?? 0);
     },
     /** Run the page unthrottled until the returned release is called. */
     drive(guest: T): () => void {
-      driving.set(guest, (driving.get(guest) ?? 0) + 1);
-      refresh(guest);
-      let released = false;
-      return () => {
-        if (released) return;
-        released = true;
-        const remaining = (driving.get(guest) ?? 1) - 1;
-        if (remaining > 0) driving.set(guest, remaining);
-        else driving.delete(guest);
-        refresh(guest);
-      };
+      drives.set(guest, (drives.get(guest) ?? 0) + 1);
+      return use(driving, guest);
     },
+    /** How many commands have driven the page. */
+    drives: (guest: T): number => drives.get(guest) ?? 0,
+    /** Keep the page running, unthrottled and never idle, with nothing painted
+     *  for it: one handed to the user, wherever its panel is. */
+    hold: (guest: T): (() => void) => use(holding, guest),
   };
 }
 

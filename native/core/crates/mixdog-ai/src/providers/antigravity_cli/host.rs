@@ -99,6 +99,7 @@ use super::reconcile::hash_system_and_tools;
 use super::reconcile::message_digest;
 use super::reconcile::plan_turn;
 use super::reconcile::sha256_hex;
+use super::session_files::Throwaway;
 use crate::oauth::CredentialFile;
 use crate::oauth::CredentialIo;
 use crate::transport::HttpSend;
@@ -130,13 +131,19 @@ pub const CANCEL_TIMEOUT: Duration = Duration::from_millis(CANCEL_TIMEOUT_MS);
 /// Maximum wait for a previous `session/prompt` to settle when a concurrent steering prompt is sent.
 pub const STEER_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Idle duration (ms) after which an unused host shuts down its child `agy acp` process.
+/// Idle duration (ms) after which an unused host shuts down its child `agy acp` process at the latest.
 pub const IDLE_STOP_MS: u64 = 1_800_000;
 
 /// Idle duration after which an unused host in [`AgyHostPool`] is evicted and shut down.
 pub const IDLE_STOP: Duration = Duration::from_millis(IDLE_STOP_MS);
 
-/// Interval (ms) between idle prompt-cache keepalive pings (ahead of 5-minute cache expiry).
+/// How long (ms) the backend keeps a prompt cache after the last request that read or wrote it.
+pub const CACHE_LIFETIME_MS: u64 = 300_000;
+
+/// How long the backend keeps a prompt cache after the last request that read or wrote it.
+pub const CACHE_LIFETIME: Duration = Duration::from_millis(CACHE_LIFETIME_MS);
+
+/// Interval (ms) between idle prompt-cache keepalive pings (ahead of [`CACHE_LIFETIME_MS`]).
 pub const CACHE_KEEPALIVE_INTERVAL_MS: u64 = 240_000;
 
 /// Interval between idle prompt-cache keepalive pings.
@@ -172,6 +179,7 @@ pub struct AgyHostTimers {
     pub cancel_timeout: Duration,
     pub steer_settle_timeout: Duration,
     pub idle_stop: Duration,
+    pub cache_lifetime: Duration,
     pub cache_keepalive_interval: Duration,
     pub cache_keepalive_timeout: Duration,
     pub cache_keepalive_max_pings: u32,
@@ -187,6 +195,7 @@ impl Default for AgyHostTimers {
             cancel_timeout: CANCEL_TIMEOUT,
             steer_settle_timeout: STEER_SETTLE_TIMEOUT,
             idle_stop: IDLE_STOP,
+            cache_lifetime: CACHE_LIFETIME,
             cache_keepalive_interval: CACHE_KEEPALIVE_INTERVAL,
             cache_keepalive_timeout: CACHE_KEEPALIVE_TIMEOUT,
             cache_keepalive_max_pings: CACHE_KEEPALIVE_MAX_PINGS,
@@ -467,6 +476,7 @@ struct LiveSession {
     cwd: PathBuf,
     credential_version: Option<String>,
     binary: PathBuf,
+    throwaway: Arc<Throwaway>,
 }
 
 fn try_recv_incoming(buffered: &mut VecDeque<AcpIncoming>, rx: &mut mpsc::UnboundedReceiver<AcpIncoming>) -> Result<AcpIncoming, mpsc::error::TryRecvError> {
@@ -728,6 +738,7 @@ impl PromptTiming {
 pub struct AgyHost {
     session: Option<LiveSession>,
     ledger: Option<Ledger>,
+    checkpoint_saved: bool,
     unreported_usage: Option<(String, String, AcpUsage)>,
     prompt_timing: PromptTiming,
     pub(super) cancellation_usage: Option<tokio::sync::oneshot::Sender<Usage>>,
@@ -769,6 +780,7 @@ impl AgyHost {
         Self {
             session: None,
             ledger: None,
+            checkpoint_saved: false,
             unreported_usage: None,
             prompt_timing: PromptTiming::default(),
             cancellation_usage: None,
@@ -799,6 +811,12 @@ impl AgyHost {
     /// Returns `true` when the host is idle between turns (no active prompt or hold watchdog).
     pub fn is_turn_free(&self) -> bool {
         self.active_prompt.is_none() && self.hold_watchdog.is_none() && self.parked_calls.is_empty() && self.queued_calls.is_empty()
+    }
+
+    /// Whether a live process gives the next turn nothing but a warm prompt cache: that turn can load the saved checkpoint, or
+    /// a cancelled turn left no ledger and it starts a new process anyway.
+    fn is_replaceable(&self) -> bool {
+        self.is_turn_free() && (self.checkpoint_saved || self.ledger.is_none())
     }
 
     /// Last context token count reported by `agy acp`.
@@ -834,6 +852,7 @@ impl AgyHost {
             return;
         }
 
+        self.checkpoint_saved = false;
         self.keepalive_pings = 0;
         self.keepalive_failures = 0;
 
@@ -954,9 +973,11 @@ impl AgyHost {
                     if self.is_turn_free()
                         && self.session.as_ref().is_some_and(|s| s.supports_load)
                         && let (Some(store), Some(ledger)) = (&checkpoint, &self.ledger)
-                        && let Err(err) = store.save(ledger).await
                     {
-                        tracing::warn!(kind = ?err.kind(), "Antigravity session checkpoint unavailable");
+                        match store.save(ledger).await {
+                            Ok(()) => self.checkpoint_saved = true,
+                            Err(err) => tracing::warn!(kind = ?err.kind(), "Antigravity session checkpoint unavailable"),
+                        }
                     }
                     return;
                 }
@@ -1165,8 +1186,7 @@ impl AgyHost {
     }
 
     async fn reset_session(&mut self) {
-        let mut taken_session = self.session.take();
-        if let Some(session) = taken_session.as_mut() {
+        if let Some(mut session) = self.session.take() {
             if !self.is_turn_free() {
                 let _ = session.connection.cancel(&session.session_config.session_id);
             }
@@ -1176,6 +1196,9 @@ impl AgyHost {
             }
             while let Ok(call) = session.mcp_calls.try_recv() {
                 let _ = call.reply.send(McpToolReply::error("Antigravity CLI session was reset before tool execution started."));
+            }
+            if let Some(throwaway) = Arc::into_inner(session.throwaway) {
+                throwaway.remove().await;
             }
         }
         reject_parked_calls(&mut self.parked_calls, "Antigravity CLI session was reset before tool execution completed.");
@@ -1249,6 +1272,11 @@ impl AgyHost {
                     && s.supports_close.load(Ordering::Acquire)
                     && !s.connection.is_transport_closed()
             });
+        // Carried on while the process stays or its conversation is loaded again: removed now, that load would find no files.
+        let throwaway = match &self.session {
+            Some(session) if reuse || matches!(start, SessionStart::Rebind(_)) => Arc::clone(&session.throwaway),
+            _ => Throwaway::new(&params.gemini_dir, params.io),
+        };
         let previous = if reuse { self.session.take() } else { None };
         self.reset_session().await;
 
@@ -1360,6 +1388,9 @@ impl AgyHost {
                 return Err((cancelled, false));
             }
         };
+        if Checkpoint::for_step(params, cwd).is_none() {
+            throwaway.add(&session_config.session_id);
+        }
 
         if let Err(err) = configure_session(&*connection, &mut session_config, &params.request, false, startup_timeout, cancel).await {
             shutdown_started(&connection, started.mcp_bridge).await;
@@ -1420,6 +1451,7 @@ impl AgyHost {
             cwd: cwd.to_path_buf(),
             credential_version: params.credential_version.clone(),
             binary: started_binary.clone(),
+            throwaway,
         });
         *lock(&*self.running_binary) = Some(started_binary);
         self.active_prompt = Some(prompt_future);
@@ -2583,10 +2615,15 @@ impl AgyHost {
             return;
         }
 
-        let (connection, main_sid, cwd, supports_close, transport_dead) = match self.session.as_ref() {
-            Some(s) => {
-                (Arc::clone(&s.connection), s.session_config.session_id.clone(), s.cwd.clone(), Arc::clone(&s.supports_close), Arc::clone(&s.transport_dead))
-            }
+        let (connection, main_sid, cwd, supports_close, transport_dead, throwaway) = match self.session.as_ref() {
+            Some(s) => (
+                Arc::clone(&s.connection),
+                s.session_config.session_id.clone(),
+                s.cwd.clone(),
+                Arc::clone(&s.supports_close),
+                Arc::clone(&s.transport_dead),
+                Arc::clone(&s.throwaway),
+            ),
             None => return,
         };
 
@@ -2600,8 +2637,14 @@ impl AgyHost {
         let fork_conn = Arc::clone(&connection);
         let fork_main_sid = main_sid.clone();
         let fork_cwd = cwd.clone();
-        let mut fork_fut: Pin<Box<dyn Future<Output = Result<String, AcpRpcError>> + Send>> =
-            Box::pin(async move { fork_conn.fork_session(&fork_main_sid, &fork_cwd, Vec::new(), fork_timeout).await });
+        // Nothing loads this fork: it ends with the process, whichever path below lets go of it.
+        let mut fork_fut: Pin<Box<dyn Future<Output = Result<String, AcpRpcError>> + Send>> = Box::pin(async move {
+            let fork = fork_conn.fork_session(&fork_main_sid, &fork_cwd, Vec::new(), fork_timeout).await?;
+            if fork != fork_main_sid {
+                throwaway.add(&fork);
+            }
+            Ok(fork)
+        });
 
         let fork_res = tokio::select! {
             biased;
@@ -3600,8 +3643,18 @@ impl AgyHostHandle {
         (idle_task, keepalive_task)
     }
 
+    /// `idle_stop` after the last turn, or once the prompt cache lapses when no ping renews it and nothing else needs the process.
+    fn idle_deadline(&self) -> Instant {
+        let stop = self.last_used() + self.timers.idle_stop;
+        if lock(&self.host).as_ref().is_some_and(|host| host.is_replaceable() && !host.can_arm_cache_keepalive()) {
+            stop.min(Instant::now() + self.timers.cache_lifetime)
+        } else {
+            stop
+        }
+    }
+
     fn spawn_idle_timer_task(self: &Arc<Self>, generation: u64, child: CancellationToken) {
-        let delay = self.timers.idle_stop;
+        let deadline = self.idle_deadline();
         let weak = Arc::downgrade(self);
         drop(mixdog_rt::spawn("ai.antigravity_cli.idle_stop", TaskClass::Work, async move {
             tokio::select! {
@@ -3612,7 +3665,7 @@ impl AgyHostHandle {
                     }
                     return;
                 }
-                () = mixdog_rt::time::sleep(delay) => {}
+                () = mixdog_rt::time::sleep_until(deadline) => {}
             }
             let Some(handle) = weak.upgrade() else {
                 return;
@@ -3713,6 +3766,7 @@ impl Drop for AgyHostGuard {
             let (want_keepalive, want_idle, watchdog_broken) = if let Some(host) = self.host.take() {
                 let live_free = host.has_live_session() && host.is_turn_free();
                 let keepalive = live_free && host.can_arm_cache_keepalive();
+                let last_ping_done = live_free && !keepalive && host.is_replaceable();
                 let (watchdog_broken, idle) = {
                     let mut slot = lock(&self.handle.host);
                     let host = slot.insert(host);
@@ -3721,7 +3775,11 @@ impl Drop for AgyHostGuard {
                     drop(self._chain_guard.take());
                     let settled = host.hold_watchdog.as_ref().filter(|wd| wd.settled.load(Ordering::Acquire));
                     let watchdog_broken = settled.is_some_and(|wd| wd.session_broken.load(Ordering::Acquire));
-                    let idle = self.kind != GuardKind::Keepalive && (live_free || (host.has_live_session() && settled.is_some() && !watchdog_broken));
+                    let idle = if self.kind == GuardKind::Keepalive {
+                        last_ping_done
+                    } else {
+                        live_free || (host.has_live_session() && settled.is_some() && !watchdog_broken)
+                    };
                     (watchdog_broken, idle)
                 };
                 if self.kind != GuardKind::Keepalive {
@@ -5077,7 +5135,7 @@ mod tests {
         assert_eq!(Instant::now() - start, Duration::ZERO, "finished calls are not pending MCP siblings");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn parallel_tool_calls_coalesce_into_one_step_and_resume_out_of_order() {
         let _ = mixdog_rt::testing::tokens();
         let (conn, mut prompts_rx) = FakeAcpConnection::new("sess-parallel");
@@ -5709,7 +5767,7 @@ mod tests {
         assert!(conn.was_shut_down());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn hold_watchdog_drain_failure_resets_session_for_fresh_replay() {
         let _ = mixdog_rt::testing::tokens();
         let (conn1, mut prompts1) = FakeAcpConnection::new("sess-stuck");
@@ -6654,6 +6712,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    #[allow(clippy::disallowed_methods, reason = "Test-only fixture setup; preserve the filesystem case.")]
     async fn credential_rotation_reloads_the_parked_conversation_only_after_confirmed_cancellation() {
         let _ = mixdog_rt::testing::tokens();
         #[derive(Debug)]
@@ -6686,6 +6745,11 @@ mod tests {
             ]);
             let mut host = AgyHost::with_transport(AgyHostTimers::default(), transport.clone());
             let mut params = make_step_params(vec![Message::new(Role::User, Content::Text("Read once".into()))], sample_tools());
+            let root = tempfile::tempdir().unwrap();
+            params.gemini_dir = root.path().to_owned();
+            let held = root.path().join("antigravity-cli").join("conversations").join("held.db");
+            std::fs::create_dir_all(held.parent().unwrap()).unwrap();
+            std::fs::write(&held, b"turns").unwrap();
             let history = "앞선 기록".repeat(if lost_after_load { 1 } else { 20_000 });
             let (reply, mut parked) = oneshot::channel();
             let (tx, rx) = mpsc::channel(16);
@@ -6740,6 +6804,7 @@ mod tests {
             assert_eq!(old.cancel_count(), 1);
             assert!(parked.await.unwrap().is_error);
             assert_eq!(prompt.session_id, "held");
+            assert!(held.exists(), "the conversation to reload keeps its files past its first process");
             assert!(matches!(&prompt.blocks[..], [notice, AcpContentBlock::Text { text }, steer]
                 if *notice == AcpContentBlock::text(LOAD_NOTICE) && text.matches("unique result").count() == 1 && text.contains("[result_record id=\"c1\"")
                     && !text.contains("<tool_call") && !text.contains("conversation-checkpoint") && *steer == AcpContentBlock::text("steering")));
@@ -7242,7 +7307,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn idle_timer_and_explicit_shutdown_stop_live_process() {
         let _ = mixdog_rt::testing::tokens();
         let (conn, mut prompts) = FakeAcpConnection::new("sess-idle");
@@ -7412,7 +7477,7 @@ mod tests {
         assert!(!closed_err.message.contains("ya29.stderr-secret-789"), "stderr token leaked: {}", closed_err.message);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn cancelled_turn_invalidates_ledger_drains_buffered_calls_and_resets_if_unacknowledged() {
         let _ = mixdog_rt::testing::tokens();
 
@@ -7559,7 +7624,7 @@ mod tests {
         assert!(host.ledger.is_none(), "unsolicited cancel must invalidate ledger");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn lost_session_exhausted_and_reasoning_only_exposure_set_should_retry_false() {
         let _ = mixdog_rt::testing::tokens();
 
@@ -7900,7 +7965,7 @@ mod tests {
         host.shutdown().await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn abandoned_parked_turn_triggers_idle_shutdown_after_watchdog() {
         let _ = mixdog_rt::testing::tokens();
         let (conn, mut prompts) = FakeAcpConnection::new("sess-abandoned");
@@ -7948,8 +8013,10 @@ mod tests {
         driver.await.expect("driver finished");
 
         // Caller never sends another run_step; post-watchdog idle timer must shut down the child.
-        mixdog_rt::time::sleep(Duration::from_millis(160)).await;
-        assert!(conn.was_shut_down(), "abandoned parked turn must be shut down after watchdog + idle_stop");
+        assert!(
+            wait_for_condition(&conn.shutdown_notify(), Duration::from_secs(60), || conn.was_shut_down()).await,
+            "abandoned parked turn must be shut down after watchdog + idle_stop"
+        );
     }
 
     #[tokio::test]
@@ -7967,6 +8034,47 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &next));
         assert!(Checkpoint::for_step(&params, root.path()).is_none());
         pool.release_scope(&scope).await;
+    }
+
+    /// A conversation its checkpoint names is loaded again later. A keepalive's fork never is, nor the conversation of a
+    /// caller without a session: `agy` would keep their files for good.
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods, reason = "Test-only fixture setup; preserve the filesystem case.")]
+    async fn a_conversation_nothing_loads_again_takes_its_files_with_its_process() {
+        let tokens = mixdog_rt::testing::tokens();
+        for (thread, main_kept) in [(Some("thread"), true), (None, false)] {
+            let root = tempfile::tempdir().unwrap();
+            let conversations = root.path().join("antigravity-cli").join("conversations");
+            std::fs::create_dir_all(&conversations).unwrap();
+            let database = |id: &str| conversations.join(format!("{id}.db"));
+            for id in ["main", "fork-1"] {
+                std::fs::write(database(id), b"turns").unwrap();
+            }
+            let (conn, mut calls) = FakeAcpConnection::with_session_capabilities("main", true, true);
+            let (incoming, incoming_rx) = mpsc::unbounded_channel();
+            let (_tools, mcp_rx) = mpsc::unbounded_channel();
+            let mut host = AgyHost::with_transport(AgyHostTimers::default(), FakeAgyTransport::single(conn, incoming_rx, mcp_rx));
+            let mut params = make_step_params(vec![Message::new(Role::User, Content::Text("Hello".into()))], sample_tools());
+            params.gemini_dir = root.path().to_owned();
+            params.io = Some(CredentialIo { read: tokens.interactive_io, write: tokens.durability_io });
+            Arc::make_mut(&mut params.request).options.session_id = thread.map(Into::into);
+            let ended = || Ok(PromptResult { stop_reason: Some("end_turn".into()), ..Default::default() });
+            let (tx, _rx) = mpsc::channel(16);
+            tokio::join!(host.run_step(params, tx, CancellationToken::new()), async {
+                let call = calls.recv().await.unwrap();
+                incoming.send(AcpIncoming::Update { session_id: "main".into(), update: AcpNotification::TextChunk("ok".into()) }).unwrap();
+                call.responder.send(ended()).unwrap();
+            });
+            let live = CancellationToken::new();
+            tokio::join!(host.run_cache_keepalive_ping(&live), async {
+                let ping = calls.recv().await.unwrap();
+                assert_eq!(ping.session_id, "fork-1");
+                ping.responder.send(ended()).unwrap();
+            });
+            assert!(database("main").exists() && database("fork-1").exists(), "the process has them open");
+            host.shutdown().await;
+            assert_eq!((database("main").exists(), database("fork-1").exists()), (main_kept, false), "{thread:?}");
+        }
     }
 
     #[tokio::test]
@@ -8253,7 +8361,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn pre_cancelled_continuation_preserves_watchdog_and_invalid_fresh_request_settles_parked_turn() {
         let _ = mixdog_rt::testing::tokens();
 
@@ -8301,8 +8409,10 @@ mod tests {
             guard.run_step(make_step_params(vec![Message::new(Role::User, Content::Text("Cancelled".into()))], sample_tools()), tx, pre_cancelled).await;
         }
         driver1.await.expect("driver1 watchdog still fired");
-        mixdog_rt::time::sleep(Duration::from_millis(160)).await;
-        assert!(conn1.was_shut_down(), "idle shutdown must still run after pre-cancelled continuation");
+        assert!(
+            wait_for_condition(&conn1.shutdown_notify(), Duration::from_millis(160), || conn1.was_shut_down()).await,
+            "idle shutdown must still run after pre-cancelled continuation"
+        );
 
         // An invalid fresh request after reclaiming a parked turn must settle the parked turn.
         let (conn2, mut prompts2) = FakeAcpConnection::new("sess-invalid-park");
@@ -8658,7 +8768,7 @@ mod tests {
         assert!(conn.model_updates().is_empty(), "must not call set_model with empty string when active_model is None: {:?}", conn.model_updates());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn pre_cancelled_continuation_after_watchdog_timeout_reclaims_and_arms_idle() {
         let _ = mixdog_rt::testing::tokens();
         let (conn, mut prompts) = FakeAcpConnection::new("sess-post-watchdog-cancel");
@@ -8709,8 +8819,10 @@ mod tests {
             guard.run_step(make_step_params(vec![Message::new(Role::User, Content::Text("Cancelled".into()))], sample_tools()), tx, pre_cancelled).await;
             assert!(guard.is_turn_free(), "finished watchdog must be reclaimed before pre-cancelled return");
         }
-        mixdog_rt::time::sleep(Duration::from_millis(180)).await;
-        assert!(conn.was_shut_down(), "idle shutdown must rearm and fire after finished watchdog reclamation");
+        assert!(
+            wait_for_condition(&conn.shutdown_notify(), Duration::from_millis(180), || conn.was_shut_down()).await,
+            "idle shutdown must rearm and fire after finished watchdog reclamation"
+        );
     }
 
     async fn wait_for_condition(notify: &tokio::sync::Notify, timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
@@ -8727,7 +8839,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn cache_keepalive_forks_prompts_cancels_on_first_signal_closes_and_resumes_cleanly() {
         let _ = mixdog_rt::testing::tokens();
         let (conn, mut prompts) = FakeAcpConnection::with_session_capabilities("sess-keepalive", true, true);
@@ -8942,7 +9054,89 @@ mod tests {
         assert_eq!(conn.close_calls(), vec!["fork-1".to_owned(), "fork-2".to_owned()]);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
+    async fn idle_process_ends_when_its_cache_lapses_and_the_next_turn_loads_the_checkpoint() {
+        let tokens = mixdog_rt::testing::tokens();
+        for pings in [CACHE_KEEPALIVE_MAX_PINGS, 0] {
+            let root = tempfile::tempdir().unwrap();
+            let (first, mut prompts) = FakeAcpConnection::with_session_capabilities("first", pings > 0, pings > 0);
+            let (second, mut resumed) = FakeAcpConnection::with_session_capabilities("second", pings > 0, pings > 0);
+            for conn in [&first, &second] {
+                lock(&conn.init_result)["agentCapabilities"]["loadSession"] = json!(true);
+            }
+            let (in1, rx1) = mpsc::unbounded_channel();
+            let (in2, rx2) = mpsc::unbounded_channel();
+            let (_tools1, mcp1) = mpsc::unbounded_channel();
+            let (_tools2, mcp2) = mpsc::unbounded_channel();
+            let transport = FakeAgyTransport::sequence(vec![
+                FakeSessionSlot { connection: Arc::clone(&first), incoming_rx: rx1, mcp_rx: mcp1 },
+                FakeSessionSlot { connection: Arc::clone(&second), incoming_rx: rx2, mcp_rx: mcp2 },
+            ]);
+            let pool = AgyHostPool::with_transport(AgyHostTimers::default(), Arc::clone(&transport) as Arc<dyn AgyTransport>);
+            let handle = pool.get_or_create("account", "thread").await;
+            let mut history = Vec::new();
+            for (incoming, calls, text) in [(&in1, &mut prompts, "one"), (&in2, &mut resumed, "two")] {
+                history.push(Message::new(Role::User, Content::Text(text.into())));
+                let mut params = make_step_params(history.clone(), sample_tools());
+                Arc::make_mut(&mut params.request).options.session_id = Some("thread".into());
+                params.io = Some(CredentialIo { read: tokens.interactive_io, write: tokens.durability_io });
+                params.gemini_dir = root.path().to_owned();
+                let mut guard = handle.lock().await;
+                let (tx, _rx) = mpsc::channel(16);
+                tokio::join!(guard.run_step(params, tx, CancellationToken::new()), async {
+                    let call = calls.recv().await.expect("prompt");
+                    assert_eq!(call.session_id, "first");
+                    if text == "two" {
+                        assert_eq!(call.blocks, [AcpContentBlock::text(LOAD_NOTICE), AcpContentBlock::text("two")]);
+                    }
+                    incoming.send(AcpIncoming::Update { session_id: "first".into(), update: AcpNotification::TextChunk("ok".into()) }).unwrap();
+                    call.responder.send(Ok(PromptResult { stop_reason: Some("end_turn".into()), ..Default::default() })).unwrap();
+                });
+                drop(guard);
+                history.push(Message::new(Role::Assistant, Content::Text("ok".into())));
+                if text == "two" {
+                    break;
+                }
+                let idle_since = Instant::now();
+                for n in 1..=pings {
+                    let ping = calls.recv().await.expect("keepalive");
+                    assert_eq!(ping.session_id, format!("fork-{n}"));
+                    ping.responder.send(Ok(PromptResult { stop_reason: Some("end_turn".into()), ..Default::default() })).unwrap();
+                }
+                assert!(wait_for_condition(&first.shutdown_notify(), IDLE_STOP, || first.was_shut_down()).await);
+                assert_eq!(idle_since.elapsed(), CACHE_KEEPALIVE_INTERVAL * pings + CACHE_LIFETIME);
+            }
+            assert_eq!(transport.start_count(), 2);
+            pool.shutdown_all().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn process_left_by_a_cancelled_turn_ends_after_the_cache_lifetime() {
+        let _ = mixdog_rt::testing::tokens();
+        let (conn, mut prompts) = FakeAcpConnection::with_session_capabilities("cancelled", true, true);
+        let (_inc_tx, inc_rx) = mpsc::unbounded_channel();
+        let (_mcp_tx, mcp_rx) = mpsc::unbounded_channel();
+        let pool = AgyHostPool::with_transport(AgyHostTimers::default(), FakeAgyTransport::single(Arc::clone(&conn), inc_rx, mcp_rx));
+        let handle = pool.get_or_create("account", "cancelled").await;
+        {
+            let mut guard = handle.lock().await;
+            let (tx, _rx) = mpsc::channel(16);
+            let cancel = CancellationToken::new();
+            let request = make_step_params(vec![Message::new(Role::User, Content::Text("Hello".into()))], sample_tools());
+            tokio::join!(guard.run_step(request, tx, cancel.clone()), async {
+                let call = prompts.recv().await.expect("prompt");
+                cancel.cancel();
+                call.responder.send(Ok(PromptResult { stop_reason: Some("cancelled".into()), ..Default::default() })).unwrap();
+            });
+            assert!(guard.has_live_session() && guard.is_turn_free());
+        }
+        let idle_since = Instant::now();
+        assert!(wait_for_condition(&conn.shutdown_notify(), IDLE_STOP, || conn.was_shut_down()).await);
+        assert_eq!(idle_since.elapsed(), CACHE_LIFETIME);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn real_turn_preempts_inflight_cache_keepalive_immediately_and_resets_budget() {
         let _ = mixdog_rt::testing::tokens();
         let (conn, mut prompts) = FakeAcpConnection::with_session_capabilities("sess-preempt", true, true);
@@ -9050,7 +9244,7 @@ mod tests {
         pool.shutdown_all().await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn cache_keepalive_disables_cleanly_when_fork_unsupported_without_harming_session() {
         let _ = mixdog_rt::testing::tokens();
 
@@ -9326,7 +9520,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn real_turn_preempts_without_waiting_on_withheld_keepalive_cancel_or_close() {
         let _ = mixdog_rt::testing::tokens();
         let (conn, mut prompts) = FakeAcpConnection::with_session_capabilities("sess-no-wait", true, true);
@@ -9415,7 +9609,7 @@ mod tests {
         pool.shutdown_all().await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn preemption_during_inflight_fork_closes_delayed_fork_without_blocking_real_turn() {
         let _ = mixdog_rt::testing::tokens();
         let (conn, mut prompts) = FakeAcpConnection::with_session_capabilities("sess-fork-preempt", true, true);
@@ -9494,7 +9688,7 @@ mod tests {
         pool.shutdown_all().await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn cache_keepalive_requires_close_capability_and_disables_on_close_method_not_found() {
         let _ = mixdog_rt::testing::tokens();
 
@@ -9618,7 +9812,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn cache_keepalive_transport_death_resets_dead_session_for_fresh_next_turn() {
         let _ = mixdog_rt::testing::tokens();
 
@@ -9924,7 +10118,7 @@ mod tests {
         assert_eq!(conn.close_calls(), vec!["fork-2".to_owned()]);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn cache_keepalive_detached_close_method_not_found_disables_future_forks() {
         let _ = mixdog_rt::testing::tokens();
         let (conn, mut prompts) = FakeAcpConnection::with_session_capabilities("sess-det-32601", true, true);
@@ -10003,7 +10197,7 @@ mod tests {
         pool.shutdown_all().await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn cache_keepalive_simultaneous_process_exit_and_preemption_resets_session() {
         let _ = mixdog_rt::testing::tokens();
 
@@ -10342,7 +10536,7 @@ mod tests {
         assert!(!echoed_tool_exchange(&text, &make_step_params(vec![], vec![]).request));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn thought_chunks_detect_midstream_and_final_quota_notices_even_with_usage() {
         let _ = mixdog_rt::testing::tokens();
 

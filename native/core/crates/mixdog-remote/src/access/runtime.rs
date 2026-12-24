@@ -667,6 +667,12 @@ impl PhoneSink for WeakSink {
         RuntimeSink { inner: self.inner.upgrade()? }.hand_over_counted(message, counted).await
     }
 
+    async fn delivered(&self, peer_id: &str, generation: u64) {
+        if let Some(inner) = self.inner.upgrade() {
+            RuntimeSink { inner }.delivered(peer_id, generation).await;
+        }
+    }
+
     fn core_not_live(&self, peer_id: &str, generation: u64) {
         if let Some(inner) = self.inner.upgrade() {
             RuntimeSink { inner }.core_not_live(peer_id, generation);
@@ -747,6 +753,15 @@ impl PhoneSink for RuntimeSink {
                 RemoteRuntime { inner: self.inner.clone() }.close_client(&peer_id, generation, &reason);
                 None
             }
+        }
+    }
+
+    /// A relay-path frame is on the leg, ahead of the leg's own `close-client`, once it was handed over; a transport session holds its
+    /// records until the phone acknowledged them.
+    async fn delivered(&self, peer_id: &str, generation: u64) {
+        let session = self.inner.state().table.transport(peer_id, generation);
+        if let Some(session) = session {
+            session.delivered().await;
         }
     }
 
@@ -2757,8 +2772,9 @@ impl RemoteRuntime {
     }
 
     /// Past their shared budget, the sessions kept without a leg that were kept longest ago and hold anything are closed, chosen and
-    /// closed in one table step ([`ClientTable::expire_kept`]): what each holds is its transport session's and what its bridge
-    /// read for it. A resume either took one up before (it is on a leg, and not counted) or finds it gone.
+    /// closed in one table step ([`ClientTable::expire_kept`]): what each holds is its transport session's, what its bridge
+    /// read for it and what its core holds back for its return. A resume either took one up before (it is on a leg, and not counted)
+    /// or finds it gone.
     fn expire_kept_over_budget(&self) {
         let closed = self.expire_kept_in(&mut self.inner.state());
         self.detach_closed(closed);
@@ -2768,7 +2784,7 @@ impl RemoteRuntime {
     /// [`detach_closed`](Self::detach_closed) once the table is unlocked.
     fn expire_kept_in(&self, state: &mut State) -> Vec<(String, u64)> {
         let (budget, bridge) = (state.parked_budget, &self.inner.bridge);
-        let closed = state.table.expire_kept(budget, |key, generation, session| session.held_bytes() as u64 + bridge.queued_bytes(key, generation));
+        let closed = state.table.expire_kept(budget, |key, generation, session| session.held_bytes() as u64 + bridge.held_bytes(key, generation));
         for (key, generation) in &closed {
             bridge.close_peer(key, *generation);
         }

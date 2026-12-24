@@ -19,9 +19,14 @@ export interface DesktopBrowserImportSource {
   id: string;
   name: string;
   profiles: DesktopBrowserImportProfile[];
+  /** The profile Chrome itself was last used with, when it is one of `profiles`. */
+  lastUsedProfileId?: string;
   supports: Record<DesktopBrowserImportItem, boolean>;
   supportReasons?: Partial<Record<DesktopBrowserImportItem, DesktopBrowserImportUnsupportedReason>>;
   passwordSupportReason?: DesktopBrowserImportUnsupportedReason;
+  /** What may raise an administrator prompt on the PC now. Absent from a host
+   *  that predates it. */
+  mayPrompt?: Partial<Record<DesktopBrowserImportItem, boolean>>;
 }
 
 export interface DesktopBrowserImportRequest {
@@ -37,12 +42,15 @@ export interface DesktopBrowserImportProgress {
   item: DesktopBrowserImportItem;
   state: DesktopBrowserImportItemState;
   count?: number;
+  /** What the source held and the built-in browser could not store; the rest is in. */
+  skipped?: number;
   error?: string;
 }
 
 export interface DesktopBrowserImportResult {
   jobId: string;
   counts: Record<DesktopBrowserImportItem, number>;
+  skipped?: Partial<Record<DesktopBrowserImportItem, number>>;
   errors: Partial<Record<DesktopBrowserImportItem, string>>;
 }
 
@@ -135,14 +143,40 @@ export interface DesktopBrowserSignedInSite {
   cookies: number;
 }
 
-/** A login takeover's sign-in window (main/browser/login-popup.ts): idle (not
- *  opened yet), open, closed (closed without 완료, still pending), refused (the
- *  provider refused an embedded sign-in), done, or unavailable (no such login
- *  takeover on this PC). */
-export interface DesktopBrowserLoginStatus {
-  state: 'idle' | 'open' | 'closed' | 'refused' | 'done' | 'unavailable';
-  /** refused: who refused (Google). */
+/** The answer that turns a browser sign-in secret card into a takeover of its page, inside the same tool call. */
+export const BROWSER_SECRET_SELF_DECISION = { approved: false, response: 'skip', reason: 'self' } as const;
+
+/** One session's open sign-in takeover as this PC's browser sees it. */
+export interface DesktopLoginTakeover {
+  id: string;
+  opened: boolean;
+  /** Set while `opened` says only that the page came into view (the user neither opened it from its card nor acted in
+   *  it): whether it is in view now. */
+  inView?: boolean;
+  /** The provider that refused the embedded sign-in (Google). */
+  refusedProvider?: string;
+  /** The takeover's tab is closed, missing or crashed. */
+  tabGone?: boolean;
+  /** The site's icon as a data URL, once the browser has read it. */
+  favicon?: string;
+}
+
+/** `hostState` key of the open sign-in takeovers, mirrored to every client. */
+export const LOGIN_TAKEOVER_STATE_KEY = 'loginTakeover';
+/** By session id. */
+export type DesktopLoginTakeoverState = Record<string, DesktopLoginTakeover>;
+
+/** `browserTakeoverState`: one takeover's page changed. */
+export interface DesktopBrowserTakeoverState extends DesktopLoginTakeover {
+  sessionId: string;
+}
+
+/** How `browserTakeoverOpen` ended. */
+export interface DesktopBrowserTakeoverOpenResult {
+  status: 'shown' | 'refused' | 'failed';
+  tabId?: string;
   provider?: string;
+  message?: string;
 }
 
 export interface DesktopBrowserCredentialFillResult {
@@ -403,15 +437,30 @@ export interface DesktopRemoteBrowserStreamFrame extends DesktopRemoteBrowserFra
   notice?: true;
   /** An Ego Lite tab an agent works in: view-only for every client but the one that took control of it. */
   agent?: { name: string };
+  /** What takes the text typed on the page. Absent only from a host that
+   *  predates it. */
+  focusedField?: DesktopRemoteBrowserFocusedField;
+}
+
+/** `id`: a number of the host's own that stays with the field while its
+ *  document lives, '' for no field; `secret`: it is a password or one-time code
+ *  field right now, or (with no `id`) the host cannot tell; `pending`: the
+ *  document has not answered yet. Never its value. */
+export interface DesktopRemoteBrowserFocusedField {
+  id: string;
+  secret: boolean;
+  pending?: true;
 }
 
 /** Human page input from a paired client: the local pane's own input set and
  * dialog answers, guarded by the document the client was showing when it was
- * produced. */
+ * produced. `secretField` (typed input only): the focused field a secret was
+ * typed for ('' while the host could not tell); the host refuses the input once
+ * another field has the focus. */
 export type DesktopRemoteBrowserPageInput = Extract<
   DesktopBrowserPageAction,
   { type: 'pointer' | 'wheel' | 'text' | 'key' | 'composition' | 'composition-end' | 'answer-dialog' }
-> & { documentId: string };
+> & { documentId: string; secretField?: string };
 
 /** The phone pane's content box in CSS pixels and its device pixel ratio: the
  * viewport a take-over stream (`fit`) or an explicit fit-client resize

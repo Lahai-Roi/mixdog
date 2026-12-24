@@ -334,6 +334,7 @@ test('planPartitionThreads and buildParallelPlan cap total threads to machine co
     configText: NEXTEST_TOML,
     parallelPartitions: 4,
     totalCores: 20,
+    platform: 'linux',
   });
   assert.equal(plan.noTestsMode, 'fail');
   assert.equal(plan.parallelPasses.length, 4);
@@ -373,7 +374,7 @@ test('planPartitionThreads and buildParallelPlan cap total threads to machine co
     );
   }
   for (const overrides of [
-    { platform: 'darwin', totalCores: 10, parallelPartitions: 2 },
+    { platform: 'darwin', totalCores: 10, parallelPartitions: 4 },
     { platform: 'darwin' },
     { scope: ['--profile', 'ci', '-E', 'package(=mixdog-exthost-worker)'] },
     { extra: ['--run-ignored', 'only'] },
@@ -385,7 +386,7 @@ test('planPartitionThreads and buildParallelPlan cap total threads to machine co
       extra: [],
       platform: 'win32',
       totalCores: 20,
-      parallelPartitions: 10,
+      parallelPartitions: 4,
       junitPath: 'junit.xml',
       configText: NEXTEST_TOML,
       ...overrides,
@@ -400,9 +401,25 @@ test('planPartitionThreads and buildParallelPlan cap total threads to machine co
     if (options.totalCores === 10)
       assert.deepEqual(
         parallelPasses.map((pass) => pass.testThreads),
-        [4, 4]
+        [2, 2, 2, 2]
       );
   }
+  // The M4's full gate defers the groups too: its two equal slices take all ten cores until one ends.
+  const mac = buildParallelPlan({
+    scope: ['--profile', 'ci', '-E', 'all()'],
+    extra: [],
+    platform: 'darwin',
+    totalCores: 10,
+    parallelPartitions: 2,
+    junitPath: 'junit.xml',
+    configText: NEXTEST_TOML,
+  });
+  assert.equal(mac.groupPass.deferred, true);
+  assert.equal(mac.groupPass.testThreads, 2);
+  assert.deepEqual(
+    mac.parallelPasses.map((pass) => pass.testThreads),
+    [5, 5]
+  );
   // One core has no second share: the test-group pass runs after the partition instead of beside it.
   const oneCore = buildParallelPlan({
     scope: ['--profile', 'ci', '-E', 'all()'],
@@ -842,6 +859,7 @@ test('PATH-check failure closes MIXDOG_RECEIPT with exit status 1 and the limit 
 
     if (process.platform === 'win32') {
       const cliReceipt = join(work, 'cli-ci.json');
+      writeFileSync(join(work, 'junit.xml'), '<testsuites/>', 'utf8');
       const metaPath = join(work, 'binaries-metadata.json');
       writeFileSync(
         metaPath,
@@ -881,6 +899,7 @@ test('PATH-check failure closes MIXDOG_RECEIPT with exit status 1 and the limit 
       );
       assert.equal(res.status, 1);
       assert.match(res.stderr, /8191/);
+      assert.equal(existsSync(join(work, 'junit.xml')), false, "an earlier run's report must not pass for this run's");
       assert.equal(existsSync(cliReceipt), true, 'single-process PATH failure must still write MIXDOG_RECEIPT');
       const cliParsed = JSON.parse(readFileSync(cliReceipt, 'utf8'));
       assert.equal(cliParsed.complete, true);
@@ -904,7 +923,7 @@ test('the full Windows gate starts groups in the first freed slot and waits for 
     const id = file.slice('junit.'.length, -'.xml'.length);
     const child = new EventEmitter();
     started.push(id);
-    if (id !== 'serial') assert.equal(args[args.indexOf('--test-threads') + 1], '2');
+    if (id !== 'serial') assert.equal(args[args.indexOf('--test-threads') + 1], id === 'groups' ? '2' : '5', id);
     active.set(id, (code = 0) => {
       active.delete(id);
       const failure = code ? '<failure type="test failure">boom</failure>' : '';
@@ -923,19 +942,19 @@ test('the full Windows gate starts groups in the first freed slot and waits for 
     configText: NEXTEST_TOML,
     platform: 'win32',
     totalCores: 20,
-    parallelPartitions: 10,
+    parallelPartitions: 4,
     env: {},
     checkPath: false,
     spawnImpl,
     stdoutWrite: () => {},
     stderrWrite: () => {},
   });
-  const parts = Array.from({ length: 10 }, (_, i) => `part-${i + 1}`);
+  const parts = Array.from({ length: 4 }, (_, i) => `part-${i + 1}`);
   assert.deepEqual(started, parts);
   active.get('part-4')(100);
   await flush();
   assert.deepEqual(started, [...parts, 'groups']);
-  assert.equal(active.size, 10);
+  assert.equal(active.size, 4);
   for (const [id, finish] of active) {
     if (id !== 'groups') finish(id === 'part-2' ? 2 : 0);
   }
@@ -959,6 +978,6 @@ test('the full Windows gate starts groups in the first freed slot and waits for 
   const packages = new Map([['pkg', { manifest: 'crates/pkg/Cargo.toml', targets: [{ kind: 'lib', name: 'pkg' }] }]]);
   const receipt = invocationRecords(mergedXml, packages, ['--profile', 'ci']);
   assert.deepEqual(receipt.problems, []);
-  assert.equal(receipt.records.length, 12);
+  assert.equal(receipt.records.length, parts.length + 2);
   for (const id of started) assert.equal(existsSync(join(work, `junit.${id}.xml`)), false);
 });

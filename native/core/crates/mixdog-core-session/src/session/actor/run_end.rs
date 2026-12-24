@@ -128,19 +128,16 @@ impl SessionActor {
         // model's context holds none of it.
         let (settled, committed) = (std::mem::take(&mut self.settled_texts), std::mem::take(&mut self.committed_texts));
         if reclaimed.is_none() {
-            let mut shown: Vec<ThreadItem> = self
-                .projected
-                .live
-                .iter()
-                .filter(|live| {
-                    live.turn == turn
-                        && matches!(&live.item, ThreadItem::AgentMessage { text: mixdog_protocol::MaybeBlob::Inline(text), .. } if !text.trim().is_empty())
-                })
-                .map(|live| live.item.clone())
-                .collect();
-            // The texts that settled before a tool call, were shown so, and that no commit followed.
+            // The texts that settled before a tool call, were shown so, and that no commit followed: each ahead of the text still
+            // open, as it was shown.
             let uncommitted = settled.iter().filter(|id| !committed.contains(id));
-            shown.extend(uncommitted.filter_map(|id| self.projected.window.iter().find(|row| row.item.id() == id)).map(|row| (*row.item).clone()));
+            let mut shown: Vec<ThreadItem> =
+                uncommitted.filter_map(|id| self.projected.window.iter().find(|row| row.item.id() == id)).map(|row| (*row.item).clone()).collect();
+            let open = self.projected.live.iter().filter(|live| {
+                live.turn == turn
+                    && matches!(&live.item, ThreadItem::AgentMessage { text: mixdog_protocol::MaybeBlob::Inline(text), .. } if !text.trim().is_empty())
+            });
+            shown.extend(open.map(|live| live.item.clone()));
             for item in shown {
                 // A text whose commit was accepted is that record's: the settle shows it only if the record is never written.
                 if committed.contains(item.id()) {
@@ -211,6 +208,7 @@ impl SessionActor {
         let stopped = slot.token.is_cancelled();
         let stays =
             |ask: &mixdog_core_api::domain::approval::ApprovalAsk| !stopped && ask.call_id.as_ref().is_some_and(|call| detached.contains(call.as_str()));
+        self.handover.take_if(|(held, ask)| *held == turn && !stays(ask));
         for aid in self.book.take_run_but(&turn, stays) {
             self.resolve(aid, &turn, resolution.clone());
         }
@@ -221,7 +219,8 @@ impl SessionActor {
             RunOutcome::Interrupted => ("cancelled", None),
             RunOutcome::Failed(error) => ("failed", Some(error)),
         };
-        let settle = super::super::goal_lane::settle_detail(status, error, slot.automatic, slot.tool_calls);
+        let taken_over = matches!(outcome, RunOutcome::Interrupted) && slot.interrupt_end == Some(InterruptEnd::Message);
+        let settle = super::super::goal_lane::settle_detail(status, error, slot.automatic, slot.tool_calls, taken_over);
         // The next turn waits for the settlement, as Node's queue drains after `runTurn` returns.
         self.settling = true;
         self.settling_turn = Some(turn.clone());
@@ -265,6 +264,9 @@ impl SessionActor {
         // A wait on the person the run ended in (its requests were just taken) closes with it.
         let ended_at = self.deps.clock.now_ms();
         slot.paused.close(ended_at);
+        for (_, hold) in slot.sends {
+            hold.end_at(u64::try_from(ended_at).unwrap_or_default());
+        }
         let turn_loop = self.close_loop(&turn, ended_at);
         match error {
             Some(error) => {
@@ -567,7 +569,8 @@ impl SessionActor {
                 return None;
             }
             let completion = body.pointer("/meta/transcript/completion")?;
-            Some((last.iid.as_str().to_owned(), completion.get("verb").and_then(Value::as_str).map(str::to_owned)))
+            let answer = super::super::transcript::transcript_rows::answer_id(last.iid.as_str(), body).map(str::to_owned);
+            Some((answer, completion.get("verb").and_then(Value::as_str).map(str::to_owned)))
         });
         let mut raw = done.transcript.clone();
         raw["completionVerb"] = json!(reply.as_ref().and_then(|(_, verb)| verb.as_deref()).unwrap_or(done.verb));
@@ -584,7 +587,7 @@ impl SessionActor {
             &facts,
             done.route_meta,
             done.status,
-            reply.as_ref().map(|(id, _)| id.as_str()),
+            reply.as_ref().and_then(|(answer, _)| answer.as_deref()),
             &serde_json::Map::new(),
             done.changes,
             &new_id(),

@@ -20,6 +20,7 @@ use mixdog_core_api::domain::process::ProcessExit;
 use mixdog_core_api::domain::process::ProcessManager;
 use mixdog_core_api::domain::process::ProcessOwner;
 use mixdog_core_api::domain::process::SpawnRequest;
+use mixdog_core_api::domain::tool::BackgroundAsk;
 use mixdog_core_api::domain::tool::ProgressSink;
 use mixdog_core_api::domain::tool::Tool;
 use mixdog_core_api::domain::tool::ToolContext;
@@ -143,9 +144,14 @@ fn background_message(reason: PromotionReason, elapsed_ms: u64) -> String {
     format!("{verb}; still running. {BACKGROUND_GUIDANCE}")
 }
 
-/// What a call moved to the background by new user input after `elapsed_ms` says of it.
-pub fn user_input_background_message(elapsed_ms: u64) -> String {
-    background_message(PromotionReason::Input, elapsed_ms)
+/// What a call moved to the background after `elapsed_ms` says of it: on its own `ask`, or by new user input (`None`).
+pub fn call_background_message(ask: Option<BackgroundAsk>, elapsed_ms: u64) -> String {
+    let reason = match ask {
+        None => PromotionReason::Input,
+        Some(BackgroundAsk::AtOnce) => PromotionReason::Background,
+        Some(BackgroundAsk::WaitOver) => PromotionReason::Threshold,
+    };
+    background_message(reason, elapsed_ms)
 }
 
 #[derive(Deserialize)]
@@ -257,7 +263,7 @@ impl Tool for ForeignShellTool {
     }
 
     fn bot_outbound_kind(&self, args: &JsonValue) -> Option<ActionKind> {
-        self.shell.bot_outbound_kind(args)
+        self.shell.outbound_kind_as(args, self.posix)
     }
 
     /// `adaptBash`: only the command is required; the other CLI's own extras (a description, a timeout in its unit) are
@@ -906,7 +912,10 @@ fn backgrounded(job: &Job, command: &str, guard_note: &str, message: &str) -> To
     if !partial.is_empty() {
         lines.push(format!("\n{partial}"));
     }
-    Ok(text_output(prepend_warning(command, lines.join("\n"))))
+    let mut output = text_output(prepend_warning(command, lines.join("\n")));
+    // The task-report chain reads this meta: a reported turn's answer waits for this job's completion turn.
+    output.meta = Some(serde_json::json!({ "code": "shell-report", "executionId": job.id }));
+    Ok(output)
 }
 
 #[async_trait]
@@ -918,7 +927,7 @@ impl Tool for ShellTool {
     /// A GitHub write the command runs with `gh` (a comment, a review, a merge or deletion) is outbound where a bot acts or a run
     /// owns the session; every other command, and any command of an interactive coding session, is not.
     fn bot_outbound_kind(&self, args: &JsonValue) -> Option<ActionKind> {
-        args.get("command").and_then(JsonValue::as_str).and_then(super::guard::gh_outbound_kind)
+        self.outbound_kind_as(args, false)
     }
 
     async fn call(&self, ctx: &ToolContext, args: JsonValue) -> ToolOutcome {
@@ -927,6 +936,20 @@ impl Tool for ShellTool {
 }
 
 impl ShellTool {
+    /// `bot_outbound_kind` for a call that asks for the POSIX shell when `posix`, the command read in the shell it runs in. A
+    /// POSIX call runs in bash on Windows only when one resolves, which only the call probes, so there both readings count.
+    fn outbound_kind_as(&self, args: &JsonValue, posix: bool) -> Option<ActionKind> {
+        let command = args.get("command")?.as_str()?;
+        let config = &self.runtime.config;
+        let shells: &[bool] = match (config.powershell, posix) {
+            (false, _) => &[false],
+            (true, false) => &[true],
+            (true, true) if config.windows => &[true, false],
+            (true, true) => &[false],
+        };
+        super::guard::gh_outbound_kind(command, shells)
+    }
+
     /// The call, its misuse guards reading the command as POSIX syntax when `posix` and a bash resolves (`requestedShellType`: a call a foreign
     /// CLI's `bash` name makes asks for the POSIX shell) and as the default shell's otherwise.
     #[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
@@ -1531,16 +1554,26 @@ fn process_env(name: &str) -> Option<String> {
 async fn cancel_foreground(runtime: &Arc<ExecRuntime>, ctx: &ToolContext, job: &Arc<Job>) {
     // A kill of a process that just exited is not an error.
     let _ = ctx.processes.kill(&job.handle);
+    release_when_settled(runtime, job).await;
+}
+
+/// Releases a killed foreground job once its exit is confirmed (`true` when that was within the kill check); until then its
+/// row is held and the job stays tracked, and processes it leaves behind become a survivors task when it exits.
+async fn release_when_settled(runtime: &Arc<ExecRuntime>, job: &Arc<Job>) -> bool {
     if mixdog_rt::time::timeout(runtime.kill_verify(), job.settled()).await.is_ok() {
         runtime.release(job);
-        return;
+        return true;
     }
     runtime.hold_unconfirmed(job);
     let (runtime, job) = (runtime.clone(), job.clone());
     mixdog_rt::spawn("shell-unconfirmed-exit", mixdog_rt::TaskClass::Work, async move {
         job.settled().await;
         runtime.release(&job);
+        if job.survivor_successor().is_none() {
+            survivors_warning(&runtime, &job).await;
+        }
     });
+    false
 }
 /// The command a call runs, as the guards, policy, rewrites and hoisting leave it.
 struct PreparedCommand {
@@ -1832,16 +1865,22 @@ impl ShellTool {
         let reason = tokio::select! {
             biased;
             error = &mut write_failed => {
-                let _ = mixdog_rt::time::timeout(runtime.kill_verify(), job.settled()).await;
+                let settled = release_when_settled(runtime, job).await;
                 drop(lease);
-                runtime.release(job);
                 if ended_by_run_limit(job) {
                     return started.finish().await;
                 }
                 if let Some(tee) = started.tee_path.clone() {
                     runtime.remove_when_settled(job, tee).await;
                 }
-                return Err(input_failure(error));
+                let mut failure = input_failure(error);
+                if settled {
+                    let warning = survivors_warning(runtime, job).await;
+                    if !warning.is_empty() {
+                        failure.message_for_model.push_str(&format!("\n\n{warning}"));
+                    }
+                }
+                return Err(failure);
             }
             () = job.settled() => {
                 drop(lease);

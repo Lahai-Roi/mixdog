@@ -67,6 +67,11 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "mixdog-core-session/src/session/undo.rs",
+        "check_crash(thread_id.as_str(), &op_id, UndoCrashPoint::AfterAbandoningPersisted)?;",
+        "the crash points the inline undo tests alone arm: under `test-support` nothing arms them",
+    ),
+    (
+        "mixdog-core-session/src/session/undo.rs",
         "let _ = ($thread_id, $op_id);",
         "the crash points the inline undo tests alone arm: under `test-support` nothing arms them",
     ),

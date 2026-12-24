@@ -25,6 +25,9 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+mod support;
+use support::eventually;
+
 const ENDPOINT: &str = "https://fcm.googleapis.com/fcm/send/subscription-1";
 const SECRET: &str = "0123456789abcdef";
 const PC_A: &str = "6f1d3c2e-8a4b-4c5d-9e7f-0a1b2c3d4e5f";
@@ -142,17 +145,10 @@ impl Leg {
         assert!(Registry::open(data_dir).is_capable(device));
     }
 
-    /// Waits (a bounded time) until `count` frames of `kind` have arrived, then returns them all.
+    /// Waits until `count` frames of `kind` have arrived, then returns them all.
     async fn frames(&self, kind: &str, count: usize) -> Vec<Value> {
-        for _ in 0..300 {
-            if self.socket.count(kind) >= count {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let found = self.socket.frames_of(kind);
-        assert!(found.len() >= count, "no {kind} number {count}: {found:?}");
-        found
+        eventually(kind, || self.socket.count(kind) >= count).await;
+        self.socket.frames_of(kind)
     }
 }
 
@@ -259,10 +255,11 @@ impl Relay {
         drop(stream.write_all(body).await);
         let mut out = Vec::new();
         let mut chunk = [0u8; 4096];
+        // Every request asks for `Connection: close`: the answer ends with the connection.
         loop {
-            match tokio::time::timeout(Duration::from_secs(3), stream.read(&mut chunk)).await {
-                Ok(Ok(0) | Err(_)) | Err(_) => break,
-                Ok(Ok(read)) => out.extend_from_slice(&chunk[..read]),
+            match stream.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(read) => out.extend_from_slice(&chunk[..read]),
             }
         }
         Reply::parse(&out)

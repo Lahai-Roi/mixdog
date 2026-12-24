@@ -14,15 +14,17 @@ import { uiFormatLocale } from './i18n';
 import { registerIdleReclaim } from './idle-reclaim';
 import { linkOpenTarget } from './link-open-target';
 import { isMobileRemoteSurface } from './mobile-surface';
+import type { ThumbnailPicture } from './persisted-thumbnail';
 import { enforceRendererCacheBudget, registerBudgetedCache } from './renderer-cache-budget';
 import { estimateRetainedChars } from './renderer-value-weight';
 import { useSurfaceActive } from './surface-activity';
 import { timeFormatOptions } from './time-format-preference';
-import { livePanes, releaseVisualizeSessionCards, sameTarget } from './visualize-card-model';
+import { livePanes, releaseVisualizeSessionCards, sameTarget, trimVisualizeCardMemory } from './visualize-card-model';
 import { releaseChatInlinePreviews } from './visualize-chat-inline';
 import { pruneVisualizeProposals, releaseVisualizeProposals } from './visualize-feedback-gate';
 import { pruneVisualizeInlineBodies } from './visualize-inline-body';
-import { pruneVisualizeTweaks, releaseVisualizeTweaks } from './visualize-tweaks-store';
+import { dropVisualizeTweakDefs, pruneVisualizeTweaks, releaseVisualizeTweaks } from './visualize-tweaks-store';
+import { pruneVisualizePages } from './visualize-page-memory';
 import { emitVisualizeZoomInput } from './visualize-zoom';
 
 type Listener = () => void;
@@ -233,6 +235,7 @@ function pruneSessionPaneState(sessionId: string, state: VisualizeSessionState |
   pruneVisualizeInlineBodies(sessionId, tabs);
   pruneVisualizeTweaks(sessionId, tabs);
   pruneVisualizeProposals(sessionId, tabs);
+  pruneVisualizePages(sessionId, tabs);
 }
 
 function isActiveSession(sessionId: string): boolean {
@@ -447,7 +450,12 @@ function trimEvictedSessions(maxEntries: number): boolean {
     entry.placeholder = EMPTY;
     entry.compacted = true;
     recentReaderSessions.delete(sessionId);
-    if (!entry.goneOnly) pruneSessionPaneState(sessionId, undefined);
+    if (!entry.goneOnly) {
+      // Its pages stay: a place or a text of the user's cannot be made again (visualize-page-memory.ts).
+      pruneVisualizeInlineBodies(sessionId, []);
+      pruneVisualizeTweaks(sessionId, []);
+      pruneVisualizeProposals(sessionId, []);
+    }
     excess -= 1;
     trimmed = true;
   }
@@ -629,13 +637,16 @@ registerBudgetedCache({
   pinned: pinnedStateChars,
   trim: evictUnpinnedStates,
 });
-function reclaimIdleStates(): void {
+registerIdleReclaim(() => {
   for (const sessionId of [...recentReaderSessions]) {
     if (!isActiveSession(sessionId)) recentReaderSessions.delete(sessionId);
   }
   evictUnpinnedStates(0);
-}
-registerIdleReclaim(reclaimIdleStates);
+  // What cards and pages of conversations nobody shows said is noted again as they are drawn or loaded.
+  trimVisualizeCardMemory(isPinnedSession);
+  dropVisualizeTweakDefs((sessionId) => !isPinnedSession(sessionId));
+});
+
 /** Test seam: forget the in-memory panel memory so storage is re-read. */
 export function resetVisualizePanelMemory(): void {
   disconnectHost?.();
@@ -704,6 +715,7 @@ export function releaseVisualizeSession(sessionId: string): void {
   }
   releaseVisualizeTweaks(sessionId);
   releaseVisualizeProposals(sessionId);
+  pruneVisualizePages(sessionId, []);
   releaseVisualizeSessionCards(sessionId);
   releaseChatInlinePreviews(sessionId);
 }
@@ -1852,15 +1864,16 @@ export async function requestVisualizeVersion(
   });
 }
 
-/** The card picture kept of the tab's version `version` (taken when its turn
- *  ended); undefined when it has none or the host cannot say. */
+/** The card picture of the tab's version `version`; undefined when it has none
+ *  or the host cannot say. */
 export async function readVisualizeVersionThumbnail(
   sessionId: string,
   tabId: string,
   version: number
-): Promise<string | undefined> {
+): Promise<ThumbnailPicture | undefined> {
   const result = await window.mixdogDesktop?.visualizeCommand?.({ sessionId, tabId, action: 'thumbnail', version });
-  return visualizeThumbnail(result?.thumbnail) || undefined;
+  const url = visualizeThumbnail(result?.thumbnail);
+  return url ? { url, temporary: result?.thumbnailOffline === true } : undefined;
 }
 
 /** Toggle Compare: on from live compares the previous version with live.

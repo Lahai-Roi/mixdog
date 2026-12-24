@@ -1132,6 +1132,24 @@ function* aggregateRowSteps(members: NonEmptyRunMembers, live: boolean): Generat
   };
 }
 
+/** The rows the calls of `card` were merged from, as far as it tells them, for a merge that makes their cards again; a row
+ *  that is no card of several calls as it is. */
+export function callRowsOf(card: Obj): Obj[] {
+  if (card.aggregate !== true || !Array.isArray(card.toolMembers)) return [card];
+  // Only a live turn's card says it is ready: its members are named by their provider ids and hold their output as shown.
+  const live = card.deferredDisplayReady === true;
+  const members = card.toolMembers as Obj[];
+  const named = Array.isArray(card.callIds) && card.callIds.length === members.length ? card.callIds : [];
+  return members.map(({ rowId, id, result, ...member }, at) => ({
+    ...member,
+    id: (rowId ?? id) as Json,
+    ...present('callId', live ? id : named[at]),
+    ...present('turnId', card.turnId),
+    ...(finite(card.at) ? { at: card.at } : {}),
+    ...(member.completedCount === 0 ? {} : { result: (live ? member.rawResult : result) as Json }),
+  }));
+}
+
 const ATTACHMENT_ID = /^[a-f0-9]{64}$/;
 const ATTACHMENT_KINDS = new Set(['image', 'file', 'text']);
 const bare = (digest: unknown): string => text(digest).replace(/^sha256:/, '');
@@ -1340,21 +1358,37 @@ function heldNotice(held: Obj): Obj {
   };
 }
 
+/** The tool call a completion reports, as the card of a session that was loaded when the call ended names it: the call's own
+ * result, not the envelope around it. */
+function reportedCall(envelope: string): { tool: string; args: Obj; result: string } | null {
+  const told = node.parseTaskNotification(envelope);
+  const tool = /^Tool call "([^"]+)" /.exec(told?.summary ?? '')?.[1];
+  if (!told || !tool) return null;
+  const { tag, error } = told;
+  return {
+    tool,
+    args: { ...(tag ? { tag, label: tag } : {}), ...(error ? { error } : {}), tool },
+    result: told.result || error || told.summary,
+  };
+}
+
 function taskNotificationCard(id: Json, exec: Obj, result: string, messageId: unknown, m: Obj): Obj {
   const surface = (text(exec.surface) || 'task').toLowerCase();
   const status = text(exec.status).toLowerCase();
+  const call = surface === 'tool' ? reportedCall(result) : null;
   return {
     kind: 'tool',
     id,
     ...present('messageId', messageId),
-    name: ['agent', 'shell', 'web_search'].includes(surface) ? surface : 'task',
+    name: [surface, call?.tool].find((name) => name && ['agent', 'shell', 'web_search'].includes(name)) ?? 'task',
     args: {
       type: 'result',
       ...(status ? { status } : {}),
       ...(exec.id === undefined ? {} : { task_id: exec.id }),
       surface,
+      ...call?.args,
     },
-    result,
+    result: call?.result ?? result,
     rawResult: result,
     isError: /^(failed|error|timeout|cancelled|canceled|killed)$/i.test(status) || /^error:/i.test(result),
     expanded: false,

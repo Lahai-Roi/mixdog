@@ -3,6 +3,7 @@
 // banner and the gates) is driven from the client's status.
 import { ladderDelay, type ProtocolClient, type SessionFold } from '../../../packages/protocol-client/src/index.ts';
 import { earlyUiT } from '../../desktop/src/renderer/early-ui-i18n.ts';
+import { provideConnectionHold } from '../../desktop/src/renderer/connection-hold.ts';
 import { runIdleReclaim } from '../../desktop/src/renderer/idle-reclaim.ts';
 import { deviceTakenMessage } from '../../desktop/src/renderer/remote-pairing-recovery.ts';
 import {
@@ -10,6 +11,7 @@ import {
   REMOTE_WAKE_EVENT,
   beginRemoteConnectionTimeline,
   markRemoteDesktopOffline,
+  markRemoteLegLost,
   remoteConnectionInterruptedError,
   reportRemoteConnectionIssue,
   setRemoteConnectionPhase,
@@ -73,8 +75,9 @@ export interface PhoneEnv {
   readonly now?: () => number;
   /** Times the connection's waits; the page's own recorder (a phone's, else none) when absent. */
   readonly timeline?: ConnectionTimeline;
-  /** Recover from a core initialize refusal, or a challenge that withheld the device-key offer, without touching the saved pairing. */
-  updateRequired(reason: ReloadReason): void;
+  /** Recover from a core initialize refusal, or a challenge that withheld the device-key offer, without touching the saved pairing.
+   *  `serverVersion`: the version of the PC that refused this one. */
+  updateRequired(reason: ReloadReason, serverVersion?: string): void;
 }
 
 export interface PhoneBoot {
@@ -366,6 +369,7 @@ export function bootPhone(ctx: RemoteShimContext, env: PhoneEnv): PhoneBoot {
   let resyncAfterProbe = false;
 
   const onConnection = (next: PhoneConnection): void => {
+    markRemoteLegLost(false);
     switch (next.state) {
       case 'connecting':
       case 'reconnecting':
@@ -411,7 +415,7 @@ export function bootPhone(ctx: RemoteShimContext, env: PhoneEnv): PhoneBoot {
         versionRefused = true;
         note((t) => t.end('update required'));
         sendLinkChanged();
-        env.updateRequired(next.reason);
+        env.updateRequired(next.reason, next.serverVersion);
         return;
       case 'closed':
         ctx.connectionReady = false;
@@ -563,10 +567,13 @@ export function bootPhone(ctx: RemoteShimContext, env: PhoneEnv): PhoneBoot {
       },
       // A leg can be replaced in front, even midway through releasing the previous leg's threads.
       kept: () => {
-        if (generation === pairingGeneration) holdSessions();
+        if (generation !== pairingGeneration) return;
+        holdSessions();
+        markRemoteLegLost(true);
       },
       resumed: () => {
         if (generation !== pairingGeneration) return;
+        markRemoteLegLost(false);
         resyncOnWake = wasHidden || wasFrozen;
         resyncAfterProbe = false;
         ctx.connectionReady = true;
@@ -703,8 +710,9 @@ export function bootPhone(ctx: RemoteShimContext, env: PhoneEnv): PhoneBoot {
     holdSessions();
     currentLink()?.hidden();
     note((t) => t.away('background'));
-    // The phone's idle window: the renderer's recomputable caches drop once per stay in the background.
-    if (leaving) runIdleReclaim();
+    // The renderer's recomputable caches drop once per stay in the background: a phone's as it suspends or, never suspended, once it
+    // stayed hidden (`triggerIdleReclaim`).
+    if (leaving && !isMobileIdleReclaimSurface()) runIdleReclaim();
     if (!env.suspendApplies() || ctx.backgroundSuspended) {
       if (!env.suspendApplies() && !immediate && gate.hidden() && pendingSends.size === 0) armHiddenReclaim();
       return;
@@ -827,38 +835,41 @@ export function bootPhone(ctx: RemoteShimContext, env: PhoneEnv): PhoneBoot {
   // Tapping the disconnect overlay runs the same recovery a wake does.
   window.addEventListener(REMOTE_WAKE_EVENT, wake);
 
+  const sendLink = (): SendLink => {
+    const generation = pairingGeneration;
+    return {
+      present: inFront,
+      live: () => inFront() && generation === pairingGeneration && phone?.client.status.state === 'ready',
+      ended: () => generation !== pairingGeneration || versionRefused || phone?.client.status.state === 'closed',
+      onChange: (listener) => {
+        sendLinkListeners.add(listener);
+        return () => void sendLinkListeners.delete(listener);
+      },
+      pending: (over) => {
+        if (over.aborted || generation !== pairingGeneration || pendingSends.has(over)) return;
+        pendingSends.add(over);
+        over.addEventListener(
+          'abort',
+          () => {
+            if (!pendingSends.delete(over)) return;
+            if (suspendWhenIdle && pendingSends.size === 0) suspend();
+            else if (reclaimWhenIdle && pendingSends.size === 0) {
+              reclaimWhenIdle = false;
+              triggerIdleReclaim();
+            } else if (!env.suspendApplies() && gate.hidden() && pendingSends.size === 0) armHiddenReclaim();
+          },
+          { once: true }
+        );
+      },
+    };
+  };
+  provideConnectionHold((over) => sendLink().pending?.(over));
+
   return {
     start,
     wakeProbe: () => probe(),
     silentSince: (since: number): boolean => phone?.link.silentSince(since) ?? false,
-    sendLink: () => {
-      const generation = pairingGeneration;
-      return {
-        present: inFront,
-        live: () => inFront() && generation === pairingGeneration && phone?.client.status.state === 'ready',
-        ended: () => generation !== pairingGeneration || versionRefused || phone?.client.status.state === 'closed',
-        onChange: (listener) => {
-          sendLinkListeners.add(listener);
-          return () => void sendLinkListeners.delete(listener);
-        },
-        pending: (over) => {
-          if (over.aborted || generation !== pairingGeneration || pendingSends.has(over)) return;
-          pendingSends.add(over);
-          over.addEventListener(
-            'abort',
-            () => {
-              if (!pendingSends.delete(over)) return;
-              if (suspendWhenIdle && pendingSends.size === 0) suspend();
-              else if (reclaimWhenIdle && pendingSends.size === 0) {
-                reclaimWhenIdle = false;
-                triggerIdleReclaim();
-              } else if (!env.suspendApplies() && gate.hidden() && pendingSends.size === 0) armHiddenReclaim();
-            },
-            { once: true }
-          );
-        },
-      };
-    },
+    sendLink,
     client: () => phone?.client,
     onCatchUp: (listener) => {
       catchUpListeners.add(listener);

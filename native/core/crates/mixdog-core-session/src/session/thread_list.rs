@@ -1700,6 +1700,9 @@ mod tests {
         fn read_header(&self, lane: &InLane<InteractiveIo>, id: &ThreadId) -> Result<mixdog_store::schema::record::Header, CoreError> {
             self.inner.read_header(lane, id)
         }
+        fn queued_ids(&self, lane: &InLane<InteractiveIo>, id: &ThreadId) -> Result<Vec<String>, CoreError> {
+            self.inner.queued_ids(lane, id)
+        }
         fn read_log_id(&self, lane: &InLane<InteractiveIo>, id: &ThreadId) -> Result<String, CoreError> {
             self.inner.read_log_id(lane, id)
         }
@@ -1728,6 +1731,14 @@ mod tests {
         }
         fn undo_history(&self, lane: &InLane<InteractiveIo>, id: &ThreadId, shown: &str) -> Result<crate::session::seams::StoredUndoRead, CoreError> {
             self.inner.undo_history(lane, id, shown)
+        }
+        fn own_messages(
+            &self,
+            lane: &InLane<InteractiveIo>,
+            id: &ThreadId,
+            span: mixdog_store::sqlite::rewind::MessageSpan,
+        ) -> Result<crate::session::seams::StoredMessages, CoreError> {
+            self.inner.own_messages(lane, id, span)
         }
         fn thread_op(&self, lane: &InLane<InteractiveIo>, id: &ThreadId, op: &str) -> Result<Option<crate::session::seams::StoredOp>, CoreError> {
             self.inner.thread_op(lane, id, op)

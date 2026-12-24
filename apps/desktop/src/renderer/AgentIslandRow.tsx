@@ -1,19 +1,19 @@
-import { memo, useEffect, useId, useState } from 'react';
+import { memo, useId } from 'react';
 import type { DesktopAgentActivityState } from '../shared/agent-activity';
 import type { DesktopAgentPoolRow } from '../shared/contract';
 import { AgentRowElapsed, AgentRowFrame } from './agent-activity-groups';
-import { type AgentActivityNode, agentRoleLabel } from './agent-activity-model';
+import { agentRoleLabel, poolSessionId } from './agent-activity-model';
 import { agentFinishedAtMs, agentStateWord } from './agent-row-meta';
 import { rememberedRoute, useAgentRouteText } from './agent-row-parts';
 import { AgentTodoRing, type StepGlyph, agentTodoFigure, agentTodoLabel } from './AgentTodoMark';
 import { formatCompactTokens, tokensReadoutItem } from './composer-usage-readout';
 import { t } from './i18n';
 import { pinnedAccountProblemText, usePinnedAccount } from './route-account';
-import { sessionOutputAge } from './session-rail-outputs';
-import { useSurfaceActive } from './surface-activity';
+import { nextOutputAge, sessionOutputAge } from './session-rail-outputs';
 import { formatCompactElapsed, formatElapsed } from './text-format';
 import { timeMs } from './transcript-primitives';
 import { plainFloorNote } from './usage-stats-model';
+import { useClockForNext } from './use-clock';
 
 /** An agent's own name under its kind's group: its tag, or its kind when the tag says no more (the Lead). */
 function agentOwnName(agent: DesktopAgentPoolRow, lead: boolean): string {
@@ -63,42 +63,11 @@ function workedMs(ownerSessionId: string, agent: DesktopAgentPoolRow, end: numbe
   return start && end > start ? end - start : 0;
 }
 
-const MINUTE_MS = 60_000;
-const HOUR_MS = 3_600_000;
-const DAY_MS = 86_400_000;
-
-function nextAgeTickDelay(end: number, now: number): number | null {
-  const elapsed = Math.max(0, now - end);
-  if (elapsed < HOUR_MS) return MINUTE_MS - (elapsed % MINUTE_MS) + 50;
-  if (elapsed < DAY_MS) return HOUR_MS - (elapsed % HOUR_MS) + 50;
-  return null;
-}
-
-function AgentFinishedAge({
-  end,
-  state,
-  clock,
-}: {
-  end: number;
-  state: DesktopAgentActivityState;
-  clock?: number;
-}) {
-  const surfaceActive = useSurfaceActive();
-  const [now, setNow] = useState(() => clock ?? Date.now());
-  const current = clock ?? now;
-  const active = clock === undefined && surfaceActive;
-  useEffect(() => {
-    if (!active) return undefined;
-    const latest = Date.now();
-    if (latest !== now) setNow(latest);
-    const delay = nextAgeTickDelay(end, latest);
-    if (delay === null) return undefined;
-    const timer = window.setTimeout(() => setNow(Date.now()), delay);
-    return () => window.clearTimeout(timer);
-  }, [active, end, now]);
+function AgentFinishedAge({ end, state }: { end: number; state: DesktopAgentActivityState }) {
+  const now = useClockForNext(true, (clock) => nextOutputAge(end, clock));
   return (
     <time className="agent-activity-elapsed" dateTime={new Date(end).toISOString()} data-state={state} data-clock="">
-      {sessionOutputAge(end, current)}
+      {sessionOutputAge(end, now)}
     </time>
   );
 }
@@ -111,12 +80,15 @@ function AgentFinishedAge({
  *  time and relative finish age once finished.
  *  An agent at work is marked data-working; its name stays a row name. Its
  *  tooltip and description say the rest: the route, the step in hand, a
- *  finished agent's worked time and the ledger total. */
+ *  finished agent's worked time and the ledger total. A pool update gives every
+ *  row a new node but keeps an unchanged agent's own object, so the row takes
+ *  that and renders only when its agent changes. */
 export const AgentIslandRow = memo(function AgentIslandRow({
-  node,
+  agent,
+  depth,
+  parentSessionId,
   state,
   finished,
-  clock,
   tokens,
   tokensFloor,
   posInSet,
@@ -124,12 +96,14 @@ export const AgentIslandRow = memo(function AgentIslandRow({
   ownerSessionId,
   onOpenSession,
 }: {
-  node: AgentActivityNode;
+  agent: DesktopAgentPoolRow;
+  /** Its generation in the pool, and the session it was spawned from. */
+  depth: number;
+  parentSessionId: string;
   /** The lifecycle state the island resolved (it merges worker and job entries). */
   state: DesktopAgentActivityState;
   /** Idle, done, failed or cancelled. */
   finished: boolean;
-  clock?: number;
   /** The row's ledger total; undefined while the ledger has no figure for it. */
   tokens: number | undefined;
   /** `tokens` counts only the calls whose usage was reported. */
@@ -139,7 +113,6 @@ export const AgentIslandRow = memo(function AgentIslandRow({
   ownerSessionId: string;
   onOpenSession?(sessionId: string, title: string, ownerSessionId: string): void;
 }) {
-  const { agent } = node;
   const statusId = useId();
   const detailId = useId();
   if (!finished) rememberTurnStart(ownerSessionId, agent);
@@ -179,9 +152,9 @@ export const AgentIslandRow = memo(function AgentIslandRow({
   return (
     <AgentRowFrame
       agent={agent}
-      depth={node.depth}
+      depth={depth}
       level={2}
-      parentSessionId={node.parentSessionId}
+      parentSessionId={parentSessionId}
       posInSet={posInSet}
       setSize={setSize}
       ownerSessionId={ownerSessionId}
@@ -195,7 +168,7 @@ export const AgentIslandRow = memo(function AgentIslandRow({
         <AgentTodoRing todo={agent.todo} glyph={stepGlyph(state, finished)} size={12} />
       </span>
       <span className="schedules-row-copy agent-pool-heading">
-        <b className="agent-pool-name">{agentOwnName(agent, node.sessionId === ownerSessionId)}</b>
+        <b className="agent-pool-name">{agentOwnName(agent, poolSessionId(agent) === ownerSessionId)}</b>
         {problem && <i className="route-account-dot" role="img" aria-label={problem} />}
       </span>
       <span
@@ -227,9 +200,9 @@ export const AgentIslandRow = memo(function AgentIslandRow({
         )}
         {(showModel || (!finished && agent.todo) || workedText) && sep}
         {end ? (
-          <AgentFinishedAge end={end} state={state} clock={clock} />
+          <AgentFinishedAge end={end} state={state} />
         ) : (
-          <AgentRowElapsed state={state} agent={agent} clock={clock} format={formatCompactElapsed} />
+          <AgentRowElapsed state={state} agent={agent} format={formatCompactElapsed} />
         )}
       </span>
       {describedDetail && (

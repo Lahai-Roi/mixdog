@@ -9,6 +9,7 @@ import {
 import {
   concat,
   createRemoteByteBudget,
+  isPreviewCancelled,
   rangeBytes,
   readRemoteFile,
   REMOTE_PREVIEW_MAX_BYTES,
@@ -18,6 +19,7 @@ import {
   type Call,
   type RangeResult,
 } from './remote-file-range';
+import { downloadCall, previewCancelled, untilAborted } from './remote-read-stop';
 import { t } from './i18n';
 import { isRemoteConnectionInterruptedError } from './remote-connection-state';
 import { translateRangeError } from './page-fetch-bridge';
@@ -26,6 +28,10 @@ import { registerIdleReclaim } from './idle-reclaim';
 import { isMobileBudgetSurface } from './mobile-surface';
 import { enforceRendererCacheBudget, registerBudgetedCache } from './renderer-cache-budget';
 import type { RemotePageCache } from './remote-page-cache';
+import { createPageBuilds } from './remote-page-builds';
+import { documentReferences } from './remote-page-references';
+import { createPaneFiles } from './remote-pane-files';
+import { createPanePage } from './remote-pane-page';
 import {
   getMediaSessionEpoch,
   hasMediaSessionListeners,
@@ -181,37 +187,6 @@ const BLOB_CACHE_MAX_CHARS = 24 * 1024 * 1024;
 const MOBILE_BLOB_CACHE_LIMIT = 16;
 const MOBILE_BLOB_CACHE_MAX_CHARS = 6 * 1024 * 1024;
 
-/** The stop of a download the user cancelled. */
-export function previewCancelled(): Error {
-  return new DOMException(t('Cancelled'), 'AbortError');
-}
-
-export function isPreviewCancelled(error: unknown): boolean {
-  return (error as { name?: unknown } | null)?.name === 'AbortError';
-}
-
-function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
-  return new Promise((resolve, reject) => {
-    const stop = (): void => reject(previewCancelled());
-    if (signal.aborted) {
-      stop();
-      return;
-    }
-    signal.addEventListener('abort', stop, { once: true });
-    work.then(resolve, reject).finally(() => signal.removeEventListener('abort', stop));
-  });
-}
-
-/** `call` as one whole-file download sees it: once `signal` stops, no range is asked for and the ones still out leave the call
- *  queue. */
-function downloadCall(call: Call, signal?: AbortSignal): Call {
-  if (!signal) return call;
-  return async <T>(method: string, params: unknown[] = []): Promise<T> => {
-    if (signal.aborted) throw previewCancelled();
-    return untilAborted(call<T>(method, params, signal), signal);
-  };
-}
-
 /** A whole-file download's options for `readRemoteFile`: its progress, its restart and the token it goes on from. */
 const downloadRead = (download?: PreviewDownloadOptions) => ({
   onProgress: download?.onProgress,
@@ -268,30 +243,48 @@ async function readPane(
   pages?: RemotePageCache,
   download?: PreviewDownloadOptions
 ): Promise<VisualizePaneSource> {
-  // The host authorizes every load here (containment re-checked), cached or not.
-  const meta = await call<VisualizeRemotePaneFile>('visualizePaneFile', [sessionId, tabId, index]);
   // The page builder and the whole-file reader speak the preview range call;
   // route it to the pane's own range method.
-  const paneCall: Call = <T>(method: string, params: unknown[] = [], signal?: AbortSignal) => {
-    if (method !== 'previewProjectFileRange') return Promise.reject(new Error(`Unsupported pane call ${method}.`));
-    // The pane index scopes `rel` to that pane's root (a kept version's
-    // snapshot or the live files).
-    return call<T>('visualizePaneRange', [sessionId, tabId, params[1], params[3], params[4], index], signal);
-  };
+  const paneCallOver =
+    (over: Call): Call =>
+    <T>(method: string, params: unknown[] = [], signal?: AbortSignal) => {
+      if (method !== 'previewProjectFileRange') return Promise.reject(new Error(`Unsupported pane call ${method}.`));
+      // The pane index scopes `rel` to that pane's root (a kept version's
+      // snapshot or the live files).
+      return over<T>('visualizePaneRange', [sessionId, tabId, params[1], params[3], params[4], index], signal);
+    };
+  const paneCall = paneCallOver(call);
+  const life = pageLife(call, download?.signal);
+  const panePage = createPanePage(
+    paneCallOver(life.call),
+    (asks, room) => life.call('visualizePaneAssets', [sessionId, tabId, index, asks, room]),
+    (options) => life.call('visualizePaneFile', [sessionId, tabId, index, { page: true, ...options }]),
+    pages,
+    [sessionId, tabId, index].join('\0'),
+    life.signal
+  );
+  // The host authorizes every load here (containment re-checked), cached or not.
+  const meta = await panePage.open();
+  if (meta.kind === 'html' && meta.assets) return life.loaded(panePage.load(meta));
   if (meta.kind === 'html') {
     // A revision bump with the same content (a reopen, a reload racing an
     // open, a reconnect) reuses the page this connection already built; only
     // the host's content identity keys it.
     const { contentId } = meta;
+    const files = createPaneFiles(paneCall, ['', null], null);
+    const onDocument = (doc: Document): void => files.want(documentReferences(doc, meta.rel, false));
     const built =
       pages && contentId
         ? await pages.page([sessionId, tabId, index, meta.rel, contentId].join('\0'), () =>
-            buildKeptPage(paneCall, meta.rel, contentId)
+            buildKeptPage(files.read, onDocument, meta.rel, contentId)
           )
         : await (async () => {
             const resourceFailures: VisualizeResourceFailure[] = [];
-            const srcdoc = await buildPageSrcdoc(paneCall, '', meta.rel, null, {
+            const srcdoc = await buildPageSrcdoc(files.read, '', meta.rel, null, {
               onFailure: (failure) => resourceFailures.push(failure),
+              onDocument,
+              bridged: true,
+              framed: true,
             });
             return { srcdoc, resourceFailures };
           })();
@@ -313,6 +306,10 @@ async function readPane(
         }).catch(translateRangeError);
         return { bytes: concat(file.parts), mime: file.mime };
       },
+      build: createPageBuilds({
+        page: meta.rel,
+        openFiles: (stop) => createPaneFiles(downloadCall(paneCall, stop), ['', null], null),
+      }),
     };
   }
   const streamUrl =
@@ -331,12 +328,30 @@ async function readPane(
   return { kind: meta.kind, url: URL.createObjectURL(new Blob(file.parts as BlobPart[], { type: meta.mime })) };
 }
 
+/** How long a page's load goes on over `call`: `signal` ends it until the page is there, and the page's `close` from then on. */
+function pageLife(call: Call, signal?: AbortSignal) {
+  const life = new AbortController();
+  const close = (): void => life.abort();
+  if (signal?.aborted) close();
+  signal?.addEventListener('abort', close);
+  return {
+    call: downloadCall(call, life.signal),
+    signal: life.signal,
+    async loaded(load: Promise<VisualizePaneSource>): Promise<VisualizePaneSource> {
+      const page = await untilAborted(load, life.signal);
+      signal?.removeEventListener('abort', close);
+      return { ...page, close };
+    },
+  };
+}
+
 /** A page built for the cache: kept when it inlined no other file (it is only
  *  as fresh as those), any failures were final (over budget, missing, or
  *  containment), and it was built from exactly the bytes the host hashed into
  *  `contentId`. */
 async function buildKeptPage(
   paneCall: Call,
+  onDocument: (doc: Document) => void,
   rel: string,
   contentId: string
 ): Promise<{ srcdoc: string; resourceFailures: VisualizeResourceFailure[]; keep: boolean }> {
@@ -355,6 +370,9 @@ async function buildKeptPage(
   };
   const built = await buildPageSrcdocDetailed(recording, '', rel, null, {
     onFailure: (failure) => resourceFailures.push(failure),
+    onDocument,
+    bridged: true,
+    framed: true,
   });
   const ordered: Uint8Array[] = [];
   let read = 0;
@@ -732,7 +750,9 @@ type SharedRead = {
  *  when the lane is unavailable. */
 export function createRemotePreviewApi(
   call: Call,
-  laneUrl?: (assetId: string, variant?: string) => string
+  laneUrl?: (assetId: string, variant?: string) => string,
+  /** This connection's built pages (none: every page is read). */
+  pages?: RemotePageCache
 ): Pick<DesktopApi, 'previewProjectFile' | 'localPageSource' | 'captureFileSnapshot'> {
   const blobCache = createBlobUrlCache();
   const reads = new Map<string, SharedRead>();
@@ -861,9 +881,32 @@ export function createRemotePreviewApi(
     previewProjectFile: (projectPath, relPath, accessToken, download) =>
       settleResume(previewFile(projectPath, relPath, accessToken, download), download),
     localPageSource: async (projectPath, relPath, accessToken) => {
+      const token = accessToken ?? null;
+      const life = pageLife(call);
+      const page = createPanePage(
+        <T>(_: string, [, path, , offset, length]: unknown[] = []) =>
+          life.call<T>('previewProjectFileRange', [projectPath, path, token, offset, length]),
+        (asks, room) => life.call('previewProjectPageFiles', [projectPath, relPath, token, asks, room]),
+        (options) => life.call('previewProjectPage', [projectPath, relPath, token, options]),
+        pages,
+        ['file', projectPath, relPath].join('\0'),
+        life.signal,
+        false
+      );
+      // A host that hands out no page of a project refuses the file's type: its files are read by range.
+      const meta = await page.open().catch((error: unknown) => {
+        if (isRemoteConnectionInterruptedError(error)) throw error;
+        return null;
+      });
+      if (meta?.assets) {
+        const { srcdoc = '', ...source } = await life.loaded(page.load({ ...meta, rel: relPath }));
+        return { ...source, html: srcdoc };
+      }
       const resourceFailures: VisualizeResourceFailure[] = [];
-      const html = await buildPageSrcdoc(call, projectPath, relPath, accessToken ?? null, {
+      const files = createPaneFiles(call, [projectPath, token], null);
+      const html = await buildPageSrcdoc(files.read, projectPath, relPath, token, {
         onFailure: (failure) => resourceFailures.push(failure),
+        onDocument: (doc) => files.want(documentReferences(doc, relPath, false)),
       });
       return resourceFailures.length ? { html, resourceFailures } : { html };
     },

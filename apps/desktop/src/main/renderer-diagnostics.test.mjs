@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -6,6 +7,7 @@ import { test } from 'node:test';
 
 import { createDesktopDiagnostics } from './desktop-diagnostics.ts';
 import {
+  interfaceStaysHung,
   normalizeRendererComposerActionDiagnostic,
   normalizeRendererDiagnostic,
   normalizeRendererFollowReleaseDiagnostic,
@@ -49,7 +51,45 @@ test('a renderer the system ended is reloaded, and one that keeps ending is offe
     assert.equal(rendererRecoveryDecision([], reason, 1_000).action, 'reload', reason);
   }
   assert.equal(rendererRecoveryDecision([1_000, 2_000], 'killed', 3_000).action, 'prompt');
+  // an interface that hangs on every load is ended every 45 s
+  assert.equal(rendererRecoveryDecision([1_000, 46_000], 'crashed', 91_000).action, 'prompt');
+  assert.equal(rendererRecoveryDecision([1_000, 46_000], 'crashed', 300_000).action, 'reload');
   assert.equal(rendererRecoveryDecision([], 'clean-exit', 1_000).action, 'none');
+});
+
+test('an interface reported as unresponsive is hung only when its own frame answers nothing for the whole wait', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  // a framed page is what does not answer: the interface runs the script at once
+  assert.equal(await interfaceStaysHung(async () => 0), false);
+  // the interface ended while it was asked
+  assert.equal(await interfaceStaysHung(async () => Promise.reject(new Error('gone'))), false);
+  assert.equal(
+    await interfaceStaysHung(() => {
+      throw new Error('disposed');
+    }),
+    false
+  );
+
+  // each question of a hung interface, and the turn in which the wait for it ran out
+  const ask = () => {
+    const asked = [];
+    const verdict = interfaceStaysHung(() => new Promise((resolve) => asked.push(resolve)));
+    const runOut = async () => {
+      t.mock.timers.tick(15_000);
+      await new Promise(setImmediate);
+    };
+    return { asked, verdict, runOut };
+  };
+  const late = ask();
+  await late.runOut();
+  assert.equal(late.asked.length, 2, 'a wait that ran out is asked again');
+  late.asked[1](0);
+  assert.equal(await late.verdict, false, 'an interface that came back is left alone');
+
+  const hung = ask();
+  await hung.runOut();
+  await hung.runOut();
+  assert.equal(await hung.verdict, true);
 });
 
 test('a composer Stop record keeps what the core answered', () => {
@@ -188,6 +228,27 @@ test('coalesced diagnostics bursts preserve all lines across rotation and respec
         .some((line) => JSON.parse(line).seq === 15),
       'flush drains the final queued write'
     );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('writeSync lands queued lines and its own before returning, so a force-killed quit keeps them', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'mixdog-diag-sync-'));
+  const filePath = join(dir, 'nested', 'desktop-diagnostics.jsonl');
+  try {
+    const diagnostics = createDesktopDiagnostics(filePath, { appVersion: '1.1.1', packaged: true });
+    diagnostics.write('window-closed', { seq: 0 });
+    diagnostics.writeSync('will-quit', { seq: 1 });
+    const seqs = () =>
+      readFileSync(filePath, 'utf8')
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line).seq);
+    assert.deepEqual(seqs(), [0, 1], 'nothing awaited: both lines are on disk in order');
+    diagnostics.write('later', { seq: 2 });
+    await diagnostics.flush();
+    assert.deepEqual(seqs(), [0, 1, 2], 'the async queue keeps working after a sync write, without duplicates');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

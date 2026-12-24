@@ -11,6 +11,7 @@ import {
   servePageFetches,
   withPageFetchBridge,
 } from './page-fetch-bridge.ts';
+import { PAGE_FETCH_CANCEL } from './page-frame-bridge.ts';
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
@@ -155,6 +156,66 @@ test('servePageFetches normalizes percent-encoded and leading-slash references f
   assert.deepEqual(failures, [{ reference: 'site/photo (1).png', reason: 'ENOENT' }]);
 });
 
+test('a frame of the page is built for it; one that cannot be says so itself, one gone ends its build', async () => {
+  const { dom, frame, inner } = page();
+  globalThis.window = dom.window;
+  const posted = [];
+  inner.postMessage = (message) => posted.push(message);
+  const asked = [];
+  const own = [];
+  const failures = [];
+  let answer;
+  const stop = servePageFetches(
+    frame,
+    async () => {
+      throw new Error('Not a build.');
+    },
+    (failure) => own.push(failure),
+    {
+      build: (reference, as, signal) => {
+        asked.push([reference, as, signal]);
+        return answer(signal);
+      },
+      onFrameFailure: (failure) => failures.push(failure),
+    }
+  );
+  const send = (data) => dom.window.dispatchEvent(new dom.window.MessageEvent('message', { data, source: inner }));
+  const ask = async (id, reference, as = 'frame') => {
+    send({ type: PAGE_FETCH_REQUEST, id, reference, as });
+    await tick();
+    return posted.find((message) => message.id === id);
+  };
+  const text = (message) => new TextDecoder().decode(message.body);
+
+  const gone = { reference: 'site/gone.css', reason: 'ENOENT' };
+  answer = async () => ({ bytes: new TextEncoder().encode('<p>built'), mime: 'text/html', failures: [gone] });
+  const built = await ask(1, '/site/a.html?x=1#y');
+  assert.deepEqual([built.ok, built.mime, text(built)], [true, 'text/html', '<p>built']);
+  assert.deepEqual(asked[0].slice(0, 2), ['/site/a.html?x=1#y', 'frame']);
+
+  answer = async () => {
+    throw new Error('No <b> here & now');
+  };
+  const refused = await ask(2, '/site/b%20c.html#y');
+  assert.equal(refused.ok, false);
+  assert.match(text(refused), /<b>site\/b c\.html<\/b><br>Resource failed to load\.$/, 'the page hears no reason');
+  assert.equal((await ask(3, '/site/theme.css', 'style')).body, undefined);
+  assert.deepEqual(failures, [gone, { reference: 'site/b c.html', reason: 'No <b> here & now' }]);
+  assert.deepEqual(own, [{ reference: 'site/theme.css', reason: 'No <b> here & now' }]);
+
+  answer = (signal) => new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)));
+  assert.equal(await ask(4, '/site/slow.html'), undefined);
+  send({ type: PAGE_FETCH_CANCEL, id: 4 });
+  await tick();
+  assert.equal(posted.at(-1).id, 4, 'its place is free again');
+  assert.equal(failures.length, 2, 'and nobody is told');
+
+  answer = () => new Promise(() => {});
+  await ask(5, '/site/open.html');
+  stop();
+  assert.equal(asked.at(-1)[2].aborted, true, 'a page that is gone ends what is built for it');
+});
+
 test('in the page, media queued behind max in-flight fetches waits for a slot and ends in load or reported failure', async () => {
   const { dom, frame, inner } = page();
   globalThis.window = dom.window;
@@ -217,7 +278,7 @@ test('in the page, media queued behind max in-flight fetches waits for a slot an
 
     assert.ok(responses.every((res) => res.status === 200));
     assert.equal(okImg.getAttribute('src'), 'blob:page/1', 'queued media loads once a slot opens');
-    assert.equal(missingImg.getAttribute('src'), 'missing.png');
+    assert.equal(missingImg.getAttribute('src'), 'data:,', 'its own address would be asked of the app’s server');
     assert.deepEqual(failures, [{ reference: 'site/missing.png', reason: 'ENOENT' }]);
     assert.equal(
       replies.some((reply) => reply.status === 429),
@@ -415,7 +476,7 @@ test('in the page, images and sounds a script loads read project files through t
   assert.equal(sprite.getAttribute('src'), 'blob:page/1');
   assert.equal(again.getAttribute('src'), 'blob:page/1');
   assert.deepEqual(blobs, ['image/png']);
-  assert.equal(sound.getAttribute('src'), 'sfx/hit.wav', 'a refused file keeps its own address and fails as before');
+  assert.equal(sound.getAttribute('src'), 'data:,', 'a refused file is broken, its address asked of no server');
   // Outside addresses are set as they are.
   const outside = new inner.Image();
   outside.src = 'https://cdn.test/a.png';

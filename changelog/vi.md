@@ -4,6 +4,113 @@ Các thay đổi đáng chú ý, mới nhất ở trên cùng. Quy trình Deploy
 
 ## Unreleased
 
+## v1.5.9 - 2026-12-24
+
+Bản phát hành này cho phép bạn đăng nhập vào các trang web ngay trong ứng dụng khi agent đang làm việc, giữ cho cuộc trò chuyện và các bảng ổn định khi nội dung xuất hiện, đồng thời mở các trang lớn trên điện thoại trong khoảng một giây.
+
+### Tính năng mới
+
+- **Đăng nhập trong ứng dụng** — Thêm khả năng đăng nhập từ bảng trình duyệt của ứng dụng khi agent yêu cầu: đăng nhập trên trang và nhấn “Xong” để tiếp tục, chọn tài khoản đã lưu hoặc nhập vào thẻ, hay hoàn tất từ điện thoại hoặc cho máy tính kết nối từ xa (#680).
+- **Danh sách tin nhắn** — Thêm danh sách bên cạnh cuộc trò chuyện trên máy tính hiển thị các tin nhắn của bạn. Nhấp vào một tin nhắn để nhảy tới đó, hoặc nhấn `Alt+Up`/`Alt+Down` (`Cmd+Option+Up`/`Cmd+Option+Down` trên macOS) (#600).
+- **Đặt tên tác vụ mới** — Thêm khả năng đặt tên cho “Tác vụ mới” trước tin nhắn đầu tiên, từ menu thẻ hoặc tiêu đề trên máy tính và điện thoại (#671, #674, thanks @Lahai-Roi).
+- **Chỉnh sửa Harness qua Mixy** — Thêm hỗ trợ nhờ Mixy đọc và chỉnh sửa hướng dẫn trong Cấu hình Harness, cùng hướng dẫn và nhân cách của chính Mixy (#673).
+- **Danh sách mô hình cập nhật trực tiếp** — Thêm tính năng tự động làm mới danh sách mô hình để các mô hình mới xuất hiện trong bộ chọn đang mở mà không cần khởi động lại.
+
+### Thay đổi
+
+- Các phiên tác vụ do bot khởi chạy nay chỉ báo cáo lại một lần, sau khi toàn bộ lệnh chạy nền cho yêu cầu đó hoàn tất (#640, #681).
+- Danh sách việc cần làm nay chỉ giữ các bước cần thiết cho yêu cầu hiện tại, tối đa 12 bước.
+- Quá trình tạo ảnh, video, giọng nói và nhạc tiếp tục chạy khi bạn gửi tin nhắn khác; kết quả sẽ xuất hiện trong cuộc trò chuyện khi hoàn tất.
+- Các trang lớn và nội dung trực quan hóa trên điện thoại nay hiển thị phần đầu trước trong khi tải phần còn lại (5 MB trên mạng 4 Mbps: ~0.5 giây thay vì 9 giây).
+- Ứng dụng trên điện thoại mở ngay trang đã lưu, hiển thị cuộc trò chuyện trước danh sách trò chuyện và tải ít tệp hơn cho màn hình đầu tiên.
+- Ứng dụng trên điện thoại chỉ chuyển sang phiên bản mới khi bạn chạm vào “Cập nhật”, thay vì tự tải lại.
+- Xem màn hình máy tính hoặc trình duyệt tích hợp từ điện thoại nay luôn giữ hình ảnh mới nhất trên kết nối chậm và tự dừng khi bạn rời đi.
+- Thao tác phê duyệt, gõ phím và nút “Dừng” trên điện thoại nay vẫn phản hồi nhanh trong khi đang truyền tệp lớn.
+- Giảm số lần vẽ lại màn hình khi xem câu trả lời dài, gõ phím, chuyển cuộc trò chuyện và kéo thanh chia để hiển thị mượt mà hơn.
+- Giảm mức sử dụng CPU khi nhiều agent chạy cùng lúc và tránh vẽ lại toàn bộ cuộc trò chuyện dài hay danh sách agent và lệnh mỗi giây.
+- Đổi trạng thái cuộc trò chuyện sau 30 giây im lặng từ “Không có phản hồi mới” sang “Vẫn đang suy nghĩ”.
+- Câu trả lời không dùng công cụ nay chỉ hiển thị thời gian và nút “Sao chép”. Đồng thời bỏ khung nền ở các nút biểu tượng trong thẻ mục tiêu, ghép nối điện thoại, cổng máy chủ và Studio.
+- Khi tắt “Tự động đăng nhập”, agent nay hỏi trước thay vì tự ý dùng các tài khoản đã lưu.
+- Tính năng tự động nhập từ Chrome không còn ghi đè các lượt đăng nhập bạn đã thực hiện trong ứng dụng.
+- “Quyền truy cập PC” — tính năng xử lý yêu cầu quyền quản trị từ điện thoại — không còn cho phép bật mới nữa. Các máy tính đã bật sẵn vẫn hoạt động bình thường.
+- Bảng “Mức dùng” nay liệt kê tài khoản đang sử dụng lên đầu tiên (#686).
+- Kết nối từ điện thoại bắt đầu qua máy chủ chuyển tiếp nay tự động chuyển sang kết nối trực tiếp ngay khi có thể.
+- Studio nay đếm số tác vụ chạy đồng thời riêng cho từng nhà cung cấp: tối đa 10 trên Dreamina, 8 trên OpenAI, Gemini, xAI và NanoGPT, và 4 trên các nhà cung cấp khác.
+- Trong cuộc trò chuyện với bot, các nút sao chép, hủy, “Gửi ngay” và thời gian nay nằm trên cùng một dòng bên dưới tin nhắn bạn gửi, đồng thời bỏ hiển thị tên thiết bị gửi trong mọi cuộc trò chuyện.
+- Cuộc trò chuyện nay chỉ vẽ lại những dòng thay đổi khi câu trả lời đang tới hoặc công cụ đang chạy, giúp cuộc trò chuyện dài nhẹ hơn cho ứng dụng.
+- Nội dung trực quan hóa chuyển động nay được vẽ tách khỏi cửa sổ ứng dụng, nên việc gõ chữ bên cạnh không còn bị khựng.
+
+### Sửa lỗi
+
+- Sửa lỗi cuộc trò chuyện, thanh bên, tiêu đề thẻ, bản xem trước tệp, mục Thay đổi và cài đặt bị nhảy khi nội dung mới xuất hiện hoặc khi thay đổi kích thước bảng.
+- Sửa lỗi hoàn tác rồi làm lại trong trình chỉnh sửa tệp làm hỏng nội dung sau khi tệp được tải lại từ đĩa với kiểu xuống dòng khác.
+- Sửa lỗi chữ trong ô nhập tin nhắn rung lên xuống khi gõ tiếng Hàn (#679).
+- Sửa lỗi mục mức dùng OAuth bị treo khi điền các chi phí còn thiếu và hiển thị giới hạn cũ của nhà cung cấp. Khi gặp lỗi, ứng dụng nay hiển thị thông báo kèm nút “Thử lại” thay vì kẹt ở trạng thái đang tải.
+- Sửa lỗi máy tính tự chuyển sang chế độ ngủ khi công việc đang chạy, và thanh tác vụ không nhấp nháy khi câu trả lời chạy nền hoàn tất.
+- Sửa lỗi trình duyệt tích hợp làm đơ ứng dụng trên các trang in nhật ký console liên tục và gây sập khi đóng thẻ hoặc cửa sổ bật lên (#672, #676).
+- Sửa lỗi bộ chọn máy chủ trên thanh tiêu đề macOS bị nằm sau các nút cửa sổ (#677).
+- Sửa lỗi điện thoại gập đang mở vẫn giữ bố cục điện thoại và làm mất thanh bên đã lưu (#670).
+- Sửa lỗi thông báo bị lặp khi một tác vụ hoàn thành yêu cầu từ phiên khác (#675).
+- Sửa lỗi tin nhắn tiến độ viết giữa các lệnh gọi công cụ trên Claude Opus 5.5 và 5.6, cũng như câu trả lời cho tin nhắn gửi trong lúc Mixdog đang làm việc, bị ẩn thay vì hiện trong cuộc trò chuyện. Nay các nội dung này hiện rõ trong lượt, sau khi xong, khi mở lại cuộc trò chuyện và được đưa vào khi sao chép câu trả lời.
+- Sửa lỗi mô hình liên tục nhắc lại thông báo tự động về danh sách việc cần làm trong câu trả lời khi đang làm việc.
+- Sửa lỗi agent bên ngoài (ACP) bị treo khi nhận tin nhắn gửi vào cuối lượt và đóng các thẻ công cụ mà không lưu lại (#670).
+- Sửa lỗi các lệnh `gh` dùng để bình luận, đánh giá, hợp nhất hoặc xóa trên GitHub bỏ qua bước kiểm tra phê duyệt, kể cả khi được bọc trong dấu ngoặc kép hoặc ký tự thoát (#670).
+- Sửa lỗi lưu và tìm kiếm ký ức bị hết thời gian chờ khi mô hình bộ nhớ cục bộ đang bận.
+- Sửa lỗi tên cuộc trò chuyện đặt trong lúc câu trả lời đầu tiên đang tạo bị tiêu đề tự động ghi đè (#670).
+- Sửa lỗi quá trình nén áp dụng bản tóm tắt cũ sau khi lượt mới đã bắt đầu, hoặc thất bại trên tin nhắn quá lớn (#670).
+- Sửa lỗi chuyển sang mô hình dự phòng bị treo khi một tài khoản đã hết hạn mức và tài khoản khác đã đăng xuất (#670).
+- Sửa lỗi hủy lệnh chạy nền hiển thị đã xác nhận trước khi lệnh thực sự kết thúc (#670).
+- Sửa lỗi lệnh gọi công cụ MCP bị hết thời gian chờ trên máy tính đang bận ngay cả khi phản hồi đã tới.
+- Sửa lỗi mục tiêu dừng lại thay vì chuyển bước tiếp theo khi lệnh chạy nền hoàn tất sau thao tác hoàn tác.
+- Sửa lỗi biểu đồ và sơ đồ hiện trắng trong các thẻ Trực quan hóa trên điện thoại, và các trang nhúng trong trang khác hiện “Unauthorized.”.
+- Sửa lỗi ứng dụng điện thoại phiên bản cũ bị kẹt ở màn hình tải.
+- Sửa lỗi khi quay lại ứng dụng điện thoại bị tải chậm hoặc phải kết nối lại từ đầu trong lúc đồng bộ phần còn thiếu; nay ứng dụng chỉ lấy trạng thái mới nhất và hiển thị nhanh hơn nhiều.
+- Sửa lỗi ứng dụng máy tính bị đơ nhẹ khi ổ đĩa chậm.
+- Sửa lỗi trạng thái “Đang chờ agent” đếm các yêu cầu nối tiếp như thêm agent mới hoặc vẫn còn lưu lại sau khi khởi động lại. Đồng thời sửa lỗi nhãn trạng thái agent bị xuống dòng và thanh cuộn của bộ chọn mô hình bị nhấp nháy.
+- Sửa lỗi Antigravity tạo tệp phiên mới làm đầy ổ đĩa mỗi lần đọc danh sách mô hình; các tệp tồn đọng nay được dọn trong nền (#682).
+- Sửa lỗi các mô hình thông thường như GPT-6-Luna và GPT-6.1-Terra bị thiếu khỏi danh sách mô hình của OpenAI API sau khi các phiên bản Healthcare của chúng được phát hành (#683).
+- Sửa lỗi tiến trình chạy nền tự tắt và làm gián đoạn mọi tác vụ đang chạy khi ổ đĩa đầy. Nếu hết dung lượng khi đang lưu, tệp đang mở trong trình chỉnh sửa hoặc nội dung trực quan hóa đang khôi phục sẽ giữ nguyên nội dung trước đó thay vì bị hỏng.
+- Sửa lỗi cửa sổ “Cần khôi phục ứng dụng” hiện lên trong khi ứng dụng vẫn đang hoạt động bình thường khi một trang trong Trực quan hóa bị chậm.
+- Sửa lỗi nút “Hủy” và “Gửi ngay” dưới các tin nhắn đang chờ bị lệch hàng. Đồng thời sửa lỗi thanh bên trên điện thoại bị khựng khi đóng.
+- Sửa lỗ hổng có thể khiến mật khẩu đã lưu bị đọc qua một đường dẫn bên ngoài ứng dụng.
+- Sửa lỗi Google từ chối đăng nhập trong trình duyệt tích hợp.
+- Sửa lỗi bỏ sót một số lượt đăng nhập khi nhập từ Chrome. Sau khi cập nhật, hãy nhấn “Nhập” một lần.
+- Sửa lỗi không tìm thấy thông tin đăng nhập đã lưu cho các địa chỉ bắt đầu bằng `www.`.
+- Sửa lỗi thiếu biểu tượng cho các trang như Google, Naver và Notion.
+- Sửa lỗi ảnh xem trước của trang web và nội dung trực quan hóa bị trống.
+- Sửa lỗi thao tác chạm đầu tiên ngay sau khi mở bảng bên trên Android bị bỏ qua.
+- Sửa lỗi trạng thái “Chưa xác nhận hủy” vẫn còn sau khi đã hủy agent (#684).
+- Sửa lỗi nút bên hông chuột nhấn ngoài cửa sổ làm chuyển cuộc trò chuyện.
+- Sửa lỗi các trang trực quan hóa đang ẩn tiêu tốn bộ nhớ và tài nguyên máy tính; nay chúng tự giải phóng sau khoảng 10 giây và quay lại đúng vị trí cũ cùng văn bản đã nhập khi mở lại.
+- Sửa lỗi agent có thể không biết các tệp đã thay đổi trong kho lưu trữ khi bắt đầu cuộc trò chuyện mới.
+- Sửa lỗi chạm vào thông báo trên ứng dụng iPhone không mở cuộc trò chuyện tương ứng, và hai nút “Cho phép” và “Từ chối” trên thông báo không hoạt động.
+- Sửa lỗi tự động nén bị tắt trong các tác vụ dài chỉ đọc và tìm kiếm mà không chỉnh sửa tệp.
+- Sửa lỗi bảng Mức dùng ước tính giá trị của 1% gói và tổng số tiền quy đổi từ đó quá thấp chỉ vì một bước dùng nhỏ; cả hai nay được tính dựa trên mức dùng của toàn bộ kỳ.
+- Sửa lỗi `mixdog exec` kết thúc bằng câu trả lời trước đó thay vì chờ lệnh chạy nền hoàn tất; câu trả lời tiếp theo nay được trả về làm câu trả lời cuối cùng.
+- Sửa lỗi đường dẫn Windows trong câu trả lời (như `C:\Users\me\.config`) bị mất dấu gạch chéo ngược hoặc không mở được khi nhấp vào, kể cả thư mục có dấu cách.
+- Sửa lỗi địa chỉ thư mục dùng chung (như `\\server\share`) trong câu trả lời bị tự động liên hệ; để an toàn hơn, địa chỉ này nay chỉ mở khi bạn nhấp vào.
+- Sửa lỗi liên kết, mã nguồn, trạng thái và số dòng thay đổi khó đọc khi dùng giao diện sáng trên nền tối. Nhãn “Mới” và phiên bản trên bản xem trước nay cũng dễ đọc hơn.
+- Sửa lỗi thông báo cảnh báo và lỗi không có nền khi nằm trên ảnh giao diện. Ở nền sáng, ảnh giao diện nay hiển thị trên cả Windows 10, Windows 11 bản cũ hơn, macOS và Linux.
+- Sửa lỗi nhập liệu bằng giọng nói trên ứng dụng Android bị cắt mất phần cuối bản ghi. Bản ghi nay bắt đầu ngay khi ngón tay chạm vào nút để giảm tình trạng mất từ đầu tiên; nhạc tạm dừng khi ghi âm, và nếu có cuộc gọi đến hoặc bạn rời khỏi ứng dụng, phần đã nói trước đó vẫn được chuyển thành văn bản.
+- Sửa lỗi trong cửa sổ hẹp hoặc trên điện thoại, các lệnh dài trong danh sách lệnh đang chạy phía trên ô nhập tin nhắn bị xuống hai dòng khiến các mục liền kề dính vào nhau; mỗi lệnh nay chỉ chiếm một dòng.
+- Sửa lỗi khi nén cuộc trò chuyện, đặc biệt với các agent đã đọc nhiều tệp, nội dung cũ có thể biến mất mà không tạo bản tóm tắt.
+- Sửa lỗi ngay sau khi gửi tin nhắn, hoặc khi báo cáo của agent phụ tới trong lúc câu trả lời đang được viết, cuộc trò chuyện bị đẩy lên rồi tụt xuống lại.
+- Sửa lỗi mở thẻ Studio trong nền làm việc gõ phím và nhấp chuột bị chậm, và quá trình tạo ảnh thu nhỏ giữ lại ảnh gốc trong bộ nhớ.
+- Sửa lỗi terminal bị trắng màn hình sau khi đặt lại đồ họa; nay terminal giữ nguyên nội dung và tiếp tục hoạt động bình thường.
+- Sửa lỗi nhấn `Ctrl+W` và `Ctrl+Q` đóng mất cuộc trò chuyện đang xem khi Tab phiên được đặt ở chế độ “Một tab”.
+- Sửa lỗi câu trả lời cho các thẻ câu hỏi ở phía trên cùng của cuộc trò chuyện dài xuất hiện chậm thay vì hiện ngay lập tức.
+- Sửa lỗi dòng thông báo chuyển giao giữa các agent hiển thị sai vị trí sau khi gửi tin nhắn trong lúc agent đang làm việc.
+- Sửa lỗi tác vụ Dreamina bị thất bại khi tải ảnh đã hoàn thành bị lỗi; nay hệ thống tự tải lại mà không tính phí lần hai, hiển thị lý do từ chối và hỗ trợ hủy hàng loạt.
+- Sửa lỗi cuộc trò chuyện bị tụt xuống đột ngột khi câu trả lời kết thúc hoặc bị dừng, hay khi bot tiếp tục gửi thêm tin nhắn.
+- Sửa lỗi các dòng công cụ biến mất rồi hiện lại, khiến cuộc trò chuyện bị giật nhảy.
+- Sửa lỗi số đếm trên dòng công cụ rung lên xuống mỗi khi công cụ chạy.
+- Sửa lỗi liên kết, bảng và mã nguồn thoáng quay về dạng văn bản thuần trong lúc câu trả lời đang đến.
+- Sửa lỗi ứng dụng bị khựng lại một lúc khi mở cuộc trò chuyện có câu trả lời dài.
+- Sửa lỗi trang đăng nhập vẫn giữ nguyên sau khi nhập thông tin đăng nhập từ Chrome; nay trang tự mở lại đúng địa chỉ bạn định truy cập.
+- Sửa lỗi terminal và lệnh không khởi chạy được trên Windows khi PowerShell 7 từ Microsoft Store đang chạy sẵn (#689).
+- Sửa lỗi mục tiêu bị tạm dừng khi gửi tin nhắn đang chờ bằng “Gửi ngay” trong lúc đang làm việc (#691).
+- Sửa lỗi phiên đang chờ agent vẫn đứng yên, không tiếp tục công việc sau khi agent đã hoàn tất (#688).
+
 ## v1.5.8 - 2026-12-20
 
 Mixdog cải tiến Harness của agent để bạn có thể tùy chỉnh mọi prompt của Harness trong Cài đặt và tăng tỷ lệ trúng bộ nhớ đệm prompt bằng cách tái sử dụng nhiều nội dung đã lưu hơn.

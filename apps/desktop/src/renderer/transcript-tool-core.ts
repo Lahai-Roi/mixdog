@@ -326,6 +326,8 @@ function localizedToolActivityUnit(category: string, done: string, noun: string)
       return t('Session creation');
     case 'Setup|Sent to|session':
       return t('Session message');
+    case 'Setup|Sent|report':
+      return t('Result delivery');
     case 'Setup|Checked|session':
       return t('Session status');
     case 'Setup|Renamed|session':
@@ -434,6 +436,20 @@ export function desktopToolActivityCategory(rawName: unknown, rawArgs: unknown):
   if (surface.normalizedName === 'browser' || surface.normalizedName === 'browser_devtools') return 'Browser';
   if (surface.normalizedName === 'computer') return 'Computer';
   return String(classifyToolCategory(modeledName, surface.args) || 'Other');
+}
+
+/** The report card of a generation that ended in the background as the call it reports, by the kind, file and options its
+ *  result names; any other row as it is. */
+export function reportedGeneration(item: TranscriptItem): TranscriptItem {
+  if (reportedToolName(item.name, item.args) !== 'media') return item;
+  let result: Record<string, unknown> | null = null;
+  try {
+    result = asRecord(JSON.parse(String(item.result ?? '').replace(/^Error:\s*/, '')));
+  } catch {
+    // A call that ended before its job started has a sentence for its result.
+  }
+  const args = { action: 'generate', kind: result?.kind, path: result?.output, options: result?.options };
+  return { ...item, name: 'media', args };
 }
 
 /** `generate_image` / `generate_video` name a generation like `generate` with a
@@ -563,6 +579,8 @@ function toolActivityRowVerb(category: string, done: string, noun: string, apply
     case 'Agent|Failed|agent':
     case 'Agent|Cancelled|agent':
     case 'Agent|Ended|agent':
+    // A session's report shares the verb only: it counts as its own unit, never as an agent call.
+    case 'Setup|Sent|report':
       return t('Agent');
     case 'Task|Checked|task':
     case 'Task|Waited for|task':
@@ -919,7 +937,8 @@ function summaryEntryPhrase(entry: SummaryEntry): string {
  *  outcome: failures and stops show on the calls' own rows. */
 export function toolActivitySummaryParts(items: readonly TranscriptItem[]) {
   const groups = new Map<string, SummaryEntry>();
-  for (const item of flattenedToolActivityItems(items)) {
+  for (const row of flattenedToolActivityItems(items)) {
+    const item = reportedGeneration(row);
     const unit = desktopToolActivityUnit(item.name, item.args, Boolean(toolOutputBasics(item).described));
     const unitKey = summaryUnitKey(unit.unitKey);
     let entry = groups.get(unitKey);
@@ -941,12 +960,11 @@ export function toolActivitySummaryParts(items: readonly TranscriptItem[]) {
     // Sections whose path could not be read still change a file each.
     if (unit.category === 'Patch') entry.asked.unnamed += Math.max(0, unit.count - files.length);
   }
-  const phrases: { key: string; text: string; name: string }[] = [];
+  const phrases: { key: string; text: string }[] = [];
   const separator = summaryListSeparator();
   for (const entry of groups.values()) {
     const text = summaryEntryPhrase(entry);
-    if (text)
-      phrases.push({ key: entry.unit.unitKey, text: phrases.length ? separator + text : text, name: entry.unit.label });
+    if (text) phrases.push({ key: entry.unit.unitKey, text: phrases.length ? separator + text : text });
   }
   return { phrases, label: phrases.map((phrase) => phrase.text).join('') };
 }

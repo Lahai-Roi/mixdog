@@ -234,12 +234,6 @@ impl ProcessControl {
         })
     }
 
-    /// Replaces this job, which refused its first process, with an empty one of the same limits.
-    pub(crate) fn renew(&mut self) -> std::io::Result<HANDLE> {
-        *self = Self::create(self.contained)?;
-        Ok(self.handle)
-    }
-
     /// Kill every process in the job. False when no kill was issued: the
     /// descendants are preserved, or the OS refused it.
     pub(crate) fn terminate(&self) -> bool {

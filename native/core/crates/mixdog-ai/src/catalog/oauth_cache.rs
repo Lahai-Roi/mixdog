@@ -60,6 +60,8 @@ pub enum Roster {
     CommandCode,
     OpencodeGo,
     MuseCode,
+    /// Version 1, 24 h: each read costs a process and a conversation, and a new version of the CLI is looked for once a day.
+    Antigravity,
 }
 
 impl Roster {
@@ -72,6 +74,7 @@ impl Roster {
             "command-code-oauth" => Self::CommandCode,
             "opencode-go-oauth" => Self::OpencodeGo,
             "muse-code-oauth" => Self::MuseCode,
+            "acp-antigravity" => Self::Antigravity,
             _ => return None,
         })
     }
@@ -89,6 +92,7 @@ impl Roster {
             Self::CommandCode => "command-code-oauth",
             Self::OpencodeGo => "opencode-go-oauth",
             Self::MuseCode => "muse-code-oauth",
+            Self::Antigravity => "acp-antigravity",
         }
     }
 
@@ -101,6 +105,8 @@ impl Roster {
             Self::CommandCode => "command-code-oauth-models.json",
             Self::OpencodeGo => "opencode-go-oauth-models.json",
             Self::MuseCode => "muse-code-oauth-models.json",
+            // No file of `roster_files`: the metadata lookup that completes these rows must not read them back as its source.
+            Self::Antigravity => "acp-antigravity-roster.json",
         }
     }
 
@@ -108,7 +114,7 @@ impl Roster {
         match self {
             Self::Anthropic | Self::Grok => VERSION,
             Self::Codex => CODEX_VERSION,
-            Self::Mimo | Self::CommandCode | Self::OpencodeGo | Self::MuseCode => 1,
+            Self::Mimo | Self::CommandCode | Self::OpencodeGo | Self::MuseCode | Self::Antigravity => 1,
         }
     }
 
@@ -142,6 +148,14 @@ impl Roster {
                 codex_row_extras(listed, row);
                 if let Some(budget) = record.persistent_turn_budget {
                     row.insert("persistentTurnBudget".into(), json!(budget));
+                }
+            }
+            if self == Self::Antigravity {
+                // The listing row leaves out what a model cannot do; this route states it (a text-only model).
+                for (key, capability) in [("supportsVision", record.vision), ("supportsReasoning", record.reasoning)] {
+                    if capability == super::record::Capability::No {
+                        row.insert(key.into(), json!(false));
+                    }
                 }
             }
         }
@@ -237,7 +251,8 @@ pub enum Cached {
     /// A fetched roster of this schema version past its TTL.
     Stale(Vec<ModelRecord>),
     /// A fetched roster of this schema version within its TTL but fetched for an older client than the one asking (or for
-    /// one it did not record): the backend lists what the reported client version unlocks, so it is not fresh.
+    /// one it did not record; for Antigravity, for any other one): the backend lists what the reported client version
+    /// unlocks, so it is not fresh.
     OlderClient(Vec<ModelRecord>),
     /// No file for this identity (an identity of no account has none), one of another schema version, or one that does not
     /// state that it was fetched for exactly this identity: a file proves nothing about an account it does not name.
@@ -414,6 +429,11 @@ impl OauthModelCache {
     /// which no reader opens) proves nothing. The Codex backend lists what the reported client version unlocks, so a roster
     /// fetched for an older client (or one that recorded none) is stale (`fetchedForOlderClient`).
     pub async fn read_for(&self, identity: &RosterIdentity) -> Cached {
+        self.read_aged_for(identity).await.0
+    }
+
+    /// [`Self::read_for`], and when the roster it read was fetched (ms), for a file that says.
+    pub async fn read_aged_for(&self, identity: &RosterIdentity) -> (Cached, Option<u64>) {
         let key = roster_key(identity);
         // The key is known before the file is: the first listing of a roster has no file to read, and the readers must still
         // go by the account that listing is for once it has written one. The route's account changed: the lists kept for
@@ -426,7 +446,7 @@ impl OauthModelCache {
                 self.discard_others(key.as_deref()).await;
             }
         }
-        let Some(key) = key else { return Cached::Missing };
+        let Some(key) = key else { return (Cached::Missing, None) };
         self.read_key(&key, identity.client_version.as_deref()).await
     }
 
@@ -467,19 +487,19 @@ impl OauthModelCache {
         }
     }
 
-    async fn read_key(&self, key: &str, client_version: Option<&str>) -> Cached {
-        let Some(bytes) = self.read_bytes(self.path_of(key)).await else { return Cached::Missing };
+    async fn read_key(&self, key: &str, client_version: Option<&str>) -> (Cached, Option<u64>) {
+        let Some(bytes) = self.read_bytes(self.path_of(key)).await else { return (Cached::Missing, None) };
         let file = self.roster.keyed_file(key);
         let damaged = |why: &str| {
             let why = format!("{file} is damaged ({why}); fetching a new roster");
             tracing::warn!(provider = self.roster.provider(), "[{}] {why}", self.roster.provider());
             Cached::Damaged(why)
         };
-        let Ok(record) = serde_json::from_slice::<Value>(&bytes) else { return damaged("not JSON") };
+        let Ok(record) = serde_json::from_slice::<Value>(&bytes) else { return (damaged("not JSON"), None) };
         let (fetched_at, models) = match validated(&record, self.roster, key) {
             Ok(valid) => valid,
-            Err(Invalid::Missing) => return Cached::Missing,
-            Err(Invalid::Damaged(why)) => return damaged(why),
+            Err(Invalid::Missing) => return (Cached::Missing, None),
+            Err(Invalid::Damaged(why)) => return (damaged(why), None),
         };
         let rows: Vec<ModelRecord> = models.iter().filter_map(|row| self.roster.record_of(row)).collect();
         let older_client = if self.roster == Roster::Codex {
@@ -494,19 +514,22 @@ impl OauthModelCache {
                 // live version is never fresh.
                 _ => true,
             }
+        } else if self.roster == Roster::Antigravity {
+            record.get("clientVersion").and_then(Value::as_str) != client_version
         } else {
             client_version.is_some_and(|current| {
                 let sent = record.get("clientVersion").and_then(Value::as_str).filter(|v| crate::client_versions::is_semver(v));
                 sent.is_none_or(|sent| crate::client_versions::compare_semver(current, sent) == std::cmp::Ordering::Greater)
             })
         };
-        if (self.now_ms)() as f64 - fetched_at > self.roster.ttl_ms() {
+        let cached = if (self.now_ms)() as f64 - fetched_at > self.roster.ttl_ms() {
             Cached::Stale(rows)
         } else if older_client {
             Cached::OlderClient(rows)
         } else {
             Cached::Fresh(rows)
-        }
+        };
+        (cached, Some(fetched_at.max(0.0) as u64))
     }
 
     /// One fetch of the roster, coalesced per route and sampled identity key: callers that ask while one is in flight share

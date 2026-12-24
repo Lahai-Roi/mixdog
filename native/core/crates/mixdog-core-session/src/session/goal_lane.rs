@@ -60,6 +60,20 @@ pub async fn continuation_input(
     mixdog_core_goal::goal::ContinuationInput { awaiting_work, todo }
 }
 
+/// Whether the shell strip `next` lists an ended shell, new to the strip `shown`, whose report never reaches its session (an
+/// undo dropped it, and the shell outlived the undo's stop): no completion comes for a Goal that waits on it.
+pub fn shell_ended_unreported(shown: Option<&Value>, next: &Value) -> bool {
+    fn unreported(strip: Option<&Value>) -> impl Iterator<Item = &str> {
+        let finished = strip.and_then(|strip| strip.get("finished")).and_then(Value::as_array);
+        finished
+            .into_iter()
+            .flatten()
+            .filter(|row| row.get("undeliverable") == Some(&Value::Bool(true)))
+            .filter_map(|row| row.get("taskId").and_then(Value::as_str))
+    }
+    unreported(Some(next)).any(|ended| unreported(shown).all(|known| known != ended))
+}
+
 /// `markGoalReminder`'s reach into the Goal runtime: the next continuation carries the full
 /// rules again. A failure never breaks the session.
 pub fn mark_goal_reminder(goals: &dyn SessionGoals, thread: &mixdog_protocol::ThreadId) {
@@ -242,11 +256,16 @@ pub fn input_row(entry: &Value) -> Value {
     let mode = entry.get("mode").and_then(Value::as_str).unwrap_or(CONTINUATION_MODE);
     // `newTranscriptMessageId`.
     let message_id = format!("msg_{}", uuid::Uuid::new_v4().simple());
-    json!({
+    let mut row = json!({
         "role": "user",
         "content": entry.get("message").and_then(Value::as_str).unwrap_or_default(),
         "meta": { "source": mode, "synthetic": true, "transcript": { "messageId": message_id } },
-    })
+    });
+    // A person's Retry that revived the Goal asked for this continuation's work.
+    if let Some(by) = entry.get(super::quota_lane::RETRIED_BY) {
+        row["meta"]["transcript"][super::quota_lane::RETRIED_BY] = by.clone();
+    }
+    row
 }
 
 /// Whether a turn's input row is an automatic Goal turn (`promptSource === 'goal-continuation'`).
@@ -268,16 +287,16 @@ pub fn usage_limited(error: &mixdog_protocol::TurnError) -> bool {
     error.provider_error.as_ref().is_some_and(|p| matches!(p.kind.as_str(), "quota_exhausted" | "entitlement" | "billing"))
 }
 
-/// `onGoalTurnSettled`'s detail. A daemon turn is never stale, reset, disposed or interrupted
-/// for steering, so `preserveGoalState` is false.
-pub fn settle_detail(status: &str, error: Option<&mixdog_protocol::TurnError>, automatic: bool, tool_calls: u64) -> Value {
+/// `onGoalTurnSettled`'s detail. A turn the user's message took over leaves the Goal as it is: the user steers the work and
+/// did not stop it.
+pub fn settle_detail(status: &str, error: Option<&mixdog_protocol::TurnError>, automatic: bool, tool_calls: u64, taken_over: bool) -> Value {
     json!({
         "status": status,
         "error": error.map(|e| Value::String(e.message.clone())).unwrap_or(Value::Null),
         "usageLimited": error.is_some_and(usage_limited),
         "automatic": automatic,
         "toolCalls": tool_calls,
-        "preserveGoalState": false,
+        "preserveGoalState": taken_over,
     })
 }
 

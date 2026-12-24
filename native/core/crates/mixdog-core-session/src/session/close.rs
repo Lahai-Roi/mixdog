@@ -223,7 +223,18 @@ pub(crate) fn stop_idle_work(
 }
 
 async fn abort_and_drop(directory: &SessionDirectory, thread: &ThreadId, reason: &str, caller: &'static str, stopped: impl FnOnce(&TurnId)) -> bool {
-    let Some(handle) = directory.handle(thread) else { return false };
+    let handle = match directory.handle(thread) {
+        Some(handle) => handle,
+        None if directory.let_go_of_unloaded(thread).await => return false,
+        None => match directory.retain(thread).await {
+            Ok(Some((handle, _))) => handle,
+            Ok(None) => return false,
+            Err(error) => {
+                tracing::warn!(thread = %thread, "the queue of a thread that was opening was not dropped at its close: {error:?}");
+                return false;
+            }
+        },
+    };
     handle.cell.abort_compaction(&mixdog_agent::cancel::Abort::close_session(thread.as_str(), reason));
     let queued: Vec<String> = handle.cell.queued.load().iter().cloned().collect();
     drop_queued(&handle, thread, queued, caller, "close").await;

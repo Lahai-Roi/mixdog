@@ -79,6 +79,7 @@ public final class MixdogNativeHost implements WebViewCompat.WebMessageListener 
     fileSave.onResume();
     if (backgrounded) {
       backgrounded = false;
+      dictation.onForeground();
       dispatch(EVENT_FOREGROUND);
     }
     // The notification permission may have changed in system settings.
@@ -91,12 +92,13 @@ public final class MixdogNativeHost implements WebViewCompat.WebMessageListener 
   }
 
   /**
-   * The activity went to background or the screen locked: tell the page to suspend the socket at
-   * once.
+   * The activity went to background or the screen locked: a take ends, then the page is told to
+   * suspend the socket at once, which a take still on its way to text holds open.
    */
   void onBackground() {
     if (backgrounded) return;
     backgrounded = true;
+    dictation.onBackground();
     dispatch(EVENT_BACKGROUND);
   }
 

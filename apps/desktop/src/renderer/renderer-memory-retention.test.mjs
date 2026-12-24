@@ -208,12 +208,16 @@ test('a deleted session drops its failed-thumbnail and live-turn records', async
     },
   };
   const asIs = async (value) => value;
-  assert.equal(await loadAttachmentThumbnail('chat-gone', 'ref-1', asIs), undefined);
-  assert.equal(await loadAttachmentThumbnail('chat-gone', 'ref-1', asIs), undefined);
-  assert.deepEqual(calls, ['ref-1'], 'a miss is remembered while the session lives');
+  const askOften = async () => {
+    for (let ask = 0; ask < 5; ask += 1) {
+      assert.equal(await loadAttachmentThumbnail('chat-gone', 'ref-1', asIs), undefined);
+    }
+  };
+  await askOften();
+  assert.equal(calls.length, 3, 'a miss is remembered while the session lives');
   deleteSessionImagePreviews('chat-gone');
-  assert.equal(await loadAttachmentThumbnail('chat-gone', 'ref-1', asIs), undefined);
-  assert.deepEqual(calls, ['ref-1', 'ref-1'], 'deleting the session forgot the miss');
+  await askOften();
+  assert.equal(calls.length, 6, 'deleting the session forgot the miss');
 
   const { restore } = installTestDom(null, { jsdom: { url: 'http://localhost/' }, expose: ['navigator'] });
   const root = createRoot(document.getElementById('root'));
@@ -236,27 +240,28 @@ test('a deleted session drops its failed-thumbnail and live-turn records', async
   }
 });
 
-test('failedThumbnails is bounded by LRU cap so old misses can be retried after eviction', async () => {
+test('the pictures not had are remembered up to a cap, so an old miss can be asked for again after eviction', async () => {
   globalThis.window ??= {};
   const calls = [];
   globalThis.window.mixdogDesktop = {
     readAttachmentThumbnail: (ref) => {
       calls.push(ref);
-      return Promise.resolve(null);
+      return Promise.resolve('data:image/png;base64,AA==');
     },
   };
-  const asIs = async (value) => value;
+  // A picture that does not decode is not asked for again.
+  const undecodable = async () => undefined;
   const session = 'failed-thumb-cap';
   try {
     for (let i = 0; i < FAILED_THUMBNAILS_MAX + 3; i += 1) {
-      await loadAttachmentThumbnail(session, `ref-${i}`, asIs);
+      await loadAttachmentThumbnail(session, `ref-${i}`, undecodable);
     }
     const afterSeed = calls.length;
     // Latest failure is still cached and does not trigger a host read.
-    await loadAttachmentThumbnail(session, `ref-${FAILED_THUMBNAILS_MAX + 2}`, asIs);
+    await loadAttachmentThumbnail(session, `ref-${FAILED_THUMBNAILS_MAX + 2}`, undecodable);
     assert.equal(calls.length, afterSeed);
     // Oldest failure (ref-0) was evicted by the cap and retries on request.
-    await loadAttachmentThumbnail(session, 'ref-0', asIs);
+    await loadAttachmentThumbnail(session, 'ref-0', undecodable);
     assert.equal(calls.length, afterSeed + 1);
   } finally {
     deleteSessionImagePreviews(session);

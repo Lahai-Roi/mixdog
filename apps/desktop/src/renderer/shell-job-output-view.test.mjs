@@ -159,7 +159,6 @@ test('ShellJobOutputView streams live output, stays pinned to bottom, and expose
       React.createElement(ShellJobOutputView, {
         sessionId: 'sess-1',
         row,
-        clock: Date.now(),
         stop: { phase: 'idle' },
         releasing: false,
         onBack: () => {
@@ -261,7 +260,6 @@ test('a failed read keeps a running job open: no re-read until the link recovers
       React.createElement(ShellJobOutputView, {
         sessionId: 'sess-1',
         row,
-        clock: Date.now(),
         stop: { phase: 'idle' },
         releasing: false,
         onBack: () => {},
@@ -322,7 +320,6 @@ test('a read that fails with the link up offers Retry, which reads again from th
       React.createElement(ShellJobOutputView, {
         sessionId: 'sess-1',
         row,
-        clock: Date.now(),
         stop: { phase: 'idle' },
         releasing: false,
         onBack: () => {},
@@ -346,6 +343,9 @@ test('a read that fails with the link up offers Retry, which reads again from th
   assert.equal(retry(), undefined, 'Retry leaves once a read succeeds');
 });
 
+/** A running shell call's output that stands at `text`. */
+const printed = (text) => ({ get: () => text, subscribe: () => () => {} });
+
 test('ToolActivityGroup shows live last-five output lines inside an expanded running shell row', async (t) => {
   const { root, document } = mountDom(t);
   const runningItem = {
@@ -361,7 +361,7 @@ test('ToolActivityGroup shows live last-five output lines inside an expanded run
         disclosureScope: 'live-shell-tail',
         items: [runningItem],
         running: true,
-        liveOutput: 'l1\nl2\nl3\nl4\nl5\nl6\nl7\n',
+        liveOutput: printed('l1\nl2\nl3\nl4\nl5\nl6\nl7\n'),
       })
     );
   });
@@ -383,7 +383,7 @@ test('ToolActivityGroup shows live last-five output lines inside an expanded run
         disclosureScope: 'live-shell-tail',
         items: [{ ...runningItem, result: 'all 12 tests passed' }],
         running: false,
-        liveOutput: 'l3\nl4\nl5\nl6\nl7',
+        liveOutput: printed('l3\nl4\nl5\nl6\nl7'),
       })
     );
   });
@@ -430,7 +430,6 @@ test('ShellJobOutputView rewrites progress lines on incremental lone CR deltas w
       React.createElement(ShellJobOutputView, {
         sessionId: 'sess-1',
         row,
-        clock: Date.now(),
         stop: { phase: 'idle' },
         releasing: false,
         onBack: () => {},
@@ -498,7 +497,6 @@ test('without the Clipboard API, Copy goes through the copy command and says Cop
       React.createElement(ShellJobOutputView, {
         sessionId: 'sess-1',
         row,
-        clock: Date.now(),
         stop: { phase: 'idle' },
         releasing: false,
         onBack: () => {},

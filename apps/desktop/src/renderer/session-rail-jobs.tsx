@@ -17,21 +17,21 @@ import {
   widestClocks,
 } from './ComposerIsland';
 import { t } from './i18n';
-import { ClearAgentsButton } from './island-agent-list';
+import { ClearFinishedButton } from './IslandPanelFoot';
 import { ClearShellsButton } from './island-shell-list';
 import { RailSection } from './session-rail-parts';
 import { useShellStops } from './shell-job-controls';
 import { ShellJobOutputView } from './ShellJobOutputView';
-import { useClock } from './use-clock';
+import { useStableCallback } from './use-stable-callback';
 
 const shellTerminalStateWords = () => [
   ...new Set([{ status: 'cancelled' as const }, { exitCode: 0 }, { exitCode: 1 }].map(shellFinishedLabel)),
 ];
 
-/** The state column's width, unseen, in its track: its widest clock whole and the widest word of its states
- *  (`words`), whatever the rows show. An agent's state longer than that wraps in the column (session-rail.css), so
- *  it is read whole and takes nothing from the names; a shell's column holds both its clocks and terminal state
- *  words so transitions never shift the command column. `element` follows the list (an item of a `ul`). */
+/** The state column's width, unseen, in its track: its widest clock and its widest state (`words`), each on one
+ *  line (session-rail.css), whatever the rows show, so a row's state is read whole and never moves the names; a
+ *  shell's column holds both its clocks and terminal state words so transitions never shift the command column.
+ *  `element` follows the list (an item of a `ul`). */
 function StateColumnSizer({
   clocks = widestClocks(),
   words,
@@ -67,21 +67,21 @@ function StateColumnSizer({
 export function AgentsSection({
   sessionId,
   agents,
-  shellKeys,
   poolRows,
   busy,
   open,
   onToggle,
+  onClear,
   onOpenSession,
 }: {
   sessionId: string;
   agents: IslandAgentRow[];
-  shellKeys: ReadonlySet<string> | null;
   poolRows: Parameters<typeof useAgentsUsage>[0]['poolRows'];
   /** The session's turn runs: a settled turn asks for the usage again. */
   busy: boolean;
   open: boolean;
   onToggle(): void;
+  onClear(): void;
   onOpenSession?(sessionId: string, title: string, ownerSessionId: string): void;
 }) {
   const shown = open && agents.length > 0;
@@ -93,7 +93,7 @@ export function AgentsSection({
     <RailSection
       category="agents"
       title={t('Agents')}
-      action={hasClearable ? <ClearAgentsButton sessionId={sessionId} agents={agents} shellKeys={shellKeys} /> : undefined}
+      action={hasClearable ? <ClearFinishedButton onClick={onClear} /> : undefined}
       // At the head's end, as To-do writes its own: the mark, then how many are in progress.
       count={
         inProgress > 0 ? (
@@ -134,7 +134,7 @@ export function ShellsSection({
   onToggle(): void;
 }) {
   const running = shells.filter((row) => !row.finished).length;
-  const clock = useClock(open && running > 0);
+  const dismiss = useStableCallback((row: JobRow) => dismissShellRows(sessionId, [row], shellKeys));
   const { stopOf, releasingOf, stop } = useShellStops(sessionId);
   const [selectedJob, setSelectedJob] = useState<JobRow | null>(null);
   // biome-ignore lint/correctness/useExhaustiveDependencies: sessionId resets the selected shell job
@@ -180,12 +180,11 @@ export function ShellsSection({
         <ShellJobOutputView
           sessionId={sessionId}
           row={activeJob}
-          clock={clock}
           stop={stopOf(activeJob)}
           releasing={releasingOf(activeJob)}
           onBack={() => setSelectedJob(null)}
           onStop={stop}
-          onDismiss={(dismissed) => dismissShellRows(sessionId, [dismissed], shellKeys)}
+          onDismiss={dismiss}
         />
       ) : (
         <ul className="composer-island-jobs">
@@ -193,11 +192,10 @@ export function ShellsSection({
             <ShellJobItem
               key={row.key}
               row={row}
-              clock={clock}
               stop={stopOf(row)}
               releasing={releasingOf(row)}
               onStop={stop}
-              onDismiss={(dismissed) => dismissShellRows(sessionId, [dismissed], shellKeys)}
+              onDismiss={dismiss}
               onSelect={setSelectedJob}
             />
           ))}

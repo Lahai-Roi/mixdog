@@ -678,12 +678,10 @@ async fn a_close_while_opening_cancels_the_attempt() {
 #[tokio::test]
 async fn a_failed_ssh_dial_is_reported_as_it_is_and_nothing_stays_open() {
     let rig = rig().await;
-    // Nothing answers /health through the tunnel: a transient failure of the dial itself.
-    let silent = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let silent_port = silent.local_addr().unwrap().port();
-    drop(silent);
+    // Nothing answers /health through the tunnel: a transient failure of the dial itself. Nothing can listen on port 0, so the
+    // connect fails at once, where Windows takes 2 s to refuse any other closed port.
     let lonely = Arc::new(FakeTransport {
-        companion: silent_port,
+        companion: 0,
         bootstraps: AtomicUsize::new(0),
         logins: Mutex::new(Vec::new()),
         forces: Mutex::new(Vec::new()),
@@ -802,6 +800,30 @@ async fn a_host_request_no_desktop_can_run_is_answered_with_an_error() {
     let answer = answer_of(&conn, "h2").await;
     assert_eq!(answer["error"]["code"], -32000);
     assert_eq!(answer["error"]["message"], "This PC's desktop could not run the request.");
+}
+/// The full action table through an SSH server's link: its core cannot ask this PC's desktop for what only this PC's core may.
+#[tokio::test]
+async fn a_servers_browser_command_reaches_no_internal_or_unlisted_action() {
+    let rig = rig().await;
+    let (_link, conn, _) = open_link(&rig).await;
+    let ask = |action: &str| {
+        conn.server_send(
+            &json!({ "id": action, "method": "host/browser/command", "params": { "action": action, "threadId": "t1", "input": {}, "internal": true } }),
+        )
+    };
+    for action in browser_action::INTERNAL.iter().chain(&["saved_login_type", "secret_input", "teleport", "pageIdentity"]) {
+        ask(action);
+        let answer = answer_of(&conn, action).await;
+        assert_eq!(answer["error"]["message"], browser_action::unknown(action));
+    }
+    assert!(rig.host.requests.lock().unwrap().is_empty(), "nothing reached this PC's desktop");
+    for action in browser_action::TOOL.iter().chain(&browser_action::CLIENT).filter(|action| !browser_action::is_paired_only(action)) {
+        ask(action);
+        assert!(answer_of(&conn, action).await["result"].is_object(), "{action}");
+    }
+    let requests = rig.host.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), browser_action::TOOL.len() + browser_action::CLIENT.len() - 1);
+    assert!(requests.iter().all(|(_, _, params)| params.get("internal").is_none()));
 }
 #[tokio::test]
 async fn a_host_notification_of_the_server_is_delivered_to_this_pcs_desktop() {

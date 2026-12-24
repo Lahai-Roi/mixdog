@@ -141,6 +141,7 @@ if ($FastDirect -and -not $FastDirectWorker -and -not $DryRun) {
     Enter-DeployClaim -Path $installClaim -DeployId $DeployId -What $InstallDir
 }
 $script:localStepTimings = [ordered]@{}
+$script:stopAppTimeouts = [Collections.Generic.List[object]]::new()
 $script:earlyCoreAttached = $false
 $fastRendererWatchHelper = Join-Path $PSScriptRoot 'dev-renderer-watch.mjs'
 $fastRendererWatchState = Join-Path $desktopDir '.cache\dev-renderer-watch.json'
@@ -224,6 +225,9 @@ function Write-FastDirectReceipt {
     }
     if ($script:localStepTimings.Count -gt 0) {
         $payload.steps = $script:localStepTimings
+    }
+    if ($script:stopAppTimeouts.Count -gt 0) {
+        $payload.stopAppTimeouts = @($script:stopAppTimeouts)
     }
     $payloadFile = Join-Path $env:TEMP ("mxrcpt-" + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.json')
     try {
@@ -561,6 +565,46 @@ function Get-DesktopUserDataDir {
     return Join-Path $appData 'mixdog-desktop'
 }
 
+function Save-StopAppTimeout {
+    # What still ran under an app that did not quit in time, kept in the deploy receipt and history before the force-kill.
+    param([int]$AppPid, [long]$ElapsedMs, [int]$WaitMs)
+    $tree = [Collections.Generic.List[object]]::new()
+    try {
+        $all = @(Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId, Name, CommandLine)
+        $byParent = @{}
+        foreach ($p in $all) {
+            $key = [int]$p.ParentProcessId
+            if (-not $byParent.ContainsKey($key)) { $byParent[$key] = [Collections.Generic.List[object]]::new() }
+            $byParent[$key].Add($p)
+        }
+        $queue = [Collections.Generic.Queue[int]]::new()
+        $queue.Enqueue($AppPid)
+        # Reused PIDs can leave stale ParentProcessId links that form a cycle.
+        $seen = [Collections.Generic.HashSet[int]]::new()
+        [void]$seen.Add($AppPid)
+        while ($queue.Count -gt 0) {
+            $parent = $queue.Dequeue()
+            if (-not $byParent.ContainsKey($parent)) { continue }
+            foreach ($child in $byParent[$parent]) {
+                if (-not $seen.Add([int]$child.ProcessId)) { continue }
+                $commandLine = [string]$child.CommandLine
+                if ($commandLine.Length -gt 300) { $commandLine = $commandLine.Substring(0, 300) }
+                $tree.Add([ordered]@{ pid = [int]$child.ProcessId; ppid = $parent; name = [string]$child.Name; commandLine = $commandLine })
+                $queue.Enqueue([int]$child.ProcessId)
+            }
+        }
+    }
+    catch { $tree.Add([ordered]@{ error = $_.Exception.Message }) }
+    $script:stopAppTimeouts.Add([ordered]@{
+            pid       = $AppPid
+            waitMs    = $WaitMs
+            elapsedMs = $ElapsedMs
+            at        = [DateTime]::UtcNow.ToString('o')
+            tree      = @($tree)
+        })
+    Write-Host "    pid=$AppPid did not exit within ${ElapsedMs}ms; $($tree.Count) process(es) under it"
+}
+
 function Stop-MixdogApp {
     # -ReleaseCore: the app quits leaving its core running for the next app (`quit-request` with `release-core`, core-handoff.ts). Its
     # window is not closed meanwhile: a close the app takes for an ordinary quit would stop the core.
@@ -592,8 +636,10 @@ function Stop-MixdogApp {
             $windowClosed = $false
             if (-not $ReleaseCore) { try { $windowClosed = $process.CloseMainWindow() } catch {} }
             $waitMs = if ($quitSignaled -or $windowClosed) { 10000 } else { 0 }
+            $waitSw = [Diagnostics.Stopwatch]::StartNew()
             if ($waitMs -eq 0 -or -not $process.WaitForExit($waitMs)) {
                 if (-not $process.HasExited) {
+                    Save-StopAppTimeout -AppPid ([int]$app.ProcessId) -ElapsedMs ([math]::Round($waitSw.Elapsed.TotalMilliseconds)) -WaitMs $waitMs
                     Write-Host "    forcing pid=$($app.ProcessId)"
                     Stop-Process -Id $app.ProcessId -Force -ErrorAction SilentlyContinue
                 }
@@ -1453,6 +1499,11 @@ try {
         }
         New-Item -ItemType Directory -Path (Split-Path -Parent $destination) -Force | Out-Null
         Copy-Item -LiteralPath $cacheDir -Destination $destination -Recurse -Force
+        if ($Target -eq 'renderer') {
+            # The marker is written by the build (electron.vite.config.ts); deploy-remote.ps1 ships out/renderer by it.
+            $marker = "{`"minified`":$(if ($mode -eq 'minified') { 'true' } else { 'false' })}`n"
+            [IO.File]::WriteAllText((Join-Path $desktopDir 'out\.renderer-build-mode.json'), $marker, [Text.UTF8Encoding]::new($false))
+        }
         return (Test-Path -LiteralPath (Join-Path $desktopDir $EntryRelativePath) -PathType Leaf)
     }
     catch {

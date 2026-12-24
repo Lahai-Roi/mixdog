@@ -142,7 +142,7 @@ function firstRowAfter(rows: readonly TranscriptRowModel[], at: number): number 
   }
   let later = found.get(at);
   if (later !== undefined) return later;
-  const made = carriedFrom(rows);
+  const made = carriedFrom(rows, (prior) => laterRows.get(prior as readonly TranscriptRowModel[])?.has(at) === true);
   const before = made ? laterRows.get(made.prior as readonly TranscriptRowModel[])?.get(at) : undefined;
   if (made && before !== undefined && before >= 0 && before < made.kept) later = before;
   else {
@@ -162,6 +162,7 @@ function firstRowAfter(rows: readonly TranscriptRowModel[], at: number): number 
 function childSurfacePeekRow(rows: readonly TranscriptRowModel[], at: number): number {
   const later = firstRowAfter(rows, at);
   let index = later < 0 ? rows.length - 1 : later - 1;
+  if (rows[index]?._tag === 'BandRest') index -= 1;
   if (index > 0 && rows[index]?._tag === 'TurnGap') index -= 1;
   return Math.max(0, index);
 }

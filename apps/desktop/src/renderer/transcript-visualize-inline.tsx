@@ -204,8 +204,13 @@ function ScriptedChatFrame({
   useEffect(
     () =>
       frame && page !== null
-        ? loadSandboxedPage(frame, withBlockedNetwork(containedPage(page.srcdoc)), undefined, () =>
-            unavailable.current()
+        ? loadSandboxedPage(
+            frame,
+            withBlockedNetwork(containedPage(page.srcdoc)),
+            undefined,
+            undefined,
+            undefined,
+            () => unavailable.current()
           )
         : undefined,
     [frame, page]

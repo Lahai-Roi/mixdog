@@ -13,6 +13,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 
+mod support;
+use support::eventually;
+
 // ---- the scripted server ----
 
 trait Duplex: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -314,7 +317,7 @@ struct Pki {
 
 fn pki() -> Pki {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let issued = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    let issued = rcgen::generate_simple_self_signed(vec!["localhost".to_owned(), "127.0.0.1".to_owned()]).unwrap();
     let certificate = issued.cert.der().clone();
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(issued.signing_key.serialize_der()));
     let config = rustls::ServerConfig::builder_with_provider(provider)
@@ -540,7 +543,7 @@ async fn attachments_reach_the_server_as_a_multipart_message() {
 
 // ---- a silent server at each phase ----
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_silent_server_ends_every_phase_with_etimedout() {
     // (script, the message of the timeout)
     let cases: Vec<(&str, Script, &str)> = vec![
@@ -557,11 +560,21 @@ async fn a_silent_server_ends_every_phase_with_etimedout() {
         ("body", Script::new(TlsMode::StartTls).step("body", Step::Silent), "Timeout"),
         ("implicit tls handshake", Script::new(TlsMode::Implicit).step("tls", Step::Silent), "Connection timeout"),
     ];
-    for (name, script, message) in cases {
-        let fixture = start(script).await;
-        let mut config = fixture.config();
-        config.timeout = Duration::from_millis(400);
-        let error = fixture.send_with(&config, &sample()).await.expect_err(name);
+    // Each case has its own server and client: they wait out their timeouts together.
+    let sends: Vec<_> = cases
+        .into_iter()
+        .map(|(name, script, message)| {
+            tokio::spawn(async move {
+                let fixture = start(script).await;
+                let mut config = fixture.config();
+                config.timeout = Duration::from_millis(400);
+                (name, message, fixture.send_with(&config, &sample()).await)
+            })
+        })
+        .collect();
+    for send in sends {
+        let (name, message, sent) = send.await.expect("the case runs");
+        let error = sent.expect_err(name);
         assert_eq!((error.code, error.message.as_str()), (MailCode::Timeout, message), "{name}");
         assert_eq!(error.code.as_str(), "ETIMEDOUT", "{name}");
     }
@@ -681,7 +694,9 @@ async fn the_password_is_not_in_the_debug_text_of_the_config_or_of_an_error() {
 
 impl Fixture {
     fn config(&self) -> MailConfig {
-        let mut config = MailConfig::new("localhost", self.addr.port(), "bot@example.com", "s3cret");
+        // The address, not `localhost`: on Windows that name resolves to ::1 first, where nothing listens, and the dead attempt
+        // takes a quarter second of the timeout the silent-phase cases measure.
+        let mut config = MailConfig::new("127.0.0.1", self.addr.port(), "bot@example.com", "s3cret");
         config.secure = self.secure;
         config.timeout = Duration::from_secs(10);
         config
@@ -695,14 +710,9 @@ impl Fixture {
         mail::send_trusting(config, message, &[self.root.clone()]).await
     }
 
-    /// The commands the server received, once the client's QUIT has arrived (bounded wait).
+    /// The commands the server received, once the client's QUIT has arrived.
     async fn log(&self) -> Vec<String> {
-        for _ in 0..60 {
-            if self.seen.log.lock().unwrap().last().is_some_and(|last| last == "QUIT") {
-                break;
-            }
-            mixdog_rt::time::sleep(Duration::from_millis(50)).await;
-        }
+        eventually("the QUIT", || self.seen.log.lock().unwrap().last().is_some_and(|last| last == "QUIT")).await;
         self.seen.log.lock().unwrap().clone()
     }
 }

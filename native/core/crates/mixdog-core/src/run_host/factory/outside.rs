@@ -178,7 +178,6 @@ fn append_text_to_input(input: &Value, extra: &str) -> Value {
     out
 }
 
-const TERMINAL_USER_STEER_LABEL: &str = "[User message received while you were working]";
 const TERMINAL_NOTIFICATION_LABEL: &str = "[Background task notification — from the runtime, not the user]";
 const TERMINAL_RUNTIME_META_LABEL: &str = "[Runtime notice — from the runtime, not the user]";
 
@@ -237,8 +236,6 @@ pub(super) fn input_from_steers(steers: &[SteerInput], extras: &[String]) -> Val
             Some(TERMINAL_NOTIFICATION_LABEL)
         } else if !is_typed_prompt(steer) {
             Some(TERMINAL_RUNTIME_META_LABEL)
-        } else if needs_labels {
-            Some(TERMINAL_USER_STEER_LABEL)
         } else {
             None
         };
@@ -248,7 +245,8 @@ pub(super) fn input_from_steers(steers: &[SteerInput], extras: &[String]) -> Val
             (None, Some(label)) => Some(label.to_owned()),
             (None, None) => None,
         };
-        match &steer.content {
+        let content = if is_typed_prompt(steer) { mixdog_agent::project::with_steering_note_value(&steer.content) } else { steer.content.clone() };
+        match &content {
             Value::String(text) => {
                 if !text.is_empty() {
                     let rendered = match header {
@@ -1016,8 +1014,11 @@ async fn prepare_outside(outside: Outside) -> Result<Box<PreparedOutside>, Outsi
     // The turn's tools publish each edit's card diff to the turn's review, and the agent edits with tools of its own:
     // the baseline is taken over the turn's workspace before either runs.
     tool_env.review = Some(review.api());
-    // An outside agent's calls go on in the background by the agent session's own hand-off, never on new user input.
-    tool_env.background = None;
+    // An outside agent's calls go on in the background by the agent session's own hand-off or by their own ask, never on new
+    // user input.
+    if let Some(background) = &mut tool_env.background {
+        background.wake = None;
+    }
     review.start(&worktree);
     let prompts_turn = agents.prompts(&input_body);
     let (input_body, retried) = if !already_carried && taken_over.is_none() && prompts_turn {
@@ -1038,7 +1039,6 @@ async fn prepare_outside(outside: Outside) -> Result<Box<PreparedOutside>, Outsi
             config: None,
             clock: &clock,
             blobs: &blobs,
-            guards: &guards,
             rebound,
             rebind_owed,
         })
@@ -1141,6 +1141,7 @@ async fn prepare_outside(outside: Outside) -> Result<Box<PreparedOutside>, Outsi
             failures: failures.clone(),
             repeat,
             cancel: cancel.clone(),
+            signal: Some(signal.clone()),
             slot,
             asks: Some(asks),
             limits,

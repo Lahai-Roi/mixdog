@@ -253,7 +253,14 @@ async fn run_passes(passes: Passes) {
         async fn context(&self, _: &ThreadId) -> Result<Vec<(ItemId, Value)>, CoreError> {
             Ok(self.rows.lock().unwrap().clone())
         }
-        async fn commit(&self, _: &ThreadId, _: Vec<ItemId>, compaction: Compaction, header: CompactionHeader) -> Result<CompactionCommit, CoreError> {
+        async fn commit(
+            &self,
+            _: &ThreadId,
+            _: Vec<ItemId>,
+            compaction: Compaction,
+            header: CompactionHeader,
+            _: &Cancel,
+        ) -> Result<CompactionCommit, CoreError> {
             let _ = header(&self.header, &[]);
             *self.rows.lock().unwrap() = compaction.replacement;
             self.commits.fetch_add(1, Ordering::SeqCst);
@@ -287,7 +294,7 @@ async fn run_passes(passes: Passes) {
         fn clear_acp_handoff_overflow(&self) {
             *self.failed_room.lock().unwrap() = None;
         }
-        async fn triggered(&self, _: &[AgentMessage]) -> bool {
+        fn triggered(&self, _: u64) -> bool {
             self.triggered
         }
         async fn handoff(&self, _: &[AgentMessage], _: u64, _: Option<&SummarySpendLog>) -> Result<Handoff, CompactError> {
@@ -461,7 +468,7 @@ async fn run_passes(passes: Passes) {
             async fn context(&self, thread: &ThreadId) -> Result<Vec<(ItemId, Value)>, CoreError> {
                 self.0.context(thread).await
             }
-            async fn commit(&self, _: &ThreadId, _: Vec<ItemId>, _: Compaction, header: CompactionHeader) -> Result<CompactionCommit, CoreError> {
+            async fn commit(&self, _: &ThreadId, _: Vec<ItemId>, _: Compaction, header: CompactionHeader, _: &Cancel) -> Result<CompactionCommit, CoreError> {
                 self.0.commits.fetch_add(1, Ordering::SeqCst);
                 if self.1 {
                     return Ok(CompactionCommit::Moved);

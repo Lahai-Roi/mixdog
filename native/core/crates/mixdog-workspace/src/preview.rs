@@ -8,6 +8,7 @@ use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
 use std::path::Path;
+use std::path::PathBuf;
 
 use base64::Engine;
 use serde_json::Value;
@@ -61,22 +62,35 @@ pub fn preview_file(root: &Path, rel: &str) -> WsResult<Value> {
     Ok(json!({ "kind": kind, "mime": mime, "mtimeMs": mtime_ms(&meta), "size": meta.len() }))
 }
 
-/// `readPreviewRange`: up to `length` bytes of the file from `offset`, base64, with the file's size and time.
-pub fn preview_range(root: &Path, rel: &str, offset: u64, length: u64) -> WsResult<Value> {
+/// The file a preview's read of `rel` under `root` may serve, and its type, or the refusal.
+pub(crate) fn previewed(root: &Path, rel: &str) -> WsResult<(PathBuf, &'static str)> {
     let absolute = project_entry_path(root, rel)?;
     let mime = match file_preview_type(&absolute) {
         Some((_, mime)) => mime,
         // A preview's path must also start with `root` exactly as written, not only case-folded.
         None => page_asset_type(root, &absolute, None).filter(|_| absolute.strip_prefix(root).is_ok()).ok_or_else(|| WsError::plain(UNSUPPORTED))?,
     };
+    Ok((absolute, mime))
+}
+
+/// `readPreviewRange`: up to `length` bytes of the file from `offset`, base64, with the file's size and time.
+pub fn preview_range(root: &Path, rel: &str, offset: u64, length: u64) -> WsResult<Value> {
+    let (absolute, mime) = previewed(root, rel)?;
     let mut opened = open_authorized_ro(&absolute, root)?;
     read_window(&mut opened.file, &absolute, mime, offset, length)
 }
 
-/// The window of an opened (and authorized) file that [`preview_range`] answers; a visualize pane's read is the same answer
-/// (`visualize_pane::range`). `version` names the file's content by device, inode, change time, modification time and size: a
-/// reader joins windows only of one `version`, since size and modification time alone survive a replacement that keeps its time.
-pub(crate) fn read_window(file: &mut std::fs::File, absolute: &Path, mime: &str, offset: u64, length: u64) -> WsResult<Value> {
+/// A window of an opened (and authorized) file. `version` names the file's content by device, inode, change time, modification time
+/// and size: a reader joins windows only of one `version`, since size and modification time alone survive a replacement that keeps
+/// its time.
+pub(crate) struct Window {
+    pub bytes: Vec<u8>,
+    pub size: u64,
+    pub mtime_ms: f64,
+    pub version: String,
+}
+
+pub(crate) fn window(file: &mut std::fs::File, absolute: &Path, offset: u64, length: u64) -> WsResult<Window> {
     let (meta, stamp) = handle_stat_with_version(file).at("fstat", absolute)?;
     let wanted = length.min(meta.len().saturating_sub(offset)) as usize;
     let mut bytes = vec![0u8; wanted];
@@ -92,12 +106,19 @@ pub(crate) fn read_window(file: &mut std::fs::File, absolute: &Path, mime: &str,
         }
     }
     bytes.truncate(filled);
+    let version = format!("{}:{}:{}:{}:{}", stamp.dev, stamp.ino, stamp.ctime_ns, stamp.mtime_ns, stamp.size);
+    Ok(Window { bytes, size: meta.len(), mtime_ms: mtime_ms(&meta), version })
+}
+
+/// The [`window`] that [`preview_range`] answers; a visualize pane's read is the same answer (`visualize_pane::range`).
+pub(crate) fn read_window(file: &mut std::fs::File, absolute: &Path, mime: &str, offset: u64, length: u64) -> WsResult<Value> {
+    let window = window(file, absolute, offset, length)?;
     Ok(json!({
-        "data": base64::engine::general_purpose::STANDARD.encode(&bytes),
+        "data": base64::engine::general_purpose::STANDARD.encode(&window.bytes),
         "mime": mime,
         "offset": offset,
-        "mtimeMs": mtime_ms(&meta),
-        "size": meta.len(),
-        "version": format!("{}:{}:{}:{}:{}", stamp.dev, stamp.ino, stamp.ctime_ns, stamp.mtime_ns, stamp.size),
+        "mtimeMs": window.mtime_ms,
+        "size": window.size,
+        "version": window.version,
     }))
 }

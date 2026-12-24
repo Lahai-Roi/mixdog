@@ -13,7 +13,7 @@ import {
 
 function setupFoldUnfoldedDom() {
   const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
-    url: 'https://freedog98.asuscomm.com/d/test-host/',
+    url: 'https://relay.example.com/d/test-host/',
   });
   Object.defineProperty(dom.window, 'innerWidth', { value: 690, configurable: true });
   Object.defineProperty(dom.window.navigator, 'userAgent', {
@@ -105,55 +105,62 @@ test('shared favorite order and mode round-trip through bot-order-store', () => 
   resetBotOrder();
 });
 
-test('cover-screen Android Mobile launch switches to fold UI on unfold, survives IME shrink, and reverts on fold', async (t) => {
-  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
-    url: 'https://freedog98.asuscomm.com/d/test-host/',
-  });
-  let width = 412;
-  let height = 915;
-  let screenW = 412;
-  let screenH = 915;
-  Object.defineProperty(dom.window, 'innerWidth', { get: () => width, configurable: true });
-  Object.defineProperty(dom.window, 'innerHeight', { get: () => height, configurable: true });
-  Object.defineProperty(dom.window.screen, 'width', { get: () => screenW, configurable: true });
-  Object.defineProperty(dom.window.screen, 'height', { get: () => screenH, configurable: true });
-  Object.defineProperty(dom.window.navigator, 'userAgent', {
-    value: 'Mozilla/5.0 (Linux; Android 16; SM-F966N; wv) AppleWebKit/537.36 Chrome/136.0.0.0 Mobile Safari/537.36',
-    configurable: true,
-  });
-  Object.defineProperty(dom.window.navigator, 'maxTouchPoints', { value: 5, configurable: true });
-  const mediaListeners = new Set();
-  const evalMedia = (query) => {
-    if (query === '(pointer: coarse)') return true;
-    const minW = /\(min-width:\s*(\d+)px\)/.exec(query);
-    const minH = /\(min-height:\s*(\d+)px\)/.exec(query);
-    if (minW && minH) {
-      if (width < Number(minW[1]) || height < Number(minH[1])) return false;
-      const ratio = width / height;
-      const maxAr = /\(max-aspect-ratio:\s*(\d+)\s*\/\s*(\d+)\)/.exec(query);
-      if (maxAr && ratio > Number(maxAr[1]) / Number(maxAr[2])) return false;
-      const minAr = /\(min-aspect-ratio:\s*(\d+)\s*\/\s*(\d+)\)/.exec(query);
-      if (minAr && ratio < Number(minAr[1]) / Number(minAr[2])) return false;
-      return true;
-    }
-    return false;
+const COVER_LAUNCHED_UA =
+  'Mozilla/5.0 (Linux; Android 16; SM-F966N; wv) AppleWebKit/537.36 Chrome/136.0.0.0 Mobile Safari/537.36';
+
+/** Gives `dom` a Fold 7 launched on its cover screen (the UA keeps `Mobile`). `moveTo` puts the window on a display;
+ *  `screen` is that display's size and differs from the window only for the soft keyboard and split screen. */
+function installFoldDisplay(dom) {
+  let view = { width: 412, height: 915 };
+  let screen = view;
+  const frames = [];
+  const queries = new Map();
+  const define = (target, key, descriptor) => Object.defineProperty(target, key, { configurable: true, ...descriptor });
+  define(dom.window, 'innerWidth', { get: () => view.width });
+  define(dom.window, 'innerHeight', { get: () => view.height });
+  define(dom.window.screen, 'width', { get: () => screen.width });
+  define(dom.window.screen, 'height', { get: () => screen.height });
+  define(dom.window.navigator, 'userAgent', { value: COVER_LAUNCHED_UA });
+  define(dom.window.navigator, 'maxTouchPoints', { value: 5 });
+  dom.window.requestAnimationFrame = (callback) => frames.push(callback);
+  dom.window.cancelAnimationFrame = () => {};
+  const matches = (query) => {
+    const maxWidth = /^\(max-width: (\d+)px\)$/.exec(query);
+    return maxWidth ? view.width <= Number(maxWidth[1]) : query === '(pointer: coarse)';
   };
   dom.window.matchMedia = (query) => ({
     get matches() {
-      return evalMedia(query);
+      return matches(query);
     },
     media: query,
-    addEventListener(_type, fn) {
-      mediaListeners.add(fn);
+    addEventListener(_type, listener) {
+      if (!queries.has(query)) queries.set(query, new Set());
+      queries.get(query).add(listener);
     },
-    removeEventListener(_type, fn) {
-      mediaListeners.delete(fn);
+    removeEventListener(_type, listener) {
+      queries.get(query)?.delete(listener);
     },
   });
-  // Disable RAF scheduling so installMobileSurfaceMarker applies synchronously in test.
-  dom.window.requestAnimationFrame = undefined;
-  dom.window.cancelAnimationFrame = undefined;
+  return {
+    moveTo(width, height, display = { width, height }) {
+      view = { width, height };
+      screen = display;
+      for (const [query, listeners] of queries) {
+        for (const listener of listeners) listener({ matches: matches(query), media: query });
+      }
+      dom.window.dispatchEvent(new dom.window.Event('resize'));
+    },
+    runFrames() {
+      for (const frame of frames.splice(0)) frame(0);
+    },
+  };
+}
 
+test('a cover-screen launch switches to the fold layout on unfold, keeps it for keyboard and rotation, and reverts on fold', async (t) => {
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
+    url: 'https://relay.example.com/d/test-host/',
+  });
+  const display = installFoldDisplay(dom);
   const prev = {
     window: globalThis.window,
     document: globalThis.document,
@@ -162,231 +169,161 @@ test('cover-screen Android Mobile launch switches to fold UI on unfold, survives
   globalThis.window = dom.window;
   globalThis.document = dom.window.document;
   Object.defineProperty(globalThis, 'navigator', { value: dom.window.navigator, configurable: true });
+  const { installMobileSurfaceMarker, isMobileRemoteSurface, isWideTouchRemoteSurface } = await import(
+    './mobile-surface.ts'
+  );
+  const dispose = installMobileSurfaceMarker();
   t.after(() => {
+    dispose();
     globalThis.window = prev.window;
     globalThis.document = prev.document;
     Object.defineProperty(globalThis, 'navigator', { value: prev.navigator, configurable: true });
     dom.window.close();
   });
+  const expectLayout = (layout, message) => {
+    display.runFrames();
+    assert.equal(isMobileRemoteSurface(), layout === 'phone', message);
+    assert.equal(isWideTouchRemoteSurface(), layout === 'fold', message);
+    assert.equal(document.documentElement.hasAttribute('data-mixdog-mobile-tabs'), layout === 'phone', message);
+  };
+  const inner = { width: 728, height: 656 };
+  const innerTurned = { width: 656, height: 728 };
 
-  const { installMobileSurfaceMarker, isMobileRemoteSurface, isWideTouchRemoteSurface } = await import(
-    './mobile-surface.ts'
-  );
-  const dispose = installMobileSurfaceMarker();
-  try {
-    // 1. Launched on cover screen: phone UI with data-mixdog-mobile-tabs.
-    assert.equal(isMobileRemoteSurface(), true);
-    assert.equal(isWideTouchRemoteSurface(), false);
-    assert.equal(document.documentElement.hasAttribute('data-mixdog-mobile-tabs'), true);
+  expectLayout('phone', 'launched on the cover screen');
+  display.moveTo(412, 520, { width: 412, height: 915 });
+  expectLayout('phone', 'soft keyboard on the cover screen');
+  display.moveTo(915, 412);
+  expectLayout('phone', 'cover screen turned sideways');
+  display.moveTo(915, 180, { width: 915, height: 412 });
+  expectLayout('phone', 'soft keyboard on the sideways cover screen');
 
-    // 2. Unfold to Fold 7 inner display (UA still keeps `Mobile`, even if screen lags at cover size):
-    width = 728;
-    height = 656;
-    window.dispatchEvent(new dom.window.Event('resize'));
-    assert.equal(isMobileRemoteSurface(), false);
-    assert.equal(isWideTouchRemoteSurface(), true);
-    assert.equal(document.documentElement.hasAttribute('data-mixdog-mobile-tabs'), false);
+  display.moveTo(728, 656);
+  expectLayout('fold', 'unfolded');
+  display.moveTo(728, 350, inner);
+  expectLayout('fold', 'soft keyboard while unfolded');
+  display.moveTo(656, 728);
+  expectLayout('fold', 'unfolded and turned');
+  display.moveTo(656, 400, innerTurned);
+  expectLayout('fold', 'soft keyboard while unfolded and turned');
 
-    // 3. Soft keyboard opens while unfolded (height shrinks to 350px, screen still stale at cover):
-    height = 350;
-    window.dispatchEvent(new dom.window.Event('resize'));
-    assert.equal(isMobileRemoteSurface(), false, 'IME height shrink must not drop unfolded fold UI');
-    assert.equal(document.documentElement.hasAttribute('data-mixdog-mobile-tabs'), false);
+  display.moveTo(360, 656, inner);
+  expectLayout('phone', 'narrow split screen while unfolded');
+  display.moveTo(728, 360, inner);
+  expectLayout('fold', 'split screen closed again, keyboard open');
 
-    // 4. Fold back to cover screen: immediately returns to phone UI.
-    width = 412;
-    height = 915;
-    window.dispatchEvent(new dom.window.Event('resize'));
-    assert.equal(isMobileRemoteSurface(), true);
-    assert.equal(document.documentElement.hasAttribute('data-mixdog-mobile-tabs'), true);
-
-    // 5. Rotate folded cover screen to landscape (915x412): stays phone UI, not fold UI.
-    width = 915;
-    height = 412;
-    screenW = 915;
-    screenH = 412;
-    window.dispatchEvent(new dom.window.Event('resize'));
-    assert.equal(isMobileRemoteSurface(), true, 'landscape cover/bar phone must keep phone UI');
-    assert.equal(document.documentElement.hasAttribute('data-mixdog-mobile-tabs'), true);
-
-    // 6. Unfold into narrow split-screen (innerWidth 360, screen 728x656): uses phone UI.
-    width = 360;
-    height = 656;
-    screenW = 728;
-    screenH = 656;
-    window.dispatchEvent(new dom.window.Event('resize'));
-    assert.equal(isMobileRemoteSurface(), true, 'narrow split-screen on unfolded foldable uses phone UI');
-    assert.equal(document.documentElement.hasAttribute('data-mixdog-mobile-tabs'), true);
-
-    // 7. Expand split-screen back to full unfolded inner display (even with IME open): fold UI.
-    width = 728;
-    height = 360;
-    window.dispatchEvent(new dom.window.Event('resize'));
-    assert.equal(isMobileRemoteSurface(), false, 'near-square unfolded screen metric enables fold UI even with IME');
-    assert.equal(document.documentElement.hasAttribute('data-mixdog-mobile-tabs'), false);
-
-    // 8. Fold DIRECTLY from unfolded (728x656) into landscape cover screen (915x412) with no portrait step:
-    width = 728;
-    height = 656;
-    screenW = 728;
-    screenH = 656;
-    window.dispatchEvent(new dom.window.Event('resize'));
-    assert.equal(isMobileRemoteSurface(), false);
-    width = 915;
-    height = 412;
-    screenW = 915;
-    screenH = 412;
-    window.dispatchEvent(new dom.window.Event('resize'));
-    assert.equal(
-      isMobileRemoteSurface(),
-      true,
-      'folding directly from unfolded inner display to landscape cover must revert to phone UI'
-    );
-    assert.equal(document.documentElement.hasAttribute('data-mixdog-mobile-tabs'), true);
-
-    // 9. Delayed window.screen metrics during direct fold to landscape cover must NOT relatch 915px:
-    width = 728;
-    height = 656;
-    screenW = 728;
-    screenH = 656;
-    window.dispatchEvent(new dom.window.Event('resize'));
-    assert.equal(isMobileRemoteSurface(), false);
-    // Viewport folds to landscape cover while screen briefly lags at 728x656:
-    width = 915;
-    height = 412;
-    window.dispatchEvent(new dom.window.Event('resize'));
-    // Once screen catches up to 915x412, latch must NOT have overwritten 728 -> 915:
-    screenW = 915;
-    screenH = 412;
-    window.dispatchEvent(new dom.window.Event('resize'));
-    assert.equal(
-      isMobileRemoteSurface(),
-      true,
-      'delayed screen update during fold-to-landscape must still revert to phone UI'
-    );
-    assert.equal(document.documentElement.hasAttribute('data-mixdog-mobile-tabs'), true);
-
-    // 10. Large bar phone with reduced scaling in landscape (1200x570, aspect 2.1:1): stays phone UI.
-    width = 1200;
-    height = 570;
-    screenW = 1200;
-    screenH = 570;
-    window.dispatchEvent(new dom.window.Event('resize'));
-    assert.equal(isMobileRemoteSurface(), true, '2.1:1 scaled landscape bar phone must keep phone UI');
-    assert.equal(document.documentElement.hasAttribute('data-mixdog-mobile-tabs'), true);
-  } finally {
-    dispose();
-  }
+  display.moveTo(915, 412);
+  expectLayout('phone', 'folded straight onto a sideways cover screen');
+  display.moveTo(728, 656);
+  expectLayout('fold', 'unfolded again');
+  display.moveTo(412, 915);
+  expectLayout('phone', 'folded');
+  display.moveTo(1200, 570);
+  expectLayout('phone', 'a large bar phone at reduced scaling, sideways');
 });
 
-test('booting on cover screen and unfolding automatically restores the docked fold sidebar', async (t) => {
+/** The shell panels on a Fold 7 launched on its cover screen, with the real phone marker. */
+async function launchShellOnCover(t, savedSidebar) {
   const React = (await import('react')).default;
-  const { act } = await import('react');
-  const { createRoot } = await import('react-dom/client');
+  const { act } = React;
   const { installTestDom } = await import('./test-support/test-dom.mjs');
-
-  let width = 412;
-  let height = 915;
-  let screenW = 412;
-  let screenH = 915;
   const { dom, restore } = installTestDom(null, {
     html: '<!doctype html><html><body><div id="root"></div></body></html>',
-    url: 'https://freedog98.asuscomm.com/d/test-host/',
+    url: 'https://relay.example.com/d/test-host/',
     expose: ['navigator', 'HTMLElement', 'Node', 'Event', 'CustomEvent', 'MutationObserver'],
   });
-  t.after(restore);
-
-  Object.defineProperty(dom.window, 'innerWidth', { get: () => width, configurable: true });
-  Object.defineProperty(dom.window, 'innerHeight', { get: () => height, configurable: true });
-  Object.defineProperty(dom.window.screen, 'width', { get: () => screenW, configurable: true });
-  Object.defineProperty(dom.window.screen, 'height', { get: () => screenH, configurable: true });
-  Object.defineProperty(dom.window.navigator, 'userAgent', {
-    value: 'Mozilla/5.0 (Linux; Android 16; SM-F966N; wv) AppleWebKit/537.36 Chrome/136.0.0.0 Mobile Safari/537.36',
-    configurable: true,
-  });
-  Object.defineProperty(dom.window.navigator, 'maxTouchPoints', { value: 5, configurable: true });
-
-  const listenersByQuery = new Map();
-  const evalMedia = (query) => {
-    if (query === '(pointer: coarse)') return true;
-    if (query === '(max-width: 760px)') return width <= 760;
-    if (query === '(max-width: 940px)') return width <= 940;
-    const minW = /\(min-width:\s*(\d+)px\)/.exec(query);
-    const minH = /\(min-height:\s*(\d+)px\)/.exec(query);
-    if (minW && minH) {
-      if (width < Number(minW[1]) || height < Number(minH[1])) return false;
-      const ratio = width / height;
-      const maxAr = /\(max-aspect-ratio:\s*(\d+)\s*\/\s*(\d+)\)/.exec(query);
-      if (maxAr && ratio > Number(maxAr[1]) / Number(maxAr[2])) return false;
-      const minAr = /\(min-aspect-ratio:\s*(\d+)\s*\/\s*(\d+)\)/.exec(query);
-      if (minAr && ratio < Number(minAr[1]) / Number(minAr[2])) return false;
-      return true;
-    }
-    return false;
-  };
-  dom.window.matchMedia = (query) => ({
-    get matches() {
-      return evalMedia(query);
-    },
-    media: query,
-    addEventListener(_type, fn) {
-      let set = listenersByQuery.get(query);
-      if (!set) {
-        set = new Set();
-        listenersByQuery.set(query, set);
-      }
-      set.add(fn);
-    },
-    removeEventListener(_type, fn) {
-      listenersByQuery.get(query)?.delete(fn);
-    },
-  });
-  const notifyMedia = () => {
-    for (const [query, set] of listenersByQuery) {
-      const event = { matches: evalMedia(query), media: query };
-      for (const fn of set) fn(event);
-    }
-  };
-
+  const display = installFoldDisplay(dom);
+  const { createRoot } = await import('react-dom/client');
   const { useAppShellPanels } = await import('./use-app-shell-panels.ts');
-  let latest;
+  const { installMobileSurfaceMarker } = await import('./mobile-surface.ts');
+  const { SIDEBAR_OPEN_KEY } = await import('./side-panel-preferences.ts');
+  window.localStorage.setItem(SIDEBAR_OPEN_KEY, savedSidebar);
+  const removeMarker = installMobileSurfaceMarker();
+  const shell = {
+    panels: null,
+    moveTo: async (...size) => {
+      await act(async () => display.moveTo(...size));
+      await act(async () => display.runFrames());
+    },
+    toggleSidebar: (timeStamp) => act(async () => shell.panels.toggleSidebar({ timeStamp })),
+    /** What a page closed now leaves saved. */
+    savedSidebar: () => {
+      window.dispatchEvent(new window.Event('pagehide'));
+      return window.localStorage.getItem(SIDEBAR_OPEN_KEY);
+    },
+  };
   function Harness() {
-    latest = useAppShellPanels('L1');
+    shell.panels = useAppShellPanels('L1');
     return null;
   }
   const root = createRoot(document.getElementById('root'));
-  try {
-    // Launch folded on cover screen: sidebar starts closed, wideTouchRemote is false.
-    act(() => {
-      root.render(React.createElement(Harness));
-    });
-    assert.equal(latest.wideTouchRemote, false);
-    assert.equal(latest.sidebarOpen, false);
+  t.after(async () => {
+    await act(async () => root.unmount());
+    removeMarker();
+    restore();
+  });
+  await act(async () => root.render(React.createElement(Harness)));
+  assert.equal(shell.panels.wideTouchRemote, false);
+  assert.equal(shell.panels.sidebarOpen, false, 'the cover-screen drawer starts closed');
+  return shell;
+}
 
-    // Unfold to Fold 7 inner display (728x656): wideTouchRemote becomes true and docked sidebar opens.
-    act(() => {
-      width = 728;
-      height = 656;
-      screenW = 728;
-      screenH = 656;
-      notifyMedia();
-      window.dispatchEvent(new dom.window.Event('resize'));
+test('launched on the cover screen, unfolding docks the saved sidebar in both orientations', async (t) => {
+  for (const [width, height] of [
+    [728, 656],
+    [656, 728],
+  ]) {
+    await t.test(`${width}x${height}`, async (t) => {
+      const shell = await launchShellOnCover(t, 'true');
+      await shell.moveTo(width, height);
+      assert.equal(shell.panels.wideTouchRemote, true);
+      assert.equal(shell.panels.sidebarOpen, true, 'unfolded: the saved open sidebar is docked');
+      await shell.moveTo(412, 915);
+      assert.equal(shell.panels.wideTouchRemote, false);
+      assert.equal(shell.panels.sidebarOpen, false, 'folded: the drawer is closed');
+      assert.equal(shell.savedSidebar(), 'true', 'folding is not a choice to close it');
+      await shell.moveTo(width, height);
+      assert.equal(shell.panels.sidebarOpen, true, 'unfolded again: docked again');
     });
-    assert.equal(latest.wideTouchRemote, true);
-    assert.equal(latest.sidebarOpen, true, 'unfolding from cover screen must restore docked sidebar open');
-
-    // Fold back to cover screen: sidebar closes again cleanly.
-    act(() => {
-      width = 412;
-      height = 915;
-      screenW = 412;
-      screenH = 915;
-      notifyMedia();
-      window.dispatchEvent(new dom.window.Event('resize'));
-    });
-    assert.equal(latest.wideTouchRemote, false);
-    assert.equal(latest.sidebarOpen, false);
-  } finally {
-    act(() => root.unmount());
   }
+});
+
+test('a sidebar saved closed stays closed when a cover-screen launch is unfolded', async (t) => {
+  const shell = await launchShellOnCover(t, 'false');
+  await shell.moveTo(728, 656);
+  assert.equal(shell.panels.wideTouchRemote, true);
+  assert.equal(shell.panels.sidebarOpen, false);
+  assert.equal(shell.savedSidebar(), 'false');
+});
+
+test('a docked sidebar the user closed stays closed through folding and unfolding', async (t) => {
+  const shell = await launchShellOnCover(t, 'true');
+  await shell.moveTo(728, 656);
+  assert.equal(shell.panels.sidebarOpen, true);
+  await shell.toggleSidebar(1000);
+  assert.equal(shell.panels.sidebarOpen, false);
+  assert.equal(shell.savedSidebar(), 'false');
+  await shell.moveTo(412, 915);
+  await shell.moveTo(728, 656);
+  assert.equal(shell.panels.wideTouchRemote, true);
+  assert.equal(shell.panels.sidebarOpen, false);
+  assert.equal(shell.savedSidebar(), 'false');
+});
+
+test('the soft keyboard and rotation leave the docked sidebar as it is', async (t) => {
+  const shell = await launchShellOnCover(t, 'true');
+  await shell.moveTo(728, 656);
+  for (const [width, height, display] of [
+    [728, 350, { width: 728, height: 656 }],
+    [656, 728],
+    [656, 400, { width: 656, height: 728 }],
+    [728, 656],
+  ]) {
+    await shell.moveTo(width, height, display);
+    assert.equal(shell.panels.wideTouchRemote, true, `${width}x${height}`);
+    assert.equal(shell.panels.sidebarOpen, true, `${width}x${height}`);
+  }
+  await shell.toggleSidebar(1000);
+  await shell.moveTo(728, 350, { width: 728, height: 656 });
+  await shell.moveTo(656, 728);
+  assert.equal(shell.panels.sidebarOpen, false, 'closed by the user: neither opens it again');
 });

@@ -328,7 +328,20 @@ impl SessionActor {
                 self.live_workspace_reads += 1;
                 self.accept_view(Change::Section(section), Vec::new());
             }
-            ProducerMsg::Section(section) => self.accept_view(Change::Section(section), Vec::new()),
+            ProducerMsg::Section(Section::ShellJobs(strip)) => {
+                let unreported = super::super::goal_lane::shell_ended_unreported(self.projected.sections.shell_jobs.as_ref(), &strip);
+                self.accept_view(Change::Section(Section::ShellJobs(strip)), Vec::new());
+                if unreported && self.goal_active() {
+                    self.schedule_goal_continuation();
+                }
+            }
+            ProducerMsg::Section(section) => {
+                // The run goes on with another model: its calls are not the ones shown so far.
+                if matches!(&section, Section::Route(route) if route.session_model.is_some()) {
+                    self.pass_cards();
+                }
+                self.accept_view(Change::Section(section), Vec::new());
+            }
             ProducerMsg::ItemStarted { turn, item } => {
                 if !self.active(&turn) {
                     return;
@@ -343,9 +356,9 @@ impl SessionActor {
                 }
                 let note = Note::new(
                     "item/started",
-                    &ItemNotificationParams { thread_id: self.id.clone(), turn_id: turn.clone(), item: item.clone(), room_view: None },
+                    &ItemNotificationParams { thread_id: self.id.clone(), turn_id: turn.clone(), item: item.clone(), room_view: None, texts: Vec::new() },
                 );
-                self.accept_view(Change::ItemStarted { turn, item }, vec![note]);
+                self.accept_view(Change::ItemStarted { turn, item, name: None }, vec![note]);
             }
             ProducerMsg::Delta { item, text, method, params } => {
                 // Text or reasoning: visible output (`isVisibleStreamProgress`).
@@ -355,6 +368,20 @@ impl SessionActor {
                 // Whitespace is not output (`onTextDelta` marks the prompt committed only for text that trims to something).
                 if method == "item/agentMessage/delta" && !mixdog_js::js_trim(&text).is_empty() {
                     self.prompt_shown();
+                    // The retry says something first: its calls come below that text, and none takes a card above it. The text
+                    // begins again where those cards stood, which clients place it after.
+                    if self.pass_cards()
+                        && let Some(live) = self.projected.live.iter().find(|live| *live.item.id() == item).cloned()
+                    {
+                        let begun = ItemNotificationParams {
+                            thread_id: self.id.clone(),
+                            turn_id: live.turn.clone(),
+                            item: live.item.clone(),
+                            room_view: None,
+                            texts: Vec::new(),
+                        };
+                        self.accept_view(Change::ItemStarted { turn: live.turn, item: live.item, name: None }, vec![Note::new("item/started", &begun)]);
+                    }
                 }
                 let mut figure = None;
                 let mut fields = Vec::new();
@@ -372,7 +399,7 @@ impl SessionActor {
                         output = run.live_output.streamed(mixdog_js::utf16_len(&text) as u64, now);
                     }
                 }
-                let note = Note { method, params, positioned: None };
+                let note = Note { method, params, positioned: None, figures: false };
                 self.accept_view(Change::Delta { item, text }, vec![note]);
                 if let Some(figure) = figure {
                     fields.push(("liveCall", figure));
@@ -467,18 +494,17 @@ impl SessionActor {
                 let _ = reply
                     .send(books.map(|books| super::super::usage_books::send_pressure(&self.projected.header, &messages, &tools, &books)).unwrap_or_default());
             }
-            ProducerMsg::Header { turn, change, ack } => {
+            ProducerMsg::Header { turn, change, untitled_only, ack } => {
                 if !self.active(&turn) {
                     let _ = ack.send(Err(RunError::NotApplied));
                     return;
                 }
                 let header = &self.projected.header;
-                let writes_title = change.set.contains_key("title");
-                let mut set: serde_json::Map<String, Value> = change.set.into_iter().filter(|(key, value)| header.get(key) != Some(value)).collect();
-                if writes_title && !super::super::session_title::can_apply_fallback_title(header) {
-                    set.remove("title");
-                    set.remove("titleUpdatedAt");
+                if untitled_only && super::super::session_title::keeps_title(header) {
+                    drop(ack.send(Ok(())));
+                    return;
                 }
+                let set: serde_json::Map<String, Value> = change.set.into_iter().filter(|(key, value)| header.get(key) != Some(value)).collect();
                 let unset: Vec<String> = change.unset.into_iter().filter(|key| header.contains_key(key)).collect();
                 if set.is_empty() && unset.is_empty() {
                     drop(ack.send(Ok(())));
@@ -640,8 +666,10 @@ impl SessionActor {
         // The divider shows live where the compaction happened (`compactionDivider`), as it reads from its record:
         // the divider alone.
         let divider = super::super::transcript::divider_item(&cid, Some(compaction.at));
-        let note =
-            Note::new("item/completed", &ItemNotificationParams { thread_id: self.id.clone(), turn_id: turn.clone(), item: divider.clone(), room_view: None });
+        let note = Note::new(
+            "item/completed",
+            &ItemNotificationParams { thread_id: self.id.clone(), turn_id: turn.clone(), item: divider.clone(), room_view: None, texts: Vec::new() },
+        );
         let record = Record::Compacted(CompactedRecord {
             cid: id(&cid),
             summary_iid: None,

@@ -20,11 +20,35 @@ run in the root fast and slow lanes. The lane comes from the file name:
 | `*.electron.test.mjs` | electron | `npm run test:electron` (apps/desktop); needs a real Electron and window-capture surface, never two runs at once |
 
 A file over ~10s alone is renamed `*.slow.test.mjs`; nothing else changes. The
-desktop fast lane is split three ways and the slow lane six ways, one machine
+desktop fast lane is split four ways and the slow lane seven ways, one machine
 per shard. `scripts/test.mjs` assigns files using `scripts/ci/desktop-shard-weights.json`
 before calling `node --test`. The root default lane is sharded by
 `scripts/ci/node-shards.mjs`, which sizes the count from the files
 the lane discovers (one shard per 250 files, at most three; one today).
+
+## Writing fast tests
+
+Each rule below was a slow or intermittent test in this repository. The general method is the built-in
+`test-suite` skill.
+
+- Wait on what the code produces: its promise or message, the server's close, a reply read to its framing.
+  Never end a read on a silence window, a fixed frame count or a sleep. When time is the subject, use a
+  fake or paused clock (`t.mock.timers`, `tokio::time::pause`) or the code's own timestamps.
+- Dial the address the test server bound (`127.0.0.1` and the port it reported), never `localhost`:
+  Windows tries `::1` first and spends the test's budget there.
+- Start a browser, server or process once per file. Give each test a fresh context, page or data
+  directory instead of a fresh launch.
+- A page a test opens loads only what the test reaches. The session-switch rig leaves out the editor,
+  terminal, diagram, chart and PDF libraries, and a test that reaches one fails at once with its name.
+- In the Rust core, a test of public behaviour goes in the crate's replay `it` target
+  (`mixdog-core-session-replays`, `mixdog-core-replays`), not in a `#[cfg(test)]` module of a large
+  crate. A test-only edit then rebuilds the small target in seconds, not the crate's unit tests.
+  A test that needs private fixtures stays inline.
+- Independent slow stages, such as the PostgreSQL profiles, run beside the main test run, not after it.
+- Restore what a test changes in the process (environment, working directory, timers, mocks) in its
+  teardown. A test that starts a process ends the whole tree before it finishes.
+- A file over ~10s alone goes to the slow lane. A file that is slow only in a full run is contention:
+  find its cause, do not move it.
 
 ## Runner flags
 
@@ -201,7 +225,7 @@ path. The handoff downloads the worker's manifest by artifact ID and stages the 
   existing tag at another commit fails the run. `publish`, `publish-npm`, `publish-mobile-android`, `publish-mobile-ios` and `submit-mobile-ios-review` need `push-release-refs`.
   `publish-npm`, `publish-mobile-android` and `publish-mobile-ios` also need `publish`: the npm package, Android APK (`mobile-vX.Y.Z`) and iOS archive (TestFlight) go out only once the desktop release is public.
   A failed `publish-npm` fails Deploy without blocking the mobile releases or `deploy-relay`, which serves the matching web client.
-  `recover-relay.yml` is restricted to the public v1.5.6 release while it is Latest. It gates the recovery commit and verifies the original tag and archive digest before restaging the web client. It never republishes desktop, npm or mobile artifacts.
+  `recover-relay.yml` is restricted to the public v1.5.8 release while it is Latest. It gates the recovery commit, builds its Linux x64 relay and verifies the original tag and staged-archive digest before deploying the released web client with that relay. It never republishes desktop, npm or mobile artifacts.
   A finished Deploy run's candidate refs are deleted seven days after it
   ended, with its staging artifacts (`candidate-refs-cleanup.yml`). Every artifact a gate
   call produces or consumes (manifest, evidence, listings, the core-tests archive, `mixdogd-dev`) is scoped to the run and named by
@@ -420,7 +444,15 @@ separate build directory, a dylib or cdylib of a member or a library of such a p
 on every platform, and none exists today), a target kind it does not know, a link where it looks for a profile folder (in the
 target folder or a folder of it that is not a profile folder, such as a triple's; never followed), a link where a program is
 written, or a file it cannot remove (on Windows the error names the processes running it). The cost is the programs' own compile and link
-where nothing else of theirs changed (none on a version change, which rebuilds every workspace crate). The Linux release
+where nothing else of theirs changed (none on a version change, which rebuilds every workspace crate). `core-tests-windows`, whose
+programs ship nowhere, passes `--keep-recorded` and pays it only where the file is not the recorded build's own: cargo writes a
+program's fingerprint after the program, so a fingerprint older than the file belongs to another build and is removed, and a file
+no fingerprint is left for goes as above. The removal also empties `<target>/tmp`, where the integration tests lay out their own
+files: a test removes its folder when it ends, a killed run does not. After a build of every crate `sweep-kept-tests.mjs` removes
+the hashed test programs that build's listing does not name (on Linux the listing its archive holds), from this checkout's own
+target folder alone. A listing of another folder, of a selection of the crates, older than a program of the folder or naming one
+that is not there is refused: nothing is removed, a warning says why, and the gate goes on. On macOS and Linux it keeps those of
+the workspace's other programs that this build placed. The Linux release
 container's kept `/tmp/target` (`mixdogd-build.yml`) and `linux-arm-push.yml`'s core keep their folders without it, safe because
 the names there are hashed. A hosted runner never has the case: its checkout is new and the dependency cache holds no workspace
 file (`prune-core-target.mjs`).
@@ -478,7 +510,17 @@ build script or test reads (the Node runtime and protocol packages its tests sta
 benchmark fixtures and the relay pages). They were found by a scan of the core's sources (`include_str!`/`include_bytes!`,
 `#[path]`, the testkit's `fixture!` macros, the `..` joins and `ancestors()`/`parent()` climbs of `CARGO_MANIFEST_DIR`), and
 `release-gate-wiring.slow.test.mjs` runs the scan: a core source that reads a path outside the set fails it, and a reach to the
-repository root it cannot resolve fails it until `REVIEWED` says what that code reads.
+repository root it cannot resolve fails it until `REVIEWED` says what that code reads. An input `INPUT_READERS` names selects the
+crates listed for it instead of every crate (with their dependents where a build reads it); `input-readers.mjs` fails the same
+test and the `changes` job when a crate reads such an input, directly or through a module's imports, and is not listed. A test
+that starts a program of another package (`mixdogd` beside the test) is in `TEST_PROGRAMS` with that package, which every
+selection of the test's crate then builds; the same script fails on such a test that is not listed.
+
+A push that changes only `native/core` runs the desktop and root lanes only when it touches a core path they read:
+`DESKTOP_CORE` and `RUNTIME_CORE` in the `changes` job of `release-gate.yml` list them, and the full gate runs every lane anyway.
+`scripts/ci/lane-core-reads.mjs`, a step of `changes`, follows the imports of every desktop and root lane test, the desktop
+sources and the build and test scripts the lanes run, and fails when one of them reads a `native/core` path neither list matches.
+A test that starts reading a new core path adds that path to the list of its lane.
 
 The `complete` job covers every other job: one whose own `if` selected it must have
 succeeded, so a selected job that ends skipped fails the gate; a job that was not selected may be skipped. Each job's `if` is
@@ -517,9 +559,10 @@ consumes it (the test runs the selection over a table of paths).
   `tests/no_polling.rs` (it counts every lane job of its process) stay binaries of their own, which
   need a process of their own under a plain `cargo test` too. The development `mixdogd` (dev controls, with the `mixdog` terminal
   program and the ssh helper) is built by `mixdogd-linux` when a slow Node lane or the entry scenarios need it, and by
-  `mixdogd-windows` for the app boot in `desktop-computer`: runners of their own beside the archive builds, checking their
+  `mixdogd-windows` for the app boot in `desktop-computer-boot`: runners of their own beside the archive builds, checking their
   checkout the same way, so `desktop-slow`, `runtime-slow` and `core-entry` start when the Linux daemon is done and
-  `desktop-computer` when the Windows one is, not when the slowest system's archive or the other system's daemon is. The archive
+  `desktop-computer-boot` when the Windows one is, not when the slowest system's archive or the other system's daemon is (the two
+  `desktop-computer` shards, the Windows Computer Use, Electron and Windows-only suites, wait for no daemon). The archive
   builds alone compile the workspace crates with rustc's parallel front end (`.github/actions/rustc-threads`,
   `scripts/ci/rustc-threads.rs`, the CI form of the local `rustc-slot` wrapper): `-Zthreads=4` with `RUSTC_BOOTSTRAP` for that
   compiler process alone, which would therefore accept a `#![feature]`; the dependencies and every build-script probe on the
@@ -532,7 +575,8 @@ consumes it (the test runs the selection over a table of paths).
   every run; the reconciliation against it only in the full gate. A pull request selects against its base, both sides of a
   rename. Core-real builds the shipping profile in every full run.
   The legs of `core-tests-linux` and `core-tests-macos` each need their own system's archive alone: they
-  download it and run `--profile ci --partition slice:k/N` (N from `scripts/ci/core-select.mjs`: on Linux one leg per 3,000
+  download it (on Linux over eight connections, `scripts/ci/fetch-artifact.mjs`, unpacked while it arrives and beside the rest of
+  the leg's setup, and checked against the sha256 GitHub recorded at the upload before a test starts) and run `--profile ci --partition slice:k/N` (N from `scripts/ci/core-select.mjs`: on Linux one leg per 3,000
   tests, at most six; on macOS one per 4,000 tests, at most three, whose five concurrent hosted macOS jobs per account the legs
   share with `core-pg-macos` and `core-lint` with no second queue wave); `core-tests-windows` runs every test of its build in
   one leg (`windows/core-tests/1of1`, slot `ci`). The listings of each build (the unfiltered list and one per profile that runs ignored tests, with their binding,
@@ -551,8 +595,8 @@ consumes it (the test runs the selection over a table of paths).
   instead of reaching a provider, the ACP agents are off (`MIXDOG_FEATURE_ACP_AGENTS=0`), so a daemon runs no agent CLI
   of the host's, and the daemon has no memory runtime (`MIXDOG_DAEMON_SKIP_MEMORY=1`), so a turn downloads no PostgreSQL
   runtime. A pull
-  request and a push archive the changed crates and their reverse dependencies (the whole workspace for a core input outside
-  the crates); the full gate archives the whole workspace. Only a build of every crate on main writes the dependency cache. The
+  request and a push archive the changed crates and their reverse dependencies (for a core input outside the crates, the
+  crates `INPUT_READERS` lists or else the whole workspace); the full gate archives the whole workspace. Only a build of every crate on main writes the dependency cache. The
   doctests (`cargo test --doc` of `mixdog-core-api` and `mixdog-image-egress`, `run-doctest.mjs`) are `core-doctests`, leg
   `linux/core-doctests/1of1`, beside the build on its dependency cache. The development `mixdogd`, the release `mixdogd` of
   `core-real` and the relay of `relay-rust` are kept in a store (`actions/cache`) keyed by their inputs (`core-select.mjs`
@@ -581,7 +625,7 @@ consumes it (the test runs the selection over a table of paths).
   toolchain pin, the core's `Cargo.toml`/`Cargo.lock` or the workflow changed, and then it skips the release build and the boot.
 - **Node.** `runtime` (the root default lane, sharded by `scripts/ci/node-shards.mjs`), `runtime-slow` and `runtime-macos`
   (the root default lane on macOS without `scripts/ci/**`, which run on Linux in `runtime` only)
-  for the root tree; `desktop`, `desktop-tests` (three shards plus Windows) and `desktop-slow`; `relay`, `relay-rust`,
+  for the root tree; `desktop`, `desktop-tests` (four shards plus Windows) and `desktop-slow`; `relay`, `relay-rust`,
   `packages`, and the standalone native crates (`patch`, `graph`, `spawn`, `window`, `browser-import`,
   `secure-desktop`, `computer-backend`).
 - **Guards.** See "What each layer guarantees" below. `--build` in the `core-build-*` jobs, `mixdogd` and `core-lint` fails a Rust build that has

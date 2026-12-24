@@ -7,8 +7,10 @@ import {
   type ReactElement,
   type ReactNode,
   type Ref,
+  type RefObject,
 } from 'react';
 import { announceDisclosureToggle } from './transcript-disclosure-toggle';
+import { ceilRowHeight, laidOutLength, roundToDevicePixel } from './transcript-list-geometry';
 
 /** One box's step in a frame, as the list holding it is told. */
 export interface HeightMotionStep {
@@ -35,6 +37,10 @@ export interface HeightMotionHost {
   rowOf(box: HTMLElement): 'shown' | 'arrived' | null;
   /** Whether a change of `box` lands at once for where its row stands, at the start and on every frame. */
   landsAtOnce(box: HTMLElement): boolean;
+  /** The height `row` was last painted at; undefined for one not painted yet. */
+  paintedHeight(row: Element): number | undefined;
+  /** What the rows that leave the list's end in this commit, the working band aside, took there. */
+  endLeft(): number;
 }
 
 export const HeightMotionHostContext = createContext<HeightMotionHost | null>(null);
@@ -196,8 +202,13 @@ function step(now: number): void {
       motion.shown = target;
       landed.push(motion);
     } else {
-      motion.shown = motion.from + (target - motion.from) * ease(progress);
-      box.style.height = `${motion.shown}px`;
+      // A whole number of device pixels short of where it lands: the scroll offset that follows it moves by whole ones, so
+      // what stands under the box keeps its place on every frame, the landing one too.
+      // Rounding never takes it past where it started: it would first move away from where it lands.
+      const { from } = motion;
+      const at = target - roundToDevicePixel((target - from) * (1 - ease(progress)));
+      motion.shown = target < from ? Math.min(from, at) : Math.max(from, at);
+      box.style.height = `${laidOutLength(motion.shown)}px`;
       view = box.ownerDocument.defaultView;
     }
     if (motion.host) {
@@ -304,9 +315,110 @@ export function landHostMotions(host: HeightMotionHost): void {
     scheduled = null;
   }
 }
+
+/** The room a row's box arrives with, beside the working band's (`initialHeight`): what the row before it gave up to it
+ *  in the same commit (`FootHandover`). */
+const roomHanded = new WeakMap<Element, number>();
+
+export interface FootHandoverProps {
+  /** An element of the row giving. */
+  within: RefObject<HTMLElement | null>;
+  /** The key of the row taking over what stood at this one's foot; undefined while none does. */
+  to: string | undefined;
+}
+
+/** In a transcript row whose foot (a chat run's time) goes to the run's next row as that one arrives: the height this
+ *  row's box loses by it in that commit is what the arriving row's starts from, so nothing above them moves. */
+export class FootHandover extends Component<FootHandoverProps> {
+  static override contextType = HeightMotionHostContext;
+  declare context: ContextType<typeof HeightMotionHostContext>;
+
+  private row(): HTMLElement | null {
+    return this.props.within.current?.closest<HTMLElement>('.transcript-virtual-row') ?? null;
+  }
+
+  override getSnapshotBeforeUpdate(previous: FootHandoverProps): number | null {
+    if (previous.to !== undefined || this.props.to === undefined) return null;
+    return this.row()?.getBoundingClientRect().height ?? null;
+  }
+
+  override componentDidUpdate(_previous: FootHandoverProps, _state: unknown, painted: number | null): void {
+    const row = this.row();
+    const content = row?.firstElementChild as HTMLElement | null | undefined;
+    if (painted === null || !row || !content) return;
+    const gives = painted > content.getBoundingClientRect().height;
+    const motion = motions.get(row);
+    if (!gives && !motion) return;
+    // A row still easing in goes on from the height it painted: read against its new, lower landing height from where it
+    // began, it would drop.
+    const instant = gives || this.context?.landsAtOnce(row);
+    easeHeight(row, content, { from: painted, host: this.context, instant, onLand: motion?.onLand });
+    if (!gives) return;
+    const taker = [...(row.parentElement?.children ?? [])].find(
+      (other) => (other as HTMLElement).dataset.timelineKey === this.props.to
+    );
+    if (taker) roomHanded.set(taker, painted - row.getBoundingClientRect().height);
+  }
+
+  override render(): ReactNode {
+    return null;
+  }
+}
+
+/** A size an observer tells is cut to a coarser fraction than the one read from layout: less apart than this, they are one. */
+const TOLD_FRACTION = 1 / 32;
+
+/** The transcript row over `row`. */
+function rowOver(row: HTMLElement): HTMLElement | null {
+  const above = row.previousElementSibling as HTMLElement | null;
+  return above?.dataset.timelineKey === undefined ? null : above;
+}
+
+/** What `row` takes beyond what was last painted of it, `box` the box of it that is read, and whether it was painted. */
+function takenBy(row: HTMLElement, box: Element, host: HeightMotionHost): { taken: number; painted: boolean } {
+  const { height } = box.getBoundingClientRect();
+  const painted = host.paintedHeight(box);
+  const above = rowOver(row);
+  // A gap come over it stands in the place of its own step: the row itself is as tall.
+  const steps = painted && above && !host.paintedHeight(above) && above.querySelector('.transcript-turn-gap');
+  const gained = steps ? Math.max(0, height - painted) : height - (painted ?? 0);
+  return {
+    taken: Math.sign(gained) * ceilRowHeight(Math.abs(gained) - TOLD_FRACTION),
+    painted: Boolean(painted),
+  };
+}
+
+/** What the last reply gives up over `row`, a report or a divider that came after it, as its end line gets shorter (the next
+ *  turn begins): every row over it would drop by it. */
+function givenUpOver(row: HTMLElement, host: HeightMotionHost): number {
+  for (let over: HTMLElement | null = row; over; over = rowOver(over)) {
+    if (over.querySelector(':scope > [data-tag="UserMessage"]')) return 0;
+    if (over.querySelector('.response-footer')) return over === row ? 0 : Math.max(0, -takenBy(over, over, host).taken);
+  }
+  return 0;
+}
+
+/** What the rows above `box`, the transcript row that ends the list, take beyond what was last painted, in whole device
+ *  pixels as the list counts them: each row new in this commit, and the change of the first one that was there, less what
+ *  the rows that left the end took and what the last reply gives up. What a row over that one takes leaves it where it
+ *  stood. */
+function takenAbove(box: HTMLElement, host: HeightMotionHost): number {
+  let taken = -host.endLeft();
+  for (let row = rowOver(box); row; row = rowOver(row)) {
+    // A streaming floor holds the row's box: what its content gained is read under it.
+    const read = takenBy(row, row.style.minHeight ? (row.firstElementChild ?? row) : row, host);
+    taken += read.taken;
+    if (read.painted) return taken - givenUpOver(row, host);
+  }
+  return taken;
+}
+
 export interface HeightSeatProps {
   /** The owner's state the content shows: a change eases the seat from the height it painted to the content's. */
   motionKey: unknown;
+  /** The row's own step, changed at once and not eased (a turn's gap comes over the row in its place): a seat still easing
+   *  goes on from the height it painted less what the content gave up. */
+  step?: boolean;
   /** Eases to nothing and stays there with the content still drawn, so the owner takes it away once landed. */
   collapsed?: boolean;
   /** Mounted by a change of a box already shown (a body opened in place): grows from nothing. In a transcript a seat
@@ -325,6 +437,9 @@ export interface HeightSeatProps {
   /** The content is laid out only to be measured, before any paint: the box takes its height at once and no motion
    *  starts. The state kept after it eases from the height painted before the trial. */
   trial?: boolean;
+  /** While it shuts, what the row above gains between two paints (a turn's end line, a bubble's time) comes out of the
+   *  room it still takes. Mounted with an `initialHeight` or changed, so does what the rows above it take in that commit. */
+  yields?: boolean;
   /** Holds a turn's end cards: a disclosure the reader opens here keeps its reading point. */
   turnEnd?: boolean;
   /** Called once a change has landed (at once under reduced motion). */
@@ -356,6 +471,8 @@ export class HeightSeat extends Component<HeightSeatProps> {
   };
   /** The height painted before a trial began. */
   private beforeTrial: number | null = null;
+  /** The content's height before a change of `step` while the seat eases. */
+  private beforeStep: number | null = null;
   /** The window whose reader input this seat keeps watched. */
   private watchedView: Window | null = null;
 
@@ -369,7 +486,15 @@ export class HeightSeat extends Component<HeightSeatProps> {
     if (!appears) return;
     // Mounted by a trial: once kept, it grows from nothing.
     if (this.props.trial) this.beforeTrial = 0;
-    else this.ease(this.props.initialHeight ?? 0, this.props.leads);
+    else {
+      const { initialHeight = 0, yields, leads } = this.props;
+      // What the rows above gave up in this commit holds what one of them handed on.
+      const from =
+        yields && this.context
+          ? laidOutLength(Math.max(0, initialHeight - takenAbove(box, this.context)))
+          : initialHeight + (roomHanded.get(box) ?? 0);
+      this.ease(from, leads);
+    }
   }
 
   /** Whether this seat, mounting now, grows from nothing: told so, come into a transcript row that arrived live, or
@@ -397,6 +522,10 @@ export class HeightSeat extends Component<HeightSeatProps> {
     }
     const fromTrial = previous.trial ? this.beforeTrial : null;
     this.beforeTrial = null;
+    this.beforeStep =
+      box && motions.has(box) && previous.step !== this.props.step
+        ? (this.content.current?.getBoundingClientRect().height ?? null)
+        : null;
     if (
       fromTrial === null &&
       Object.is(previous.motionKey, this.props.motionKey) &&
@@ -415,8 +544,22 @@ export class HeightSeat extends Component<HeightSeatProps> {
   }
 
   override componentDidUpdate(previous: HeightSeatProps, _state: unknown, from: number | null): void {
+    const box = this.box.current;
+    if (box && this.context && this.props.yields && (this.props.collapsed || from !== null)) {
+      const taken = takenAbove(box, this.context);
+      const stood = this.props.collapsed
+        ? (this.context.paintedHeight(box) ?? box.getBoundingClientRect().height)
+        : (from ?? 0);
+      if (Math.abs(taken) >= 0.5) from = laidOutLength(Math.max(0, stood - taken));
+    }
+    if (box && from === null && this.beforeStep !== null) {
+      const moved = (this.content.current?.getBoundingClientRect().height ?? this.beforeStep) - this.beforeStep;
+      if (Math.abs(moved) >= 0.5) from = Math.max(0, box.getBoundingClientRect().height + moved);
+    }
+    // A height no longer held was let go of in this commit already (`FootHandover`).
+    if (from === null || !box?.style.height) return;
     // A row a sent prompt comes to lead (the working line kept under it) lands with the prompt, as a mounted one does.
-    if (from !== null) this.ease(from, !previous.leads && Boolean(this.props.leads) && !this.props.collapsed);
+    this.ease(from, !previous.leads && Boolean(this.props.leads) && !this.props.collapsed);
   }
 
   override componentWillUnmount(): void {

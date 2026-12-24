@@ -17,14 +17,21 @@ globalThis.ResizeObserver = class {
   disconnect() {}
 };
 window.HTMLElement.prototype.scrollIntoView = () => {};
+window.HTMLElement.prototype.attachEvent = () => {};
+window.HTMLElement.prototype.detachEvent = () => {};
 globalThis.requestAnimationFrame = (callback) => setTimeout(callback, 0);
 globalThis.cancelAnimationFrame = (handle) => clearTimeout(handle);
 window.mixdogDesktop = { visualizeCommand: async () => ({}) };
 
-const { VisualizePane, visualizePaneTitle, visualizeKeptTabs, VISUALIZE_KEPT_TABS } = await import(
+const { VisualizePane, visualizePaneTitle, visualizeKeptTabs, VISUALIZE_KEPT_TABS, VISUALIZE_REST_MS } = await import(
   './VisualizePane.tsx'
 );
 const { applyVisualizeEvent } = await import('./visualize-store.ts');
+const { addVisualizePin, requestVisualizePinOpen, resetVisualizeFeedback } = await import(
+  './visualize-feedback-store.ts'
+);
+const { IDLE_RELEASE_MS } = await import('../main/browser/tab-policy.ts');
+const { VISUALIZE_UNSEEN_MS } = await import('./visualize-live-frames.ts');
 const { readZoomBarVisible, setZoomBarVisible } = await import('./zoom-bar-pref.ts');
 const { BrowserZoomPill } = await import('./BrowserZoomPill.tsx');
 
@@ -666,6 +673,15 @@ const fromFrame = (frame, data) =>
     )
   );
 const wait = (ms) => act(async () => new Promise((resolve) => setTimeout(resolve, ms)));
+/** The pane's timeouts wait for the clock this returns. */
+function holdTimers(t) {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.method(window, 'setTimeout', (...args) => globalThis.setTimeout(...args));
+  t.mock.method(window, 'clearTimeout', (id) => globalThis.clearTimeout(id));
+  return async (ms) => {
+    for (let at = 0; at < ms; at += 10) await act(async () => t.mock.timers.tick(10));
+  };
+}
 
 test('a reload loads into a hidden second frame and swaps in once loaded, with no remount', async () => {
   const sent = [];
@@ -797,7 +813,8 @@ test('an agent reopening a kept tab (moved last in the state) leaves every kept 
   }
 });
 
-test('a reload of the same page restores its scroll before the swap; another file just swaps', async () => {
+test('a reload of the same page restores its scroll before the swap; another file just swaps', async (t) => {
+  const pass = holdTimers(t);
   putTab({ id: 'b2', label: 'a.html', revision: 0, panes: [htmlPane] });
   const root = await mount();
   try {
@@ -814,7 +831,8 @@ test('a reload of the same page restores its scroll before the swap; another fil
       posted.map((message) => [message.type, message.x, message.y]),
       [['scroll-to', 5, 320]]
     );
-    await wait(100);
+    assert.equal(frames().length, 2, 'the restored scroll paints before the page shows');
+    await pass(100);
     assert.deepEqual(frames(), [pending]);
 
     // Another file: nothing to restore, the frame swaps at once.
@@ -828,7 +846,8 @@ test('a reload of the same page restores its scroll before the swap; another fil
   }
 });
 
-test('Elements and Comment bind to the swapped-in frame, even when its ready came before the swap', async () => {
+test('Elements and Comment bind to the swapped-in frame, even when its ready came before the swap', async (t) => {
+  const pass = holdTimers(t);
   putTab({ id: 'b3', label: 'a.html', revision: 0, panes: [htmlPane] });
   const root = await mount();
   try {
@@ -843,9 +862,9 @@ test('Elements and Comment bind to the swapped-in frame, even when its ready cam
     await act(async () => pending.dispatchEvent(new window.Event('load')));
     // The new page announces itself while it is still hidden (the scroll restore waits for it).
     await fromFrame(pending, { type: 'ready' });
-    // The swap commits when this wait ends (updates inside act flush on exit), then Elements' own delay runs.
-    await wait(150);
-    await wait(500);
+    // The swap, then Elements' own delay.
+    await pass(150);
+    await pass(500);
     assert.deepEqual(frames(), [pending]);
     assert.ok(posted.includes('scroll-to'));
     assert.ok(posted.includes('state'), `Comment's page state reaches the new page: ${posted}`);
@@ -859,7 +878,7 @@ test('Elements and Comment bind to the swapped-in frame, even when its ready cam
     await act(async () => next.dispatchEvent(new window.Event('load')));
     assert.deepEqual(frames(), [next]);
     await fromFrame(next, { type: 'ready' });
-    await wait(600);
+    await pass(600);
     assert.ok(later.includes('state') && later.includes('inspect'), `late ready: ${later}`);
   } finally {
     await act(async () => root.unmount());
@@ -987,6 +1006,353 @@ test('switching tabs keeps recent pages mounted (hidden), so switching back does
   assert.deepEqual(visualizeKeptTabs('b', ['a', 'b', 'c', 'd', 'e']), ['b', 'a', 'c', 'd']);
 });
 
+/** Two page tabs, `q1` and `q2`, the first shown, on a mocked clock. `kept` and `load` are of the first unless told. */
+async function keptPage(t) {
+  const page = (id, revision = 0) => ({
+    id,
+    label: `${id}.html`,
+    revision,
+    panes: [{ kind: 'html', label: `${id}.html`, target: `${id}.html`, url: `http://127.0.0.1:1/tok/${id}.html` }],
+  });
+  const publish = (shown, revision) =>
+    act(async () =>
+      applyVisualizeEvent({
+        sessionId: 's1',
+        state: { sessionId: 's1', tabs: [page('q1', revision), page('q2')], active: shown },
+      })
+    );
+  await publish('q1');
+  let hidden = false;
+  Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
+  t.after(() => delete document.hidden);
+  const root = await mount();
+  t.after(() => act(async () => root.unmount()));
+  const render = (shown) =>
+    act(async () => root.render(React.createElement(VisualizePane, { sessionId: 's1', active: shown, onClose() {} })));
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.method(performance, 'now', () => 0);
+  const frames = (id) => [...document.querySelectorAll(`iframe[src$="/${id}.html"]`)];
+  return {
+    publish,
+    render,
+    tick: (ms = VISUALIZE_REST_MS) => act(async () => t.mock.timers.tick(ms)),
+    frames,
+    kept: (tab = 0) => document.querySelectorAll('.visualize-body')[tab].getAttribute('data-kept'),
+    load: (id = 'q1') => act(async () => frames(id).at(-1).dispatchEvent(new window.Event('load'))),
+    hide: (next) =>
+      act(async () => {
+        hidden = next;
+        document.dispatchEvent(new window.Event('visibilitychange'));
+      }),
+  };
+}
+
+test('a kept page rests once it had time to paint, and wakes under the shown one before it is shown', async (t) => {
+  const { publish, tick, kept, load } = await keptPage(t);
+  const frames = [];
+  t.mock.method(globalThis, 'requestAnimationFrame', (callback) => frames.push(callback));
+  const frame = () =>
+    act(async () => {
+      for (const callback of frames.splice(0)) callback();
+    });
+  await publish('q2');
+  await load('q2');
+  assert.equal(kept(1), null, 'a page opened for the first time shows at once');
+  await tick();
+  assert.equal(kept(), '', 'a page that has not loaded goes on');
+  await load();
+  await tick(VISUALIZE_REST_MS - 1);
+  assert.equal(kept(), '', 'it has time to paint');
+  await tick(1);
+  assert.equal(kept(), 'resting');
+
+  await publish('q1');
+  assert.deepEqual([kept(), kept(1)], ['', null], 'it wakes under the shown page');
+  await frame();
+  assert.deepEqual([kept(), kept(1)], ['', null], 'its first frame comes one after the wake');
+  await frame();
+  assert.deepEqual([kept(), kept(1)], [null, ''], 'then it is shown');
+
+  await publish('q2');
+  assert.deepEqual([kept(), kept(1)], ['', null], 'a page not yet at rest shows at once');
+});
+
+test('a page mounted again after its source was shown does not rest before it has loaded again', async (t) => {
+  const pane = await keptPage(t);
+  await pane.load();
+  await openMenu();
+  await click(
+    [...document.querySelectorAll('.dock-header-menu button')].find((item) => /Source/.test(item.textContent))
+  );
+  assert.equal(document.querySelector('iframe[src$="/q1.html"]'), null, 'the source stands in for the page');
+  await pane.publish('q2');
+  assert.ok(document.querySelector('iframe[src$="/q1.html"]'), 'kept, the page is mounted again');
+  await pane.tick();
+  assert.equal(pane.kept(), '', 'still loading');
+  await pane.load();
+  await pane.tick();
+  assert.equal(pane.kept(), 'resting');
+});
+
+test('a page that only announced itself does not rest: it has not painted', async (t) => {
+  const pane = await keptPage(t);
+  await pane.publish('q2');
+  await act(async () =>
+    window.dispatchEvent(
+      new window.MessageEvent('message', {
+        data: { __mixdogVisualize: 1, type: 'ready' },
+        source: document.querySelector('iframe[src$="/q1.html"]').contentWindow,
+      })
+    )
+  );
+  await pane.tick();
+  assert.equal(pane.kept(), '');
+});
+
+test("a paired device's page does not rest: nothing here tells when it has painted", async (t) => {
+  window.mixdogDesktop.visualizePaneSource = () => new Promise(() => {});
+  t.after(() => delete window.mixdogDesktop.visualizePaneSource);
+  const pane = await keptPage(t);
+  await pane.publish('q2');
+  await pane.tick();
+  assert.equal(pane.kept(), '');
+});
+
+test('a page rests only after its time to paint passed on screen', async (t) => {
+  const pane = await keptPage(t);
+  await pane.load();
+  await pane.publish('q2');
+  await pane.render(false);
+  await pane.tick();
+  assert.equal(pane.kept(), '', 'the panel was closed');
+  await pane.render(true);
+  await pane.hide(true);
+  await pane.tick();
+  assert.equal(pane.kept(), '', 'the window was hidden');
+  await pane.hide(false);
+  await pane.tick(VISUALIZE_REST_MS - 1);
+  assert.equal(pane.kept(), '');
+  await pane.tick(1);
+  assert.equal(pane.kept(), 'resting');
+});
+
+test('a kept page whose file changes goes instead of loading it, and loads it when it is shown', async (t) => {
+  const pane = await keptPage(t);
+  await pane.load();
+  const [before] = pane.frames('q1');
+  await pane.publish('q2');
+  await pane.tick();
+  assert.equal(pane.kept(), 'resting');
+  const added = [];
+  const observer = new window.MutationObserver((records) => added.push(...records.flatMap((r) => [...r.addedNodes])));
+  observer.observe(document.querySelector('.visualize-bodies'), { childList: true, subtree: true });
+  await pane.publish('q2', 1);
+  assert.deepEqual(pane.frames('q1'), [], 'its page went');
+  await pane.publish('q2', 2);
+  observer.disconnect();
+  assert.deepEqual(added, [], 'neither revision was loaded unseen');
+
+  const ready = [];
+  t.mock.method(window.mixdogDesktop, 'visualizeCommand', async (command) => void ready.push(command));
+  await pane.publish('q1', 2);
+  const [after] = pane.frames('q1');
+  assert.ok(after && after !== before);
+  assert.equal(document.querySelector('[data-visualize-body]').dataset.visualizeTab, 'q1', 'it shows at once');
+  await pane.load();
+  assert.deepEqual(
+    ready.filter(({ action }) => action === 'ready').map(({ tabId, revision }) => [tabId, revision]),
+    [['q1', 2]],
+    'the host hears that the current revision is in'
+  );
+});
+
+test('a kept page goes after a short while unseen; a return before that keeps it and starts it over', async (t) => {
+  const pane = await keptPage(t);
+  const [page] = pane.frames('q1');
+  await pane.publish('q2');
+  await pane.tick(VISUALIZE_UNSEEN_MS - 1);
+  assert.deepEqual(pane.frames('q1'), [page]);
+  await pane.publish('q1');
+  assert.deepEqual(pane.frames('q1'), [page], 'the same page, not a reload');
+  await pane.publish('q2');
+  await pane.tick(VISUALIZE_UNSEEN_MS - 1);
+  assert.deepEqual(pane.frames('q1'), [page]);
+  await pane.tick(1);
+  assert.deepEqual(pane.frames('q1'), []);
+  assert.equal(pane.frames('q2').length, 1, 'the shown page stays');
+  await pane.publish('q1');
+  assert.equal(pane.frames('q1').length, 1);
+});
+
+test('the shown page goes once the pane was off screen for a short while, and loads again with it', async (t) => {
+  const pane = await keptPage(t);
+  const [page] = pane.frames('q1');
+  await pane.render(false);
+  await pane.tick(VISUALIZE_UNSEEN_MS - 1);
+  await pane.render(true);
+  await pane.tick(VISUALIZE_UNSEEN_MS);
+  assert.deepEqual(pane.frames('q1'), [page], 'back in time: the same page');
+  await pane.render(false);
+  await pane.tick(VISUALIZE_UNSEEN_MS);
+  assert.deepEqual(pane.frames('q1'), []);
+  await pane.render(true);
+  assert.equal(pane.frames('q1').length, 1);
+  assert.ok(document.querySelector('[data-visualize-body] iframe'));
+});
+
+test('a minimized window keeps the shown page, not the kept ones', async (t) => {
+  const pane = await keptPage(t);
+  await pane.publish('q2');
+  const [page] = pane.frames('q2');
+  await pane.hide(true);
+  await pane.tick(IDLE_RELEASE_MS * 2);
+  assert.deepEqual(pane.frames('q2'), [page]);
+  assert.deepEqual(pane.frames('q1'), []);
+});
+
+const regionPin = (pane, note) =>
+  addVisualizePin('s1', {
+    tabId: 'q1',
+    tabLabel: 'q1.html',
+    pane,
+    paneKind: 'html',
+    file: 'q1.html',
+    note,
+    label: 'Region',
+    target: { type: 'region', view: { x: 0.1, y: 0.1, width: 0.2, height: 0.2 } },
+  });
+const openNotes = () => [...document.querySelectorAll('.visualize-region-note textarea')].map(({ value }) => value);
+
+test('a page with a comment being written on it stays while the pane is off screen', async (t) => {
+  const pane = await keptPage(t);
+  t.after(resetVisualizeFeedback);
+  const pin = regionPin(0, 'wider');
+  await act(async () => requestVisualizePinOpen('s1', pin.id));
+  assert.deepEqual(openNotes(), ['wider']);
+  const [page] = pane.frames('q1');
+  await pane.render(false);
+  await pane.publish('q1', 1);
+  await pane.tick(IDLE_RELEASE_MS);
+  assert.equal(pane.frames('q1')[0], page);
+  assert.deepEqual(openNotes(), ['wider']);
+});
+
+test('a comment being written on the second pane keeps the tab, with an empty card open on the first', async (t) => {
+  const pane = await keptPage(t);
+  t.after(resetVisualizeFeedback);
+  const html = (name) => ({ kind: 'html', label: name, target: name, url: `http://127.0.0.1:1/tok/${name}` });
+  const tabs = [{ id: 'q1', label: 'q1.html', revision: 0, panes: [html('q1.html'), html('q2.html')] }];
+  await act(async () => applyVisualizeEvent({ sessionId: 's1', state: { sessionId: 's1', tabs, active: 'q1' } }));
+  for (const pin of [regionPin(0, ''), regionPin(1, 'wider')]) {
+    await act(async () => requestVisualizePinOpen('s1', pin.id));
+  }
+  assert.deepEqual(openNotes(), ['', 'wider']);
+  await pane.render(false);
+  await pane.tick(IDLE_RELEASE_MS);
+  assert.deepEqual(openNotes(), ['', 'wider']);
+});
+
+test('a static pane draws a new revision unseen, also once it went: the host waits for its report', async (t) => {
+  globalThis.getComputedStyle = window.getComputedStyle.bind(window);
+  t.after(() => delete globalThis.getComputedStyle);
+  const pane = await keptPage(t);
+  const reports = [];
+  t.mock.method(window.mixdogDesktop, 'visualizeCommand', async (command) => {
+    if (command.action === 'render') reports.push(command.renderId);
+  });
+  const show = (active, revision) => {
+    const inline = { kind: 'svg', source: `<svg><text>${revision}</text></svg>` };
+    const flow = { kind: 'inline', label: 'flow', target: 'flow', url: '', renderId: `r${revision}`, inline };
+    const tabs = [
+      { id: 'n1', label: 'flow', revision, panes: [flow] },
+      { id: 'n2', label: 'two.png', revision: 0, panes: [image('two.png')] },
+    ];
+    return act(async () => applyVisualizeEvent({ sessionId: 's1', state: { sessionId: 's1', tabs, active } }));
+  };
+  const drawn = async (count) => {
+    while (reports.length < count) await act(() => new Promise((resolve) => setImmediate(resolve)));
+    return reports;
+  };
+  await show('n1', 0);
+  assert.deepEqual(await drawn(1), ['r0']);
+  await show('n2', 0);
+  await show('n2', 1);
+  assert.deepEqual(await drawn(2), ['r0', 'r1']);
+  await pane.tick(IDLE_RELEASE_MS);
+  assert.equal(document.querySelectorAll('.visualize-body').length, 1);
+  await show('n2', 2);
+  assert.deepEqual(await drawn(3), ['r0', 'r1', 'r2']);
+});
+
+test('a picture that moves is drawn in a frame without the app’s origin, a still one and Markdown in the window', async (t) => {
+  globalThis.getComputedStyle = window.getComputedStyle.bind(window);
+  t.after(() => delete globalThis.getComputedStyle);
+  const reports = [];
+  t.mock.method(window.mixdogDesktop, 'visualizeCommand', async (command) => {
+    if (command.action === 'render') reports.push(command.renderId);
+  });
+  const root = await mount();
+  t.after(() => act(async () => root.unmount()));
+  const show = async (renderId, kind, source) => {
+    const pane = { kind: 'inline', label: renderId, target: renderId, url: '', renderId, inline: { kind, source } };
+    await act(async () => putTab({ id: renderId, label: renderId, revision: 0, panes: [pane] }));
+    const frame = () => document.querySelector(`iframe[title="${renderId}"]`);
+    while (!frame()) await act(() => new Promise((resolve) => setImmediate(resolve)));
+    return frame();
+  };
+  const motion = '<style>@keyframes a{to{opacity:0}}*{animation:a 1s infinite}</style>';
+
+  const still = await show('still', 'svg', '<svg><path d="M0 0H9"/></svg>');
+  assert.equal(still.getAttribute('sandbox'), 'allow-same-origin');
+  assert.ok(still.hasAttribute('data-visualize-inline'));
+  assert.deepEqual(reports, ['still']);
+
+  const moving = await show('moving', 'svg', `<svg>${motion}<path d="M0 0H9"/></svg>`);
+  assert.equal(moving.getAttribute('sandbox'), 'allow-scripts');
+  // Its rest is the pages' one: hidden like a frame of this window, it would come back blank.
+  assert.equal(moving.hasAttribute('data-visualize-inline'), false);
+  assert.match(moving.getAttribute('srcdoc'), /default-src 'none'/);
+  await act(async () => moving.dispatchEvent(new window.Event('load')));
+  await act(async () => moving.dispatchEvent(new window.Event('load')));
+  assert.deepEqual(reports, ['still', 'moving'], 'one report, however often the frame loads');
+
+  const prose = await show('prose', 'markdown', `${motion}\n\n# Title`);
+  assert.equal(prose.getAttribute('sandbox'), 'allow-same-origin', 'Markdown stays where it is');
+});
+
+test('pictures drawn after their tab came up count toward the frames kept alive', async (t) => {
+  globalThis.getComputedStyle = window.getComputedStyle.bind(window);
+  t.after(() => delete globalThis.getComputedStyle);
+  t.mock.method(window.mixdogDesktop, 'visualizeCommand', async () => {});
+  const root = await mount();
+  t.after(() => act(async () => root.unmount()));
+  const motion = '<style>@keyframes a{to{opacity:0}}*{animation:a 1s infinite}</style>';
+  for (const [kind, style] of [
+    ['moving', motion],
+    ['still', ''],
+  ]) {
+    const tabs = [1, 2, 3].map((n) => ({
+      id: `${kind}${n}`,
+      label: `${kind}${n}`,
+      revision: 0,
+      panes: ['a', 'b'].map((side) => {
+        const label = `${kind}${n}${side}`;
+        const inline = { kind: 'svg', source: `<svg>${style}<text>${label}</text></svg>` };
+        return { kind: 'inline', label, target: label, url: '', renderId: label, inline };
+      }),
+    }));
+    const frames = () => [...document.querySelectorAll('.visualize-body iframe')].map(({ title }) => title);
+    for (const { id: active } of tabs) {
+      await act(async () => applyVisualizeEvent({ sessionId: 's1', state: { sessionId: 's1', tabs, active } }));
+      while (!frames().includes(`${active}a`) || !frames().includes(`${active}b`))
+        await act(() => new Promise((resolve) => setImmediate(resolve)));
+      assert.ok(frames().length <= 4, `${active}: ${frames()}`);
+    }
+    const latest = ['2a', '2b', '3a', '3b'].map((name) => kind + name);
+    assert.deepEqual(frames(), latest, 'the longest unseen went');
+  }
+});
+
 test('a file-change update marks a background tab with a dot and does not switch to it', async () => {
   const two = (n) => ({
     sessionId: 's1',
@@ -1085,7 +1451,7 @@ test('split panes stay stacked at fractional width 719.5px and only switch side-
   }
 });
 
-test('a hidden kept live image unmounts when missing, stays unmounted across return and switch-away, and recovers on a new revision', async () => {
+test('a hidden kept live image unmounts when missing, stays unmounted across return and switch-away, and shows its new revision once recovered', async () => {
   const show = (tabs, active) =>
     act(async () => applyVisualizeEvent({ sessionId: 's1', state: { sessionId: 's1', tabs, active } }));
   const tabA = (extra = {}) => ({ id: 'img-a', label: 'a.png', revision: 0, panes: [image('a.png')], ...extra });
@@ -1131,12 +1497,10 @@ test('a hidden kept live image unmounts when missing, stays unmounted across ret
 
     const recoveredA = tabA({ revision: 1, panes: [image('a.png', { url: 'x://a-recovered.png' })] });
     await show([recoveredA, tabB, tabC], 'img-b');
-    const recoveredImg = document.querySelector('img[src="x://a-recovered.png"]');
-    assert.ok(recoveredImg, 'recovering on a new revision mounts the new image');
+    assert.equal(document.querySelector('img[src="x://a-recovered.png"]'), null, 'the new revision waits to be shown');
     await show([recoveredA, tabB, tabC], 'img-a');
-    assert.equal(
-      document.querySelector('[data-visualize-body][data-visualize-tab="img-a"] img'),
-      recoveredImg,
+    assert.ok(
+      document.querySelector('[data-visualize-body][data-visualize-tab="img-a"] img[src="x://a-recovered.png"]'),
       'returning after recovery shows the recovered image'
     );
     assert.equal(document.querySelector('[data-visualize-body] [role="status"]'), null);

@@ -27,8 +27,9 @@ import { createBrowserPartition } from './partition';
 import type { BrowserPermissionPolicyStore } from './permissions';
 import type { FillEngine } from './credential-autofill';
 import { CredentialVault } from './credential-vault';
-import { BrowserProfileImportService, defaultNativeBrowserImporterPath } from './profile-import';
+import { BrowserProfileImportService, defaultNativeBrowserImporterPath, type ImportedSignIns } from './profile-import';
 import { redactBrowserText } from './redaction';
+import { noteRemoteSiteChange } from './remote-page-pictures';
 import { BrowserSessionRegistry, DEFAULT_BROWSER_SESSION_ID } from './session-registry';
 import { createBrowserSignIns } from './signed-in-sites';
 import { createBrowserSettle } from './settle';
@@ -120,7 +121,8 @@ function createBrowserHostStorage(
   onDiagnostic?: Diagnostic,
   hidDevices?: () => boolean,
   permissionPolicy?: BrowserPermissionPolicyStore,
-  onPartitionReady?: () => void
+  onPartitionReady?: () => void,
+  onSignInsImported?: (imported: ImportedSignIns) => void
 ) {
   const vault = new CredentialVault({ userDataDirectory: app.getPath('userData') });
   const linkedSignInStore = new LinkedSignInStore({ userDataDirectory: app.getPath('userData') });
@@ -197,6 +199,7 @@ function createBrowserHostStorage(
     partition: () => ensure().partition.session,
     cookieJar: () => ensure().cookieJar,
     nativeImporterPath: defaultNativeBrowserImporterPath(),
+    onSignInsImported,
   });
 
   const lazyDelegate = <T extends object>(resolve: () => T, overrides?: Partial<Record<keyof T, unknown>>): T =>
@@ -397,6 +400,8 @@ export function createBrowserHostFoundation(
     permissionPolicy?: BrowserPermissionPolicyStore;
     /** Runs once when the browser partition is first created on demand. */
     onPartitionReady?: () => void;
+    /** An import from Chrome changed cookies here. */
+    onSignInsImported?: (imported: ImportedSignIns) => void;
   }
 ) {
   const state = new BrowserGuestStateStore(sameProcessGuests);
@@ -438,27 +443,45 @@ export function createBrowserHostFoundation(
     options.onDiagnostic,
     options.hidDevices,
     options.permissionPolicy,
-    options.onPartitionReady
+    options.onPartitionReady,
+    options.onSignInsImported
   );
   const devtools = createBrowserHostDevtools(state, urlPolicy, storage.partition.permissions.refused);
   const displayTextures = createBrowserHostTextures(window, state);
   const trackedDisplay = createBrowserDisplayTracking(sessions);
-  // A page shown or hidden changes its facts (`visible`): the engine lane re-reads them.
+  // A page shown or hidden changes its facts (`visible`): the engine lane re-reads them. One shown or driven paints.
   const display: typeof trackedDisplay = {
     ...trackedDisplay,
+    power: {
+      ...trackedDisplay.power,
+      drive(guest) {
+        pageIdentity.painting(guest);
+        return trackedDisplay.power.drive(guest);
+      },
+    },
     setPanelActive(guest, active, pixels = active) {
       trackedDisplay.setPanelActive(guest, active, pixels);
       devtools.engineLane.visibilityChanged(guest);
+      if (active) pageIdentity.painting(guest);
     },
     setNativeShown(sessionId, guest) {
       trackedDisplay.setNativeShown(sessionId, guest);
       for (const page of sessions.visibleGuests(sessionId)) devtools.engineLane.visibilityChanged(page);
+      if (guest) pageIdentity.painting(guest);
+    },
+    setRemoteViewing(sessionId, viewing) {
+      trackedDisplay.setRemoteViewing(sessionId, viewing);
+      const guest = viewing && sessions.currentGuest(sessionId);
+      if (guest) pageIdentity.painting(guest);
     },
   };
   const pageIdentity = createBrowserHostPageIdentity({
     partitionSession: () => storage.partition.session,
     directory: join(app.getPath('userData'), 'browser-state'),
-    announce: (origin) => sendToRenderer(DESKTOP_IPC.browserPageIdentityChanged, origin),
+    announce: (origin) => {
+      sendToRenderer(DESKTOP_IPC.browserPageIdentityChanged, origin);
+      noteRemoteSiteChange(origin, (url) => pageIdentity.store.lookup(url));
+    },
   });
   const leave = createBrowserLeaveConfirmation();
   return {

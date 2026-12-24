@@ -459,7 +459,8 @@
 .editor-text-placeholder-gutter {
   flex: none;
   box-sizing: content-box;
-  width: calc(var(--editor-placeholder-gutter-chars) * 1ch);
+  /* Monaco rounds its number column to a whole px. */
+  width: round(calc(var(--editor-placeholder-gutter-chars) * 1ch), 1px);
   /* Monaco: the glyph margin is one line tall wide; folding adds 16px to the
      10px decoration gutter. */
   padding-left: var(--editor-placeholder-line);
@@ -1538,6 +1539,16 @@ html[data-mixdog-mobile-tabs] .editor-call-hierarchy-row {
 /* The phone sheet runs the text on the header's 14px column on both sides. */
 html[data-mixdog-mobile-tabs] .dock-terminal .xterm {
   padding: 8px 14px;
+}
+/* The DOM renderer's cursor is stepped from a timer (terminal-cursor-blink.ts):
+   xterm's own 1s loop stands still in its shown half, or in its off half under
+   `data-cursor-off`. The loop stays, held: its keyframes are what draws a block
+   over the inline colours of a true-colour, selected or marked cell. */
+.dock-terminal .xterm-cursor-blink {
+  animation-play-state: paused !important;
+}
+.dock-terminal[data-cursor-off] .xterm-cursor-blink {
+  animation-delay: -750ms !important;
 }
 /* Phone key bar: a compact row under the xterm, i.e. right above the soft
    keyboard (the sheet shrinks to the visible viewport). Phone layout only. */

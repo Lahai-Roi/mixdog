@@ -521,7 +521,7 @@ impl DirInner {
         let deps = &self.deps;
         let mut view = SessionView::build(
             feed_id.clone(),
-            deps.transcript.summary(id, &super::super::archive_trees::resolved_header(&deps.archive, id.as_str(), &state.header)),
+            Arc::new(deps.transcript.summary(id, &super::super::archive_trees::resolved_header(&deps.archive, id.as_str(), &state.header))),
             state,
             mixdog_app_protocol::v2::thread::StorageState::Ok,
             None,
@@ -563,6 +563,7 @@ impl DirInner {
             shown_changed: tokio::sync::watch::Sender::new(0),
             takeover: Default::default(),
             view: arc_swap::ArcSwap::new(view),
+            view_behind: Default::default(),
             header: arc_swap::ArcSwap::new(state.header.clone()),
             surface,
             progress: watch::Sender::new(Default::default()),

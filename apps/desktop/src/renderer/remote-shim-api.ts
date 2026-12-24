@@ -26,6 +26,7 @@ import { REMOTE_CONNECTION_READY_EVENT } from './remote-connection-state';
 import { createRemotePreviewApi, readRemoteVisualizePane, readRemoteVisualizePaneText } from './remote-file-preview';
 import { storedGrantSources, withFileGrantRefresh } from './remote-file-grant-refresh';
 import { openRemoteExternalLink } from './remote-external-link';
+import { detachTerminal } from './remote-protocol-terminal';
 import { mediaLaneSupported, remoteMediaLaneUrl } from './remote-media-lane';
 import { VISIBLE_SESSIONS_STORAGE_KEY, MAX_RESTORED_VISIBLE_SESSIONS } from './remote-shim-state';
 import type { RemoteShimContext } from './remote-shim-state';
@@ -55,6 +56,8 @@ type BrowserGatedKey =
   | 'remoteBrowserOpenTab'
   | 'remoteBrowserCloseTab'
   | 'onRemoteBrowserTabs'
+  | 'browserPageIdentity'
+  | 'onBrowserPageIdentityChanged'
   | 'browserHistorySearch'
   | 'browserCredentialSuggestions'
   | 'browserCredentialFill'
@@ -143,16 +146,20 @@ export const createRemoteApi = (ctx: RemoteShimContext): DesktopApi => {
   // Host file downloads: thin RPC stubs (the UI and sinks build on them). A
   // host that did not advertise `fileDownloads` refuses as `host-too-old`
   // instead of answering `unknown method`.
-  const downloadCall = <T>(method: string, params: unknown[]): Promise<T> =>
+  const downloadCall = <T>(method: string, params: unknown[], signal?: AbortSignal): Promise<T> =>
     ctx.peerFileDownloads === true
-      ? call<T>(method, params)
+      ? call<T>(method, params, signal)
       : Promise.reject(new FileDownloadError('host-too-old', 'Update Mixdog on the PC to download its files.'));
   const fileDownloads: FileDownloadApi = {
     available: () => ctx.peerFileDownloads === true,
     authorize: (request) => downloadCall<FileDownloadGrant>(FILE_DOWNLOAD_REMOTE_METHODS.authorize, [request]),
     begin: (grantId) => downloadCall<FileDownloadTransfer>(FILE_DOWNLOAD_REMOTE_METHODS.begin, [grantId]),
-    readRange: (transferId, offset, length, version) =>
-      downloadCall<FileDownloadChunk>(FILE_DOWNLOAD_REMOTE_METHODS.range, [transferId, offset, length, version]),
+    readRange: (transferId, offset, length, version, signal) =>
+      downloadCall<FileDownloadChunk>(
+        FILE_DOWNLOAD_REMOTE_METHODS.range,
+        [transferId, offset, length, version],
+        signal
+      ),
     finish: (transferId) => downloadCall<FileDownloadFinished>(FILE_DOWNLOAD_REMOTE_METHODS.finish, [transferId]),
     abort: (id) => downloadCall<boolean>(FILE_DOWNLOAD_REMOTE_METHODS.abort, [id]),
   };
@@ -358,6 +365,7 @@ export const createRemoteApi = (ctx: RemoteShimContext): DesktopApi => {
     termEnsure: (id, cwd, shell, size) =>
       call('termEnsure', size ? [id, cwd ?? null, shell ?? null, size] : [id, cwd ?? null, shell ?? null]),
     termAttach: (id) => call('termAttach', [id]),
+    termDetach: (id) => detachTerminal(ctx, id),
     termProfiles: () => call('termProfiles'),
     termWrite: (id, data) => fire('termWrite', [id, data]),
     termResize: (id, cols, rows, phoneOwner) => fire('termResize', [id, cols, rows, phoneOwner === true]),
@@ -629,7 +637,7 @@ export const createRemoteApi = (ctx: RemoteShimContext): DesktopApi => {
     // Image/audio/video previews stream over the encrypted media lane when
     // the host offers it; otherwise they ride the RPC lane as ranged reads
     // into blob: URLs. Local pages become a srcdoc document.
-    ...createRemotePreviewApi(call, laneUrl),
+    ...createRemotePreviewApi(call, laneUrl, ctx.visualizePages),
     // The PC's loopback address of a local page, for the PC's own browser pane
     // (a host that predates the method answers `unknown method`).
     localPageUrl: (projectPath, relPath, accessToken) =>
@@ -702,6 +710,9 @@ export const createRemoteApi = (ctx: RemoteShimContext): DesktopApi => {
     remoteBrowserOpenTab: (url) => call('browserRemoteTabOpen', [url]),
     remoteBrowserCloseTab: (id) => call('browserRemoteTabClose', [id]),
     onRemoteBrowserTabs: (listener) => listenOn(ctx.remoteBrowserTabListeners, listener),
+    // What the PC recorded, never `preview`: a remote read makes the PC request nothing.
+    browserPageIdentity: (url) => call('browserPageIdentity', [url]),
+    onBrowserPageIdentityChanged: (listener) => listenOn(ctx.browserPageIdentityListeners, listener),
     browserHistorySearch: (query) => call('browserHistorySearch', [query]),
     browserCredentialSuggestions: (sessionId) => call('browserCredentialSuggestions', [sessionId]),
     browserCredentialFill: (sessionId, credentialId) => call('browserCredentialFill', [sessionId, credentialId]),

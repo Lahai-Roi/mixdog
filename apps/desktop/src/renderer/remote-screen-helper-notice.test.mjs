@@ -19,16 +19,20 @@ const memory = () => {
   return { getItem: (k) => map.get(k) ?? null, setItem: (k, v) => void map.set(k, v), map };
 };
 const panelFor = (offer) => screenHelperPanel(block({ offer }), false);
+const INSTALL = { action: 'install' };
 
-test('the notice is due once on a live view when the PC offers an install', () => {
+test('a PC without the helper makes no notice due: its install offer has no action', () => {
+  assert.equal(screenHelperNoticeDue(live, panelFor('install'), memory(), PC_A), false);
+});
+
+test('the notice is due once on a live view when the panel offers an install', () => {
   const storage = memory();
-  const panel = panelFor('install');
-  assert.equal(screenHelperNoticeDue(live, panel, storage, PC_A), true);
+  assert.equal(screenHelperNoticeDue(live, INSTALL, storage, PC_A), true);
   markScreenHelperNoticeShown(storage, PC_A);
   assert.equal(storage.map.get(`${SCREEN_HELPER_NOTICE_KEY}@${PC_A}`), '1');
-  assert.equal(screenHelperNoticeDue(live, panel, storage, PC_A), false);
+  assert.equal(screenHelperNoticeDue(live, INSTALL, storage, PC_A), false);
   // Another PC on the same origin's storage is a first open of its own.
-  assert.equal(screenHelperNoticeDue(live, panel, storage, PC_B), true);
+  assert.equal(screenHelperNoticeDue(live, INSTALL, storage, PC_B), true);
 });
 
 test('the notice is not due when installed, unsupported, updating or already blocked', () => {
@@ -36,15 +40,15 @@ test('the notice is not due when installed, unsupported, updating or already blo
   assert.equal(screenHelperNoticeDue(live, panelFor('none'), storage, PC_A), false);
   assert.equal(screenHelperNoticeDue(live, screenHelperPanel(null, false), storage, PC_A), false);
   assert.equal(screenHelperNoticeDue(live, panelFor('update'), storage, PC_A), false);
-  assert.equal(screenHelperNoticeDue(blockedView, panelFor('install'), storage, PC_A), false);
-  assert.equal(screenHelperNoticeDue({ kind: 'connecting' }, panelFor('install'), storage, PC_A), false);
+  assert.equal(screenHelperNoticeDue(blockedView, INSTALL, storage, PC_A), false);
+  assert.equal(screenHelperNoticeDue({ kind: 'connecting' }, INSTALL, storage, PC_A), false);
   assert.equal(storage.map.size, 0);
 });
 
 test('a dismissed notice stays gone, and unreadable storage never nags', () => {
   const storage = memory();
   markScreenHelperNoticeShown(storage, PC_A);
-  assert.equal(screenHelperNoticeDue(live, panelFor('install'), storage, PC_A), false);
+  assert.equal(screenHelperNoticeDue(live, INSTALL, storage, PC_A), false);
   const broken = {
     getItem() {
       throw new Error('blocked');
@@ -53,9 +57,9 @@ test('a dismissed notice stays gone, and unreadable storage never nags', () => {
       throw new Error('blocked');
     },
   };
-  assert.equal(screenHelperNoticeDue(live, panelFor('install'), broken, PC_A), false);
+  assert.equal(screenHelperNoticeDue(live, INSTALL, broken, PC_A), false);
   assert.doesNotThrow(() => markScreenHelperNoticeShown(broken, PC_A));
-  assert.equal(screenHelperNoticeDue(live, panelFor('install'), null, PC_A), false);
+  assert.equal(screenHelperNoticeDue(live, INSTALL, null, PC_A), false);
 });
 
 test("the notice's button opens the existing install sheet over the live view", () => {

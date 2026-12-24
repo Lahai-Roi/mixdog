@@ -85,6 +85,20 @@ async fn wait_acp_reconcile(core: &ComposedCore) {
         .expect("acp storage reconcile signal dropped");
 }
 
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).expect("copy dir");
+    for entry in std::fs::read_dir(from).expect("read dir to copy") {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        let kind = entry.file_type().unwrap();
+        if kind.is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else if kind.is_file() {
+            std::fs::copy(entry.path(), &target).unwrap_or_else(|e| panic!("copy {}: {e}", entry.path().display()));
+        }
+    }
+}
+
 #[test]
 fn deleting_a_session_removes_its_named_agent_files_and_keeps_another_sessions() {
     crate::compose_test_support::on_marked_runtime(async {
@@ -218,33 +232,37 @@ fn failed_or_partial_catalog_read_removes_nothing() {
         let id_owned = "12121212-1212-4121-8121-121212121212";
         let id_unowned = "34343434-3434-4343-8343-343434343434";
 
-        // Run the exact same setup twice: once with a corrupted session log (must remove nothing), and once with a
-        // readable catalog as a positive control (must remove `id_unowned` while keeping `id_owned`).
+        let seeded = tempfile::tempdir().unwrap();
+        {
+            let core = compose_core(&tokens, &seeded.path().join("data"), seeded.path(), None).await;
+            wait_acp_reconcile(&core).await;
+            let cwd = seeded.path().to_string_lossy().into_owned();
+            core.real
+                .directory
+                .create_with_id(
+                    ThreadId::from("sess_good"),
+                    json!({ "cwd": cwd, "acpSession": { "agent": "antigravity", "sessionId": id_owned } }).as_object().cloned().unwrap(),
+                    json!({}),
+                )
+                .await
+                .expect("seed good session");
+            core.real
+                .directory
+                .create_with_id(ThreadId::from("sess_broken"), json!({ "cwd": cwd }).as_object().cloned().unwrap(), json!({}))
+                .await
+                .expect("seed broken session");
+            stop_core(core).await;
+        }
+
+        // Boot twice on the same stored sessions: once with a corrupted session log (must remove nothing), and once with a
+        // readable catalog as a positive control (must remove `id_unowned` while keeping `id_owned`). Only the session logs are
+        // copied: the stopped core's client-version lookup may still be writing beside them, and with no index the boot rebuilds
+        // it from the logs, which marks `sess_broken` damaged (failing reconcile closed) when `corrupt_broken == true`.
         for corrupt_broken in [true, false] {
             let dir = tempfile::tempdir().unwrap();
             let data = dir.path().join("data");
+            copy_dir(&seeded.path().join("data").join("sessions"), &data.join("sessions"));
             let acp_data = crate::acp_tools::acp_data_dir(&data);
-
-            {
-                let core = compose_core(&tokens, &data, dir.path(), None).await;
-                wait_acp_reconcile(&core).await;
-                let cwd = dir.path().to_string_lossy().into_owned();
-                core.real
-                    .directory
-                    .create_with_id(
-                        ThreadId::from("sess_good"),
-                        json!({ "cwd": cwd, "acpSession": { "agent": "antigravity", "sessionId": id_owned } }).as_object().cloned().unwrap(),
-                        json!({}),
-                    )
-                    .await
-                    .expect("seed good session");
-                core.real
-                    .directory
-                    .create_with_id(ThreadId::from("sess_broken"), json!({ "cwd": cwd }).as_object().cloned().unwrap(), json!({}))
-                    .await
-                    .expect("seed broken session");
-                stop_core(core).await;
-            }
 
             if corrupt_broken {
                 let broken_dir = data.join("sessions").join("sess_broken");
@@ -255,11 +273,6 @@ fn failed_or_partial_catalog_read_removes_nothing() {
                     }
                 }
             }
-            // Drop the index in both cases so the next boot rebuilds from the logs: with `corrupt_broken == true`
-            // the rebuild marks `sess_broken` damaged (failing reconcile closed); with `corrupt_broken == false` the
-            // rebuild succeeds and reconcile removes `id_unowned`.
-            std::fs::remove_dir_all(data.join("index")).expect("remove index dir to force rebuild");
-
             seed_sign_in_and_staging(&acp_data);
             seed_agent_session(&acp_data, id_owned);
             seed_agent_session(&acp_data, id_unowned);
@@ -366,47 +379,11 @@ fn missing_acp_sessions_row_keeps_agent_files_and_backfill_enables_zero_log_open
     });
 }
 
+/// Exec mode never reconciles and holds the storage lock while it runs. A daemon that found the storage busy at its start
+/// reconciles once exec has ended, by the idle sweep; a daemon started then does so at its start.
 #[test]
-fn storage_busy_at_the_start_is_reconciled_by_the_idle_sweep() {
+fn exec_blocks_a_daemons_reconcile_until_it_ends_and_the_idle_sweep_or_the_next_start_runs_it() {
     use crate::session_sweep::SweepStore;
-    crate::compose_test_support::on_marked_runtime(async {
-        let tokens = mixdog_rt::testing::tokens();
-        let dir = tempfile::tempdir().unwrap();
-        let host_data = dir.path().join("host-data");
-        let host_acp_data = crate::acp_tools::acp_data_dir(&host_data);
-        let id_unowned = "45454545-4545-4454-8454-454545454545";
-
-        seed_sign_in_and_staging(&host_acp_data);
-        seed_agent_session(&host_acp_data, id_unowned);
-
-        let exec_core = compose_core(&tokens, &dir.path().join("exec-data"), &dir.path().join("exec-run"), Some(host_acp_data.clone())).await;
-        let daemon = compose_core(&tokens, &host_data, &dir.path().join("daemon"), None).await;
-        wait_acp_reconcile(&daemon).await;
-        assert_agent_session_exists(&host_acp_data, id_unowned, true);
-
-        stop_core(exec_core).await;
-        let sweep = daemon.real.sweep_store(&host_data, mixdog_rt::CancellationToken::new());
-        // A pass the catalog cannot answer whole (a loaded session's row is incomplete) leaves the reconcile owed too.
-        let open = ThreadId::from("sess_open");
-        let header = json!({ "cwd": dir.path().to_string_lossy() }).as_object().cloned().unwrap();
-        daemon.real.directory.create_with_id(open.clone(), header, json!({})).await.expect("create sess_open");
-        sweep.reap_agent_storage().await;
-        assert_agent_session_exists(&host_acp_data, id_unowned, true);
-        // A release decides at once, and a thread still finishing its start stays loaded: asked until it has left.
-        while daemon.real.directory.handle(&open).is_some() {
-            daemon.real.directory.release(&open).await;
-            tokio::task::yield_now().await;
-        }
-        daemon.real.directory.unload_settled(&open).await;
-        sweep.reap_agent_storage().await;
-        assert_agent_session_exists(&host_acp_data, id_unowned, false);
-
-        stop_core(daemon).await;
-    });
-}
-
-#[test]
-fn exec_mode_does_not_reconcile_and_blocks_concurrent_daemon_reconcile() {
     crate::compose_test_support::on_marked_runtime(async {
         let tokens = mixdog_rt::testing::tokens();
         let dir = tempfile::tempdir().unwrap();
@@ -418,20 +395,34 @@ fn exec_mode_does_not_reconcile_and_blocks_concurrent_daemon_reconcile() {
         seed_sign_in_and_staging(&host_acp_data);
         seed_agent_session(&host_acp_data, id_exec);
 
-        // 1. Exec mode borrows `host_acp_data` via `acp_data_dir: Some(...)`: it must never reconcile.
         let exec_core = compose_core(&tokens, &exec_data, &dir.path().join("exec-run"), Some(host_acp_data.clone())).await;
         wait_acp_reconcile(&exec_core).await;
         assert_agent_session_exists(&host_acp_data, id_exec, true);
         assert!(host_acp_data.join("homes/antigravity.login-99999/pending.json").exists());
 
-        // 2. While exec holds its shared OS storage lock, a host daemon starting up skips reconciling this preset.
         let daemon_while_exec = compose_core(&tokens, &host_data, &dir.path().join("daemon-1"), None).await;
         wait_acp_reconcile(&daemon_while_exec).await;
         assert_agent_session_exists(&host_acp_data, id_exec, true);
+
+        stop_core(exec_core).await;
+        let sweep = daemon_while_exec.real.sweep_store(&host_data, mixdog_rt::CancellationToken::new());
+        // A pass the catalog cannot answer whole (a loaded session's row is incomplete) leaves the reconcile owed too.
+        let open = ThreadId::from("sess_open");
+        let header = json!({ "cwd": dir.path().to_string_lossy() }).as_object().cloned().unwrap();
+        daemon_while_exec.real.directory.create_with_id(open.clone(), header, json!({})).await.expect("create sess_open");
+        sweep.reap_agent_storage().await;
+        assert_agent_session_exists(&host_acp_data, id_exec, true);
+        // A release decides at once, and a thread still finishing its start stays loaded: asked until it has left.
+        while daemon_while_exec.real.directory.handle(&open).is_some() {
+            daemon_while_exec.real.directory.release(&open).await;
+            tokio::task::yield_now().await;
+        }
+        daemon_while_exec.real.directory.unload_settled(&open).await;
+        sweep.reap_agent_storage().await;
+        assert_agent_session_exists(&host_acp_data, id_exec, false);
         stop_core(daemon_while_exec).await;
 
-        // 3. Once exec shuts down and releases its shared OS lock, the next host daemon reconcile cleans it up.
-        stop_core(exec_core).await;
+        seed_agent_session(&host_acp_data, id_exec);
         let daemon_after_exec = compose_core(&tokens, &host_data, &dir.path().join("daemon-2"), None).await;
         wait_acp_reconcile(&daemon_after_exec).await;
         assert_agent_session_exists(&host_acp_data, id_exec, false);

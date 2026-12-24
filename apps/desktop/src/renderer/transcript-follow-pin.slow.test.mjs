@@ -7,6 +7,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { build } from './test-support/cached-build.mjs';
 import { pageAssets } from './test-support/page-assets.mjs';
+import { installVirtualClock, VIRTUAL_CLOCK_ARGS } from './test-support/virtual-clock.mjs';
 import puppeteer from 'puppeteer-core';
 import { launchPuppeteerBrowser } from '../../../../src/runtime/shared/browser-launch.mjs';
 
@@ -161,10 +162,15 @@ const HARNESS = `
       state = { ...state, liveItem: { ...state.liveItem, text } };
       for (const listener of listeners) listener();
     },
-    // The reader's hand on the trackpad nudges the view up a pixel in the first frame the content has grown in from now.
-    nudgeOnGrowth() { nudgeArmed = true; },
+    // The reader's hand on the trackpad nudges the view up a pixel in the first frame the content has grown in from now;
+    // \`then\` ([action, arg]) runs right after the nudge, in that frame.
+    nudgeOnGrowth(then) {
+      nudgeArmed = true;
+      nudgeThen = then ?? null;
+    },
   };
   let nudgeArmed = false;
+  let nudgeThen = null;
   /** Frames until the view has stood still for a while, fonts loaded and laid out. */
   const settle = async () => {
     await document.fonts.ready;
@@ -203,6 +209,7 @@ const HARNESS = `
     async play(plan, count) {
       const out = [];
       nudgeArmed = false;
+      nudgeThen = null;
       let painted = sample();
       const probe = document.createElement('div');
       probe.style.cssText = 'position:fixed;left:-20px;top:0;width:1px;height:1px';
@@ -219,6 +226,7 @@ const HARNESS = `
           nudgeArmed = false;
           now.nudged = true;
           actions.wheelUp(1);
+          if (nudgeThen) actions[nudgeThen[0]](nudgeThen[1]);
         }
         const act = plan[frame];
         if (act) actions[act[0]](act[1]);
@@ -304,6 +312,7 @@ async function openPage(t) {
     const browser = await launchPuppeteerBrowser(puppeteer, {
       ...(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : { channel: 'chrome' }),
       headless: true,
+      args: VIRTUAL_CLOCK_ARGS,
     });
     return { installAssets, browser };
   })();
@@ -316,6 +325,7 @@ async function openPage(t) {
   page.on('pageerror', (error) => errors.push(error.message));
   await page.setViewport({ width: 1100, height: 700 });
   await page.setContent('<!doctype html><html><head></head><body><div id="root"></div></body></html>');
+  await installVirtualClock(page);
   await installAssets(
     page,
     '#root { position: fixed; left: 0; top: 0; width: 1100px; height: 700px; display: flex; container-type: size; }'
@@ -532,9 +542,9 @@ for (const [label, plan] of [
   ['a block', { 0: ['wheelUp', 1], 2: ['grow', 120] }],
   // The nudge, then a block grows the reply twice in the gesture's window.
   ['a block twice', { 0: ['wheelUp', 1], 2: ['grow', 120], 6: ['grow', 120] }],
-  // A list item streams in, the nudge comes in the frame its line opens, and a second item streams in while the
-  // gesture's window still runs.
-  ['streamed Markdown twice', { 0: ['say', nextItem], 1: ['nudgeOnGrowth'], 4: ['say', `${nextItem}- Checked.\n`] }],
+  // A list item streams in, the nudge comes in the frame its line opens, and a second item streams in from that frame,
+  // while the gesture's window still runs.
+  ['streamed Markdown twice', { 0: ['say', nextItem], 1: ['nudgeOnGrowth', ['say', `${nextItem}- Checked.\n`]] }],
 ]) {
   test(`a one-pixel trackpad nudge up at the end as ${label} grows the reply its last: follow holds and the view lands on the end once the gesture is over`, async (t) => {
     const { page, errors } = await followingStream(t);

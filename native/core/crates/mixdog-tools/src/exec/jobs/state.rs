@@ -313,6 +313,11 @@ impl Job {
         self.survivors && state.finished && state.cancelled && !state.confirmed
     }
 
+    /// The survivors task that took over this job's id when its command ended with processes still running.
+    pub(crate) fn survivor_successor(&self) -> Option<Arc<Job>> {
+        self.state().survivor_successor.clone()
+    }
+
     /// The result body of a survivors task read: it owns no output (its command's was delivered with the call, and its logs are not
     /// reopened). Node renders a body whenever a result object exists, and only a natural end has one (`readShellTaskOutput` with no
     /// log paths: `(no new output)`, `(no output)` for an explicit tail).
@@ -919,7 +924,7 @@ impl Job {
             out.push(format!("<output-file>{}</output-file>", escape_field(&shown_path(&self.stdout_log))));
         }
         let mut result = vec![format!(
-            "This is a check-in; the task is still running. Read its output (task read task_id: {}, or its log file) and look at its processes. If it is stuck, cancel it (task cancel) and do the work another way. If it is progressing or meant to keep running (a server, a watcher), leave it and end the turn. The next check-in comes after another {} minutes without output.",
+            "This is a check-in; the task is still running. Read its output (task read task_id: {}, or its log file) and look at its processes. If it is stuck, cancel it (task cancel) and do the work another way. If it is progressing, leave it and end the turn; the final answer goes out once the task ends. If it is meant to keep running (a server, a watcher), leave it running too, but if another session is waiting for this one's result, first send that result (session tool, action \"report\"), because nothing reaches it while this command runs; then end the turn. The next check-in comes after another {} minutes without output.",
             self.id,
             next_ms / 60_000
         )];

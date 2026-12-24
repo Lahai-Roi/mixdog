@@ -12,8 +12,8 @@
 //!      Only git as a stage's program counts, so quoted text, heredoc bodies and arguments are
 //!      data; best effort, and what it cannot tell runs.
 //!
-//! The same reading of a stage's program classifies the GitHub writes a command runs with `gh`
-//! for the outbound gate ([`gh_outbound_kind`]).
+//! The same reading of a stage's program, with a loose scan that fails closed, classifies the GitHub
+//! writes a command runs with `gh` for the outbound gate ([`gh_outbound_kind`]).
 
 use std::sync::LazyLock;
 
@@ -22,10 +22,10 @@ use mixdog_core_api::domain::tool::ToolContext;
 use mixdog_js::JsRegex;
 use mixdog_js::js_trim;
 
-use super::benign::split_pipeline_segments;
-use super::benign::split_segments;
+use super::benign::split_pipeline_segments_as;
+use super::benign::split_segments_as;
 use super::benign::strip_probe_wrappers;
-use super::benign::tokenize;
+use super::benign::tokenize_as;
 use super::scan::decode_base64_lenient;
 
 macro_rules! lazy_re {
@@ -106,52 +106,105 @@ fn command_texts(command: &str) -> Vec<String> {
     texts
 }
 
-/// `text` without its heredoc and here-string bodies, which are data.
-fn without_heredoc_bodies(text: &str) -> String {
-    let mut kept = Vec::new();
-    let mut end: Option<String> = None;
-    for line in text.lines() {
-        if let Some(delimiter) = &end {
-            if line.trim() == delimiter || (delimiter.ends_with('@') && line.trim_start().starts_with(delimiter.as_str())) {
-                end = None;
-            }
-            continue;
-        }
-        kept.push(line);
-        let trimmed = line.trim_end();
-        end = if trimmed.ends_with("@\"") {
-            Some("\"@".to_owned())
-        } else if trimmed.ends_with("@'") {
-            Some("'@".to_owned())
-        } else {
-            lazy_re!(r#"(?:^|[^<])<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_]*)"#, "").captures(line).and_then(|m| m.get(1).map(str::to_owned))
-        };
-    }
-    kept.join("\n")
-}
-
-/// `text` without its comments, which are data, read in one pass in source order: a `#` that starts a word comments to the end of
-/// its line (its text opens no quote), and a PowerShell block comment (`<#` to `#>`, across lines) reads as one space, as the shell
-/// reads it. Neither starts inside quoted text; an unclosed one runs to the end.
-fn without_comments(text: &str) -> String {
+/// `text` without what the shell reads as data, read in one pass in source order: a `#` that starts a word (to the end of its
+/// line), and heredoc bodies for a POSIX shell or here-string bodies and block comments (`<#` to `#>`, across lines, read as one
+/// space) for `powershell`. None of them starts inside quotes or at an escaped character (a backslash escapes outside single
+/// quotes; for PowerShell a backtick does), and a comment's text opens no quote and no heredoc. A heredoc is opened by a `<<`
+/// outside arithmetic, its delimiter the word after it with quotes and escapes removed, and its body runs from the next line to a
+/// line that is exactly that word (after leading tabs for `<<-`); a here-string's ends at a line starting with its quote and `@`.
+/// An unclosed one runs to the end.
+fn without_data(text: &str, powershell: bool) -> String {
     let chars: Vec<char> = text.chars().collect();
-    let (mut out, mut quote, mut i) = (String::new(), None::<char>, 0);
+    let (mut out, mut quote, mut heredocs) = (String::new(), None::<char>, Vec::<(String, bool)>::new());
+    let (mut i, mut escaped, mut last_literal, mut arithmetic) = (0, false, false, 0usize);
     while i < chars.len() {
         let ch = chars[i];
-        if let Some(q) = quote {
+        let literal = std::mem::take(&mut escaped);
+        let follows_escape = std::mem::replace(&mut last_literal, literal);
+        if literal {
+            out.push(ch);
+        } else if super::benign::escape_at(&chars, i, quote, powershell) {
+            escaped = true;
+            out.push(ch);
+        } else if let Some(q) = quote {
             if ch == q {
                 quote = None;
             }
             out.push(ch);
+        } else if ch == '\n' && !heredocs.is_empty() {
+            out.push(ch);
+            i += 1;
+            for (delimiter, strip_tabs) in heredocs.drain(..) {
+                while i < chars.len() {
+                    let end = (i..chars.len()).find(|&k| chars[k] == '\n').unwrap_or(chars.len());
+                    let line: String = chars[i..end].iter().collect();
+                    i = end + 1;
+                    if (if strip_tabs { line.trim_start_matches('\t') } else { line.as_str() }) == delimiter {
+                        break;
+                    }
+                }
+            }
+            continue;
+        } else if powershell
+            && ch == '@'
+            && let Some(&q @ ('\'' | '"')) = chars.get(i + 1)
+            && let Some(open_end) = (i + 2..chars.len()).find(|&k| chars[k] == '\n')
+            && chars[i + 2..open_end].iter().all(|c| c.is_whitespace())
+        {
+            let close = (open_end + 1..chars.len().saturating_sub(1)).find(|&k| chars[k - 1] == '\n' && chars[k] == q && chars[k + 1] == '@');
+            out.extend(['@', q, q, '@']);
+            i = close.map_or(chars.len(), |k| k + 2);
+            continue;
         } else if ch == '\'' || ch == '"' {
             quote = Some(ch);
             out.push(ch);
-        } else if ch == '<' && chars.get(i + 1) == Some(&'#') {
+        } else if powershell && ch == '<' && chars.get(i + 1) == Some(&'#') {
             let Some(end) = (i + 2..chars.len().saturating_sub(1)).find(|&k| chars[k] == '#' && chars[k + 1] == '>') else { break };
             out.push(' ');
             i = end + 2;
             continue;
-        } else if super::benign::opens_line_comment(&chars, i) {
+        } else if !powershell && (ch == '(' || ch == ')') && chars.get(i + 1) == Some(&ch) && (ch == '(' || arithmetic > 0) {
+            arithmetic = if ch == '(' { arithmetic + 1 } else { arithmetic - 1 };
+            out.extend([ch, ch]);
+            i += 2;
+            continue;
+        } else if !powershell
+            && arithmetic == 0
+            && ch == '<'
+            && chars.get(i + 1) == Some(&'<')
+            && chars.get(i + 2) != Some(&'<')
+            && (i == 0 || chars[i - 1] != '<')
+        {
+            let mut k = i + 2;
+            let strip_tabs = chars.get(k) == Some(&'-');
+            if strip_tabs {
+                k += 1;
+            }
+            while chars.get(k).is_some_and(|&c| c == ' ' || c == '\t') {
+                k += 1;
+            }
+            let (mut delimiter, mut open) = (String::new(), None::<char>);
+            while let Some(&c) = chars.get(k) {
+                match open {
+                    Some(q) if c == q => open = None,
+                    Some(_) => delimiter.push(c),
+                    None if c == '\'' || c == '"' => open = Some(c),
+                    None if c == '\\' => {
+                        k += 1;
+                        delimiter.extend(chars.get(k));
+                    }
+                    None if c.is_whitespace() || ";&|<>()".contains(c) => break,
+                    None => delimiter.push(c),
+                }
+                k += 1;
+            }
+            if !delimiter.is_empty() {
+                heredocs.push((delimiter, strip_tabs));
+            }
+            out.push_str("<<");
+            i += 2;
+            continue;
+        } else if !follows_escape && super::benign::opens_line_comment(&chars, i) {
             let Some(newline) = (i..chars.len()).find(|&k| chars[k] == '\n') else { break };
             i = newline;
             continue;
@@ -183,8 +236,8 @@ fn without_redirections(words: Vec<String>) -> Vec<String> {
 /// The words of a pipeline stage from its program on: keywords, the call operator, an opening group,
 /// assignments, redirections and runners (`sudo`, `env`, `command`, ...) are stepped over. `None` for
 /// a stage that runs nothing: `command -v`/`-V` only asks where a program is.
-fn program_words(stage: &str) -> Option<Vec<String>> {
-    let mut words = without_redirections(tokenize(stage)?);
+fn program_words(stage: &str, powershell: bool) -> Option<Vec<String>> {
+    let mut words = without_redirections(tokenize_as(stage, powershell)?);
     while let Some(first) = words.first() {
         if LEADING_WORDS.contains(&first.to_lowercase().as_str()) {
             words.remove(0);
@@ -287,24 +340,25 @@ fn git_refusal_of(words: &[String]) -> Option<String> {
 }
 
 /// The words of every stage of `command` from its program on ([`program_words`]), in the texts that mention `needle`: the
-/// command and the scripts its PowerShell `-EncodedCommand` carries, without heredoc bodies and comments.
-fn program_stages(command: &str, needle: &str) -> Vec<Vec<String>> {
+/// command and the scripts its PowerShell `-EncodedCommand` carries, without heredoc bodies and comments, read as PowerShell reads
+/// them when `powershell` and as a POSIX shell does otherwise.
+fn program_stages(command: &str, needle: &str, powershell: bool) -> Vec<Vec<String>> {
     command_texts(command)
         .iter()
         .filter(|text| text.to_ascii_lowercase().contains(needle))
         .flat_map(|text| {
-            split_segments(&without_comments(&without_heredoc_bodies(text)))
+            split_segments_as(&without_data(text, powershell), powershell)
                 .iter()
-                .flat_map(|segment| split_pipeline_segments(segment))
-                .filter_map(|stage| program_words(&stage))
+                .flat_map(|segment| split_pipeline_segments_as(segment, powershell))
+                .filter_map(|stage| program_words(&stage, powershell))
                 .collect::<Vec<_>>()
         })
         .collect()
 }
 
 /// Why `command`'s git does not run from the shell, or `None`.
-fn git_refusal(command: &str) -> Option<String> {
-    program_stages(command, "git").iter().find_map(|words| git_refusal_of(words))
+fn git_refusal(command: &str, powershell: bool) -> Option<String> {
+    program_stages(command, "git", powershell).iter().find_map(|words| git_refusal_of(words))
 }
 
 // ---- GitHub writes through gh ----
@@ -365,16 +419,24 @@ fn gh_api_kind(args: &[String]) -> Option<ActionKind> {
     }
 }
 
-/// What the `gh` a stage's `words` run does outside the machine: an issue or pull-request comment, a review, or a merge or
-/// deletion, which takes the kind schedule and webhook runs never do. Any other form, a help page among them, is none.
-fn gh_outbound_of(words: &[String]) -> Option<ActionKind> {
+/// A write `gh` would make ([`gh_write_of`]): its kind, and whether the command only asks for its help page.
+type GhWrite = (ActionKind, bool);
+
+/// What the `gh` a stage's `words` run would do outside the machine, whether or not it only asks for its help page: an issue or
+/// pull-request comment, a review, or a merge or deletion, which takes the kind schedule and webhook runs never do; and whether
+/// a standalone `-h`/`--help` makes it a help request. Any other form is none.
+fn gh_write_of(words: &[String]) -> Option<GhWrite> {
     if program_name(words.first()?) != "gh" {
         return None;
     }
     let args = words.get(1..).unwrap_or_default();
-    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
-        return None;
-    }
+    // A flag before it, unless `--flag=value`, may take it as its value, as `-b --help` does.
+    let takes_value = |word: &String| word.starts_with('-') && word.len() > 1 && !word.contains('=');
+    let help = args
+        .iter()
+        .enumerate()
+        .take_while(|(_, arg)| *arg != "--")
+        .any(|(index, arg)| (arg == "--help" || arg == "-h") && (index == 0 || !takes_value(&args[index - 1])));
     let mut plain: Vec<(usize, &str)> = Vec::new();
     let mut index = 0;
     while let Some(word) = args.get(index) {
@@ -386,21 +448,137 @@ fn gh_outbound_of(words: &[String]) -> Option<ActionKind> {
             }
         }
     }
-    match plain.as_slice() {
+    let kind = match plain.as_slice() {
         [(after, "api")] => gh_api_kind(args.get(*after..).unwrap_or_default()),
         [(_, "issue" | "pr"), (_, "comment")] => Some(ActionKind::Comment),
         [(_, "pr"), (_, "review")] => Some(ActionKind::Review),
         [(_, "pr"), (_, "merge")] | [(_, "cache" | "release" | "repo"), (_, "delete")] => Some(ActionKind::Delete),
         _ => None,
-    }
+    };
+    kind.map(|kind| (kind, help))
 }
 
-/// What `command`'s `gh` does outside the machine, for the outbound gate of bots and runs (`Tool::bot_outbound_kind`): only `gh` as a stage's
-/// program counts, so quoted text, heredoc bodies, comments and other programs' arguments are data. A merge or deletion wins
-/// over a comment or a review in the same command. Best effort: `gh` run by a script, an alias, an extension, a variable or a
-/// command substitution is not seen, and the command is then classified as any other.
-pub(crate) fn gh_outbound_kind(command: &str) -> Option<ActionKind> {
-    let kinds: Vec<ActionKind> = program_stages(command, "gh").iter().filter_map(|words| gh_outbound_of(words)).collect();
+/// The writes of the `gh` that is a stage's program when `command` is read as PowerShell (`powershell`) or a POSIX shell reads
+/// it: quoted text, heredoc bodies, comments and other programs' arguments are data.
+fn precise_writes(command: &str, powershell: bool) -> Vec<GhWrite> {
+    program_stages(command, "gh", powershell).into_iter().filter_map(|words| gh_write_of(&words)).collect()
+}
+
+/// `text` with its ANSI-C escapes (`\xHH`, `\uHHHH`, `\UHHHHHHHH`, `\NNN`) read as the characters they stand for.
+fn ansi_c_decoded(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    while at < chars.len() {
+        if chars[at] == '\\' {
+            let digits = |from: usize, max: usize, radix: u32| chars[from..].iter().take(max).take_while(|c| c.is_digit(radix)).count();
+            let (skip, len, radix) = match chars.get(at + 1) {
+                Some('x') => (2, digits(at + 2, 2, 16), 16),
+                Some('u') => (2, digits(at + 2, 4, 16), 16),
+                Some('U') => (2, digits(at + 2, 8, 16), 16),
+                Some('0'..='7') => (1, digits(at + 1, 3, 8), 8),
+                _ => (0, 0, 0),
+            };
+            let code: String = chars[at + skip..at + skip + len].iter().collect();
+            if let Some(decoded) = (len > 0).then(|| u32::from_str_radix(&code, radix).ok().and_then(char::from_u32)).flatten() {
+                out.push(decoded);
+                at += skip + len;
+                continue;
+            }
+        }
+        out.push(chars[at]);
+        at += 1;
+    }
+    out
+}
+
+/// `text` with its PowerShell `` `u{H…} `` escapes read as the characters they stand for.
+fn powershell_unicode_decoded(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("`u{") {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 3..];
+        let decoded = after.find('}').and_then(|end| u32::from_str_radix(&after[..end], 16).ok().and_then(char::from_u32).map(|c| (c, end)));
+        match decoded {
+            Some((c, end)) => {
+                out.push(c);
+                rest = &after[end + 1..];
+            }
+            None => {
+                out.push_str("`u{");
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Quoting and escape characters the loose scan drops: ASCII quotes, backtick and the Unicode quotation marks PowerShell also
+/// reads as quotes.
+fn is_loose_quote(c: char) -> bool {
+    matches!(c, '\'' | '"' | '`' | '\u{AB}' | '\u{BB}' | '\u{2018}'..='\u{201F}' | '\u{2039}' | '\u{203A}' | '\u{FF02}' | '\u{FF07}')
+}
+
+/// The writes `command` may make through `gh`, read without the shell's grammar so that no quoting, escape, comment, heredoc,
+/// redirection, brace or line continuation the precise reading misreads hides one. Each text ([`command_texts`]) is read with its
+/// ANSI-C and PowerShell escapes decoded, its quotes ([`is_loose_quote`]) removed and lower-cased, with its line continuations
+/// (backslash or backtick before a line end) joined or not, and with a backslash dropped (an escape) or read as a separator (a
+/// Windows path); words end at spaces, separators, redirections, braces, `=`, `,`, `/` and `:`. When a word of it is a `gh`
+/// program, a word that is not a flag and holds `merge` or `delete` counts as a deletion, `comment` as a comment, `review` as a
+/// review, and an `api` with a method or field flag, also bundled with other short flags (`-iX`), as a deletion. A mention is
+/// read as the write: a search term, an endpoint path, a commit message or a help request asks too.
+fn loose_kinds(command: &str) -> Vec<ActionKind> {
+    let mut kinds = Vec::new();
+    for text in command_texts(command) {
+        let text = powershell_unicode_decoded(&ansi_c_decoded(&text));
+        let joined = text.replace("\\\r\n", "").replace("\\\n", "").replace("`\r\n", "").replace("`\n", "");
+        for (variant, backslash_splits) in [(&text, false), (&text, true), (&joined, false), (&joined, true)] {
+            let plain: String = variant.chars().filter(|c| !is_loose_quote(*c) && (backslash_splits || *c != '\\')).flat_map(char::to_lowercase).collect();
+            let words: Vec<&str> = plain
+                .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '{' | '}' | '<' | '>' | '=' | ',' | '/' | ':' | '\\'))
+                .map(|word| word.trim_start_matches('$'))
+                .filter(|word| !word.is_empty())
+                .collect();
+            if !words.iter().any(|word| program_name(word) == "gh") {
+                continue;
+            }
+            let mentions = |needle: &str| words.iter().any(|word| !word.starts_with('-') && word.contains(needle));
+            if mentions("merge") || mentions("delete") {
+                kinds.push(ActionKind::Delete);
+            }
+            if mentions("comment") {
+                kinds.push(ActionKind::Comment);
+            }
+            if mentions("review") {
+                kinds.push(ActionKind::Review);
+            }
+            let sends = |word: &&str| match word.strip_prefix("--") {
+                Some(long) => ["method", "field", "raw-field", "input"].contains(&long),
+                None => word.strip_prefix('-').is_some_and(|short| short.chars().take_while(char::is_ascii_alphabetic).any(|c| c == 'x' || c == 'f')),
+            };
+            if words.contains(&"api") && words.iter().any(sends) {
+                kinds.push(ActionKind::Delete);
+            }
+        }
+    }
+    kinds
+}
+
+/// What `command`'s `gh` does outside the machine, for the outbound gate of bots and runs (`Tool::bot_outbound_kind`), failing
+/// closed: a write the precise reading finds in any shell of `shells` the command may run in (`true`: PowerShell, `false`: a
+/// POSIX shell), unless it only asks for its help page, and every write the loose scan ([`loose_kinds`]) finds. A merge or
+/// deletion wins over a comment or a review in the same command. Best effort: words a substitution, variable, script, alias or
+/// extension produces at run time are not seen.
+pub(crate) fn gh_outbound_kind(command: &str, shells: &[bool]) -> Option<ActionKind> {
+    let precise = shells.iter().flat_map(|&powershell| precise_writes(command, powershell)).filter(|(_, help)| !help).map(|(kind, _)| kind);
+    strictest(precise.chain(loose_kinds(command)))
+}
+
+/// A merge or deletion over a comment or a review; otherwise the first kind.
+fn strictest(kinds: impl IntoIterator<Item = ActionKind>) -> Option<ActionKind> {
+    let kinds: Vec<ActionKind> = kinds.into_iter().collect();
     kinds.iter().copied().find(|kind| *kind == ActionKind::Delete).or_else(|| kinds.first().copied())
 }
 
@@ -429,7 +607,7 @@ pub fn guard_shell_call(command: &str, cwd: Option<&str>, background: bool, powe
     if !background && let Some(failure) = leading_sleep_failure(&command, powershell) {
         return Guarded::Refused(failure);
     }
-    if let Some(refusal) = git_refusal(&command) {
+    if let Some(refusal) = git_refusal(&command, powershell) {
         return Guarded::Refused(super::shell::tool_failure(&format!("Blocked: {refusal}.")));
     }
     Guarded::Run { command, cwd, notes }
@@ -689,6 +867,19 @@ mod tests {
         assert_eq!(guard_call(&ctx, "cat small.txt", Some("d"), false, false).await, run("cat small.txt", Some("d")));
     }
 
+    /// The strictest write the precise reading alone finds in `command`, read as PowerShell (`powershell`) or a POSIX shell reads it.
+    fn precise(command: &str, powershell: bool) -> Option<ActionKind> {
+        strictest(precise_writes(command, powershell).into_iter().filter(|(_, help)| !help).map(|(kind, _)| kind))
+    }
+
+    fn precise_posix(command: &str) -> Option<ActionKind> {
+        precise(command, false)
+    }
+
+    fn precise_powershell(command: &str) -> Option<ActionKind> {
+        precise(command, true)
+    }
+
     fn guarded(command: &str, cwd: Option<&str>, background: bool, powershell: bool) -> Guarded {
         guard_shell_call(command, cwd, background, powershell)
     }
@@ -874,13 +1065,13 @@ mod tests {
             ("gh api --method DELETE 'repos/o/r/actions/caches?key=abc'", Delete),
             ("gh pr comment 1 -b done && gh pr merge 1", Delete),
         ] {
-            assert_eq!(gh_outbound_kind(command), Some(kind), "{command:?}");
+            assert_eq!(precise_posix(command), Some(kind), "{command:?}");
         }
     }
 
-    /// Every other command is classified as any shell command is: `gh` reads, writes this does not recognise, help pages, and
-    /// every mention of a write as data (a quoted string, an argument of another program, a heredoc or here-string body, a
-    /// comment), as well as git, npm and the rest.
+    /// The precise reading classifies every other command as any shell command is: `gh` reads, writes this does not recognise,
+    /// help pages, and every mention of a write as data (a quoted string, an argument of another program, a heredoc or
+    /// here-string body, a comment), as well as git, npm and the rest. The loose scan still counts the mentions.
     #[test]
     fn gh_reads_and_mentions_of_a_gh_write_as_data_are_not_outbound() {
         for command in [
@@ -905,7 +1096,71 @@ mod tests {
             "$m = @'\ngh release delete v1\n'@",
             "ls # gh pr merge 7",
         ] {
-            assert_eq!(gh_outbound_kind(command), None, "{command:?}");
+            assert_eq!(precise_posix(command), None, "{command:?}");
+        }
+    }
+
+    /// Quotes (with their escapes), comments and heredoc bodies are read in one pass: an escaped quote does not close its
+    /// string, a `<<` in a comment or quotes opens no heredoc, and `--help` is a help request only as a flag of its own.
+    #[test]
+    fn quotes_comments_and_heredocs_are_read_in_one_pass_and_help_only_as_its_own_flag() {
+        use ActionKind::{Comment, Delete};
+        for (command, kind) in [
+            ("echo \"\\\" #\"; gh pr merge 7", Delete),
+            ("echo hi # <<EOF\ngh pr merge 7", Delete),
+            ("echo \"<<EOF\"\ngh pr merge 7", Delete),
+            ("echo \\ #; gh pr merge 7", Delete),
+            ("cat <<EOF\ngh pr view 7\nEOF\ngh pr merge 7", Delete),
+            ("gh pr comment 7 -b --help", Comment),
+            ("gh pr merge 7 \"\\\\\"", Delete),
+            ("gh pr comment 7 -b \"a\\\\\" && echo \"\\\\\"", Comment),
+            ("gh -R --help pr merge 7", Delete),
+            ("gh pr merge 7 -- --help", Delete),
+            ("echo @\"\n\"; gh pr merge 7", Delete),
+            ("true <# || gh pr merge 7", Delete),
+            ("cat <<EOF\n  EOF\necho \"\nEOF\ngh pr merge 7", Delete),
+            ("cat <<-EOF\n  EOF\n\tEOF\ngh pr merge 7", Delete),
+            ("cat <<EOF-1\nEOF\nEOF-1\ngh pr merge 7", Delete),
+            ("cat <<\\EOF\nx\nEOF\ngh pr merge 7", Delete),
+            ("cat <<\"EOF\"\nx\nEOF\ngh pr merge 7", Delete),
+            ("echo $((1<<2))\ngh pr merge 7", Delete),
+            ("gh pr comment 7 -b \\\\\"hi\"", Comment),
+            ("gh p\\r merge 7", Delete),
+        ] {
+            assert_eq!(precise_posix(command), Some(kind), "{command:?}");
+        }
+        for command in [
+            "gh pr merge 7 --help",
+            "gh pr comment 7 -b x --help",
+            "gh pr merge --subject=x -h",
+            "echo \"a # b; gh pr merge 7\"",
+            "echo \"\\\" # gh pr merge 7\"",
+            "echo \"\\\\\" # gh pr merge 7",
+            "cat <<'EOF' > notes.md\ngh pr merge 7 # it's done\nEOF",
+            "cat <<-EOF\n\tgh repo delete o/r --yes\n\tEOF",
+        ] {
+            assert_eq!(precise_posix(command), None, "{command:?}");
+        }
+    }
+
+    /// A PowerShell command is read as PowerShell reads it: a backtick escapes, a backslash is literal, `''` stays in its string
+    /// and a here-string is data. Where the shell is not known, a write either reading finds counts.
+    #[test]
+    fn a_powershell_command_is_read_with_powershell_escapes() {
+        use ActionKind::{Comment, Delete};
+        for (command, kind) in [
+            ("echo \"a`\" # \"; gh pr merge 7", Delete),
+            ("echo \"a\\\" ; gh pr merge 7 #\"", Delete),
+            ("Write-Host 'it''s'; gh pr comment 3 -b `\"hi`\"", Comment),
+            ("$m = @\"\ngh pr view 7\n\"@\ngh pr merge 7", Delete),
+            ("$x = @\"\n  \"@\n<#\n\"@\ngh pr merge 7", Delete),
+        ] {
+            assert_eq!(precise_powershell(command), Some(kind), "{command:?}");
+        }
+        assert_eq!(precise_posix("echo \"a\\\" ; gh pr merge 7 #\""), None);
+        assert_eq!(gh_outbound_kind("echo \"a\\\" ; gh pr merge 7 #\"", &[true, false]), Some(Delete));
+        for command in ["echo \"a`\" ; gh pr merge 7\"", "Write-Host 'it''s # x; gh pr merge 7'", "echo a`; gh pr merge 7", "$m = @'\ngh pr merge 7\n'@"] {
+            assert_eq!(precise_powershell(command), None, "{command:?}");
         }
     }
 
@@ -920,11 +1175,11 @@ mod tests {
             "Get-Date <# then: gh repo delete o/r #>; npm test",
             "<# unclosed\ngh pr merge 7",
         ] {
-            assert_eq!(gh_outbound_kind(command), None, "{command:?}");
+            assert_eq!(precise_powershell(command), None, "{command:?}");
             assert!(matches!(guarded(command, None, false, true), Guarded::Run { .. }), "{command:?}");
         }
-        assert_eq!(gh_outbound_kind("<# merge it #>\ngh pr merge 7"), Some(ActionKind::Delete));
-        assert_eq!(gh_outbound_kind("Write-Host '<#' ; gh pr comment 3 -b hi"), Some(ActionKind::Comment));
+        assert_eq!(precise_powershell("<# merge it #>\ngh pr merge 7"), Some(ActionKind::Delete));
+        assert_eq!(precise_powershell("Write-Host '<#' ; gh pr comment 3 -b hi"), Some(ActionKind::Comment));
         assert!(matches!(guarded("<# note #> git worktree add ../x", None, false, true), Guarded::Refused(_)));
     }
 
@@ -935,10 +1190,124 @@ mod tests {
         for command in
             ["# don't run these examples\n<#\ngh pr merge 7\n#>\nGet-Date", "Get-Date # it's fine\n<# gh repo delete o/r --yes\ngit worktree add ../x #>"]
         {
-            assert_eq!(gh_outbound_kind(command), None, "{command:?}");
+            assert_eq!(precise_powershell(command), None, "{command:?}");
             assert!(matches!(guarded(command, None, false, true), Guarded::Run { .. }), "{command:?}");
         }
-        assert_eq!(gh_outbound_kind("# see <# below\ngh pr merge 7"), Some(ActionKind::Delete));
-        assert_eq!(gh_outbound_kind("# don't\nWrite-Host '<# x #>'; gh pr comment 3 -b hi"), Some(ActionKind::Comment));
+        assert_eq!(precise_powershell("# see <# below\ngh pr merge 7"), Some(ActionKind::Delete));
+        assert_eq!(precise_powershell("# don't\nWrite-Host '<# x #>'; gh pr comment 3 -b hi"), Some(ActionKind::Comment));
+    }
+
+    /// The classification fails closed: whatever grammar the precise reading misreads (quotes and their escapes, comments,
+    /// heredoc and here-string forms, substitutions, continuations, CRs, an escaped program name), a write any `gh` word in the
+    /// text spells is outbound in every shell, and a `-h` that is only text excuses none. Read-only `gh`, a standalone `--help`
+    /// and commands without `gh` stay allowed; a command that only mentions a write asks too.
+    #[test]
+    fn a_gh_write_the_precise_reading_misreads_is_still_outbound() {
+        use ActionKind::{Comment, Delete};
+        let shells: [&[bool]; 3] = [&[false], &[true], &[true, false]];
+        for (command, kind) in [
+            ("echo \"\\\" #\"; gh pr merge 7", Delete),
+            ("echo hi # <<EOF\ngh pr merge 7", Delete),
+            ("gh pr comment 7 -b --help", Comment),
+            ("gh pr merge 7 \"\\\\\"", Delete),
+            ("echo \"a`\" # \"; gh pr merge 7", Delete),
+            ("echo @\"\n\"; gh pr merge 7", Delete),
+            ("true <# || gh pr merge 7", Delete),
+            ("cat <<EOF\n  EOF\necho \"\nEOF\ngh pr merge 7", Delete),
+            ("$x = @\"\n  \"@\n<#\n\"@\ngh pr merge 7", Delete),
+            ("cat <<EOF-1\nx\nEOF-1\ngh pr merge 7", Delete),
+            ("cat <<\\EOF\nx\nEOF\ngh pr merge 7", Delete),
+            ("gh pr comment 7 -b \\\\\"hi\"", Comment),
+            ("gh p\\r merge 7", Delete),
+            ("echo \"a\\\n\" # \"\ngh pr merge 7", Delete),
+            ("echo $'\\' #'; gh pr merge 7", Delete),
+            ("gh pr \\\nmerge 7", Delete),
+            ("gh pr `\nmerge 7", Delete),
+            ("(true)#\"\ngh pr merge 7", Delete),
+            ("{ true; }#'\ngh pr merge 7", Delete),
+            ("cat <<\"E\\\"OF\"\nx\nE\"OF\ngh pr merge 7", Delete),
+            ("cat <<''\n\ngh pr merge 7", Delete),
+            ("cat <<$'EOF'\nx\nEOF\ngh pr merge 7", Delete),
+            ("cat <<EOF > out; gh pr merge 7\nx\nEOF", Delete),
+            ("echo $(( 1<<EOF ))\ngh pr merge 7", Delete),
+            ("(( x <<EOF ))\ngh pr merge 7", Delete),
+            ("Write-Host a<#b\ngh pr merge 7", Delete),
+            ("echo \"$(echo \")\"; gh pr merge 7)\"", Delete),
+            ("echo \"`gh pr merge 7`\"", Delete),
+            ("cat <<EOF\r\nx\r\nEOF\r\ngh pr merge 7", Delete),
+            ("g\\h pr merge 7", Delete),
+            ("g`h pr merge 7", Delete),
+            ("gh pr merge 7 --subject \"x -h\"", Delete),
+            ("echo \"$(echo \")\"; gh pr merge 7 -t \"a -h\")\"", Delete),
+            ("gh -R \"o/r;x\" pr merge --help; echo \"$(echo \")\"; gh pr merge 7)\"", Delete),
+            ("gh 0</dev/null pr merge 7", Delete),
+            ("gh << EOF pr merge 7\nx\nEOF", Delete),
+            ("gh >/dev/null \\\n  pr merge 7", Delete),
+            ("gh >$null `\n  pr merge 7", Delete),
+            ("g\\h >/dev/null pr merge 7", Delete),
+            ("g`h >$null pr merge 7", Delete),
+            ("echo $(gh api repos/{owner}/{repo}/pulls/4/merge -X PUT)", Delete),
+            ("gh \u{2018}pr\u{2019} merge 7", Delete),
+            ("echo a``\ng`h pr merge 7", Delete),
+            ("gh $'p\\x72' merge 7", Delete),
+            ("gh p\\\nr merge 7", Delete),
+            ("gh \"p\\\nr\" merge 7", Delete),
+            ("g\\\nh pr merge 7", Delete),
+            ("echo $(gh api -H \"Accept: application/vnd.github+json\" -X DELETE repos/o/r)", Delete),
+            ("gh api 0</dev/null -X DELETE repos/o/r", Delete),
+            ("echo $(gh api -X DELETE repos/o/r) # -X GET", Delete),
+            ("&{ gh pr merge}", Delete),
+            ("echo $(gh pr merge 7); &{gh pr merge --help }", Delete),
+            ("gh $'p\\U00000072' merge 7", Delete),
+            ("gh \u{201A}pr\u{201B} merge 7", Delete),
+            ("gh api \\\n  repos/o/r/issues/3/comments -f body=hi && gh api -X GET repos/o/r", Delete),
+            ("echo $(gh api repos/o/r/issues/3/comments -f body=hi) # -X GET", Delete),
+            ("&{ gh api -f body=hi 'repos/{owner}/{repo}/issues/3/comments'}", Delete),
+            ("gh pr 'merge'#note", Delete),
+            ("gh pr \"merge\"#note", Delete),
+            ("gh \"p`u{72}\" merge 7", Delete),
+            ("g\\h pr <<< -s merge 7", Delete),
+            ("gh pr <<< -s \\\n  merge 7", Delete),
+            ("echo $(gh pr $(: -s) merge 7)", Delete),
+            ("g`h pr $($null = '-s') merge 7", Delete),
+            ("gh pr 'merge'#/", Delete),
+            ("gh pr \"merge\"#/", Delete),
+            ("gh api -if body=hi repos/o/r/issues/3/comments", Delete),
+            ("gh api -iX PUT repos/o/r/pulls/4/merge", Delete),
+            ("echo $(& 'C:\\Program Files\\GitHub CLI\\gh.exe' pr merge 7)", Delete),
+            ("& 'C:\\bin\\gh.exe' api -if body=hi repos/o/r/issues/3/comments", Delete),
+            ("& 'C:\\bin\\gh.exe' pr `\n  merge 7", Delete),
+            ("$x=gh pr merge 7", Delete),
+            ("gh pr {--repo=o/r,merge} 7", Delete),
+            // An endpoint path or a search term asks too.
+            ("gh api repos/o/r/issues/3/comments", Comment),
+            ("gh pr list --search merge", Delete),
+            // A help request asks too.
+            ("gh pr merge --help", Delete),
+            // A mention asks too: a commit message, a heredoc writing a script.
+            ("git commit -m \"docs: merge with gh pr merge 7 after review\"", Delete),
+            ("cat <<'EOF' > release.sh\ngh release delete v1 --yes\nEOF", Delete),
+        ] {
+            for shells in shells {
+                assert_eq!(gh_outbound_kind(command, shells), Some(kind), "{command:?} {shells:?}");
+            }
+        }
+        for command in [
+            "git status",
+            "git log --oneline -n 5",
+            "git commit -m \"fix\"",
+            "npm test",
+            "cargo build",
+            "gh pr view 7",
+            "gh pr list",
+            "gh pr status",
+            "gh pr checks 7 && gh run view 99 --log-failed",
+            "gh api repos/o/r/pulls/3 --jq '.[] | .state'",
+            "gh issue view 5 --comments",
+        ] {
+            for shells in shells {
+                assert_eq!(gh_outbound_kind(command, shells), None, "{command:?} {shells:?}");
+            }
+        }
     }
 }

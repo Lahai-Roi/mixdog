@@ -50,6 +50,7 @@ use mixdog_store::sqlite::LineageLevel;
 use mixdog_store::sqlite::Retirement;
 use mixdog_store::sqlite::SqliteStore;
 use mixdog_store::sqlite::UnitRow;
+use mixdog_store::sqlite::rewind::MessageSpan;
 use mixdog_store::summary::CatalogHead;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -65,6 +66,7 @@ use super::seams::HeadRead;
 use super::seams::OpenedLog;
 use super::seams::RecordCodec;
 use super::seams::SessionLog;
+use super::seams::StoredMessages;
 use super::seams::StoredOp;
 use super::seams::ThreadStore;
 use super::seams::WindowRead;
@@ -1000,7 +1002,7 @@ mod projector_tests {
     }
     /// A listing of stored sessions waits for the index once for all of them: behind an index writer that answers none of
     /// their writes, it goes on at one bound, not at one bound per session.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test]
     async fn a_listing_waits_one_bound_for_all_its_sessions_writes() {
         const FIELDS: &[&str] = &["owner"];
         const SESSIONS: u32 = 10;
@@ -1020,12 +1022,18 @@ mod projector_tests {
         let store: Arc<dyn ThreadStore> = Arc::new(StoreThreads { projector: stuck, ..store });
         let rig = crate::session::testing::Rig::new();
         let directory = crate::session::SessionDirectory::new(rig.deps_on(store));
-        let started = std::time::Instant::now();
-        let listed = directory.listed_fields_of(&ids, FIELDS).await;
-        let waited = started.elapsed();
+        tokio::time::pause();
+        let _clock = crate::session::testing::HeldClock::hold();
+        let listing = directory.listed_fields_of(&ids, FIELDS);
+        tokio::pin!(listing);
+        assert!(futures::poll!(listing.as_mut()).is_pending(), "the listing did not wait for its sessions' writes");
+        tokio::time::advance(bound - std::time::Duration::from_millis(1)).await;
+        assert!(futures::poll!(listing.as_mut()).is_pending(), "the listing stopped waiting before the bound");
+        // One millisecond past the bound: a timer is due at the end of its millisecond. The clock then stands, so a second
+        // bound never passes.
+        tokio::time::advance(std::time::Duration::from_millis(2)).await;
+        let listed = crate::session::testing::awaiting(|| format!("a listing of {SESSIONS} sessions past one bound"), listing).await;
         assert_eq!(listed.len(), ids.len());
-        assert!(waited >= bound, "the listing did not wait for its sessions' writes: {waited:?}");
-        assert!(waited < bound * 3, "the listing waited a bound per session: {waited:?} for {SESSIONS} sessions at {bound:?}");
     }
     /// A listed row picked as it is parsed holds what the whole row parsed and then picked holds: the asked members, in
     /// the row's order, with their values whole; a row that is not one JSON object is no answer.
@@ -2236,18 +2244,23 @@ impl StoreThreads {
 
     /// `pick` of the folded header of a stored session's record, read without opening the thread: `threadNotFound` for an
     /// unknown or deleted one.
-    #[allow(clippy::disallowed_methods, reason = "runs inside an interactive-io lane job (lane proof argument)")]
     fn with_header<T>(
         &self,
         lane: &InLane<InteractiveIo>,
         id: &ThreadId,
         pick: impl FnOnce(&mixdog_store::schema::shared_header::SharedHeader) -> T,
     ) -> Result<T, CoreError> {
+        self.with_fold(lane, id, |fold| pick(&fold.header))
+    }
+
+    /// [`Self::with_header`] of the whole fold.
+    #[allow(clippy::disallowed_methods, reason = "runs inside an interactive-io lane job (lane proof argument)")]
+    fn with_fold<T>(&self, lane: &InLane<InteractiveIo>, id: &ThreadId, pick: impl FnOnce(&Fold) -> T) -> Result<T, CoreError> {
         let _gate = self.read_gate(id)?;
         if !self.dir(id.as_str()).is_dir() {
             return Err(Self::not_found(id));
         }
-        Ok(pick(&self.open(lane, id)?.fold.header))
+        Ok(pick(&self.open(lane, id)?.fold))
     }
 
     pub(super) async fn marked_catalog(&self) -> Result<Vec<mixdog_store::sqlite::lead::LeadRow>, String> {
@@ -3716,6 +3729,10 @@ impl ThreadStore for StoreThreads {
         self.with_header(lane, id, mixdog_store::schema::shared_header::SharedHeader::to_map)
     }
 
+    fn queued_ids(&self, lane: &InLane<InteractiveIo>, id: &ThreadId) -> Result<Vec<String>, CoreError> {
+        self.with_fold(lane, id, |fold| fold.queue.iter().map(|entry| entry.qid.clone()).collect())
+    }
+
     /// Kept by the version of the session's log (`log_epoch`), as [`StoreThreads::shape`] is: the header is folded
     /// from the session's own log alone, so the picked members hold until an operation on that log begins.
     fn read_header_fields(&self, lane: &InLane<InteractiveIo>, id: &ThreadId, fields: &'static [&'static str]) -> Result<Option<Header>, CoreError> {
@@ -3986,6 +4003,15 @@ impl ThreadStore for StoreThreads {
 
     fn undo_history(&self, lane: &InLane<InteractiveIo>, id: &ThreadId, shown: &str) -> Result<super::seams::StoredUndoRead, CoreError> {
         self.read_undo_history(lane, id, shown)
+    }
+
+    fn own_messages(&self, lane: &InLane<InteractiveIo>, id: &ThreadId, span: MessageSpan) -> Result<StoredMessages, CoreError> {
+        self.wait(lane, self.projector.caught_up_of(id.as_str()))?;
+        let _gate = self.read_gate(id)?;
+        let read = self.index.own_messages_on_lane(lane, id.as_str(), span).map_err(|e| internal("own-messages", &e))?;
+        let mut reader = log::FrameReader::default();
+        let rows = read.rows.iter().map(|row| Ok((row.ordinal, self.history_item_with(lane, id, row, &mut reader)?)));
+        Ok(StoredMessages { history_rev: read.history_rev, tail_ordinal: read.tail_ordinal, rows: rows.collect::<Result<_, CoreError>>()? })
     }
 
     fn history_tail(&self, lane: &InLane<InteractiveIo>, id: &ThreadId, want: usize) -> Result<(u64, Vec<ItemRecord>, bool), CoreError> {

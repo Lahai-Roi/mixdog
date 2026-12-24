@@ -283,6 +283,50 @@ test('installed phone boot promotes only its locale and preserves asset priority
   }
 });
 
+for (const [system, userAgent] of [
+  ['Android', 'Mozilla/5.0 (Linux; Android 15; Pixel 8; wv) AppleWebKit/537.36 Version/4.0 Chrome/131 Mobile MixdogApp/1'],
+  ['iOS', 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 MixdogApp/1'],
+]) {
+  test(`the ${system} app fetches its first screen ahead, and nothing of that shows`, () => {
+    const dom = new JSDOM(
+      `<!doctype html><html><head><meta name="viewport" content="width=device-width">
+        <template id="mixdog-first-screen">
+          <link rel="stylesheet" fetchpriority="high" href="./app.css">
+          <link rel="modulepreload" crossorigin fetchpriority="high" href="./bootstrap.js">
+          <link rel="modulepreload" crossorigin data-mixdog-locale="en" href="./en.js">
+          <link rel="modulepreload" crossorigin data-mixdog-locale="ko" href="./ko.js">
+          <link rel="preload" href="./seti.woff" as="font" crossorigin data-mixdog-surface="desktop">
+        </template>
+      </head><body><div id="root"></div></body></html>`,
+      { runScripts: 'outside-only', url: 'https://mixdog.test/d/device/' }
+    );
+    Object.defineProperty(dom.window.navigator, 'userAgent', { configurable: true, value: userAgent });
+    dom.window.matchMedia = (query) => ({ matches: false, media: query });
+    try {
+      evalBoot(dom);
+      const { document } = dom.window;
+      assert.deepEqual(
+        [...document.head.querySelectorAll('link')].map((link) => [
+          link.rel,
+          link.getAttribute('as'),
+          link.crossOrigin,
+          link.getAttribute('fetchpriority'),
+          new URL(link.href).pathname,
+        ]),
+        [
+          ['preload', 'style', 'anonymous', 'high', '/d/device/app.css'],
+          ['modulepreload', null, 'anonymous', 'high', '/d/device/bootstrap.js'],
+          ['modulepreload', null, 'anonymous', null, '/d/device/en.js'],
+        ]
+      );
+      assert.equal(document.documentElement.hasAttribute('data-mixdog-booting'), false);
+      assert.equal(document.getElementById('mixdog-boot-gate'), null);
+    } finally {
+      closeWindow(dom);
+    }
+  });
+}
+
 test('a directly connected browser tab gets the installed-app boot gate; a plain tab does not', () => {
   const gated = (marked) => {
     const dom = new JSDOM('<!doctype html><html><head></head><body><div id="root"></div></body></html>', {
@@ -355,7 +399,7 @@ test('only the Electron desktop promotes desktop-surface hints', () => {
   );
 });
 
-function bootDesktopLayout({ userAgent, platform, maxTouchPoints = 0, innerWidth, standalone = false }) {
+function bootDesktopLayout({ userAgent, platform, maxTouchPoints = 0, innerWidth, screen, standalone = false }) {
   const dom = new JSDOM(
     '<!doctype html><html><head><meta name="viewport" content="width=device-width"></head><body><div id="root"></div></body></html>',
     { runScripts: 'outside-only', url: 'https://mixdog.test/d/device/' }
@@ -365,6 +409,10 @@ function bootDesktopLayout({ userAgent, platform, maxTouchPoints = 0, innerWidth
   if (platform) define(dom.window.navigator, 'platform', platform);
   define(dom.window.navigator, 'maxTouchPoints', maxTouchPoints);
   if (innerWidth) define(dom.window, 'innerWidth', innerWidth);
+  if (screen) {
+    define(dom.window.screen, 'width', screen[0]);
+    define(dom.window.screen, 'height', screen[1]);
+  }
   dom.window.matchMedia = (query) => ({
     matches:
       (standalone && query === '(display-mode: standalone)') || (maxTouchPoints > 0 && query === '(pointer: coarse)'),
@@ -430,6 +478,60 @@ test('boot picks the tablet layout with the same classifier as the mounted app',
     }).gated,
     true
   );
+});
+
+// A foldable keeps its cover-screen `Android ... Mobile` UA after unfolding (#670).
+const FOLD_UA = 'Mozilla/5.0 (Linux; Android 14; SM-F946B) AppleWebKit/537.36 Chrome/131 Mobile Safari/537.36';
+const PHONE_UA = 'Mozilla/5.0 (Linux; Android 15; Pixel 8) AppleWebKit/537.36 Chrome/131 Mobile Safari/537.36';
+
+test('a foldable phone gets the larger layout unfolded and the phone layout folded or as a phone in landscape', () => {
+  for (const [label, userAgent, innerWidth, screen, phone] of [
+    ['cover screen', FOLD_UA, 344, [344, 882], true],
+    ['unfolded portrait', FOLD_UA, 690, [690, 829], false],
+    ['unfolded landscape', FOLD_UA, 829, [829, 690], false],
+    ['ordinary phone landscape', PHONE_UA, 915, [915, 412], true],
+  ]) {
+    const boot = bootDesktopLayout({ userAgent, platform: 'Linux armv8l', maxTouchPoints: 5, innerWidth, screen });
+    assert.equal(boot.phone, phone, label);
+  }
+});
+
+test('unfolding and folding re-evaluate the phone layout live', async () => {
+  const { dom, restore } = installTestDom(null, {
+    html: '<!doctype html><html><body></body></html>',
+    expose: ['navigator'],
+    actEnvironment: false,
+  });
+  const define = (target, key, value) => Object.defineProperty(target, key, { configurable: true, value });
+  const resize = (innerWidth, width, height) => {
+    define(dom.window, 'innerWidth', innerWidth);
+    define(dom.window.screen, 'width', width);
+    define(dom.window.screen, 'height', height);
+    window.dispatchEvent(new dom.window.Event('resize'));
+  };
+  define(dom.window.navigator, 'userAgent', FOLD_UA);
+  define(dom.window.navigator, 'platform', 'Linux armv8l');
+  define(dom.window.navigator, 'maxTouchPoints', 5);
+  define(dom.window, 'matchMedia', (query) => ({ matches: query === '(pointer: coarse)' }));
+  define(dom.window, 'requestAnimationFrame', undefined);
+  try {
+    const { installMobileSurfaceMarker, isMobileRemoteSurface } = await import(
+      `./mobile-surface.ts?fold=${Date.now()}`
+    );
+    resize(344, 344, 882);
+    const remove = installMobileSurfaceMarker();
+    const marked = () => document.documentElement.hasAttribute('data-mixdog-mobile-tabs');
+    assert.equal(isMobileRemoteSurface(), true);
+    assert.equal(marked(), true, 'cover screen: phone layout');
+    resize(690, 690, 829);
+    assert.equal(isMobileRemoteSurface(), false);
+    assert.equal(marked(), false, 'unfolded: larger layout');
+    resize(344, 344, 882);
+    assert.equal(marked(), true, 'folded again: phone layout');
+    remove();
+  } finally {
+    restore();
+  }
 });
 
 test('iOS web surfaces keep native scale through landscape rotation', async () => {

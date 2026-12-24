@@ -109,8 +109,16 @@ function responseData(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' ? (value as Record<string, unknown>) : {};
 }
 
+/** A form or its script on its way to the site; a beacon (`ping`) is none. */
+const SUBMIT_TYPES = ['document', 'xhr', 'fetch'];
+const submits = (type: unknown, method: unknown): boolean =>
+  SUBMIT_TYPES.includes(String(type).toLowerCase()) &&
+  !['GET', 'HEAD', 'OPTIONS'].includes(String(method || 'GET').toUpperCase());
+
 /** Requests whose type is remembered at once; past it the oldest is dropped. */
 const MAX_INFLIGHT_REQUEST_TYPES = 2_000;
+/** Document addresses whose request method is remembered per page. */
+const MAX_DOCUMENT_METHODS = 50;
 
 /**
  * The Network-domain resource type of each request in flight, by target
@@ -118,10 +126,15 @@ const MAX_INFLIGHT_REQUEST_TYPES = 2_000;
  * ledger is the core's (the page's Network events are forwarded, not recorded
  * here), while a paused request is still answered by this host: its intercept
  * rule is matched on the type the request's Network identity names, which
- * this keeps for exactly as long as the request is on its way.
+ * this keeps for exactly as long as the request is on its way. The method of
+ * the page's own recent documents is kept too: only it says whether a reload
+ * would send a form again.
  */
 export class InflightRequestTypes {
   readonly #types = new Map<string, string>();
+  readonly #documentMethods = new Map<string, string>();
+  /** The current document's own submits still unanswered. */
+  readonly #submits = new Set<string>();
 
   /** Follows one Network event of the page. */
   follow(method: string, params: Record<string, unknown>, sessionId?: string): void {
@@ -132,13 +145,45 @@ export class InflightRequestTypes {
       // A redirect sends the same request again: its entry moves to the newest end.
       this.#types.delete(key);
       this.#types.set(key, String(params.type || 'other').toLowerCase());
+      if (submits(params.type, responseData(params.request).method)) this.#submits.add(key);
+      else this.#submits.delete(key);
       if (this.#types.size > MAX_INFLIGHT_REQUEST_TYPES) {
         this.#types.delete(this.#types.keys().next().value as string);
       }
+      if (params.type === 'Document' && sessionId === undefined) this.#followDocument(responseData(params.request));
     } else if (method === 'Network.responseReceived') {
       if (params.type && this.#types.has(key)) this.#types.set(key, String(params.type).toLowerCase());
     } else if (method === 'Network.loadingFinished' || method === 'Network.loadingFailed') {
       this.#types.delete(key);
+      this.#submits.delete(key);
+    }
+  }
+
+  #followDocument(request: Record<string, unknown>): void {
+    const url = retainedNetworkText(withoutFragment(String(request.url || '')), LEDGER_URL_CHARS);
+    if (!url) return;
+    this.#documentMethods.delete(url);
+    this.#documentMethods.set(url, String(request.method || 'GET'));
+    if (this.#documentMethods.size > MAX_DOCUMENT_METHODS) {
+      this.#documentMethods.delete(this.#documentMethods.keys().next().value as string);
+    }
+  }
+
+  /** How the page's own document at `url` was last requested; '' when that was not seen. */
+  documentMethod(url: string): string {
+    return this.#documentMethods.get(withoutFragment(url)) ?? '';
+  }
+
+  /** Whether the page is sending a form, by navigation or by script. */
+  get submitting(): boolean {
+    return this.#submits.size > 0;
+  }
+
+  /** Nothing more is heard of these submits: a new document replaced the one
+   *  that sent them, or the target `sessionId` ended. */
+  forgetSubmits(sessionId?: string): void {
+    for (const key of this.#submits) {
+      if (sessionId === undefined || key.startsWith(scopedRequestId(sessionId, ''))) this.#submits.delete(key);
     }
   }
 
@@ -390,6 +435,11 @@ export class BrowserNetworkLedger {
 
   recentInflight(now = Date.now(), maxAgeMs = 15_000): BrowserNetworkRequest[] {
     return [...this.#inflight.values()].filter((request) => now - request.startedAt < maxAgeMs);
+  }
+
+  /** Whether the page is sending a form, by navigation or by script. */
+  submitting(): boolean {
+    return this.recentInflight().some((request) => submits(request.resourceType, request.method));
   }
 
   get pendingCount(): number {

@@ -97,19 +97,6 @@ fn is_human_authored_turn(message: &Value) -> bool {
     mixdog_store::user_message_kind::is_actual_user_instruction_message(message)
 }
 
-/// Whether `header` is still eligible for a fallback title backfill (no usable title, unlocked,
-/// and no generated title stage yet). Shared by `fallback_title_change` and `ProducerMsg::Header`
-/// so a concurrent `thread/name/set` cannot be overwritten by a turn's stale-header fallback save.
-pub fn can_apply_fallback_title(header: &Map<String, Value>) -> bool {
-    if header.get("title").is_some_and(|title| truthy(Some(title)) && is_usable_title(&mixdog_js::value_to_string(title))) {
-        return false;
-    }
-    if header.get("titleLocked") == Some(&Value::Bool(true)) || truthy(header.get("generatedTitleStage")) {
-        return false;
-    }
-    true
-}
-
 /// `backfillFallbackSessionTitle(session, [...history, this prompt])` (`precommitUserTurn`): the header change
 /// that names a titleless session from the earliest human turn in its history, else from this turn's prompt
 /// (`prompt` is `None` for a runtime-injected turn, which never names it). `None` when the session already has a
@@ -120,7 +107,7 @@ pub fn fallback_title_change(
     prompt: Option<&Value>,
     now: i64,
 ) -> Option<mixdog_store::schema::record::HeaderChange> {
-    if !can_apply_fallback_title(header) {
+    if keeps_title(header) {
         return None;
     }
     let title = history
@@ -133,6 +120,14 @@ pub fn fallback_title_change(
     set.insert("title".to_owned(), json!(title));
     set.insert("titleUpdatedAt".to_owned(), json!(now));
     Some(mixdog_store::schema::record::HeaderChange { set, unset: Vec::new(), patch: Default::default() })
+}
+
+/// The session's title is not the fallback's to set: a usable one, a locked (user-given) one, or a generated title's stage.
+pub(crate) fn keeps_title(header: &Map<String, Value>) -> bool {
+    // `isUsableTitle(session.title)`: `String(title || '')`, so a stored number is its text.
+    header.get("title").is_some_and(|title| truthy(Some(title)) && is_usable_title(&mixdog_js::value_to_string(title)))
+        || header.get("titleLocked") == Some(&Value::Bool(true))
+        || truthy(header.get("generatedTitleStage"))
 }
 
 /// Why a title could not be made.

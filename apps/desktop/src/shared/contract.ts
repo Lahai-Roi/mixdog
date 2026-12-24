@@ -75,6 +75,7 @@ import type { DesktopTerminalRunRequest } from './terminal-command';
 import type {
   DesktopVisualizeEvent,
   DesktopVisualizeTabCommand,
+  LocalPageSource,
   VisualizeCommandResult,
   VisualizeInlineContent,
   VisualizePaneSource,
@@ -113,7 +114,8 @@ import type {
   DesktopLinkedSignIn,
   DesktopVaultLogin,
   DesktopVaultLoginInput,
-  DesktopBrowserLoginStatus,
+  DesktopBrowserTakeoverOpenResult,
+  DesktopBrowserTakeoverState,
   DesktopBrowserGuestViewportChange,
   DesktopBrowserHistoryEntry,
   DesktopBrowserImportProgress,
@@ -316,11 +318,7 @@ export interface DesktopApi {
    *  `srcdoc` frame, since a browser cannot reach the host's loopback server.
    *  May include `resourceFailures` when any relative resource could not be
    *  embedded. */
-  localPageSource?(
-    projectPath: string,
-    relPath: string,
-    accessToken?: string
-  ): Promise<string | { html: string; resourceFailures?: Array<{ reference: string; reason: string }> }>;
+  localPageSource?(projectPath: string, relPath: string, accessToken?: string): Promise<string | LocalPageSource>;
   /** Settings → About: gh-CLI star state for the mixdog repo. Desktop-only;
    *  the remote shim omits both and the Star button falls back to the repo
    *  link. */
@@ -495,11 +493,14 @@ export interface DesktopApi {
    *  only when an assistant reply links it: in `sessionId`'s transcript when
    *  given, otherwise in a conversation this device currently views.
    *  On the desktop `chatLink` describes a chat link's path: a file outside
-   *  every Project is addressed in its own folder with no one-off grant. */
+   *  every Project is addressed in its own folder with no one-off grant. A
+   *  chat link to a server (`\\host\share\…`) is refused without
+   *  `allowNetwork`: the user opens it, or the conversation's own folder is
+   *  there. */
   resolveLocalPaths?(
     paths: string[],
     sessionId?: string,
-    options?: { chatLink?: boolean }
+    options?: { chatLink?: boolean; allowNetwork?: boolean }
   ): Promise<DesktopLocalPathEntry[]>;
   /** Remote surfaces only: downloads of host files to this device
    *  (shared/file-downloads.ts). Absent on the desktop app. */
@@ -826,8 +827,9 @@ export interface DesktopApi {
   subscribeState(listener: (snapshot: SessionSnapshot) => void): () => void;
   /** Fire-and-forget: the sessions this window paints right now (one active
    *  tab per pane). A completion in one of them is not notified while the
-   *  window is focused; every other session still notifies. */
-  reportScreenSessions?(sessionIds: string[]): void;
+   *  window is focused; every other session still notifies. `coveredSessionIds`
+   *  are the panes' sessions a modal or an expanded sheet covers. */
+  reportScreenSessions?(sessionIds: string[], coveredSessionIds?: string[]): void;
   /** Desktop pet (this PC's app window only): the setting, its changes from
    *  the pet's own menu, and the followed session's state for the pet. */
   getDesktopPetConfig?(): Promise<DesktopPetConfig>;
@@ -1366,11 +1368,10 @@ export interface DesktopApi {
   browserLinkedSignIns?(): Promise<DesktopLinkedSignIn[]>;
   /** Forget one linked sign-in by id. */
   browserLinkedSignInDelete?(id: string): Promise<boolean>;
-  /** A login takeover's sign-in window, bound to takeover `id` of `sessionId`
-   *  as this PC saw it: opens (or focuses) it once the agent is stopped and
-   *  resolves with how it ended. Desktop only; a phone shows the pending state. */
-  browserLoginOpen?(sessionId: string, id: string): Promise<DesktopBrowserLoginStatus>;
-  browserLoginStatus?(sessionId: string, id: string): Promise<DesktopBrowserLoginStatus>;
+  /** Shows the agent's own page of sign-in takeover `id` in this conversation's browser panel, reopening or reloading its
+   *  address when the tab is gone. */
+  browserTakeoverOpen?(sessionId: string, id: string): Promise<DesktopBrowserTakeoverOpenResult>;
+  onBrowserTakeoverState?(listener: (state: DesktopBrowserTakeoverState) => void): () => void;
   /** What the in-app browser saw of `url` (or of its site), or null.
    *  `preview`: a page card asks, so a missing thumbnail is fetched from the
    *  page's own preview and announced through onBrowserPageIdentityChanged. */

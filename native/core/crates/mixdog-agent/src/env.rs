@@ -395,6 +395,8 @@ pub enum RunEvent {
     /// the loop decides so and before any wait, replay or end of the send: closes its open segments and reasoning, none of
     /// it entering model history.
     AttemptDisplaySettled,
+    /// A cut attempt whose text is kept: the calls it was still streaming go no further, and that text is committed next.
+    AttemptCallsCut,
     /// Mid-turn assistant text surfaced before a tool card, or a kept answer.
     AssistantText {
         text: String,
@@ -609,6 +611,9 @@ pub trait RunObserver: Send + Sync {
     /// batch answers without the run the stream started for it, the batch's answer in place of what that run told. Told
     /// only for a call run again or so answered; it is no settlement to show.
     fn early_result_replaced(&self, _generation: u64, _call_id: &str, _result: Option<AgentMessage>) {}
+
+    /// The answer of a call that a message taking the turn over found running, told after the stop: the closed turn keeps it.
+    fn handed_on(&self, _answer: AgentMessage) {}
 
     /// Whether the owner offers any way to withdraw shown text. Without one, a
     /// stream cut mid-text is kept as shown and resumed, not replayed.
@@ -1368,7 +1373,7 @@ pub trait McpCatalog: Send + Sync {
     }
 }
 
-/// Todo / goal reminders around the end of a turn. State lives with the
+/// Todo / goal tracking around the end of a turn. State lives with the
 /// session (a user cycle spans several turns).
 #[async_trait]
 pub trait TurnGuards: Send + Sync {
@@ -1376,13 +1381,11 @@ pub trait TurnGuards: Send + Sync {
     fn note_user_input(&self) {}
     /// The turn now waits on the user (approval denied).
     fn note_user_wait(&self);
-    /// The model was sent the brief's start reminder (the todo list was asked for once this cycle).
-    fn note_creation_told(&self) {}
     /// The cycle state `session.todoCheck` holds now, once it exists.
     fn saved(&self) -> Option<serde_json::Value>;
-    /// Record the batch's progress and return any stale-list reminder.
-    async fn stale_reminder(&self, calls: &[ToolCall], results: &[AgentMessage]) -> Option<String>;
-    /// The reminder to send before the turn may end, if any.
+    /// A batch of tool calls ran: record what it says of the list and of a wait on the user.
+    async fn note_tool_batch(&self, _calls: &[ToolCall], _results: &[AgentMessage]) {}
+    /// What to send before the turn may end, if anything.
     async fn completion_reminder(&self, turn_limited: bool) -> Option<String>;
 }
 
@@ -1393,9 +1396,6 @@ pub struct NoGuards;
 impl TurnGuards for NoGuards {
     fn note_user_wait(&self) {}
     fn saved(&self) -> Option<serde_json::Value> {
-        None
-    }
-    async fn stale_reminder(&self, _calls: &[ToolCall], _results: &[AgentMessage]) -> Option<String> {
         None
     }
     async fn completion_reminder(&self, _turn_limited: bool) -> Option<String> {

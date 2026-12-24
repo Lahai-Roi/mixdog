@@ -64,7 +64,7 @@ fn mixdog_preset_stored_golden_rules_hash() {
     let texts = rule_texts(&LiveFiles, &plugin_root());
     let digest = Sha256::digest(texts.join("\0").as_bytes());
     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    assert_eq!(hex, "e93ac5c339e55507840776fdd8e1751dc6cc4f1dff127ba37847260808665e43", "the shipped rules changed: {:?}", texts.map(|t| t.len()));
+    assert_eq!(hex, "056e11dea5319ed4e5936a084cd6a753bda66eb840afa9e1da099e04d0b02ee3", "the shipped rules changed: {:?}", texts.map(|t| t.len()));
 }
 
 /// Freedog replaces `shared` and `lead`: the shipped shared rules are gone, its own are read, and its Lead block gives its
@@ -81,7 +81,8 @@ fn the_freedog_overlay_replaces_the_shipped_shared_and_lead_rules() {
     assert_ne!(shared, upstream);
     let [_, common, identity] = rule_texts(&overlay, &plugin);
     assert_eq!(identity, "You are Mixdog, a coding agent.");
-    assert!(!common.contains("You are Mixdog") && common.starts_with("# Lead\n\n- The user's latest explicit request"), "{common}");
+    assert!(!common.contains("You are Mixdog") && common.starts_with("# Lead\n\n- **Highest priority — exact adherence to user instructions**: "), "{common}");
+    assert!(common.contains("\n- The user's latest explicit request"), "{common}");
     assert!(common.contains("Never files read, per-call narration or plan repeats."), "{common}");
     assert!(!overlay.exists(&plugin.join("rules").join("shared").join("52-plan.md")));
     assert!(overlay.exists(&plugin.join("rules").join("lead").join("identity.md")), "the identity slot reads the composed line");

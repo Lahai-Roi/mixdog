@@ -167,31 +167,6 @@
   gap: 4px;
   min-width: 0;
 }
-/* Round 28px icon buttons beside the scale slider: Select and Clean up. */
-.studio-select-mode,
-.studio-cleanup > .studio-cleanup-trigger {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 28px;
-  height: 28px;
-  padding: 0;
-  border: 0;
-  border-radius: 50%;
-  color: var(--mx-text);
-  background: var(--mx-bg-layer-1);
-  box-shadow: none;
-  cursor: pointer;
-}
-.studio-select-mode:hover:not(:disabled),
-.studio-cleanup > .studio-cleanup-trigger:hover:not(:disabled) {
-  background: var(--mx-hover);
-}
-.studio-select-mode:disabled,
-.studio-cleanup > .studio-cleanup-trigger:disabled {
-  opacity: var(--mx-op-disabled);
-  cursor: default;
-}
 .studio-cleanup .studio-cleanup-danger {
   color: var(--mx-danger);
 }
@@ -921,6 +896,13 @@ html[data-mixdog-mobile-tabs] .studio-tile[data-size="tiny"] .studio-tile-warnin
   100% {
     transform: translate3d(300%, 0, 0);
   }
+}
+/* A run goes on out of sight; its loops hold as the spinners there do (14-live-activity.css). */
+:is(:root[data-mixdog-motion="paused"], .studio-root[data-surface-active="false"])
+  .studio-tile--pending
+  .studio-tile-open::after,
+:is(:root[data-mixdog-motion="paused"], .studio-root[data-surface-active="false"]) .studio-pending-bar--idle > span {
+  animation-play-state: paused;
 }
 /* Failed run keeps its slot: the reason and the retry live on the tile. */
 .studio-tile--failed .studio-tile-open {

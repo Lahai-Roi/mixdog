@@ -302,9 +302,11 @@ export type GuestChangeReason = 'document' | 'dialog' | 'chooser' | 'crash' | 's
 
 /** What the record tells an observer: a fact changed, or the host itself
  *  logged or refused something the core must see in order with the page's own
- *  events (`Mixdog.internalConsole`, `Mixdog.requestRefused`). */
+ *  events (`Mixdog.internalConsole`, `Mixdog.requestRefused`), or a person, not
+ *  the agent, acted in the page. */
 export type GuestStateEvent =
   | { kind: 'changed'; reason: GuestChangeReason }
+  | { kind: 'personActed' }
   | { kind: 'internalConsole'; text: string }
   | { kind: 'requestRefused'; url: string; reason: string };
 
@@ -356,6 +358,10 @@ export interface BrowserDiagnostics {
    *  newest entry recorded, and while a switch is replaying, the newest one
    *  the replay may skip. */
   consoleReplay: { seen: Map<string, number>; floor: Map<string, number> };
+  /** Console calls of the current document in the running window; once
+   *  `tripped`, the document's console calls are dropped until a new document
+   *  commits, and `muted` once its console domains were switched off. */
+  consoleFlood: { windowStart: number; count: number; tripped: boolean; muted: boolean };
   fault: string;
 }
 
@@ -391,10 +397,15 @@ export interface BrowserGuestState extends BrowserDiagnostics {
    *  options or checks it set, files it attached, once the page took them.
    *  A person's input never sets it; a new document starts without. */
   agentEdits: boolean;
+  /** The page is part of an open hand-over to the user (user-takes-page.ts). */
+  handedOver?: boolean;
   /** Rises with every document the page commits (a cross-document navigation
    *  that finished) and when its renderer dies, unlike `loadGeneration`, which
    *  moves when a navigation starts: an edit in flight across it is lost. */
   documentCommits: number;
+  /** The page's own navigations (imported-sign-in.ts): the address asked for last and its redirects while it is on
+   *  its way, the one committed, and the addresses that led to a sign-in the page now asks for, first one first. */
+  navigation?: { asked?: string[]; committed?: string; starts?: string[] };
   /** Who acted on this document last: a person's press, key or dialog
    *  answer, or an agent command. A window it opens is that actor's. */
   actor?: PageActor;

@@ -948,12 +948,7 @@ button.session-rail-row:focus-visible {
   color: var(--mx-text-soft);
 }
 .session-rail-goal-actions .session-rail-icon[data-primary] {
-  margin-right: 3px;
   color: var(--mx-text-accent);
-  background: color-mix(in srgb, currentColor 10%, transparent);
-}
-.session-rail-goal-actions .session-rail-icon[data-primary]:not(:disabled):hover {
-  background: color-mix(in srgb, currentColor 17%, transparent);
 }
 .session-rail-goal-divider {
   width: 1px;
@@ -1069,18 +1064,18 @@ button.session-rail-row:focus-visible {
   overflow: visible;
   overscroll-behavior: auto;
 }
-/* An agent's state column is as wide as its widest clock and the widest word
-   of its states (the size-holder, session-rail-jobs.tsx), whatever the rows
-   show: a row's state adds nothing to it (contained), and one longer than
-   the column wraps inside it, read whole, taking nothing from the names. A
-   shell's is as wide as a clock under an hour, so a running command keeps
-   the room; a longer run or an end state shown is as wide as it reads. */
+/* An agent's state column is as wide as its widest clock and its widest state
+   on one line (the size-holder, session-rail-jobs.tsx), whatever the rows
+   show: a row's state adds nothing to it (contained) and never wraps, so a
+   word is never split across lines. A shell's is as wide as a clock under an
+   hour, so a running command keeps the room; a longer run or an end state
+   shown is as wide as it reads. */
 .session-rail .session-rail-state-col {
   width: min-content;
   max-width: none;
 }
 .session-rail .composer-island-agents .agent-activity-elapsed {
-  white-space: normal;
+  white-space: nowrap;
 }
 .session-rail .composer-island-jobs .agent-activity-elapsed[data-clock] {
   white-space: nowrap;
@@ -1181,7 +1176,7 @@ button.session-rail-row:focus-visible {
   height: 6px;
   border-radius: 50%;
   background: var(--mx-accent);
-  animation: composer-island-pulse 1.6s ease-in-out infinite;
+  animation: composer-island-pulse calc(40s / 24) steps(5, end) infinite;
 }
 .session-rail ul.composer-island-jobs > [data-finished="true"] .sidebar-resource-icon::before {
   background: var(--mx-text-faint);

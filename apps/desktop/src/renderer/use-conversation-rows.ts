@@ -1,8 +1,9 @@
-import { useCallback, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from 'react';
-import { itemPlacesById, type PendingPromptItem } from './conversation-prompt-items';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { deliveryUncertain, itemPlacesById, type PendingPromptItem } from './conversation-prompt-items';
 import { noteTurnRowsReveal, turnCardsRevealed, turnOf } from './conversation-turn-index';
 import type { TranscriptItem } from './desktop-types';
-import { isRoomTypingItem } from './agent-chat-place';
+import { useAgentChatSession } from './agent-chat-mode';
+import { agentReplyStands, agentReplyUnfinished, isRoomTypingItem } from './agent-chat-place';
 import { carriedLast, keptFrom, noteCarried, sharedPrefix } from './list-carry';
 import { transcriptTurnKeys, turnKeysTakenOver } from './renderer-logic.mjs';
 import { isCompactionDivider, isTakenOverTurnEnd } from './transcript-primitives';
@@ -11,6 +12,9 @@ import {
   closingEnd,
   createSettledProjector,
   endBeforeTrailingReports,
+  isTaskReportCard,
+  restsUnderReports,
+  standingBand,
   type TranscriptRowModel,
 } from './transcript-rows';
 import {
@@ -35,6 +39,7 @@ import {
 import type { TurnChangesRef } from './turn-changes-model';
 import { streamingTextPaints } from './use-transcript-text-reveal';
 import { visualizeCardCalls, withWorkerOpens } from './visualize-card-model';
+import { callRowsOf, mergeToolRows } from '../../../../packages/protocol-client/src/rows.ts';
 
 export { _transcriptLifecycleStatsForTest, releaseTranscriptRowLifecycle } from './transcript-turn-lifecycle';
 
@@ -82,7 +87,8 @@ function hasVisiblePromptAfter(items: readonly TranscriptItem[], from: number): 
 const NO_ITEMS: readonly TranscriptItem[] = [];
 
 /** Where the calls a streaming reply announced after its text begin in `items`: the first call after `follows`, the row the
- *  text began after (null: it began on an empty transcript), alone or as a call of a card. The length when none has come, or
+ *  text began after (null: it began on an empty transcript), alone or as a call of a card. A background task's report that
+ *  landed since is stored before the reply is, so it stands above the text from the start. The length when none has come, or
  *  the text names no row. */
 function callsAfterLiveText(items: readonly TranscriptItem[], follows: unknown): number {
   if (follows === undefined) return items.length;
@@ -93,9 +99,38 @@ function callsAfterLiveText(items: readonly TranscriptItem[], follows: unknown):
   const anchor = follows === null ? -1 : items.findLastIndex(holds);
   if (follows !== null && anchor < 0) return items.length;
   for (let at = anchor + 1; at < items.length; at += 1) {
-    if (items[at]?.kind === 'tool') return at;
+    const item = items[at];
+    if (item?.kind === 'tool' && !isTaskReportCard(item)) return at;
   }
   return items.length;
+}
+
+const callsOf = (item: TranscriptItem | undefined): readonly { rowId?: unknown }[] =>
+  Array.isArray(item?.toolMembers) ? item.toolMembers : [];
+
+/** Where the record `item` begins with stands in `items`: its item, and how many calls of that item's card come before
+ *  it. A card is told by its first call: its own id may be the one an earlier card was shown under. */
+export function placeOfFirstRecord(
+  items: readonly TranscriptItem[],
+  item: TranscriptItem
+): { at: number; calls: number } | undefined {
+  const first = String(callsOf(item)[0]?.rowId ?? item.id);
+  const callsBefore = (at: number): number => callsOf(items[at]).findIndex((call) => String(call.rowId) === first);
+  const own = itemPlacesById(items).get(String(item.id));
+  if (own !== undefined) return { at: own, calls: Math.max(0, callsBefore(own)) };
+  for (let at = items.length - 1; at >= 0; at -= 1) {
+    const calls = callsBefore(at);
+    if (calls >= 0) return { at, calls };
+  }
+  return undefined;
+}
+
+/** The card `item` begins inside of, whole: the first `count` calls of `shown`, the card as it was, and `item`'s own, merged
+ *  as the page above will merge them. A call still running stands beside the card of the finished ones. */
+export function cardsWithCallsAbove(shown: TranscriptItem, count: number, item: TranscriptItem): TranscriptItem[] {
+  const above = callRowsOf(shown as never).slice(0, count);
+  const [first, ...rest] = mergeToolRows([...above, ...callRowsOf(item as never)]);
+  return [{ ...first, id: shown.id }, ...rest] as TranscriptItem[];
 }
 
 export function useStreamingTail(streamingTail: TranscriptItem | null | undefined, settledItems: TranscriptItem[]) {
@@ -158,6 +193,28 @@ function visibleTailEnd(items: readonly TranscriptItem[], room: boolean, arrivin
 /** Where a transcript's last turn's end is, carried on from the list a frame made it from. */
 const lastTurnEnd = carriedLast<TranscriptItem>((item) => item?.kind === 'turndone');
 
+/** How long the band's room outlasts the work of an idle session that is not settled: the end of the turn that ran is not
+ *  here, a message waits for the turn the core starts next, or a report came before that end and sets off the next. The core
+ *  stores a turn's end before it tells the session idle, and starts the next turn once that end is stored, so either is here
+ *  within the same moment; the limit is for the one that never comes (a core that is gone, an update that holds the queue),
+ *  and long enough for one a slow page or connection brings late: given back sooner, the room would drop the rows and raise
+ *  them again. Whatever comes meanwhile (a report) starts it anew. No line stands in the room. */
+const NEXT_TURN_ROOM_MS = 2_000;
+
+/** `came`: tells the last thing that came to the transcript. */
+function useNextTurnRoom(waits: boolean, came: string): boolean {
+  const [spent, setSpent] = useState<string | null>(null);
+  useEffect(() => {
+    if (!waits) {
+      setSpent(null);
+      return undefined;
+    }
+    const timer = setTimeout(() => setSpent(came), NEXT_TURN_ROOM_MS);
+    return () => clearTimeout(timer);
+  }, [waits, came]);
+  return waits && spent !== came;
+}
+
 export function useTranscriptRows({
   identity,
   sessionKey,
@@ -176,7 +233,10 @@ export function useTranscriptRows({
   optimisticActivityStartedAt,
   room = false,
   footerFollowsCards = false,
+  bandRest = false,
 }: {
+  /** The rows shown reach the live end of a coding transcript (transcript-rows.ts `BandRest`). */
+  bandRest?: boolean;
   /** The pane draws a reply's footer after its turn's cards and with them (the coding transcript). */
   footerFollowsCards?: boolean;
   /** When the visible activity began (ms; transcript-status.tsx commandActivityStartedAt); 0: not known. */
@@ -199,6 +259,7 @@ export function useTranscriptRows({
   optimisticActivityStartedAt: number;
   room?: boolean;
 }) {
+  const chat = useAgentChatSession(sessionKey);
   const failedTurns = useMemo(() => new Set(failedTurnKeys || []), [failedTurnKeys]);
   const turnKeys = Array.isArray(precomputedTurnKeys) ? (precomputedTurnKeys as string[]) : null;
   const matchedTurnKeys = turnKeys?.length === settledItems.length ? turnKeys : null;
@@ -242,10 +303,13 @@ export function useTranscriptRows({
   // show after it now instead of above it, and the rows do not change places when it settles. The feed names the row
   // the text began after, so any view of the turn, opened at its start or in its middle, places them alike. A text that
   // paints nothing yet has no row for them to follow.
-  const callsFrom =
-    liveItem?.kind === 'assistant' && streamingTextPaints(String(liveItem.text || ''))
-      ? callsAfterLiveText(settledRowItems, liveItem.follows)
-      : settledRowItems.length;
+  // A chat's reply still being written is its typing bubble (the band) and no row of its own: whole, it arrives in the
+  // band's place, at the band's height, as a row that had stood there showing nothing could not.
+  const liveRowItem = chat && liveItem && agentReplyUnfinished(true, liveItem) ? null : liveItem;
+  const liveTextPaints = liveRowItem?.kind === 'assistant' && streamingTextPaints(String(liveRowItem.text || ''));
+  const callsFrom = liveTextPaints
+    ? callsAfterLiveText(settledRowItems, liveRowItem?.follows)
+    : settledRowItems.length;
   const heldRowItems = useRef<{ from: readonly TranscriptItem[]; items: TranscriptItem[] } | null>(null);
   const rowItems = useMemo(() => {
     const items = callsFrom < settledRowItems.length ? settledRowItems.slice(0, callsFrom) : settledRowItems;
@@ -386,8 +450,8 @@ export function useTranscriptRows({
     !turnPastEnd &&
     (settledProjection.endsWithCompletion || !isTakenOverTurnEnd(end)) &&
     (!commandActivityVisible || activityOfEndedTurn);
-  // A reply's footer held back with its turn's cards leaves the band its place until both show: the footer is as tall
-  // as the band, so the rows above never drop by one and rise again by the other.
+  // A reply's footer held back with its turn's cards leaves the band its place until both show: the footer and
+  // the rest under it are as tall as the band, so the rows above never drop by one and rise again by the other.
   // The same owner and reveal the row renderer reads (conversation-support.tsx footerAfterCards, cardsRevealed).
   const closingAt = endBeforeTrailingReports(settledProjection.rows) - 1;
   const closingRow = settledProjection.rows[closingAt];
@@ -417,6 +481,7 @@ export function useTranscriptRows({
     trailingDividerId !== null &&
     commandBaseline !== null &&
     trailingDividerId !== commandBaseline.divider;
+  const shownRows = useRef<readonly TranscriptRowModel[] | undefined>(undefined);
   const thinking = Boolean(
     (busy && !turnSettled) ||
       endFooterHeld ||
@@ -428,20 +493,44 @@ export function useTranscriptRows({
       // the one it stopped and its own start.
       steerItems?.some((item) => item.steer === 'sending')
   );
-  const opening = thinking && turnPastEnd;
-  const shownRows = useRef<readonly TranscriptRowModel[] | undefined>(undefined);
+  // The band's room is the live end's: it goes from one turn to the next, and is given back once the session has settled
+  // (the end of the turn that ran is shown, and no message waits).
+  const ranPast = busy && (lastEndIndex < 0 || pastLastEnd) ? lastEndId : preLifecycle.ranPast;
+  const endAwaited = !chat && sessionIdle && projectedItems.length > 0 && ranPast === lastEndId;
+  const waitingMessages = steerItems?.filter((item) => item.steer === 'pending' && !deliveryUncertain(item)) ?? [];
+  const came = [projectedItems.at(-1), liveItem, ...waitingMessages].map((item) => String(item?.id ?? '')).join('\0');
+  const lastShown = shownRows.current?.at(-1);
+  const bandStood = !thinking && standingBand(identity, lastShown) !== undefined;
+  const bandRoom = useNextTurnRoom(bandStood && (endAwaited || waitingMessages.length > 0), came);
+  // A report that comes once the turn's end is shown takes no room of the band's: none was left to keep.
+  const restUnderReports = useNextTurnRoom(
+    bandRest &&
+      !bandRoom &&
+      closingRow !== undefined &&
+      closingAt < settledProjection.rows.length - 1 &&
+      (bandStood || (!thinking && restsUnderReports(identity, lastShown))),
+    came
+  );
+  const opening = turnPastEnd ? thinking : bandRoom && endAwaited && end !== null;
+  // Once the room is given back, no end is awaited: a band shown later is not that turn's.
+  const nextRanPast = thinking || bandRoom || !sessionIdle ? ranPast : undefined;
   const transcriptRows = useMemo(() => {
     const rows = appendLiveTranscriptRows({
       sessionKey: identity,
       settled: settledProjection,
       pendingItems,
       steerItems,
-      liveItem,
+      liveItem: liveRowItem,
       callsAfterLive,
       afterLiveTurnKeys,
       thinking,
+      room: bandRoom,
+      rest: bandRest,
+      restUnderReports,
       opening,
+      closing: closingRowStreaming,
       turnRunning: Boolean(busy),
+      bandTaken: chat ? agentReplyStands : undefined,
       prior: shownRows.current,
     });
     noteTurnRowsReveal(rows, { trailingTurnRunning, trailingCheckpointShown });
@@ -454,15 +543,21 @@ export function useTranscriptRows({
     steerItems,
     busy,
     thinking,
+    bandRoom,
+    bandRest,
+    restUnderReports,
     opening,
-    liveItem,
+    closingRowStreaming,
+    liveRowItem,
     callsAfterLive,
     afterLiveTurnKeys,
+    chat,
     trailingTurnRunning,
     trailingCheckpointShown,
   ]);
   const nextLifecycle: SessionTranscriptLifecycle =
     preLifecycle.idleEnd === nextIdleEnd &&
+    preLifecycle.ranPast === nextRanPast &&
     preLifecycle.activeEnds === postActiveEnds &&
     preLifecycle.shownCheckpoints === nextShownCheckpoints &&
     preLifecycle.commandBaseline === commandBaseline
@@ -470,6 +565,7 @@ export function useTranscriptRows({
       : {
           ...preLifecycle,
           idleEnd: nextIdleEnd,
+          ranPast: nextRanPast,
           activeEnds: postActiveEnds,
           shownCheckpoints: nextShownCheckpoints,
           commandBaseline,
@@ -477,5 +573,13 @@ export function useTranscriptRows({
   useLayoutEffect(() => {
     commitTranscriptLifecycle(identity, nextLifecycle, sessionKey);
   }, [identity, sessionKey, nextLifecycle]);
-  return { settledTurnKeys, transcriptRows, turnPastEnd, pastLastEnd, trailingTurnRunning, trailingCheckpointShown };
+  return {
+    settledTurnKeys,
+    transcriptRows,
+    turnPastEnd,
+    pastLastEnd,
+    turnSettled,
+    trailingTurnRunning,
+    trailingCheckpointShown,
+  };
 }

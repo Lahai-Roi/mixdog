@@ -157,12 +157,7 @@ impl ForkSender for RequestFork {
 impl RequestFork {
     /// The compaction's fork of the saved request, sent on its provider.
     pub(crate) async fn send_fork(&self) -> Result<SummaryResponse, SummaryFailure> {
-        let reply = self
-            .reply
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-            .ok_or(SummaryFailure::NotSent)?;
+        let reply = self.reply.lock().unwrap_or_else(PoisonError::into_inner).clone().ok_or(SummaryFailure::NotSent)?;
         let mut fork = forked_request(&self.request, Some(&reply), &forked_compaction_prompt());
         // The ledger source, and a transport scope of its own: no pooled socket or response chain of the
         // main session is touched (`forkTransportScope(sessionId, 'compact')`).
@@ -194,10 +189,10 @@ impl RequestFork {
                 })
             }
             Ok(None) => Err(SummaryFailure::Aborted),
-            // Refused by the cache owner, or rejected as too long, before it was sent: the route is still unasked. A refusal of a
-            // resend after an admitted write is not: that write may have reached the provider.
+            // A refusal of a resend after an admitted write: that write may have reached the provider. A prompt the provider
+            // judged too large before sending it (agy's prompt limit) reached nobody either: the smaller fallback is tried.
             Err(error)
-                if (error.tail_refusal.is_some() || (error.delivery == DeliveryState::NotSent && error.kind == ErrorKind::ContextOverflow))
+                if (error.tail_refusal.is_some() || (error.kind == ErrorKind::ContextOverflow && error.delivery == DeliveryState::NotSent))
                     && !admitted.is_some_and(|gate| gate.any.load(Ordering::SeqCst)) =>
             {
                 Err(SummaryFailure::NotSent)
@@ -447,60 +442,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_fork_rejected_before_send_for_context_overflow_is_unavailable() {
-        use mixdog_core_api::domain::keepalive::KeepaliveSchedule;
-        use mixdog_core_api::domain::provider::{ModelStream, ProviderError, WireCodec};
-        use mixdog_core_api::domain::retry::RetryPolicy;
-
-        let _ = mixdog_rt::testing::tokens();
-
-        struct Failing(MockProvider, ErrorKind, DeliveryState);
-        #[async_trait]
-        impl ProviderAdapter for Failing {
-            fn release_send(&self, _group: &str) {}
-            fn id(&self) -> &ProviderId {
-                self.0.id()
-            }
-            fn codec(&self) -> &dyn WireCodec {
-                self.0.codec()
-            }
-            fn retry_policy(&self) -> &RetryPolicy {
-                self.0.retry_policy()
-            }
-            fn keepalive(&self) -> &KeepaliveSchedule {
-                self.0.keepalive()
-            }
-            async fn attempt(&self, _: Arc<ModelRequest>) -> Result<Box<dyn ModelStream>, ProviderError> {
-                let mut err = ProviderError::new(self.1, self.2);
-                err.should_retry = Some(false);
-                err.message = "prompt exceeds pre-send limit".into();
-                Err(err)
-            }
-        }
-
-        let make = |kind, delivery| RequestFork {
-            thread: ThreadId::from("t"),
-            provider_name: "mock".into(),
-            provider: Arc::new(Failing(MockProvider::new([]), kind, delivery)),
-            request: Arc::new(request("hi")),
-            reply: Arc::new(Mutex::new(Some(reply("ok")))),
-        };
-
-        assert!(
-            matches!(make(ErrorKind::ContextOverflow, DeliveryState::NotSent).send_fork().await, Err(SummaryFailure::NotSent)),
-            "unsent pre-send overflow leaves the route unasked for isolated folding"
-        );
-        assert!(
-            matches!(make(ErrorKind::ContextOverflow, DeliveryState::Accepted).send_fork().await, Err(SummaryFailure::Failed(_))),
-            "overflow after send reached the provider"
-        );
-        assert!(
-            matches!(make(ErrorKind::Transient, DeliveryState::NotSent).send_fork().await, Err(SummaryFailure::Failed(_))),
-            "other unsent transport errors still fail the fork"
-        );
-    }
-
     /// A gate answering the fork's writes in order (`true`: admitted).
     struct Scripted(Mutex<std::collections::VecDeque<bool>>);
 
@@ -596,6 +537,56 @@ mod tests {
             let got = fork.send_fork().await;
             assert_eq!(matches!(got, Err(SummaryFailure::NotSent)), unsent, "{script:?}");
             assert_eq!(matches!(got, Err(SummaryFailure::Failed(_))), !unsent, "{script:?}");
+        }
+    }
+
+    /// A prompt the provider refused as too large before sending it (agy's prompt limit) is unsent, so the route's smaller
+    /// isolated summary is tried; an overflow the provider answered after the send, or any other unsent error, is a failure
+    /// of the route.
+    #[tokio::test]
+    async fn a_fork_refused_as_too_large_before_its_send_is_unsent() {
+        use mixdog_core_api::domain::provider::ProviderError;
+
+        struct Failing(MockProvider, ErrorKind, DeliveryState);
+
+        #[async_trait]
+        impl ProviderAdapter for Failing {
+            fn release_send(&self, _group: &str) {}
+            fn id(&self) -> &ProviderId {
+                self.0.id()
+            }
+            fn codec(&self) -> &dyn mixdog_core_api::domain::provider::WireCodec {
+                self.0.codec()
+            }
+            fn retry_policy(&self) -> &mixdog_core_api::domain::retry::RetryPolicy {
+                self.0.retry_policy()
+            }
+            fn keepalive(&self) -> &mixdog_core_api::domain::keepalive::KeepaliveSchedule {
+                self.0.keepalive()
+            }
+            async fn attempt(&self, _: Arc<ModelRequest>) -> Result<Box<dyn mixdog_core_api::domain::provider::ModelStream>, ProviderError> {
+                let mut error = ProviderError::new(self.1, self.2);
+                error.should_retry = Some(false);
+                Err(error)
+            }
+        }
+
+        let _ = mixdog_rt::testing::tokens();
+        for (kind, delivery, unsent) in [
+            (ErrorKind::ContextOverflow, DeliveryState::NotSent, true),
+            (ErrorKind::ContextOverflow, DeliveryState::Accepted, false),
+            (ErrorKind::Transient, DeliveryState::NotSent, false),
+        ] {
+            let fork = RequestFork {
+                thread: ThreadId::from("t"),
+                provider_name: "mock".into(),
+                provider: Arc::new(Failing(MockProvider::new([]), kind, delivery)),
+                request: Arc::new(request("hi")),
+                reply: Arc::new(Mutex::new(Some(reply("ok")))),
+            };
+            let got = fork.send_fork().await;
+            assert_eq!(matches!(got, Err(SummaryFailure::NotSent)), unsent, "{kind:?} {delivery:?}");
+            assert_eq!(matches!(got, Err(SummaryFailure::Failed(_))), !unsent, "{kind:?} {delivery:?}");
         }
     }
 

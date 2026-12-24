@@ -8,9 +8,11 @@ import { defineConfig, externalizeDepsPlugin } from 'electron-vite';
 import type { OutputAsset, OutputChunk } from 'rollup';
 import { isFileLoadingAllowed, type Plugin, searchForWorkspaceRoot } from 'vite';
 import { stampRendererShell } from './scripts/renderer-shell';
+import { bootChunks } from './scripts/boot-chunks';
 import { chunkPrefetchPlugin } from './scripts/chunk-prefetch';
 import { linkedModuleRoots, otherDriveAssets } from './scripts/dev-linked-assets';
 import { cssSubjectBuckets } from './scripts/css-subject-buckets';
+import { appMetaPlugin } from './scripts/app-meta.mjs';
 import { computerSourceVitePlugin } from './scripts/computer-source-assets.mjs';
 import { remoteWebrtcSenderCspPlugin } from './scripts/remote-webrtc-sender-csp.mjs';
 import {
@@ -72,7 +74,7 @@ function walkFilesAndDirs(dir: string, files: Set<string>, dirs: Set<string>): v
 
 function recordBuildInputsPlugin(
   target: 'main' | 'preload' | 'renderer',
-  extras: { publicDir?: string } = {},
+  extras: { publicDir?: string; watchDirs?: string[] } = {},
 ): Plugin | null {
   if (!buildInputsManifestPath) return null;
   const globDirs = new Set<string>();
@@ -99,7 +101,7 @@ function recordBuildInputsPlugin(
         resolve(__dirname, 'electron.vite.config.ts'),
         resolve(__dirname, 'package.json'),
       ]);
-      const dirs = new Set<string>(globDirs);
+      const dirs = new Set<string>([...globDirs, ...(extras.watchDirs ?? [])]);
       for (const raw of [...this.getModuleIds(), ...this.getWatchFiles()]) {
         if (!raw || raw.startsWith('\0')) continue;
         const clean = stripQuery(raw);
@@ -215,7 +217,7 @@ const FIRST_SCREEN_ROOT_CHUNKS = [
 // The heaviest shell-critical modules outrank the rest of the fan-out, as
 // does the entry + transport graph that has to evaluate before the relay
 // socket can open.
-const FIRST_SCREEN_HIGH_PRIORITY_CHUNKS = new Set(['bootstrap', 'react-vendor', 'ui-vendor']);
+const FIRST_SCREEN_HIGH_PRIORITY_CHUNKS = new Set(['bootstrap', 'react-core', 'react-vendor', 'ui-vendor']);
 const FIRST_SCREEN_LOCALE_CHUNKS = {
   de: 'de',
   es: 'es',
@@ -240,6 +242,7 @@ const DESKTOP_FIRST_SCREEN_HIGH_PRIORITY_CHUNKS = new Set([
   'install',
   'boot-session-read',
   'bootstrap',
+  'react-core',
   'react-vendor',
   'ui-vendor',
 ]);
@@ -512,8 +515,8 @@ export default defineConfig({
           index: resolve(__dirname, 'src/preload/index.ts'),
           'computer-overlay': resolve(__dirname, 'src/preload/computer-overlay.ts'),
           'remote-window': resolve(__dirname, 'src/preload/remote-window.ts'),
-          'browser-login': resolve(__dirname, 'src/preload/browser-login.ts'),
           'browser-page': resolve(__dirname, 'src/preload/browser-page.ts'),
+          'browser-site': resolve(__dirname, 'src/preload/browser-site.ts'),
           'desktop-pet': resolve(__dirname, 'src/preload/desktop-pet.ts'),
           // Main's own confirm surface, e.g. "Allow all actions" (main/developer-risk-confirm.ts).
           'host-confirm': resolve(__dirname, 'src/preload/host-confirm.ts'),
@@ -612,28 +615,65 @@ export default defineConfig({
           'remote-transport-peer': resolve(__dirname, 'src/renderer/remote-transport-peer.html'),
         },
         output: {
-          // React moves far less often than app code: keeping it in its own
-          // chunk lets a phone reuse the cached copy across app updates
-          // instead of re-downloading it inside the main bundle.
-          manualChunks: {
-            'react-vendor': ['react', 'react-dom', 'react-dom/client', 'scheduler'],
-            'ui-vendor': [
-              '@tanstack/react-virtual',
-              '@tanstack/virtual-core',
-              'i18next',
-              'lucide-react',
-            ],
-            // Font faces and @property rules build into their own stylesheet:
-            // in the app sheet, every breakpoint a window drag crossed rebuilt
-            // them, relaying out all text (see src/renderer/font-faces.css).
-            'font-faces': [
-              '@fontsource-variable/jetbrains-mono',
-              'pretendard/dist/web/variable/pretendardvariable-dynamic-subset.css',
-              '@vscode/codicons/dist/codicon.css',
-              resolve(__dirname, 'src/renderer/font-faces.css'),
-              resolve(__dirname, 'src/renderer/font-faces-styles.ts'),
-            ],
-          },
+          // The first screen in few files (scripts/boot-chunks.ts), the same ones for the desktop and the web.
+          onlyExplicitManualChunks: true,
+          manualChunks: bootChunks({
+            root: resolve(__dirname, 'src/renderer'),
+            // What src/renderer/main.tsx imports, in its order.
+            pages: {
+              desktop: [
+                ['index.html'],
+                ['i18n.ts'],
+                ['core-direct/install.ts'],
+                ['boot-session-read.ts', 'bootstrap.tsx'],
+              ],
+              web: [
+                ['index.html'],
+                ['mobile-surface.ts'],
+                [
+                  'remote-shim.ts',
+                  'markdown-body-loader.ts',
+                  'MarkdownBody.tsx',
+                  'native-download-hook.ts',
+                  'i18n.ts',
+                  'font-faces-styles.ts',
+                  'bootstrap-styles.ts',
+                ],
+                ['bootstrap.tsx'],
+              ],
+              pet: [['desktop-pet.html']],
+              sender: [['remote-webrtc-sender.html']],
+              peer: [['remote-transport-peer.html']],
+            },
+            apps: ['desktop', 'web'],
+            opensPanes: ['MarkdownBody.tsx', 'bootstrap.tsx'],
+            names: {
+              'i18n.ts': 'i18n',
+              'core-direct/install.ts': 'install',
+              'boot-session-read.ts': 'boot-session-read',
+              'bootstrap.tsx': 'bootstrap',
+              'mobile-surface.ts': 'mobile-surface',
+              'remote-shim.ts': 'remote-shim',
+              'markdown-body-loader.ts': 'markdown-body-loader',
+              'MarkdownBody.tsx': 'MarkdownBody',
+              'native-download-hook.ts': 'native-download-hook',
+              // Font faces and @property rules build into their own stylesheet:
+              // in the app sheet, every breakpoint a window drag crossed rebuilt
+              // them, relaying out all text (see src/renderer/font-faces.css).
+              'font-faces-styles.ts': 'font-faces',
+              'bootstrap-styles.ts': 'bootstrap-styles',
+            },
+            // React moves far less often than app code: keeping it in its own
+            // chunk lets a phone reuse the cached copy across app updates
+            // instead of re-downloading it inside the main bundle.
+            vendors: {
+              // What ui-vendor needs of React, without the renderer, which the language and the connection start without.
+              'react-core':
+                /\/node_modules\/(?:react\/(?:index|cjs\/react\.[a-z]+)|react-dom\/(?:index|cjs\/react-dom\.[a-z]+))\.js/,
+              'react-vendor': /\/node_modules\/(?:react-dom|scheduler)\//,
+              'ui-vendor': /\/node_modules\/(?:@tanstack\/(?:react-virtual|virtual-core)|i18next|lucide-react)\//,
+            },
+          }),
         },
       },
     },
@@ -669,7 +709,8 @@ export default defineConfig({
       react(),
       // A font of a package that really lives on another drive (a linked node_modules): scripts/dev-linked-assets.ts.
       otherDriveAssets(isFileLoadingAllowed),
-      recordBuildInputsPlugin('renderer', { publicDir: rendererPublicDir }),
+      recordBuildInputsPlugin('renderer', { publicDir: rendererPublicDir, watchDirs: [resolve(__dirname, '../../changelog')] }),
+      appMetaPlugin(),
       {
         name: 'mixdog-renderer-build-mode-marker',
         closeBundle() {
@@ -685,8 +726,8 @@ export default defineConfig({
     server: {
       host: '127.0.0.1',
       ...(devRendererPort ? { port: devRendererPort, strictPort: true } : {}),
-      // The translated changelogs (repo-root changelog/*.md) load as lazy
-      // chunks, which the dev server only serves from allowed folders.
+      // The changelogs (repo-root CHANGELOG.md and changelog/*.md) load at
+      // runtime, which the dev server only serves from allowed folders.
       // The real location of a linked node_modules: Vite names a package's fonts by it (scripts/dev-linked-assets.ts).
       fs: { allow: [searchForWorkspaceRoot(__dirname), resolve(__dirname, '../../changelog'), ...linkedModuleRoots(__dirname)] },
     },

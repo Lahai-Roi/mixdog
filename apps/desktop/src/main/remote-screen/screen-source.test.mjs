@@ -820,7 +820,7 @@ test('two phones asking at once: the PC-wide busy refusal keeps the second oneâ€
   for (const firstFails of [false, true]) {
     let release;
     const installer = {
-      installState: 'not-installed',
+      installState: 'outdated',
       enrolled: new Set(),
       gate: new Promise((resolve) => (release = resolve)),
       fail: firstFails,
@@ -854,8 +854,8 @@ test('two phones asking at once: the PC-wide busy refusal keeps the second oneâ€
       settleOwed: async () => {},
     });
     const pcAccess = { accountIsAdmin: async () => true, approveWithCredential: access.approveWithCredential };
-    const first = build({ clientId: 'client-a', secure: { installState: 'not-installed' }, pcAccess });
-    const second = build({ clientId: 'client-b', secure: { installState: 'not-installed' }, pcAccess });
+    const first = build({ clientId: 'client-a', secure: { installState: 'outdated' }, pcAccess });
+    const second = build({ clientId: 'client-b', secure: { installState: 'outdated' }, pcAccess });
     await first.source.start();
     await second.source.start();
     await tick();
@@ -867,14 +867,14 @@ test('two phones asking at once: the PC-wide busy refusal keeps the second oneâ€
     await tick();
     // Refused only because the first is running: not "in progress" for this phone.
     assert.equal(second.source.status().helperInfo.outcome, 'busy');
-    assert.equal(panelOf(second).action, 'install', 'the button stays');
+    assert.equal(panelOf(second).action, 'update', 'the button stays');
     assert.deepEqual(panelOf(second).lines, [{ kind: 'copy', id: 'busy' }]);
 
     // The first ends, one way or the other.
     release();
     await tick();
     assert.equal(first.source.status().helperInfo.outcome, firstFails ? 'bad-credentials' : 'installed');
-    assert.equal(panelOf(second).action, 'install', 'still there when the first has finished');
+    assert.equal(panelOf(second).action, 'update', 'still there when the first has finished');
 
     // The second asks again, and is answered for itself.
     installer.fail = false;
@@ -1708,59 +1708,59 @@ test('app quit stops every session within the 5 s budget, even with hung hosts',
   }
 });
 
-test('a later stop with a shorter deadline shortens the one already running', async () => {
+test('a later stop with a shorter deadline shortens the one already running', async (t) => {
   const env = build({ shutdownDeadlineMs: 60_000 });
   const result = await env.source.start();
   await env.source.handleInput(keyA, result.geometry.generation);
   env.host.control.gate = new Promise(() => {});
-  const startedAt = Date.now();
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   // A session stop already under way with a long deadline...
   const first = env.source.stop('viewer-left', { deadlineMs: 5_000 });
-  await tick();
+  await new Promise((resolve) => setImmediate(resolve));
   // ...then app quit asks for its shared budget.
   const second = env.source.stop('user', { deadlineMs: 20 });
   assert.equal(second, first, 'the same stop');
+  t.mock.timers.tick(20);
   await second;
   await env.source.released();
-  assert.ok(Date.now() - startedAt < 1_000, 'finished at the shorter deadline');
   assert.equal(env.host.control.killed, true);
   assert.deepEqual(env.dropped(), [['desktop', 1]]);
 });
 
-test('a later stop never lengthens the running deadline', async () => {
+test('a later stop never lengthens the running deadline', async (t) => {
   const env = build({ shutdownDeadlineMs: 60_000 });
   await env.source.start();
   env.host.control.stopHangs = true;
-  const startedAt = Date.now();
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   const first = env.source.stop('user', { deadlineMs: 20 });
   env.source.stop('user', { deadlineMs: 60_000 });
+  t.mock.timers.tick(20);
   await first;
-  assert.ok(Date.now() - startedAt < 1_000);
   assert.equal(env.host.control.killed, true);
 });
 
-test('the shared quit budget also cuts a host close already under way', async () => {
+test('the shared quit budget also cuts a host close already under way', async (t) => {
   const env = build({ shutdownDeadlineMs: 60_000 });
   await env.source.start();
   env.host.control.stopHangs = true;
-  const startedAt = Date.now();
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   const first = env.source.stop('viewer-left', { deadlineMs: 5_000 });
-  await tick();
-  await tick();
+  await new Promise((resolve) => setImmediate(resolve));
   env.source.stop('user', { deadlineMs: 20 });
+  t.mock.timers.tick(20);
   await first;
-  assert.ok(Date.now() - startedAt < 1_000);
   assert.equal(env.host.control.killed, true);
 });
 
-test('a host whose graceful stop hangs is killed at the stop deadline', async () => {
+test('a host whose graceful stop hangs is killed at the stop deadline', async (t) => {
   const env = build({ shutdownDeadlineMs: 60_000 });
   await env.source.start();
   env.host.control.stopHangs = true;
-  const startedAt = Date.now();
-  await env.source.stop('user', { deadlineMs: 30 });
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const stopping = env.source.stop('user', { deadlineMs: 30 });
+  t.mock.timers.tick(30);
+  await stopping;
   await env.source.released();
-  assert.ok(Date.now() - startedAt < 1_000);
   assert.equal(env.host.control.killed, true);
 });
 

@@ -244,7 +244,7 @@ fn goal_runtime(data_dir: &std::path::Path, durability: DurabilityIo, titles: Ar
 
 pub fn early_rows(input: EarlyIn) -> EarlyRows {
     let goal_titles = Arc::new(LateGoalTitles::default());
-    let background = mixdog_agent::tools::ToolBackground { wake: input.exec.wake(), calls: input.calls.clone() };
+    let background = mixdog_agent::tools::ToolBackground { wake: Some(input.exec.wake()), calls: input.calls.clone() };
     EarlyRows {
         background,
         todos: Arc::new(ThreadTodos::new(input.threads, input.clock)),
@@ -337,6 +337,10 @@ impl LateThreads {
 impl ThreadState for LateThreads {
     async fn header(&self, thread: &ThreadId) -> Result<Header, PortError> {
         self.threads()?.header(thread).await
+    }
+
+    async fn shared_header(&self, thread: &ThreadId) -> Result<Arc<Header>, PortError> {
+        self.threads()?.shared_header(thread).await
     }
 
     async fn header_fields(&self, thread: &ThreadId, fields: &'static [&'static str]) -> Result<Header, PortError> {

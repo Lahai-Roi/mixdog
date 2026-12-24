@@ -12,6 +12,7 @@ import type {
   SessionSnapshot,
 } from '../shared/contract';
 import type { BrowserApprovalAnswer } from './browser-approval-protocol';
+import type { ReleaseOffer } from './remote-pairing-recovery';
 import type { RelayE2EEChannel, RelayE2EEDeviceKey, RelayE2EEPairingMaterial } from '../shared/remote-e2ee';
 import type { RemoteWebrtcDesktopSignal } from '../shared/remote-webrtc';
 import type { ActivityRailPinsState } from '../shared/activity-rail-pins';
@@ -225,6 +226,7 @@ export interface RemoteShimCollaborators {
   browserOpenListeners: Set<(request: DesktopBrowserOpenRequest) => void>;
   terminalRunListeners: Set<(request: DesktopTerminalRunRequest) => void>;
   remoteBrowserTabListeners: Set<(tabs: DesktopRemoteBrowserTab[]) => void>;
+  browserPageIdentityListeners: Set<(origin: string) => void>;
   browserImportProgressListeners: Set<(progress: DesktopBrowserImportProgress) => void>;
   lspDiagnosticsListeners: Set<(event: DesktopLspDiagnosticEvent) => void>;
   lspStatusListeners: Set<(event: DesktopLspStatusEvent) => void>;
@@ -260,7 +262,7 @@ export interface RemoteShimServices {
   wsUrl: () => string;
   ensureClientRegistration: () => Promise<void>;
   // Spelled out, not taken from remote-pairing-screen.ts: its surface probes import React, which the phone's own check never installs.
-  showPairingScreen: (message: string, autoAsk?: boolean, title?: string, recovery?: 'reload') => void;
+  showPairingScreen: (message: string, autoAsk?: boolean, title?: string, recovery?: 'reload' | ReleaseOffer) => void;
   adoptApproval: (credential: string, material: RelayE2EEPairingMaterial) => Promise<boolean>;
   /** Fill a credential missing from localStorage from its durable copy. */
   restoreDurablePairing: () => Promise<void>;
@@ -499,6 +501,7 @@ export const createRemoteShimContext = (): RemoteShimContext => {
     browserOpenListeners: new Set(),
     terminalRunListeners: new Set(),
     remoteBrowserTabListeners: new Set(),
+    browserPageIdentityListeners: new Set(),
     browserImportProgressListeners: new Set(),
     lspDiagnosticsListeners: new Set(),
     lspStatusListeners: new Set(),

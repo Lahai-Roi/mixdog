@@ -7,6 +7,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { build } from './test-support/cached-build.mjs';
 import { pageAssets } from './test-support/page-assets.mjs';
+import { installVirtualClock, VIRTUAL_CLOCK_ARGS, wheelUnderVirtualClock } from './test-support/virtual-clock.mjs';
 import puppeteer from 'puppeteer-core';
 import { launchPuppeteerBrowser } from '../../../../src/runtime/shared/browser-launch.mjs';
 
@@ -217,9 +218,16 @@ const HARNESS = `
   // runs after the list's), not at its start, before a row that changed was measured.
   const probe = document.createElement('div');
   document.body.appendChild(probe);
-  const painted = () => new Promise((resolve) => {
+  const painted = () => new Promise((resolve, reject) => {
     requestAnimationFrame(() => {
-      const observer = new ResizeObserver(() => { observer.disconnect(); resolve(sample()); });
+      const observer = new ResizeObserver(() => {
+        observer.disconnect();
+        try {
+          resolve(sample());
+        } catch (error) {
+          reject(error);
+        }
+      });
       observer.observe(probe);
     });
   });
@@ -365,6 +373,7 @@ async function openPage(t, { phone = false, touch = false } = {}) {
     const browser = await launchPuppeteerBrowser(puppeteer, {
       ...(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : { channel: 'chrome' }),
       headless: true,
+      args: VIRTUAL_CLOCK_ARGS,
     });
     return { installAssets, browser };
   })();
@@ -372,7 +381,10 @@ async function openPage(t, { phone = false, touch = false } = {}) {
   const page = await browser.newPage();
   t.after(() => page.close());
   const errors = [];
-  page.on('pageerror', (error) => errors.push(error.message));
+  page.on('pageerror', (error) => {
+    errors.push(error.message);
+    t.diagnostic(`page error: ${error.stack ?? error.message}`);
+  });
   // The phone client marks its surface (mobile-surface.ts): its controls take 44px touch boxes.
   if (phone) await page.setViewport({ width: 412, height: 800, isMobile: true, hasTouch: true, deviceScaleFactor: 1 });
   // A desktop window whose primary pointer is coarse (a touch screen): the desktop layout with 44px tap targets.
@@ -382,6 +394,7 @@ async function openPage(t, { phone = false, touch = false } = {}) {
   await page.setContent(
     `<!doctype html><html ${phone ? 'data-mixdog-mobile-tabs' : ''}><head><meta name="viewport" content="width=device-width, initial-scale=1"></head><body><div id="root"></div></body></html>`
   );
+  await installVirtualClock(page);
   await installAssets(page, '#root { position: fixed; inset: 0; display: flex; container-type: size; }');
   return { page, errors };
 }
@@ -614,7 +627,7 @@ async function playCase(
     let anchor = null;
     if (mode === 'scrolled') {
       await page.mouse.move(phone ? 200 : 450, 300);
-      await page.mouse.wheel({ deltaY: -260 });
+      await wheelUnderVirtualClock(page, -260);
       const now = await page.evaluate(() => window.fixture.reading());
       anchor = now.rows.find((row) => row.top >= now.viewTop + 40 && row.top < now.viewBottom - 200);
       assert.ok(anchor, 'a row to read once scrolled up');

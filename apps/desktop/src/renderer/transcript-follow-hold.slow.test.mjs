@@ -8,6 +8,12 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { build } from './test-support/cached-build.mjs';
 import { pageAssets } from './test-support/page-assets.mjs';
+import {
+  installVirtualClock,
+  VIRTUAL_CLOCK_ARGS,
+  wheelAndHoldClock,
+  wheelUnderVirtualClock,
+} from './test-support/virtual-clock.mjs';
 import puppeteer from 'puppeteer-core';
 import { launchPuppeteerBrowser } from '../../../../src/runtime/shared/browser-launch.mjs';
 
@@ -231,6 +237,20 @@ const HARNESS = `
       for (let at = 0; at < count; at += 1) { await nextFrame(); frames.push(pasteState()); }
       return frames;
     },
+    // Whether \`done\` came to hold within \`count\` frames of the page's time.
+    async until(done, count) {
+      for (let at = 0; !done(); at += 1) {
+        if (at === count) return false;
+        await nextFrame();
+      }
+      return true;
+    },
+    // Where the paste stands at each scroll of the view from here on, once the list has answered it.
+    watchScrolls() {
+      const frames = [];
+      document.querySelector('.transcript').addEventListener('scroll', () => frames.push(pasteState()));
+      window.fixture.scrolled = () => frames.splice(0);
+    },
     // Where the paste stands as the next click's dispatch ends, before anything paints, then every frame after.
     // Armed in its own call, so the listener stands before the click is sent; clicked() then waits for the frames.
     watchClick(count = 30) {
@@ -308,17 +328,17 @@ async function buildAssets() {
   return pageAssets(script, css);
 }
 
-let shared;
-async function openPage(t, scale = 1) {
-  shared ??= (async () => {
-    const installAssets = await buildAssets();
-    const browser = await launchPuppeteerBrowser(puppeteer, {
-      ...(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : { channel: 'chrome' }),
-      headless: true,
-    });
-    return { installAssets, browser };
-  })();
-  const { installAssets, browser } = await shared;
+let assets;
+let launched;
+/** Input that must land while a motion or a gesture runs is sent with the page's clock held. */
+async function openPage(t, { scale = 1 } = {}) {
+  assets ??= buildAssets();
+  launched ??= launchPuppeteerBrowser(puppeteer, {
+    ...(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : { channel: 'chrome' }),
+    headless: true,
+    args: VIRTUAL_CLOCK_ARGS,
+  });
+  const [installAssets, browser] = await Promise.all([assets, launched]);
   const page = await browser.newPage();
   t.after(() => page.close());
   // A page behind another is hidden, and a hidden document holds the paced reveal of a streaming reply at its first step.
@@ -327,15 +347,14 @@ async function openPage(t, scale = 1) {
   page.on('pageerror', (error) => errors.push(error.message));
   await page.setViewport({ width: 1200, height: 800, deviceScaleFactor: scale });
   await page.setContent('<!doctype html><html><head></head><body><div id="root"></div></body></html>');
+  await installVirtualClock(page);
   await installAssets(
     page,
     '#root { position: fixed; left: 0; top: 0; width: 1200px; height: 800px; display: flex; container-type: size; }'
   );
   return { page, errors };
 }
-test.after(async () => {
-  if (shared) await (await shared).browser.close();
-});
+test.after(async () => (await launched)?.close());
 
 const body = (n) =>
   `Reply paragraph ${n} with enough words to wrap across a couple of lines, so the rows above have real, uneven heights.`;
@@ -395,8 +414,8 @@ function turn() {
   return states;
 }
 
-async function mountedAtEnd(t, scale = 1) {
-  const { page, errors } = await openPage(t, scale);
+async function mountedAtEnd(t, options) {
+  const { page, errors } = await openPage(t, options);
   const mounted = await page.evaluate((s) => window.fixture.mount(s), running(history, [reply('r', 20, 1_100, true)]));
   assert.ok(mounted.at(-1).following, 'mounted at the end, following');
   return { page, errors };
@@ -452,7 +471,7 @@ test('a tool row the reader opens in a group that runs past the top of the view 
   const settled = { items: [...history, prompt, ...tools('t0-', 5, 2_010), reply('r0', 900, 2_100)], busy: false };
   await page.evaluate((s) => window.fixture.mount(s), settled);
   await page.mouse.move(600, 300);
-  await page.mouse.wheel({ deltaY: -1600 });
+  await wheelUnderVirtualClock(page, -1600);
   await page.evaluate(() => window.fixture.toggle('.tool-activity-header'));
   // The reader scrolls the open group's head just past the top: its rows and the reply under it stay in view.
   const placed = await page.evaluate(async () => {
@@ -538,7 +557,7 @@ test('follow holds while the pane changes width and height as text streams', asy
 
 for (const scale of [1.25, 1.5]) {
   test(`at a display scale of ${scale}: follow holds through the turn and fractional pane sizes`, async (t) => {
-    const { page, errors } = await mountedAtEnd(t, scale);
+    const { page, errors } = await mountedAtEnd(t, { scale });
     const states = turn();
     const layouts = [
       { height: 640.4 },
@@ -856,15 +875,16 @@ test('a press on a word still fading in, held while its fade ends, drags a selec
   // and show past the first half of that phrase's fade.
   const last = (count) => running(history, [reply('r', count, 1_100, true)]);
   await page.evaluate((s) => window.fixture.step(s, 2), last(49));
-  await page.waitForFunction(
-    () => {
+  const shown = await page.evaluate(() =>
+    window.fixture.until(() => {
       const row = [...document.querySelectorAll('.transcript-virtual-row-content[data-tag="AssistantPart"]')].at(-1);
       return row?.textContent.endsWith('word48') && row.querySelectorAll('mx-fade').length === 0;
-    },
-    { polling: 'raf', timeout: 10_000 }
+    }, 600)
   );
+  assert.ok(shown, 'the reply showed its words and they faded in');
   // A word of the streaming reply still in the first half of its fade, and where it is: looked for from the change that
-  // writes it (and every frame after), armed before the word is sent, as that half lasts a few frames at most.
+  // writes it (and every frame after), armed before the word is sent. The page's clock is held there, so the fade stands
+  // still until the press has landed.
   await page.evaluate(() => {
     window.__fading = new Promise((resolve) => {
       const find = () => {
@@ -894,6 +914,7 @@ test('a press on a word still fading in, held while its fade ends, drags a selec
         if (!found) return;
         done = true;
         mutations.disconnect();
+        window.virtualClock.hold();
         resolve(found);
       };
       const mutations = new MutationObserver(settle);
@@ -917,7 +938,6 @@ test('a press on a word still fading in, held while its fade ends, drags a selec
       { capture: true, once: true }
     );
   });
-  // The word is sent and found in one call, and pressed straight after: no frames are waited out in between.
   const { word, x, y } = await page.evaluate((s) => {
     window.fixture.step(s, 0);
     return window.__fading;
@@ -932,11 +952,14 @@ test('a press on a word still fading in, held while its fade ends, drags a selec
   // The fades end under the press: the pressed word's and every later one of its reply finish, and the reply renders on
   // for two more frames.
   const fadedOut = await page.evaluate(async () => {
+    window.virtualClock.release();
     const { row, animations: pressed } = window.__pressed;
     const animations = [...row.querySelectorAll('mx-fade')].flatMap((wrapper) => wrapper.getAnimations());
+    // Asked for before any ends: an animation whose word was unwrapped gives a promise that never settles.
+    const ended = Promise.all(animations.map((animation) => animation.finished.catch(() => undefined)));
     await Promise.all(pressed.map((animation) => animation.finished.catch(() => undefined)));
     const finished = pressed.every((animation) => animation.playState === 'finished');
-    await Promise.all(animations.map((animation) => animation.finished.catch(() => undefined)));
+    await ended;
     for (let frame = 0; frame < 2; frame += 1)
       await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     return finished;
@@ -956,7 +979,7 @@ test('a wheel up by the reader still releases follow while the turn streams', as
   const { page, errors } = await mountedAtEnd(t);
   await page.evaluate((s) => window.fixture.step(s), turn()[1]);
   await page.mouse.move(600, 300);
-  await page.mouse.wheel({ deltaY: -240 });
+  await wheelUnderVirtualClock(page, -240);
   const after = await page.evaluate((s) => window.fixture.step(s), turn()[2]);
   assert.equal(after.at(-1).following, false, 'the wheel let go of the end');
   assert.ok(after.at(-1).gap > 100, 'and the end stays below the viewport');
@@ -969,14 +992,14 @@ test('the scroll-jump log writes one record for a jump the reader did not make, 
   const { page, errors } = await mountedAtEnd(t);
   await page.evaluate((s) => window.fixture.step(s), running(history, [reply('r', 90, 1_100)]));
   await page.mouse.move(600, 300);
-  await page.mouse.wheel({ deltaY: -600 });
+  await wheelUnderVirtualClock(page, -600);
   const off = await page.evaluate((s) => window.fixture.step(s), running(history, [reply('r', 90, 1_100)]));
   assert.equal(off.at(-1).following, false, 'the reader is off the end');
   await page.evaluate(() => window.fixture.shift(300));
   assert.deepEqual(await page.evaluate(() => window.fixture.jumpRecords()), [], 'off: nothing recorded');
 
   await page.evaluate(() => window.fixture.jumpLog(true));
-  await page.mouse.wheel({ deltaY: -250 });
+  await wheelUnderVirtualClock(page, -250);
   await page.evaluate((s) => window.fixture.step(s), running(history, [reply('r', 90, 1_100)]));
   assert.deepEqual(await page.evaluate(() => window.fixture.jumpRecords()), [], "the reader's wheel: no record");
 
@@ -1040,22 +1063,22 @@ const pasteText = Array.from({ length: 200 }, (_, at) => `pasted log line ${at}`
 const pasteMessage = { kind: 'user', id: 'u-paste', text: `Read this log\n${PASTE}`, at: 1_000 };
 
 /** Mounted with `items` settled and a paste sent, then scrolled off the end by the reader; `query`: the open find bar's. */
-async function readingPaste(t, items, layout, query = '') {
+async function readingPaste(t, items, { layout, query = '' } = {}) {
   const { page, errors } = await openPage(t);
   await page.evaluate((token, text) => window.fixture.paste('u-paste', token, text), PASTE, pasteText);
   const mounted = await page.evaluate((s) => window.fixture.mount(s), { items, busy: false, query });
   assert.ok(mounted.at(-1).following, 'mounted at the end, following');
   if (layout) await page.evaluate((l) => window.fixture.layout(l), layout);
   await page.mouse.move(600, 150);
-  await page.mouse.wheel({ deltaY: -240 });
+  await wheelUnderVirtualClock(page, -240);
   // The reader leaves the end, and the wheel's scroll goes quiet before they go on.
-  await page.waitForFunction(
-    () => {
+  const quiet = await page.evaluate(() =>
+    window.fixture.until(() => {
       const state = window.fixture.pasteState();
       return !state.armed && !state.holding;
-    },
-    { polling: 'raf', timeout: 5_000 }
+    }, 120)
   );
+  assert.ok(quiet, 'the wheel let go of the end, and its hold ended');
   return { page, errors };
 }
 
@@ -1127,34 +1150,63 @@ test('a paste folded with more taken away than lies above the view ends the view
 });
 
 /** The reader wheels up and clicks "Show less" while that wheel still holds the list's corrections, then wheels on up
- *  to the top: the rows never stand below the list's top. `place` puts the open paste before the wheel starts. */
+ *  to the top: the rows never stand below the list's top. `place` puts the open paste before the wheel starts. The
+ *  page's clock stands still but for the frames watched, so the hold lasts as long as the reader's input takes. */
 async function foldUnderWheel(t, place, checkFold, firstWheel = -40) {
   const { page, errors } = await readingPaste(t, [pasteMessage, reply('r0', 400, 1_100)]);
   await page.evaluate(() => window.fixture.placePaste({ top: 300 }));
   const opened = await clickPaste(page, 'Show more');
   await place(page, opened.change);
   await page.mouse.move(600, 150);
-  await page.mouse.wheel({ deltaY: firstWheel });
+  await wheelAndHoldClock(page, firstWheel);
   const before = await page.evaluate(() => window.fixture.pasteState());
   assert.equal(before.label, 'Show less');
   assert.ok(before.top >= 0 && before.bottom <= before.viewHeight, `the control is in view at ${before.top}`);
   await page.evaluate(() => window.fixture.watchClick(1));
   await page.mouse.click(before.x, before.y);
-  const clicked = await page.evaluate(() => window.fixture.clicked());
+  const clicked = await page.evaluate(() => window.virtualClock.during(() => window.fixture.clicked()));
   assert.ok(clicked[0].holding, 'the click came while the wheel held the corrections');
   assert.equal(clicked[0].label, 'Show more', 'the click folded the paste');
-  checkFold(before.pasted - clicked[0].pasted, before.exactTop);
-  // The wheel goes on up, then ends.
-  const wheeling = page.evaluate(() => window.fixture.watchPaste(40));
-  for (let at = 0; at < 4; at += 1) await page.mouse.wheel({ deltaY: -200 });
-  const wheeled = await wheeling;
-  const rest = await page.evaluate(() => window.fixture.watchPaste(30));
+  const fold = before.pasted - clicked[0].pasted;
+  checkFold(fold, before.exactTop);
+  // The control stays under the pointer, or as near as the list's top lets it.
+  const kept = before.top + Math.min(0, before.exactTop - fold);
+  for (const [at, frame] of clicked.entries())
+    assert.ok(Math.abs(frame.top - kept) < 1, `frame ${at}: the control stands at ${frame.top}, not ${kept}`);
+  // The wheel goes on up to the top, then ends.
+  await page.evaluate(() => window.fixture.watchScrolls());
+  const wheeled = [];
+  for (let at = 0; at < 4 && (wheeled.at(-1) ?? clicked.at(-1)).exactTop > 0; at += 1) {
+    await wheelAndHoldClock(page, -200);
+    wheeled.push(
+      ...(await page.evaluate(() =>
+        window.virtualClock.during(async () => [...window.fixture.scrolled(), ...(await window.fixture.watchPaste(1))])
+      ))
+    );
+  }
+  // Until the wheel's hold has ended and the rows stand at the list's top, then half a second more of the page's time.
+  const top = before.firstRow + before.exactTop;
+  const rest = await page.evaluate(
+    (top) =>
+      window.virtualClock.during(async () => {
+        const frames = [];
+        await window.fixture.until(() => {
+          const frame = window.fixture.pasteState();
+          frames.push(frame);
+          return !frame.holding && frame.exactTop === 0 && Math.abs(frame.firstRow - top) < 0.5;
+        }, 120);
+        return [...frames, ...(await window.fixture.watchPaste(30))];
+      }),
+    top
+  );
   const end = rest.at(-1);
-  assert.ok(!end.holding && end.exactTop === 0, `the view ends at the top, not ${end.exactTop}`);
+  assert.ok(!end.holding, "the wheel's hold ended");
+  assert.equal(end.exactTop, 0, 'the view ends at the top');
+  assert.ok(Math.abs(end.firstRow - top) < 0.5, `the rows end at the list's top, not ${end.firstRow - top}px off it`);
   for (const [at, frame] of [...clicked, ...wheeled, ...rest].entries()) {
     assert.ok(
-      frame.firstRow <= end.firstRow + 0.5,
-      `frame ${at}: the first row stands ${frame.firstRow - end.firstRow}px below the list's top`
+      frame.firstRow <= top + 0.5,
+      `frame ${at}: the first row stands ${frame.firstRow - top}px below the list's top`
     );
     assert.ok(!frame.armed, `frame ${at}: follow came back`);
   }
@@ -1192,7 +1244,9 @@ test('a paste folded under a wheel still scrolling up, to a few pixels short of 
 });
 
 test('a paste unfolded from a row that fills the view stays under the pointer', async (t) => {
-  const { page, errors } = await readingPaste(t, [...history, pasteMessage, reply('r0', 40, 1_100)], { height: 400 });
+  const { page, errors } = await readingPaste(t, [...history, pasteMessage, reply('r0', 40, 1_100)], {
+    layout: { height: 400 },
+  });
   const { viewHeight } = await page.evaluate(() => window.fixture.pasteState());
   // The row runs from above the view to just past its bottom: no row starts inside the view.
   await page.evaluate((rowBottom) => window.fixture.placePaste({ rowBottom }), viewHeight + 4);
@@ -1203,12 +1257,9 @@ test('a paste unfolded from a row that fills the view stays under the pointer', 
 });
 
 test('a paste opened from its find hint, which goes as it opens, keeps the reader’s place as Show more does', async (t) => {
-  const { page, errors } = await readingPaste(
-    t,
-    [...history, pasteMessage, reply('r0', 200, 1_100)],
-    undefined,
-    'pasted log line 150'
-  );
+  const { page, errors } = await readingPaste(t, [...history, pasteMessage, reply('r0', 200, 1_100)], {
+    query: 'pasted log line 150',
+  });
   await page.evaluate(() => window.fixture.placePaste({ gap: 120 }));
   const before = await page.evaluate(() => window.fixture.pasteState());
   const hint = await page.evaluate(() => window.fixture.hintState());

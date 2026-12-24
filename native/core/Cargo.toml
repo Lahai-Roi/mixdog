@@ -135,7 +135,7 @@ exclude = [
 # == root package.json version; scripts/check-release-version.mjs enforces it.
 # Only the version-bearing binaries (mixdog-cli, mixdog-entry) inherit this; library crates pin
 # `version = "0.0.0"` so a version-only release commit does not re-key and recompile the workspace.
-version = "1.5.8"
+version = "1.5.9"
 edition = "2024"
 publish = false
 
@@ -197,6 +197,14 @@ opt-level = 0
 opt-level = 0
 
 [profile.release-local.package.mixdog-app-server-daemon]
+opt-level = 0
+
+# Protocol types and MCP plumbing: no loop of theirs runs over more than one message. mixdog-tools (patch-hint
+# substring search over every file line), mixdog-services (tokenizers) and mixdog-ai (request bodies) stay at 1.
+[profile.release-local.package.mixdog-app-protocol]
+opt-level = 0
+
+[profile.release-local.package.mixdog-mcp]
 opt-level = 0
 
 # The relay is one server for every user: a panic in one connection's handler is answered (500, a dead socket, a logged

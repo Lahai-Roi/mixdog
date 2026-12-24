@@ -270,7 +270,8 @@ export function PaneWorkspace({
     workspace,
     paneSurfaceHandoffs,
     mobileSurface ? RETAINED_CONVERSATIONS.phone : RETAINED_CONVERSATIONS.desktop,
-    true
+    true,
+    (sessionId) => !mobileSurface && !defaultSessionLaneStore.sessionEnded(sessionId)
   );
   useRetirePaneSurfaceHandoffs(paneSurfaceHandoffs, conversationLeaves, retireHandoffs);
   // Every conversation kept mounted keeps its session followed: the one shown, the one a pane is switching to, and the
@@ -496,7 +497,8 @@ export function PaneWorkspace({
                 inert={focused ? undefined : true}
                 aria-hidden={focused ? undefined : true}
               >
-                {paneCellBody(leaf, focused)}
+                {/* A cell out of the carousel is not drawn: what its dock shows is not seen either. */}
+                <EntryOnScreenContext.Provider value={focused}>{paneCellBody(leaf, focused)}</EntryOnScreenContext.Provider>
               </div>
             );
           })}

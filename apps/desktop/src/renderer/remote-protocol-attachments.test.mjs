@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { LinkWindow } from '../../../../packages/protocol-client/src/index.ts';
 import { adapter } from './remote-protocol-attachments.ts';
 import { REMOTE_RANGES_IN_FLIGHT_BYTES } from './remote-file-range.ts';
 
@@ -8,6 +9,7 @@ const PNG = Buffer.from('\x89PNG\r\n\x1a\n', 'binary');
 const hostOf = (call) => {
   const sent = [];
   const client = {
+    bulkReads: new LinkWindow(REMOTE_RANGES_IN_FLIGHT_BYTES),
     call: async (method, params) => {
       sent.push(method);
       return call(method, params);
@@ -56,6 +58,17 @@ test('a PC without the scaled thumbnail, or with none for the image, falls back 
     throw { detail: { data: { reason: 'blobNotFound' } } };
   });
   assert.equal(await adapter.calls.readAttachmentThumbnail([REF], missing.host), null);
+});
+
+test('a thumbnail whose call the link lost fails, and the original is not sent in its place', async () => {
+  for (const kind of ['connectionLost', 'requestTimeout']) {
+    const { host, sent } = hostOf((method, params) => {
+      if (method === 'desktop/attachment/thumbnail') throw Object.assign(new Error(kind), { detail: { kind } });
+      return blobPage(Buffer.concat([PNG, Buffer.alloc(300 * 1024)]), params);
+    });
+    await assert.rejects(adapter.calls.readAttachmentThumbnail([REF], host), new RegExp(kind));
+    assert.deepEqual(sent, ['desktop/attachment/thumbnail']);
+  }
 });
 
 test('an attachment opened from a local path is read several ranges at a time and joined in order', async () => {

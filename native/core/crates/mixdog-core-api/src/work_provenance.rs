@@ -89,6 +89,8 @@ pub struct Holding {
     pub work: LaunchProvenance,
     /// Its execution's lease lives (else only reports of it do).
     pub running: bool,
+    /// A report of it holds a lease: its completion is on its way or queued.
+    pub reporting: bool,
 }
 
 /// Durable launch provenance persisted at admission before execution starts.
@@ -321,6 +323,17 @@ pub trait WorkProvenance: Send + Sync {
     /// A lease for a report of `task_id` on its way to its owner ([`WorkLease`]); `None` from a provenance that keeps no holds.
     fn hold(&self, _task_id: &str) -> Option<WorkLease> {
         None
+    }
+
+    /// Leases for the unended queued sends `which` picks, whose messages a turn takes now: the turn's to hold until it ends, beside
+    /// whatever still holds them.
+    fn hold_sends(&self, _which: &dyn Fn(&LaunchProvenance) -> bool) -> Vec<WorkLease> {
+        Vec::new()
+    }
+
+    /// Whether a loop waits for a send queued on the worker session `worker`.
+    fn send_awaited(&self, _worker: &str) -> bool {
+        false
     }
 
     /// The leases an earlier runtime's unsettled work holds until what adopts it here decides (`filter` picks the records):

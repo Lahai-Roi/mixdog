@@ -27,6 +27,7 @@ import type {
   ThreadResumeResponse,
 } from '@mixdog/protocol';
 import type { HealthOptions } from './health.ts';
+import type { LinkWindow } from './link-window.ts';
 
 export type {
   AppSnapshotParams,
@@ -77,8 +78,8 @@ export interface Target {
 export interface TransportSink {
   frame(text: string): void;
   /** A frame the transport has already parsed (its own decryption produced the value): handled as `frame` would handle its text,
-   *  without serializing it again. The value becomes the client's. */
-  message?(value: unknown): void;
+   *  without serializing it again. The value becomes the client's. `bytes`: what it took on the wire. */
+  message?(value: unknown, bytes?: number): void;
   /** New authenticated receive progress from the core on THIS connection, before the message it belongs to is complete: called
    *  once for each newly authenticated record (or, where the transport owns the socket, once per batch of bytes newly received from
    *  the core's own socket) that has not yet made a complete message. Never for the transport's own keepalive (a relay's pong), an
@@ -101,8 +102,12 @@ export interface TransportWriter {
   send(text: string, sent?: SentClaim): void;
   /** One frame given as its value, a field of whose top-level member may hold a `Uint8Array`: the transport carries those bytes
    *  raw where its session can, and as their standard base64 everywhere else, so the far end reads the frame `send` would carry
-   *  with that base64 in place. Absent on transports that serialize nothing themselves: the client then writes the base64. */
-  sendValue?(frame: Record<string, unknown>, sent?: SentClaim): void;
+   *  with that base64 in place. Absent on transports that serialize nothing themselves: the client then writes the base64.
+   *  `wire` hears the bytes the frame takes on the wire once it is sealed. */
+  sendValue?(frame: Record<string, unknown>, sent?: SentClaim, wire?: (bytes: number) => void): void;
+  /** What carries the frames at the moment, a new value for each change of it (another relay leg, a direct path). Present on a
+   *  transport over a network, whose speed the client then fits its bulk to (`LinkWindow`). */
+  link?(): unknown;
   /** One binary frame (X17 host media). Absent on transports that cannot carry one. */
   sendBinary?(data: Uint8Array): void;
   close(code: number, reason: string): void;
@@ -414,8 +419,15 @@ export interface ProtocolClient<S = Json> {
   threadSubscription(threadId: string): ThreadSubscription;
   /** Checks every live subscription owned by this connection, including that it still has the expected view feeds.
    *  With `folded`, a successful check also waits for each followed thread's folds through the ordered reply. It calls
-   *  `folded` at that boundary, before the thread's next live fold; dropped subscriptions are not awaited or called. */
-  confirmFeeds(feedIds: readonly string[], folded?: (threadId: string) => void): Promise<boolean>;
+   *  `folded` at that boundary, before the thread's next live fold; dropped subscriptions are not awaited or called.
+   *  With `behind`, a feed the core is ahead on, whose frames or snapshot the reply may have passed, is told apart from one that
+   *  is lost: when nothing is lost, `behind` is called with those feeds before the check resolves false, and `folded` for the
+   *  threads that owe nothing. Asking again once they arrived is what confirms them. */
+  confirmFeeds(
+    feedIds: readonly string[],
+    folded?: (threadId: string) => void,
+    behind?: (feedIds: readonly string[]) => void
+  ): Promise<boolean>;
   /** `thread/unsubscribe`; drops the folded thread. Never stops work (X10). */
   unsubscribeThread(threadId: string, options?: Pick<CallOptions, 'sent'>): Promise<void>;
   /** `app/subscribe`, restored on reconnect with `resumeFrom`. */
@@ -432,6 +444,8 @@ export interface ProtocolClient<S = Json> {
    * ended by the answer. Throws `connectionLost` when not ready. */
   respond(id: RequestId, answer: ServerRequestAnswer): void;
 
+  /** The window every byte-range read of this connection shares: a caller that reads ranges itself pages them through it. */
+  readonly bulkReads: LinkWindow;
   /** Reads all pages of a blob (`blob/read`, page ≤ `server.limits.maxBlobPageBytes`). Rejects `blobNotFound`/`blobCorrupt` for this read only. */
   readBlob(ref: BlobRef, options?: Pick<CallOptions, 'sent'>): Promise<Uint8Array>;
   /** Uploads in raw chunks ≤ `server.limits.maxBlobPutChunkBytes` (`blob/put`, SPEC R1) and returns the ref to put into a request.
@@ -449,6 +463,9 @@ export interface ProtocolClient<S = Json> {
   /** Whether the core sends any frame within `timeoutMs` of the check (it is asked a question it answers at once). None drops the link and the ladder opens a new one (a link that
    * died unseen, as after a machine's sleep). False when no connection was ready to ask. */
   checkLink(): Promise<boolean>;
+  /** A number that moves when anything new came from the core, a part of a message still arriving included, but not for an answer to
+   *  the link's own checks: the same number twice means nothing came in between. */
+  arrivals(): number;
   /** Closes the socket with 1000 and stops the ladder. Pending calls reject `clientClosed`. Idempotent. */
   close(): Promise<void>;
 }

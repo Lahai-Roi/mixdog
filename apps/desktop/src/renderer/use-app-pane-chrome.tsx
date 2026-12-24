@@ -14,7 +14,6 @@ import { openAgentProfile } from './agent-panel-tab';
 import { isDeletedBotSession } from './agent-chat-mode';
 import { useSidebarReferences } from './sidebar-reference-cache';
 import { useStudioBoardTitle } from './studio-boards';
-import { setDraftTitle, useDraftTitles } from './draft-title-store';
 
 type PaneWorkspace = ReturnType<typeof usePaneWorkspace>;
 
@@ -39,6 +38,8 @@ export function useAppPaneChrome({
   closeTab,
   pinPaneTab,
   renameSession,
+  draftTitleFor,
+  renameDraft,
   favoriteSession,
   stripTrailing,
   lastSessionStorageKey,
@@ -61,6 +62,9 @@ export function useAppPaneChrome({
   closeTab(leafId: string, tab: WorkspaceTab): void;
   pinPaneTab(leafId: string, key: string): void;
   renameSession(sessionId: string, title: string): Promise<void>;
+  /** The name the user gave a New task draft before its first prompt ('' for none). */
+  draftTitleFor?(draft: NavigationSelection): string;
+  renameDraft?(draft: NavigationSelection, title: string): void;
   favoriteSession?(sessionId: string, favorite: boolean): Promise<void>;
   /** Right-edge strip controls per leaf (desktop status island). */
   stripTrailing?(leaf: PaneLeaf): ReactNode;
@@ -72,7 +76,6 @@ export function useAppPaneChrome({
   const { values: homeAgents } = useSidebarReferences(window.mixdogDesktop, HOME_TITLE_REFERENCE_KEYS, homeTabOpen);
   const studioTitle = useStudioBoardTitle();
   const single = useSessionTabMode() === 'single';
-  const draftTitles = useDraftTitles();
   const selectionTitle = (selection: WorkspaceSelection): string => {
     switch (selection.kind) {
       case 'session': {
@@ -108,10 +111,9 @@ export function useAppPaneChrome({
     // A Studio tab is titled by the board it shows (its registered "Studio"
     // title predates boards).
     if (selection.kind === 'studio') return studioTitle;
-    const registered = tabs.find((tab) => tab.key === key);
-    // A New task draft the user named before its first prompt reads as that name.
-    const draftTitle = selection.kind === 'new' ? draftTitles.get(key) : '';
+    const draftTitle = selection.kind === 'new' ? draftTitleFor?.(selection) : '';
     if (draftTitle) return draftTitle;
+    const registered = tabs.find((tab) => tab.key === key);
     // A registered session title may be a stored one (startup restore, a
     // persisted tab): an attachment placeholder reads as its kind.
     const title = registered?.title && selection.kind === 'session' ? displaySessionTitle(registered.title) : '';
@@ -202,7 +204,7 @@ export function useAppPaneChrome({
         onReorderTab={(sourceKey, targetKey) => paneWorkspace.reorderTab(leaf.id, sourceKey, targetKey)}
         onPinTab={(tab) => pinPaneTab(leaf.id, tab.key)}
         onRenameSession={renameSession}
-        onRenameDraft={setDraftTitle}
+        onRenameDraft={renameDraft}
         onFavoriteSession={favoriteSession}
         onNewTask={() => {
           paneWorkspace.focusLeaf(leaf.id);

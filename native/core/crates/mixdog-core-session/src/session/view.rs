@@ -34,7 +34,7 @@ use super::state::SessionState;
 
 pub(crate) struct SessionView {
     pub feed: FeedId,
-    pub summary: ThreadSummary,
+    pub summary: Arc<ThreadSummary>,
     pub state: ThreadState,
     /// The UI window, oldest first, then the in-progress items.
     pub items: Arc<[Arc<ThreadItem>]>,
@@ -110,7 +110,7 @@ struct PositionedSnapshotParams<'a> {
 pub(crate) use mixdog_core_api::feed::TAIL_RANGE;
 
 impl SessionView {
-    pub fn build(feed: FeedId, summary: ThreadSummary, state: &SessionState, storage: StorageState, items: Option<Arc<[Arc<ThreadItem>]>>) -> Self {
+    pub fn build(feed: FeedId, summary: Arc<ThreadSummary>, state: &SessionState, storage: StorageState, items: Option<Arc<[Arc<ThreadItem>]>>) -> Self {
         let items = items.unwrap_or_else(|| Self::items_of(state));
         Self {
             feed,
@@ -385,7 +385,7 @@ mod has_older_tests {
             imported_tool_runs: Vec::new(),
             meta: ItemMeta::default(),
         };
-        let unit = TranscriptUnit { position: super::super::reads::record_position(iid), items: vec![item.clone()], ordinal: Some(ordinal) };
+        let unit = TranscriptUnit { position: super::super::reads::record_position(iid), items: vec![item.clone()], ordinal: Some(ordinal), texts: Vec::new() };
         let exact = serde_json::to_vec(&unit).expect("unit serializes").len();
         assert_eq!(super::super::reads::json_bytes(&unit), exact, "allocation-free counter matches JSON byte length");
         let mut stored = StoredUnit::from_items(ordinal, unit.position, vec![item]);
@@ -409,7 +409,7 @@ mod has_older_tests {
             "projectPath": null,
         }))
         .expect("summary");
-        let mut view = SessionView::build(FeedId::from("t-1"), summary, &state, StorageState::Ok, None);
+        let mut view = SessionView::build(FeedId::from("t-1"), Arc::new(summary), &state, StorageState::Ok, None);
         view.tail = StoredTail { units: Arc::from(units), older, next: 100, budget };
         view
     }

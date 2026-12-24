@@ -398,6 +398,7 @@ async fn carrier_connects_orders_events_and_moves_binary_both_ways() {
                     }
                     CarrierEvent::Sent { .. } | CarrierEvent::Buffered { .. } => log.push("report"),
                     CarrierEvent::PairRtt { .. } | CarrierEvent::Window { .. } => {}
+                    CarrierEvent::Moved { pair } => panic!("a direct path moved: {pair:?}"),
                     CarrierEvent::Failed(fault) => panic!("carrier failed: {fault}"),
                 },
                 Some(event) = phone.events.recv() => match event {
@@ -483,7 +484,7 @@ async fn live_view_streams_vp8_that_decodes_answers_picture_loss_and_carries_inp
     let (input_tx, mut input_rx) = mpsc::unbounded_channel::<String>();
     let mut phone_input: Option<Arc<dyn DataChannel>> = None;
     let mut keyframes_before_loss = None;
-    let mut sent_pli = false;
+    let mut loss_answered = false;
     let mut desktop_input = Vec::new();
 
     let outcome = mixdog_rt::time::timeout(BOUND, async {
@@ -542,12 +543,14 @@ async fn live_view_streams_vp8_that_decodes_answers_picture_loss_and_carries_inp
                     if decoded_frames == 1 {
                         assert!(key, "a viewer starts on a keyframe");
                     }
-                    if decoded_frames == 5 && !sent_pli {
-                        keyframes_before_loss = Some(live.track_stats().keyframes);
-                        sent_pli = true;
+                    // The feedback goes over UDP, which may drop it: a viewer asks again until its keyframe comes.
+                    if decoded_frames % 5 == 0 && !loss_answered {
+                        keyframes_before_loss.get_or_insert(live.track_stats().keyframes);
                         request_picture_loss(&phone).await;
                     }
-                    if sent_pli && key && decoded_frames > 5 && !desktop_input.is_empty() {
+                    // The keyframe and the phone's input come in either order.
+                    loss_answered |= key && keyframes_before_loss.is_some_and(|before| live.track_stats().keyframes > before);
+                    if loss_answered && !desktop_input.is_empty() {
                         break;
                     }
                 },
@@ -618,6 +621,95 @@ async fn collect_frames(remote: Arc<dyn TrackRemote>, tx: mpsc::UnboundedSender<
     }
 }
 
+fn push_shade(sink: &mut super::sources::FrameSink, shade: u8) {
+    sink.push(PixelFormat::Bgrx, 64, 48, 256, Bytes::from(vec![shade; 64 * 48 * 4])).unwrap();
+}
+
+/// A phone starts to watch `shared` and `change` makes the next picture once the first arrived: the step of their RTP stamps, in seconds.
+async fn step_to_the_next_picture(shared: &Arc<SharedSource>, change: impl AsyncFnOnce()) -> f64 {
+    let media = mixdog_rt::testing::tokens().media_thread;
+    let (live, mut events) = LiveViewConnection::spawn(loopback(), vec!["video/vp8".to_owned()], Arc::clone(shared), media).unwrap();
+    let mut phone = Phone::new(true).await;
+    let (stamps_tx, mut stamps_rx) = mpsc::unbounded_channel::<u32>();
+    let mut change = Some(change);
+    let mut stamps = Vec::new();
+    mixdog_rt::time::timeout(BOUND, async {
+        while stamps.len() < 2 {
+            tokio::select! {
+                Some(event) = events.recv() => match event {
+                    LiveViewEvent::Offer { sdp } => live.answer(phone.answer(sdp).await),
+                    LiveViewEvent::Candidate { candidate: Some(candidate) } => {
+                        let _ = phone.pc.add_ice_candidate(candidate.into_init()).await;
+                    }
+                    LiveViewEvent::Failed(fault) => panic!("live view failed: {fault}"),
+                    _ => {}
+                },
+                Some(event) = phone.events.recv() => match event {
+                    PhoneEvent::Candidate(init) => live.candidate(Some(to_candidate(init))),
+                    PhoneEvent::Channel(_) => {}
+                    PhoneEvent::Track(remote) => {
+                        let tx = stamps_tx.clone();
+                        tokio::spawn(async move {
+                            while let Some(event) = remote.poll().await {
+                                if let TrackRemoteEvent::OnRtpPacket(packet) = event
+                                    && packet.header.marker
+                                {
+                                    let _ = tx.send(packet.header.timestamp);
+                                }
+                            }
+                        });
+                    }
+                },
+                Some(stamp) = stamps_rx.recv() => {
+                    stamps.push(stamp);
+                    if let Some(change) = change.take() {
+                        change().await;
+                    }
+                },
+            }
+        }
+    })
+    .await
+    .expect("two pictures within the bound");
+    f64::from(stamps[1].wrapping_sub(stamps[0])) / 90_000.0
+}
+
+/// The step to the first change after a pause is the pause itself, not the step before it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_after_a_pause_is_stamped_with_its_own_time() {
+    const PAUSE: Duration = Duration::from_millis(300);
+    mixdog_rt::testing::tokens();
+    let (mut sink, source) = frame_feed(FrameSourceKind::Screen { display: 0 });
+    let shared = SharedSource::start(Box::new(source));
+    push_shade(&mut sink, 0);
+    let step = step_to_the_next_picture(&shared, async || {
+        mixdog_rt::time::sleep(PAUSE).await;
+        push_shade(&mut sink, 200);
+    })
+    .await;
+    assert!(step >= PAUSE.as_secs_f64(), "{step} s");
+    shared.stop();
+}
+
+/// The picture a late viewer starts on may be old; its age is no part of the stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_stamps_of_a_viewer_that_joins_a_still_screen_never_run_ahead_of_the_clock() {
+    /// Longer than the connection takes to come up, which the bound below includes.
+    const STILL: Duration = Duration::from_secs(1);
+    mixdog_rt::testing::tokens();
+    let (mut sink, source) = frame_feed(FrameSourceKind::Screen { display: 0 });
+    let shared = SharedSource::start(Box::new(source));
+    let mut other = shared.subscribe();
+    push_shade(&mut sink, 0);
+    other.changed().await.unwrap();
+    mixdog_rt::time::sleep(STILL).await;
+    let joined = std::time::Instant::now();
+    let step = step_to_the_next_picture(&shared, async || push_shade(&mut sink, 200)).await;
+    let clock = joined.elapsed().as_secs_f64();
+    assert!(step <= clock, "{step} s of stamps in {clock} s");
+    shared.stop();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_phone_without_vp8_gets_no_offer() {
     let tokens = mixdog_rt::testing::tokens();
@@ -657,8 +749,23 @@ async fn a_carrier_whose_peer_never_answers_fails_at_the_setup_budget() {
     assert!(started.elapsed() >= super::peer::SETUP_BUDGET);
 }
 
+/// Paints at about 30 fps from the one shared source while `wanted` says so.
+async fn paint_while(sink: &mut super::sources::FrameSink, what: &str, wanted: impl Fn() -> bool) {
+    let mut shade = 0u8;
+    mixdog_rt::time::timeout(BOUND, async {
+        while wanted() {
+            shade = shade.wrapping_add(9);
+            push_shade(sink, shade);
+            mixdog_rt::time::sleep(Duration::from_millis(33)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}"));
+}
+
 /// The frame-rate cap is judged against the time the source actually ran (measured), never an
-/// absolute frame count: sleeps overshoot under load, the cap's bound does not move.
+/// absolute frame count: sleeps overshoot under load, the cap's bound does not move. What the encoder
+/// must get done is waited for, since a loaded machine may take longer to do it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn max_framerate_and_bitrate_bind_the_encoder() {
     let tokens = mixdog_rt::testing::tokens();
@@ -667,43 +774,27 @@ async fn max_framerate_and_bitrate_bind_the_encoder() {
     let track = Vp8Track::start(tokens.media_thread, Arc::clone(&shared)).unwrap();
     let mut viewer = track.subscribe();
     let drain = tokio::spawn(async move { while viewer.next().await.is_some() {} });
-    // Paints for `ms` of source time at about 30 fps; returns (frames pushed, seconds run).
-    async fn run(sink: &mut super::sources::FrameSink, ms: u64) -> (u64, f64) {
-        let start = std::time::Instant::now();
-        let mut pushed = 0u8;
-        let mut count = 0;
-        while start.elapsed() < Duration::from_millis(ms) {
-            pushed = pushed.wrapping_add(9);
-            sink.push(PixelFormat::Bgrx, 64, 48, 256, Bytes::from(vec![pushed; 64 * 48 * 4])).unwrap();
-            count += 1;
-            mixdog_rt::time::sleep(Duration::from_millis(33)).await;
-        }
-        (count, start.elapsed().as_secs_f64())
-    }
-    let (pushed, _) = run(&mut sink, 1000).await;
-    let free = mixdog_rt::time::timeout(BOUND, track.wait_settled()).await.expect("free encoder settles");
-    assert!(free.frames_encoded * 2 >= pushed, "unconstrained keeps most frames: {free:?}");
+    paint_while(&mut sink, "unconstrained keeps most frames", || {
+        let free = track.stats();
+        free.frames_captured < 30 || free.frames_encoded * 2 < free.frames_captured
+    })
+    .await;
+    mixdog_rt::time::timeout(BOUND, track.wait_settled()).await.expect("free encoder settles");
     track
         .set_encoding(mixdog_core_api::domain::media::EncodingParams { max_bitrate_bps: Some(200_000), max_framerate: Some(10), maintain_resolution: true })
         .unwrap();
     let before = mixdog_rt::time::timeout(BOUND, track.wait_settled()).await.expect("encoder settles").frames_encoded;
-    let (_, seconds) = run(&mut sink, 2000).await;
+    let start = std::time::Instant::now();
+    paint_while(&mut sink, "the cap does not starve the stream", || start.elapsed() < Duration::from_secs(2) || track.stats().frames_encoded < before + 3)
+        .await;
+    let seconds = start.elapsed().as_secs_f64();
     let limited = mixdog_rt::time::timeout(BOUND, track.wait_settled()).await.expect("limited encoder settles");
     let encoded = (limited.frames_encoded - before) as f64;
     assert!(encoded <= seconds * 10.0 + 2.0, "10 fps cap over {seconds:.2}s ({encoded})");
-    assert!(encoded >= 3.0, "the cap does not starve the stream ({encoded})");
     assert_eq!(limited.bitrate_bps, 200_000);
     drain.abort();
     track.stop();
     shared.stop();
-}
-/// Pushes `count` frames at about 30 fps from the one shared source.
-async fn feed(sink: &mut super::sources::FrameSink, count: u32) {
-    for n in 0..count {
-        let v = (n as u8).wrapping_mul(7);
-        sink.push(PixelFormat::Bgrx, 64, 48, 256, Bytes::from(vec![v; 64 * 48 * 4])).unwrap();
-        mixdog_rt::time::sleep(Duration::from_millis(33)).await;
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -718,11 +809,14 @@ async fn two_viewers_of_one_source_each_get_their_own_rate() {
     slow.set_encoding(EncodingParams { max_bitrate_bps: Some(150_000), max_framerate: Some(5), maintain_resolution: true }).unwrap();
     fast.set_encoding(EncodingParams { max_bitrate_bps: Some(900_000), max_framerate: None, maintain_resolution: true }).unwrap();
     let start = std::time::Instant::now();
-    feed(&mut sink, 90).await;
+    paint_while(&mut sink, "the other viewer is not held to that cap", || {
+        let encoded = slow.stats().frames_encoded;
+        encoded < 10 || fast.stats().frames_encoded <= encoded * 2
+    })
+    .await;
     let seconds = start.elapsed().as_secs_f64();
     let (s, f) = mixdog_rt::time::timeout(BOUND, async { tokio::join!(slow.wait_settled(), fast.wait_settled()) }).await.expect("both viewers settle");
     assert!(s.frames_encoded as f64 <= seconds * 5.0 + 2.0, "slow viewer capped at 5 fps: {s:?}");
-    assert!(f.frames_encoded > s.frames_encoded * 2, "the other viewer is not held to that cap: {f:?} vs {s:?}");
     assert_eq!((s.bitrate_bps, f.bitrate_bps), (150_000, 900_000));
     assert_eq!(slow.encoding().max_framerate, Some(5));
     assert_eq!(fast.encoding().max_framerate, None);

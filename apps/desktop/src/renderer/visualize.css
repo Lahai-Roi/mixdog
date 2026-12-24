@@ -58,7 +58,10 @@
 /* The shown tab's body and, under it, the recently viewed tabs kept mounted
    (VisualizePane keptTabs). A kept body stays laid out at the same size but
    transparent: hidden with display:none, a page frame (its own renderer)
-   dropped its picture and came back as one blank frame when shown again. */
+   dropped its picture and came back as one blank frame when shown again.
+   Transparent alone, its page still ran every frame unseen: at rest
+   (VisualizePane useBodyRest) it lies out of the clip, where it gets none, and
+   it wakes under the shown body before it is shown (useShownTab). */
 .visualize-bodies {
   position: relative;
   isolation: isolate;
@@ -74,6 +77,14 @@
   opacity: 0;
   pointer-events: none;
 }
+.visualize-bodies > .visualize-body[data-kept="resting"] {
+  transform: translateX(-200%);
+}
+/* An inline frame has the app's own origin: Chromium runs its animations out of the clip too, each step a frame of the
+   app's window. In this process it is drawn again in the frame that shows it, so it need not wait to rest. */
+.visualize-bodies > .visualize-body[data-kept] .visualize-zoom-layer:has(> iframe[data-visualize-inline]) {
+  content-visibility: hidden;
+}
 /* Too narrow for side by side: panes stack and split the height. */
 .visualize-body.is-stacked {
   flex-direction: column;
@@ -86,6 +97,22 @@
   display: flex;
   flex-direction: column;
   background: var(--mx-bg-base);
+}
+/* A page let go while nobody saw it, as it was last seen, until its frame is back at its place (VisualizeLastPicture). */
+.visualize-last-picture {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  overflow: hidden;
+  background: var(--mx-bg-base);
+  pointer-events: none;
+}
+.visualize-last-picture > img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: 0 0;
 }
 /* A split pane: a click shows it alone (visualize-solo-pane.ts). */
 .visualize-pane-cell.is-zoomable {

@@ -21,7 +21,8 @@ import type { TranscriptItem } from './desktop-types';
 import { showLocalizedErrorToast } from './desktop-toasts';
 import { registerIdleReclaim } from './idle-reclaim';
 import { t } from './i18n';
-import { messageClockText, messageDayText, useClockStyle } from './transcript-message-time';
+import { FootHandover } from './transcript-height-motion';
+import { ChatSentAtContext, messageClockText, messageDayText, useClockStyle } from './transcript-message-time';
 import MarkdownBody from './MarkdownBody';
 import { CopyControl } from './transcript-primitives';
 import { oneLine } from './text-format';
@@ -484,10 +485,11 @@ export function AgentChatRow({
   children?: ReactNode;
 }) {
   useClockStyle();
+  const row = useRef<HTMLDivElement>(null);
   if (place?.side === 'hidden') return null;
   const side = place?.side ?? 'aside';
   const lead = side === 'agent' && place?.first && member;
-  const time = !card && place?.last && (side === 'agent' || side === 'user') ? timeText(place.at) : '';
+  const time = !card && place?.last && side === 'agent' ? timeText(place.at) : '';
   // The hand-off block takes the time onto its first line.
   const sharesTime = Boolean(time) && isValidElement(after) && after.type === AgentHandoffBlock;
   const timedAfter = sharesTime ? cloneElement(after as ReactElement<{ time?: string }>, { time }) : null;
@@ -504,6 +506,7 @@ export function AgentChatRow({
         </div>
       )}
       <div
+        ref={row}
         className="mx-chat-row"
         data-side={side}
         data-first={place?.first ? 'true' : undefined}
@@ -530,7 +533,11 @@ export function AgentChatRow({
             </div>
           )}
           <div className="mx-chat-line">
-            {children}
+            {side === 'user' ? (
+              <ChatSentAtContext.Provider value={place?.last ? place.at : 0}>{children}</ChatSentAtContext.Provider>
+            ) : (
+              children
+            )}
             {footed ? null : copy}
           </div>
           {footed ? (
@@ -544,6 +551,8 @@ export function AgentChatRow({
           {sharesTime ? null : after}
         </div>
       </div>
+      {/* The agent's next bubble takes the time off this one as it comes. */}
+      {side === 'agent' && <FootHandover within={row} to={place?.next} />}
     </>
   );
 }

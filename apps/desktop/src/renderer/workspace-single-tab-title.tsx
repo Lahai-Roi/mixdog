@@ -18,8 +18,8 @@ export function titledTab(tabs: WorkspaceTab[], activeKey: string, pendingNewTas
   return tabs.find((tab) => tab.key === activeKey) ?? tabs[0];
 }
 
-/** The single-tab title's actions on a session, each the app's own: rename in
- *  place, favorite, and copies of the working directory and session id. */
+/** The single-tab title's actions, each the app's own: rename in place, and on
+ *  a session favorite and copies of the working directory and session id. */
 function singleTitleMenuItems(
   tab: WorkspaceTab,
   sessionId: string,
@@ -48,7 +48,7 @@ function singleTitleMenuItems(
     });
   }
   if (session?.cwd) items.push(copyMenuItem('copy-working-directory', t('Copy working directory'), session.cwd));
-  items.push(copyMenuItem('copy-session-id', t('Copy session ID'), sessionId));
+  if (sessionId) items.push(copyMenuItem('copy-session-id', t('Copy session ID'), sessionId));
   return items;
 }
 
@@ -72,7 +72,7 @@ export function CompactTitleField({
     <div className="workspace-tab-compact-current editing" data-glyph={glyphKind}>
       {glyph}
       <input
-        // biome-ignore lint/a11y/noAutofocus: the field opens from an explicit Rename or title tap and must take the caret.
+        // biome-ignore lint/a11y/noAutofocus: the field opens from the menu's Rename and must take the caret.
         autoFocus
         className="workspace-tab-compact-title-input"
         value={rename.draft ?? ''}
@@ -99,10 +99,9 @@ export function CompactTitleField({
 }
 
 /** Desktop single-tab header: a session's title is a button (its glyph, its
- *  name and a ⌄) that opens the session's actions; Rename turns
- *  the name into a field in place. A New task draft's title is a button that
- *  names the draft in place. A bot chat's title opens its profile; any
- *  other tab's title is plain text. */
+ *  name and a ⌄) that opens its actions; Rename turns the name into a field in
+ *  place. A New task draft's title is a button that opens that field itself. A
+ *  bot chat's title opens its profile; any other tab's title is plain text. */
 export function SingleTabTitle({
   tabs,
   activeKey,

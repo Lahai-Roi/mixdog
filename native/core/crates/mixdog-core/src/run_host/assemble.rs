@@ -1228,12 +1228,7 @@ impl HostRunParts {
 
     /// `beginTodoTurn(session, { genuine: !turnPromptSource?.source })` over the cycle state the record carries.
     async fn turn_guards(&self, input: &AssembleInput<'_>, header: &Header, hidden: bool) -> Arc<dyn TurnGuards> {
-        let todo_guards = Arc::new(
-            TodoGuards::new(self.services.seams.todo_view(input.thread, header), hidden)
-                .delegated(super::compaction_world::is_agent_owner(header))
-                .nudges(HarnessKnobs::from_header(header).and_then(|knobs| knobs.todo_nudges) != Some(false))
-                .with_saved(header.get("todoCheck")),
-        );
+        let todo_guards = Arc::new(TodoGuards::new(self.services.seams.todo_view(input.thread, header), hidden).with_saved(header.get("todoCheck")));
         todo_guards.start_turn(!input.injected).await;
         todo_guards
     }

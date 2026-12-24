@@ -3,13 +3,14 @@ import test from 'node:test';
 
 import { createBrowserProfileHostMethods } from './profile-host-methods.ts';
 
-function methods(importProfile) {
+function methods(importProfile, extra = {}) {
   const logged = [];
   const host = createBrowserProfileHostMethods({
     profileImporter: { importProfile },
     cookieAutoImport: null,
     sendToRenderer: () => {},
     onDiagnostic: (event, data) => logged.push({ event, ...data }),
+    ...extra,
   });
   return { host, logged };
 }

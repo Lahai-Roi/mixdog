@@ -12,6 +12,7 @@ use bytes::Bytes;
 use mixdog_ai::accounts::AccountStore;
 use mixdog_ai::oauth::CredentialFile;
 use mixdog_ai::oauth::CredentialIo;
+use mixdog_ai::providers::compat::login::command_code::CALLBACK_PORT;
 use mixdog_ai::providers::compat::login::command_code::CommandCodeLogin;
 use mixdog_ai::providers::compat::login::mimo::MimoLogin;
 use mixdog_ai::transport::BodyStream;
@@ -29,6 +30,8 @@ use serde_json::json;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
+
+use crate::closed_port::assert_closed;
 
 struct OneChunk(Option<Bytes>);
 
@@ -184,8 +187,8 @@ async fn the_mimo_callback_answers_each_request_as_node_does_and_a_sealed_key_en
     assert_eq!(done.header("location"), Some("https://platform.xiaomimimo.com/authorize/callback?status=success"));
     assert_eq!(done.body, "");
     assert_eq!(terminal(session.as_ref()).await, LoginState::Done { account: Some("7".into()) });
-    // The server went with the login.
-    assert_eq!(TcpStream::connect(("127.0.0.1", port)).await.unwrap_err().kind(), std::io::ErrorKind::ConnectionRefused);
+    // The server went with the login: the payload sealed to this login's key is redirected by no one.
+    assert_closed(port, &format!("GET /?u={sealed} HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"), "HTTP/1.1 302 Found").await;
 }
 
 #[tokio::test]
@@ -213,9 +216,13 @@ struct Studio {
     session: Box<dyn LoginSession>,
     port: u16,
     state: String,
+    _registered_port: std::io::Result<tokio::net::TcpListener>,
 }
 
 async fn studio_started(http: Arc<Script>, dir: &std::path::Path) -> Studio {
+    // Studio's registered port is shared by every process on the machine, so a closed login could not be told from
+    // another listener there: the login runs with it taken, on the port the OS chose for it alone.
+    let registered_port = tokio::net::TcpListener::bind(("127.0.0.1", CALLBACK_PORT)).await;
     let tokens = mixdog_rt::testing::tokens();
     let accounts = AccountStore::new(dir.to_path_buf(), CredentialIo { read: tokens.interactive_io, write: tokens.durability_io });
     let flow = CommandCodeLogin::new(http, credential(dir, "command-code-oauth.json"), credential(dir, "cli-auth.json"), accounts);
@@ -223,7 +230,7 @@ async fn studio_started(http: Arc<Script>, dir: &std::path::Path) -> Studio {
     let url = authorize(session.as_ref()).await;
     let query = query(&url);
     let port = url::Url::parse(&query["callback"]).unwrap().port().unwrap();
-    Studio { session, port, state: query["state"].clone() }
+    Studio { session, port, state: query["state"].clone(), _registered_port: registered_port }
 }
 
 impl Studio {
@@ -303,7 +310,11 @@ async fn the_command_code_callback_refuses_each_wrong_request_in_nodes_words_and
     let accepted = studio.send("POST", "/callback", None, &studio.callback("key-1")).await;
     assert_json(&accepted, "HTTP/1.1 200 OK", &json!({"success": true}), "accepted");
     assert_eq!(terminal(studio.session.as_ref()).await, LoginState::Done { account: Some("U1".into()) });
-    assert_eq!(TcpStream::connect(("127.0.0.1", studio.port)).await.unwrap_err().kind(), std::io::ErrorKind::ConnectionRefused);
+    // Only this login knows its state, and so gets as far as the key.
+    let body = studio.callback("has space");
+    let port = studio.port;
+    let again = format!("POST /callback HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+    assert_closed(port, &again, "malformed API key").await;
 }
 
 #[tokio::test]

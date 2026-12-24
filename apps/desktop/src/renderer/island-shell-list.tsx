@@ -1,5 +1,5 @@
 import { ChevronRight } from 'lucide-react';
-import { type ComponentProps, useEffect, useMemo, useRef } from 'react';
+import { type ComponentProps, memo, useEffect, useMemo, useRef } from 'react';
 import { shellFinishedLabel, type JobRow, type ShellStopState } from './background-jobs-model';
 import { useWholeRowList } from './whole-row-list';
 import { ShellJobContent, ShellRowButton, useShellStops } from './shell-job-controls';
@@ -8,26 +8,36 @@ import { t } from './i18n';
 import { ClearFinishedButton, IslandColumnSizer, IslandPanelHead } from './IslandPanelFoot';
 import { dismissShellRows } from './session-jobs';
 import { MxIcon } from './MxIcon';
-import { useClock } from './use-clock';
+import { useStableCallback } from './use-stable-callback';
 import { HeadFigures, jobsTabMark, widestClocks } from './island-marks';
 
-export function ShellJobItem({
-  row,
-  clock,
-  stop,
-  releasing,
-  onStop,
-  onDismiss,
-  onSelect,
-}: {
+type ShellJobItemProps = {
   row: JobRow;
-  clock: number;
   stop: ShellStopState;
   releasing: boolean;
   onStop: ComponentProps<typeof ShellRowButton>['onStop'];
   onDismiss(row: JobRow): void;
   onSelect?(row: JobRow): void;
-}) {
+};
+
+function sameFields<T extends object>(left: T, right: T): boolean {
+  const keys = Object.keys(left) as (keyof T)[];
+  return keys.length === Object.keys(right).length && keys.every((key) => Object.is(left[key], right[key]));
+}
+
+/** Every status update builds the rows anew: a row is the same while what it says is. */
+function sameShellJobItem(previous: ShellJobItemProps, next: ShellJobItemProps): boolean {
+  return sameFields(previous.row, next.row) && sameFields({ ...previous, row: next.row }, next);
+}
+
+export const ShellJobItem = memo(function ShellJobItem({
+  row,
+  stop,
+  releasing,
+  onStop,
+  onDismiss,
+  onSelect,
+}: ShellJobItemProps) {
   const selectable = Boolean(onSelect && row.taskId);
   return (
     <li
@@ -58,7 +68,7 @@ export function ShellJobItem({
           : undefined
       }
     >
-      <ShellJobContent row={row} clock={clock} stop={stop} releasing={releasing} />
+      <ShellJobContent row={row} stop={stop} releasing={releasing} />
       {/* One grid cell for the row's chevron and trailing button(s). */}
       <span className="composer-island-row-actions">
         {selectable ? <ChevronRight size={14} className="composer-island-shell-chevron" aria-hidden="true" /> : null}
@@ -66,7 +76,7 @@ export function ShellJobItem({
       </span>
     </li>
   );
-}
+}, sameShellJobItem);
 
 /** Every word a shell row's state column can read besides its clock (ShellJobContent): how it finished, or that
  *  its stop is not confirmed. */
@@ -118,8 +128,7 @@ export function ShellsPanel({
   onSelectJob(row: JobRow | null): void;
   onClose(): void;
 }) {
-  const onDismiss = (row: JobRow) => dismissShellRows(sessionId, [row], shellKeys);
-  const clock = useClock(true);
+  const dismiss = useStableCallback((row: JobRow) => dismissShellRows(sessionId, [row], shellKeys));
   const list = useRef<HTMLUListElement>(null);
   const restoreTaskIdRef = useRef<string>('');
   useWholeRowList(list);
@@ -145,7 +154,6 @@ export function ShellsPanel({
         <ShellJobOutputView
           sessionId={sessionId}
           row={activeJob}
-          clock={clock}
           stop={stopOf(activeJob)}
           releasing={releasingOf(activeJob)}
           onBack={() => {
@@ -154,7 +162,7 @@ export function ShellsPanel({
             if (shells.length === 0) onClose();
           }}
           onStop={stop}
-          onDismiss={onDismiss}
+          onDismiss={dismiss}
         />
       </section>
     );
@@ -182,11 +190,10 @@ export function ShellsPanel({
             <ShellJobItem
               key={row.key}
               row={row}
-              clock={clock}
               stop={stopOf(row)}
               releasing={releasingOf(row)}
               onStop={stop}
-              onDismiss={onDismiss}
+              onDismiss={dismiss}
               onSelect={onSelectJob}
             />
           ))}

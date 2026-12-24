@@ -22,6 +22,10 @@ import {
   windowListeners,
 } from './phone-boot-fixtures.ts';
 
+const until = async (ready: () => boolean): Promise<void> => {
+  while (!ready()) await new Promise((resolve) => setTimeout(resolve, 5));
+};
+
 test('before the first connection the boot hands out the link being dialed, and its wake cuts the redial wait', async () => {
   resetPage();
   const { bootPhone } = await import('./phone-boot.ts');
@@ -50,9 +54,8 @@ test('before the first connection the boot hands out the link being dialed, and 
     // The first redial of an outage leaves at once; the one after it waits out a backoff of hundreds of ms.
     await dial(2);
     assert.ok(boot.link, 'the link of the dial in progress');
-    await new Promise((r) => setTimeout(r, 5));
     // The page's connection line counts down to that redial.
-    assert.ok(Number(data.mixdogRemoteRedialAt) > Date.now(), 'the next redial time is published');
+    await until(() => Number(data.mixdogRemoteRedialAt) > Date.now());
     boot.link.wake();
     await dial(3);
     assert.equal(data.mixdogRemoteRedialAt, undefined, 'a dial under way has no countdown');
@@ -243,8 +246,8 @@ test('going to background or screen lock suspends cleanly at once without a 30 s
   try {
     // Native Android background/screen-lock signal closes cleanly with 1000 background immediately.
     emit(windowListeners, NATIVE_BACKGROUND_EVENT);
-    await new Promise((r) => setTimeout(r, 15));
     assert.equal(ctx.backgroundSuspended, true);
+    await until(() => sockets[0].closes.length > 0);
     assert.deepEqual(sockets[0].closes, [[1000, 'background']]);
 
     // Returning from background wakes and redials straight away without probing.
@@ -258,8 +261,8 @@ test('going to background or screen lock suspends cleanly at once without a 30 s
     page.navigator = { userAgent: 'Mozilla/5.0 (Linux; Android 14) MixdogApp/1.5.0' };
     doc.visibilityState = 'hidden';
     emit(documentListeners, 'visibilitychange');
-    await new Promise((r) => setTimeout(r, 15));
     assert.equal(ctx.backgroundSuspended, true);
+    await until(() => sockets[1].closes.length > 0);
     assert.deepEqual(sockets[1].closes, [[1000, 'background']]);
 
     // Returning via visibilitychange wakes again, and pagehide also suspends at once.
@@ -269,8 +272,8 @@ test('going to background or screen lock suspends cleanly at once without a 30 s
     await boot.synced();
     delete page.navigator;
     emit(windowListeners, 'pagehide');
-    await new Promise((r) => setTimeout(r, 15));
     assert.equal(ctx.backgroundSuspended, true);
+    await until(() => sockets[2].closes.length > 0);
     assert.deepEqual(sockets[2].closes, [[1000, 'background']]);
   } finally {
     boot.resetPairing();
@@ -336,6 +339,36 @@ test('each stay in the background runs the renderer caches registered for idle r
   }
 });
 
+test('a phone app leaving the screen runs the registered caches once, when the send it waits for is over', async () => {
+  resetPage();
+  const { IDLE_RECLAIM_EVENT, registerIdleReclaim, runIdleReclaim } = await import(
+    '../../desktop/src/renderer/idle-reclaim.ts'
+  );
+  let reclaims = 0;
+  const unregister = registerIdleReclaim(() => {
+    reclaims += 1;
+  });
+  // The listener registering added went with an earlier test's page.
+  window.addEventListener(IDLE_RECLAIM_EVENT, runIdleReclaim);
+  const { boot, ctx } = await bootInstalledPhone();
+  try {
+    const send = new AbortController();
+    boot.sendLink().pending?.(send.signal);
+    doc.visibilityState = 'hidden';
+    emit(documentListeners, 'visibilitychange');
+    emit(windowListeners, 'pagehide');
+    emit(windowListeners, NATIVE_BACKGROUND_EVENT);
+    assert.equal(reclaims, 0, 'nothing drops under a pending send');
+    send.abort();
+    assert.equal(ctx.backgroundSuspended, true);
+    assert.equal(reclaims, 1, 'the stay reclaims once');
+  } finally {
+    unregister();
+    boot.resetPairing();
+    resetPage();
+  }
+});
+
 test('a media session that replaces another tells mounted previews to resolve their lane URLs again', async () => {
   resetPage();
   const { bootPhone } = await import('./phone-boot.ts');
@@ -390,6 +423,26 @@ test('an installed app sent to the background with a send still out suspends whe
     assert.deepEqual(far.closes, [], 'the socket stays open for the send');
 
     send.abort();
+    await until(() => far.closes.length > 0);
+    assert.equal(ctx.backgroundSuspended, true);
+    assert.deepEqual(far.closes, [[1000, 'background']]);
+  } finally {
+    boot.resetPairing();
+    resetPage();
+  }
+});
+
+// Defect caught: leaving the app mid-dictation suspended the socket before the take's audio was ready to upload.
+test('an installed app sent to the background suspends once the work the renderer holds it for is over', async () => {
+  resetPage();
+  const { holdsConnection } = await import('../../desktop/src/renderer/connection-hold.ts');
+  const { boot, ctx, far } = await bootInstalledPhone();
+  try {
+    const release = holdsConnection();
+    emit(windowListeners, NATIVE_BACKGROUND_EVENT);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.deepEqual(far.closes, [], 'the socket stays open for the take');
+    release();
     await new Promise((r) => setTimeout(r, 15));
     assert.equal(ctx.backgroundSuspended, true);
     assert.deepEqual(far.closes, [[1000, 'background']]);
@@ -413,7 +466,7 @@ test('the network coming back does not cancel a suspension that waits for a send
     assert.deepEqual(far.closes, []);
 
     send.abort();
-    await new Promise((r) => setTimeout(r, 15));
+    await until(() => far.closes.length > 0);
     assert.equal(ctx.backgroundSuspended, true, 'the suspension followed the send');
     assert.deepEqual(far.closes, [[1000, 'background']]);
   } finally {
@@ -531,7 +584,7 @@ test('freeze and resume while a pending hold is active probes instead of recycli
   }
 });
 
-test('call-deadline wakeProbe does not reset offline backoff while user, foregrounding, and online do', async () => {
+test('call-deadline wakeProbe does not reset offline backoff while user, foregrounding, and online do', async (t) => {
   resetPage();
   const { bootPhone } = await import('./phone-boot.ts');
   const identity = await generateRelayE2EEServerIdentity();
@@ -553,24 +606,29 @@ test('call-deadline wakeProbe does not reset offline backoff while user, foregro
     random: () => 0.5,
     updateRequired() {},
   });
+  // The backoff runs on the test's clock: only what is asserted here can cut it.
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  const pass = async (ms: number): Promise<void> => {
+    t.mock.timers.tick(ms);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  };
   void boot.start().catch(() => undefined);
   const data = doc.documentElement.dataset;
   try {
     // First retry leaves at once; second waits in backoff (~750 ms).
-    await dial(2);
-    await new Promise((r) => setTimeout(r, 15));
+    while (dials < 2) await pass(1);
+    while (!(Number(data.mixdogRemoteRedialAt) > Date.now())) await pass(0);
     const scheduledBefore = Number(data.mixdogRemoteRedialAt);
-    assert.ok(scheduledBefore > Date.now(), 'backoff timer is armed');
 
     // A call deadline probe must neither cut the backoff wait nor reset it.
     boot.wakeProbe();
-    await new Promise((r) => setTimeout(r, 15));
+    await pass(15);
     assert.equal(dials, 2, 'wakeProbe did not cut the backoff short');
     assert.equal(Number(data.mixdogRemoteRedialAt), scheduledBefore, 'backoff deadline is unchanged');
 
     // A plain already-foreground focus must also not cut the offline backoff short.
     emit(windowListeners, 'focus');
-    await new Promise((r) => setTimeout(r, 15));
+    await pass(15);
     assert.equal(dials, 2, 'already-foreground focus did not cut the backoff short');
 
     // User retry (REMOTE_WAKE_EVENT) resets backoff and dials immediately.
@@ -667,9 +725,8 @@ test('bootPhone shows PC offline as soon as a parked socket receives desktop-gon
   const starting = boot.start().catch(() => undefined);
   try {
     await opened;
-    await new Promise((r) => setTimeout(r, 10));
     assert.ok(openedWs);
-    assert.equal(doc.documentElement.dataset.mixdogRemoteDesktop, 'offline');
+    await until(() => doc.documentElement.dataset.mixdogRemoteDesktop === 'offline');
   } finally {
     boot.resetPairing();
     await starting;

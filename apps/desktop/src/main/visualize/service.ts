@@ -58,10 +58,22 @@ function visualizeOwnerNote(ownerSessionId: string): string {
 
 /** Outcome of a card thumbnail capture: a plain Buffer, null (unavailable now),
  *  or a structured result carrying a typed privacy refusal or off-screen fallback.
- *  `provisional`: the page was still loading or moving when pictured; a later capture replaces it. */
+ *  `provisional`: the page was still loading or moving when pictured; a later capture replaces it.
+ *  `offline`: drawn without the outside network the page may use: shown, but never kept as the version's picture.
+ *  `converting`: no picture yet, the document is still being converted; resolves once that has ended, to whether it succeeded.
+ *  `reason`: why there is no picture, for the log; `lasting`: another try would end the same. */
 export type VisualizeThumbnailResult =
   | Buffer
-  | { png: Buffer | null; refused?: boolean; fallbackOffscreen?: boolean; provisional?: boolean }
+  | {
+      png: Buffer | null;
+      refused?: boolean;
+      fallbackOffscreen?: boolean;
+      provisional?: boolean;
+      offline?: boolean;
+      converting?: Promise<boolean>;
+      reason?: string;
+      lasting?: boolean;
+    }
   | null;
 
 export interface VisualizeServiceDeps {
@@ -176,12 +188,15 @@ export interface VisualizeServiceDeps {
   /** The same picture drawn without the panel (a turn's end, when the panel
    *  still shows what it showed before): `files` is the file behind each
    *  displayed pane. Null (or a rejection) when it cannot be drawn or must
-   *  not be (a page showing a password field); stops once `signal` aborts. */
+   *  not be (a page showing a password field); stops once `signal` aborts.
+   *  `late`: nothing waits on it, so a page that is still blank gets time to
+   *  draw. */
   thumbnailOffscreen?(
     sessionId: string,
     tab: VisualizeTabView,
     files: readonly string[],
-    signal: AbortSignal
+    signal: AbortSignal,
+    late?: boolean
   ): Promise<VisualizeThumbnailResult>;
   /** The session's working directory, for reopening a closed tab from its
    *  chat card when this run never saw the session. */
@@ -419,12 +434,25 @@ export function createVisualizeService(deps: VisualizeServiceDeps) {
     },
   });
 
-  const run = async (request: ReturnType<typeof parseVisualizeRequest>): Promise<VisualizeResult> =>
+  /** Whether a request works on nothing the user is shown: a verify open, or an action on verify-only tabs. */
+  const isUnshown = (request: ReturnType<typeof parseVisualizeRequest>): boolean => {
+    if (request.action === 'open') return request.verify === true;
+    const tabs = sessions.get(request.sessionId)?.tabs ?? [];
+    if (request.action === 'close' && !request.tab) return tabs.every((tab) => tab.verify === true);
+    return tabs.find((tab) => tab.id === request.tab)?.verify === true;
+  };
+
+  /** `onStart` runs with the session's tabs loaded, before the action: by its end they may be closed or parked. */
+  const run = async (
+    request: ReturnType<typeof parseVisualizeRequest>,
+    onStart?: () => void
+  ): Promise<VisualizeResult> =>
     sessionParking.withSessionOp(request.sessionId, async (releaseEpoch) => {
       await turns.ended(request.sessionId);
       if (isSessionReleased(request.sessionId, releaseEpoch)) {
         throw new Error(`visualize session "${request.sessionId}" was released`);
       }
+      onStart?.();
       if (request.action === 'open') return opens.open(request);
       if (request.action === 'close') return tabs.close(request);
       if (request.action === 'annotate') return reads.annotate(request);
@@ -463,7 +491,11 @@ export function createVisualizeService(deps: VisualizeServiceDeps) {
       // live in the conversation it works for, where the user sees them.
       const owner = deps.ownerSessionId?.(parsed.sessionId) || parsed.sessionId;
       if (owner === parsed.sessionId) return run(parsed);
-      const result = await run({ ...parsed, sessionId: owner });
+      const request = { ...parsed, sessionId: owner };
+      let unshown = false;
+      const result = await run(request, () => {
+        unshown = isUnshown(request);
+      });
       // The opener works in its own folder: the owner's card of the tab reopens the files it resolved there.
       const held = sessions.get(owner)?.tabs;
       const tabs = result.tabs?.map((tab) => {
@@ -474,7 +506,7 @@ export function createVisualizeService(deps: VisualizeServiceDeps) {
       return {
         ...result,
         ...(tabs ? { tabs } : {}),
-        text: `${result.text}\n${visualizeOwnerNote(owner)}`,
+        text: unshown ? result.text : `${result.text}\n${visualizeOwnerNote(owner)}`,
         ownerSessionId: owner,
       };
     },
@@ -568,8 +600,13 @@ export function createVisualizeService(deps: VisualizeServiceDeps) {
     command: async (command: DesktopVisualizeTabCommand) => {
       if (command.action === 'ready' && !sessions.has(command.sessionId)) return undefined;
       if (command.action === 'thumbnail') {
-        const parked = await sessionParking.tryReadParkedThumbnail(command.sessionId, command.tabId, command.version);
-        if (parked !== null) return parked;
+        const parked = await sessionParking.parkedThumbnail(
+          command.sessionId,
+          command.tabId,
+          command.version,
+          async (slot) => (await commands.command(command, slot)) ?? {}
+        );
+        if (parked) return parked;
       }
       return sessionParking.withSessionOp(command.sessionId, () => commands.command(command));
     },

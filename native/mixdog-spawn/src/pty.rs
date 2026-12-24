@@ -202,7 +202,7 @@ mod windows {
         cwd: &Path,
         env: &[(OsString, OsString)],
         size: PtySize,
-        containment: &mut Containment,
+        containment: &Containment,
         abandoned: &(dyn Fn() -> bool + Sync),
     ) -> io::Result<PtyParts> {
         unsafe {
@@ -235,7 +235,7 @@ mod windows {
             let observe = |_: winspawn::Stage| {};
             let process = winspawn::spawn_observed_until(
                 containment.job(),
-                winspawn::Join::AtCreationOrBeforeRun(&mut || containment.renew()),
+                winspawn::Join::AtCreationOrBeforeRun,
                 &winspawn::Spawn {
                     program: launch.program(),
                     command_line: &launch.command_line(),

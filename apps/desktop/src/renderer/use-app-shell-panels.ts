@@ -7,6 +7,7 @@ import {
   useState,
   useSyncExternalStore,
 } from 'react';
+import { commandSurfaceSnapshotsEqual } from './desktop-snapshot-store';
 import { announceDrawerDismiss, paintDrawerIntent, settleDrawerIntent } from './drawer-intent';
 import { defaultSessionLaneStore, useSessionLane } from './session-lane-store';
 import {
@@ -34,9 +35,9 @@ import {
 } from './app-shell-components';
 import { useSidePanelOpenFlip } from './app-side-panel-flip';
 import { usePageHideFlush } from './layout-persistence';
+import { usePhoneSurfaceMarked, useWideTouchRemoteSurface } from './mobile-surface';
 import { NEW_SCHEDULE_REQUEST_EVENT } from './routine-editor-request';
 import { BOTTOM_SHEET_QUERY, NARROW_SHELL_QUERY, useResponsiveShellBands } from './use-responsive-shell-bands';
-import { useWideTouchRemoteSurface } from './mobile-surface';
 
 const withPanel = <T extends string>(current: ReadonlySet<T>, panel: T): ReadonlySet<T> =>
   current.has(panel) ? current : new Set([...current, panel]);
@@ -186,7 +187,11 @@ function useCommandSurfaceState() {
   const [settingsSection, setSettingsSection] = useState<SettingsViewSection | null>(null);
   const [commandSurface, setCommandSurface] = useState<CommandSurfaceName | null>(null);
   const [commandSurfaceSessionId, setCommandSurfaceSessionId] = useState('');
-  const commandSurfaceLane = useSessionLane(commandSurfaceSessionId, defaultSessionLaneStore);
+  const commandSurfaceLane = useSessionLane(
+    commandSurfaceSessionId,
+    defaultSessionLaneStore,
+    commandSurfaceSnapshotsEqual
+  );
   const openConversationCommandSurface = useCallback((surface: CommandSurfaceName, sessionId = '') => {
     if (surface === 'stats' && !desktopFeatureEnabled('usage')) return;
     setSettingsOpen(false);
@@ -227,41 +232,44 @@ export function useAppShellPanels(activeBottomPanelPaneId: string) {
   // remote surfaces (e.g. unfolded foldables >= 640px) which can dock inline.
   const { narrowShell, bottomSheetBand } = useResponsiveShellBands();
   const wideTouchRemote = useWideTouchRemoteSurface();
-  const narrowOverlay = narrowShell && !wideTouchRemote;
-  const responsiveSidePanels = narrowOverlay;
+  const responsiveSidePanels = narrowShell && !wideTouchRemote;
   const activeSidePanelMode = responsiveSidePanels ? 'close-both' : preferredSidePanelMode;
   const activeSidePanelLayout = sidePanelLayout(activeSidePanelMode);
-  const wasNarrowShell = useRef(narrowOverlay);
+  const wasNarrowShell = useRef(responsiveSidePanels);
   // Callback-safe mirror: the sheet-exclusivity rule below runs inside
   // stable useCallbacks and must read the CURRENT band.
-  const narrowShellRef = useRef(narrowOverlay);
-  narrowShellRef.current = narrowOverlay;
+  const narrowShellRef = useRef(responsiveSidePanels);
+  narrowShellRef.current = responsiveSidePanels;
   const [sidebarOpen, setSidebarOpen] = useState(() => {
     if (!desktopFeatureEnabled('sessions')) return false;
     if (activeSidePanelLayout.sidebarLockedOpen) return true;
     return !responsiveSidePanels && readSidebarOpen();
   });
-  const desktopSidebarOpen = useRef<boolean | null>(null);
-  if (desktopSidebarOpen.current === null) {
-    desktopSidebarOpen.current =
-      desktopFeatureEnabled('sessions') &&
-      (sidePanelLayout(preferredSidePanelMode).sidebarLockedOpen || readSidebarOpen());
-  }
+  // A window booted narrow has no wide-window state yet: once it has been on the
+  // phone surface (a folded foldable) and left it and the narrow band, in either
+  // order (unfolded), the saved preference is restored. A phone only turned
+  // sideways stays on the phone surface.
+  const phoneSurface = usePhoneSurfaceMarked();
+  const [bootedNarrow] = useState(responsiveSidePanels);
+  const savedSidebarDue = useRef(false);
+  const desktopSidebarOpen = useRef(sidebarOpen);
   const persistSidebarState = useCallback(() => {
-    if (narrowOverlay || wasNarrowShell.current) return;
+    if (responsiveSidePanels || wasNarrowShell.current) return;
+    // While the restore is due, the folded drawer is not a choice: only a change to it is saved.
+    if (savedSidebarDue.current && sidebarOpen === desktopSidebarOpen.current) return;
     desktopSidebarOpen.current = sidebarOpen;
     try {
       window.localStorage.setItem(SIDEBAR_OPEN_KEY, String(sidebarOpen));
     } catch {
       /* layout persistence is a convenience only */
     }
-  }, [narrowOverlay, sidebarOpen]);
+  }, [responsiveSidePanels, sidebarOpen]);
   usePageHideFlush(persistSidebarState);
   useEffect(() => {
-    if (narrowOverlay || wasNarrowShell.current) return;
+    if (responsiveSidePanels || wasNarrowShell.current) return;
     const timer = window.setTimeout(persistSidebarState, 120);
     return () => window.clearTimeout(timer);
-  }, [narrowOverlay, persistSidebarState]);
+  }, [responsiveSidePanels, persistSidebarState]);
   const {
     settingsOpen,
     setSettingsOpen,
@@ -332,7 +340,7 @@ export function useAppShellPanels(activeBottomPanelPaneId: string) {
     applySidebarOpen(activeSidePanelLayout.sidebarOpen && desktopFeatureEnabled('sessions'));
     // The dock half of the policy applies inside usePaneSideDocks.
   }, [activeSidePanelMode]);
-  const { mainPanel: mainPanelRef } = useSidePanelOpenFlip(narrowOverlay);
+  const { mainPanel: mainPanelRef } = useSidePanelOpenFlip(responsiveSidePanels);
   const openSidebar = useCallback(() => {
     if (sidebarOpenIntent.current) return;
     sidebarOpenIntent.current = true;
@@ -363,16 +371,25 @@ export function useAppShellPanels(activeBottomPanelPaneId: string) {
     bottomPanel.toggle();
   }, [bottomPanel, dismissSheetsForBottomPanel]);
   useEffect(() => {
-    if (wasNarrowShell.current === narrowOverlay) return;
-    wasNarrowShell.current = narrowOverlay;
-    if (narrowOverlay) {
-      if (sidebarOpenIntent.current) applySidebarOpen(false, 'instant');
+    const bandChanged = wasNarrowShell.current !== responsiveSidePanels;
+    wasNarrowShell.current = responsiveSidePanels;
+    if (responsiveSidePanels) {
+      if (bootedNarrow && phoneSurface) savedSidebarDue.current = true;
+      if (bandChanged && sidebarOpenIntent.current) applySidebarOpen(false, 'instant');
       return;
     }
-    if (desktopSidebarOpen.current !== null && desktopSidebarOpen.current !== sidebarOpenIntent.current) {
+    const unfolded = savedSidebarDue.current && !phoneSurface;
+    if (!bandChanged && !unfolded) return;
+    if (unfolded) {
+      savedSidebarDue.current = false;
+      desktopSidebarOpen.current =
+        desktopFeatureEnabled('sessions') &&
+        (sidePanelLayout(preferredSidePanelMode).sidebarLockedOpen || readSidebarOpen());
+    }
+    if (desktopSidebarOpen.current !== sidebarOpenIntent.current) {
       applySidebarOpen(desktopSidebarOpen.current, 'instant');
     }
-  }, [narrowOverlay, applySidebarOpen]);
+  }, [responsiveSidePanels, phoneSurface, applySidebarOpen, bootedNarrow, preferredSidePanelMode]);
   const wasBottomSheetBand = useBottomPanelBandRestore(bottomPanel, bottomSheetBand);
   const {
     mountedSidebarPanels,

@@ -7,6 +7,13 @@ use std::sync::OnceLock;
 
 use async_trait::async_trait;
 use mixdog_core_api::CoreError;
+use mixdog_core_api::CoreRequest;
+use mixdog_core_api::Reply;
+use mixdog_core_api::ids::ConnectionId;
+use mixdog_core_api::ids::Method;
+use mixdog_core_api::service::Admit;
+use mixdog_core_api::service::DomainService;
+use mixdog_core_domains::domains::instructions::setup_actions::InstructionCalls;
 use mixdog_core_ports::ports::setup_actions::SetupActions;
 use mixdog_core_ports::ports::setup_actions::SetupCall;
 use mixdog_core_session::session::route_setup::CoreCalls;
@@ -56,6 +63,34 @@ impl CoreCalls for DomainCoreCalls {
         self.0.call(method, params).await
     }
 }
+
+/// The harness text actions reach the instructions service, built after the setup service, the same way.
+#[async_trait]
+impl InstructionCalls for DomainCoreCalls {
+    async fn call(&self, method: &'static str, params: Value) -> Result<Value, CoreError> {
+        self.0.call(method, params).await
+    }
+}
+
+/// The same lane as the service `DefinitionSetup` calls for Mixy's instructions. It is only called, never registered,
+/// so it serves no methods of its own.
+#[async_trait]
+impl DomainService for DomainCoreCalls {
+    fn methods(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    async fn call(&self, req: CoreRequest) -> Result<Reply, CoreError> {
+        self.0.call(req.method.as_str(), req.params).await.map(Reply::Value)
+    }
+
+    fn notify(&self, _: Method, _: Value, _: ConnectionId) -> Admit {
+        Admit::Accepted
+    }
+}
+
+#[cfg(test)]
+mod mixy_tests;
 
 #[cfg(test)]
 mod tests {

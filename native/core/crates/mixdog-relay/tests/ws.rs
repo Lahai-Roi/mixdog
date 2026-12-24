@@ -185,22 +185,15 @@ enum Step {
 struct Scenario {
     label: &'static str,
     steps: Vec<Step>,
-    /// How long the peer waits for more bytes before it takes the answer as complete.
-    quiet_ms: u64,
     /// Whether the socket is upgraded, so that a close event is expected.
     closes: bool,
 }
 
 fn scenario(label: &'static str, steps: Vec<Step>) -> Scenario {
-    Scenario { label, steps, quiet_ms: 1500, closes: true }
+    Scenario { label, steps, closes: true }
 }
 
 impl Scenario {
-    fn quiet(mut self, ms: u64) -> Self {
-        self.quiet_ms = ms;
-        self
-    }
-
     fn refused(mut self) -> Self {
         self.closes = false;
         self
@@ -208,8 +201,8 @@ impl Scenario {
 }
 
 impl Target {
-    /// Run one scenario on a fresh connection: the bytes the peer received until the server ended the connection or fell
-    /// quiet, and the events the server recorded meanwhile.
+    /// Run one scenario on a fresh connection: the bytes the peer received until the server ended the connection (every
+    /// scenario ends with it), and the events the server recorded meanwhile.
     async fn run(&self, scenario: &Scenario) -> (Vec<u8>, Vec<Value>) {
         let from = snapshot(&self.log).len();
         let mut wire = Vec::new();
@@ -226,8 +219,8 @@ impl Target {
             }
             let mut buffer = [0u8; 8192];
             loop {
-                match timeout(Duration::from_millis(scenario.quiet_ms), stream.read(&mut buffer)).await {
-                    Ok(Ok(count)) if count > 0 => wire.extend_from_slice(&buffer[..count]),
+                match stream.read(&mut buffer).await {
+                    Ok(count) if count > 0 => wire.extend_from_slice(&buffer[..count]),
                     _ => break,
                 }
             }
@@ -349,29 +342,43 @@ const BIG_FRAME_BYTES: usize = 48 * 1024 * 1024;
 
 /// A peer that writes one huge frame stalls while the server does not read, and finishes once every holder let go.
 async fn stalled_until_released(prepare: impl FnOnce(&WebSocket), partial: impl FnOnce(&WebSocket), release: impl FnOnce(&WebSocket)) {
-    let session = open_session(ServerOptions::new(128 * 1024 * 1024), upgrade(), prepare).await;
+    let (sent, taken) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let session = open_session(ServerOptions::new(128 * 1024 * 1024), upgrade(), |ws| {
+        ws.set_raw_tap(Box::new(ByteCount(Arc::clone(&taken))));
+        prepare(ws);
+    })
+    .await;
     let Session { client, ws, events, server: _server, .. } = session;
     let count = counted_messages(events).await;
     let (_read, mut write) = client.into_split();
     let big = frame_masked(0x82, &vec![7u8; BIG_FRAME_BYTES], Some([0; 4]));
+    let written = Arc::clone(&sent);
     let writer = tokio::spawn(async move {
         // In pieces: Winsock takes one huge non-blocking write whole whatever the peer does with it, so only a stream of
         // modest writes feels the receive window that a server which does not read closes.
         for piece in big.chunks(64 * 1024) {
             write.write_all(piece).await.expect("write the frame");
+            written.fetch_add(piece.len(), Ordering::SeqCst);
         }
         write
     });
-    sleep(Duration::from_millis(600)).await;
+    // Bytes are there to be read from here on: a reader that is not held takes them as they arrive.
+    wait_for_count(&sent, 1).await;
+    sleep(READER_CHANCE).await;
+    assert_eq!(taken.load(Ordering::SeqCst), 0, "the held server reads nothing");
     assert!(!writer.is_finished(), "the peer's writes stall while the server does not read");
     assert_eq!(count.load(Ordering::SeqCst), 0);
     partial(&ws);
-    sleep(Duration::from_millis(400)).await;
+    sleep(READER_CHANCE).await;
+    assert_eq!(taken.load(Ordering::SeqCst), 0, "one holder letting go is not enough");
     assert!(!writer.is_finished(), "one holder letting go is not enough");
     release(&ws);
     let _write = timeout(Duration::from_secs(30), writer).await.expect("the writes complete once reading resumes").expect("writer");
     wait_for_count(&count, 1).await;
 }
+
+/// How long a reader with bytes waiting for it is given to take the first of them.
+const READER_CHANCE: Duration = Duration::from_millis(100);
 
 struct ByteCount(Arc<AtomicUsize>);
 
@@ -386,7 +393,7 @@ impl RawTap for ByteCount {
 /// decided by the reader's own gating, not by timing: one read, however much the peer has queued.
 #[tokio::test(flavor = "current_thread")]
 async fn a_slow_owner_stops_the_socket_being_read() {
-    const READ_CHUNK: usize = 64 * 1024;
+    const READ_CHUNK: usize = 16 * 1024;
     let session = open_session(ServerOptions::new(128 * 1024 * 1024), upgrade(), |_| {}).await;
     let Session { client, ws, mut events, server: _server, .. } = session;
     let taken = Arc::new(AtomicUsize::new(0));
@@ -563,7 +570,7 @@ async fn a_hold_standing_when_the_close_frame_is_parsed_does_not_stop_the_close(
 
 #[tokio::test]
 async fn a_malformed_frame_on_a_closing_socket_ends_the_connection_and_frees_its_slot() {
-    let session = open_session(ServerOptions { max_payload: 1024, close_timeout: Duration::from_millis(300) }, upgrade(), |_| {}).await;
+    let session = open_session(ServerOptions::new(1024), upgrade(), |_| {}).await;
     let Session { mut client, ws, mut events, server, answer } = session;
     assert!(answer.starts_with("HTTP/1.1 101 Switching Protocols\r\n"));
     assert!(answer.contains(&format!("Sec-WebSocket-Accept: {SAMPLE_ACCEPT}\r\n")));
@@ -913,7 +920,7 @@ async fn a_protocol_violation_on_an_open_socket_is_answered_with_a_close_frame_o
 #[tokio::test]
 async fn a_close_the_server_starts_is_sent_and_the_connection_ends_when_the_peer_stays_silent() {
     let target = rust_target(1024, 300).await;
-    let (wire, events) = target.run(&scenario("close", vec![send(upgrade()), send(text("cmd:close:4003"))]).quiet(1500)).await;
+    let (wire, events) = target.run(&scenario("close", vec![send(upgrade()), send(text("cmd:close:4003"))])).await;
     let mut payload = vec![0x0f, 0xa3];
     payload.extend_from_slice(b"bye");
     assert_eq!(server_frames(&wire), vec![(8, payload)]);
@@ -932,10 +939,10 @@ async fn terminating_drops_the_connection_without_a_close_frame() {
 async fn an_upgrade_that_breaks_the_handshake_rules_is_refused_with_a_status_line() {
     let target = rust_target(1024, 300).await;
     let key = format!("Sec-WebSocket-Key: {KEY}");
-    let refuse = |lines: Vec<&str>| scenario("refused", vec![send(head(&lines))]).refused().quiet(500);
+    let refuse = |lines: Vec<&str>| scenario("refused", vec![send(head(&lines))]).refused();
     let mut put = upgrade();
     put[0..3].copy_from_slice(b"PUT");
-    let (wire, _) = target.run(&scenario("put", vec![send(put)]).refused().quiet(500)).await;
+    let (wire, _) = target.run(&scenario("put", vec![send(put)]).refused()).await;
     assert_eq!(status_line(&wire), "HTTP/1.1 405 Method Not Allowed");
     let base = ["GET /ws HTTP/1.1", "Host: relay", "Upgrade: websocket", "Connection: Upgrade"];
     fn with<'a>(base: &[&'a str], extra: &[&'a str]) -> Vec<&'a str> {

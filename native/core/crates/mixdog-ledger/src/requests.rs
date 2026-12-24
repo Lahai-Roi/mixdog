@@ -173,7 +173,7 @@ pub const ROUTE_INFO_SQL: &str = "SELECT json_extract(signature,'$[0]'),json_ext
 pub const SESSION_SQL: &str = "SELECT value FROM usage_sessions WHERE id=?";
 pub const OWNER_SQL: &str = "SELECT s.value FROM usage_session_owners o JOIN usage_sessions s ON s.id=o.owner WHERE o.session=?";
 /// Every route: the models list visits all of them, so it is not a bounded read.
-pub const MODELS_ROUTES_SQL: &str = "SELECT id,json_extract(signature,'$[1]') FROM usage_routes";
+const MODELS_ROUTES_SQL: &str = "SELECT id,json_extract(signature,'$[1]') FROM usage_routes";
 
 /// One indexed probe per route: does any request of it fall in the period?
 pub fn models_probe_sql() -> String {
@@ -192,7 +192,7 @@ impl RequestQuery {
 
 /// Every model that answered within the period. It visits every route and probes the events
 /// of each (a route whose requests are all abandoned or cancelled is skipped row by row), so
-/// its cost grows with the ledger: the reader runs it on the maintenance lane.
+/// its cost grows with the ledger's routes.
 pub(crate) fn read_request_models(conn: &Connection, from_ms: i64, to_ms: i64) -> Result<Value> {
     let mut probe = conn.prepare(&models_probe_sql())?;
     let mut found: Vec<String> = Vec::new();

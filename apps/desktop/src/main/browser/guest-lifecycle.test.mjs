@@ -210,6 +210,8 @@ test('a primary page is wired, in order, before its debugger comes up', async ()
   assert.deepEqual(guest.loads, ['about:blank']);
   assert.deepEqual(h.guests, [guest]);
   assert.deepEqual(guest.listenerOrder, [
+    'once:close',
+    'once:destroyed',
     'did-navigate',
     'once:destroyed',
     'dom-ready',
@@ -217,6 +219,7 @@ test('a primary page is wired, in order, before its debugger comes up', async ()
     'will-navigate',
     'will-redirect',
     'did-start-navigation',
+    'did-redirect-navigation',
     'did-navigate',
     'did-create-window',
     'render-process-gone',
@@ -483,6 +486,19 @@ test('an unloaded session restores its pages: address, zoom, size, and selection
   // Nothing is left to restore.
   await h.lifecycle.restoreSession('s1');
   assert.equal(h.sessions.backgroundPages('s1').size, 2);
+});
+
+test('a closed tab opens again under its id, but for one another session has, and no later page gets it', async () => {
+  const h = harness();
+  const other = await h.lifecycle.ensureGuest('s2', { reveal: false });
+  const taken = h.state.pageId(other);
+  assert.notEqual(h.state.pageId(await h.lifecycle.reopenPage('s1', taken)), taken);
+  h.lifecycle.releaseSession('s1');
+  // An id from before this browser was built, further on than it has counted.
+  const page = await h.lifecycle.reopenPage('s1', 'p7');
+  assert.equal(h.state.pageId(page), 'p7');
+  assert.equal(await h.lifecycle.reopenPage('s1', 'p7'), page);
+  assert.equal(h.state.pageId(h.lifecycle.ensureOffscreen('s2', 'next').guest), 'p8');
 });
 
 test('deleting a session forgets what it would restore', async () => {

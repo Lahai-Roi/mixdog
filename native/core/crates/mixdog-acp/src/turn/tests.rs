@@ -2316,6 +2316,39 @@ async fn overestimated_tool_rounds_do_not_ratchet_ghost_appended_tokens() {
     ));
 }
 
+/// The calls of one response are one round of the compaction guard, also where the first is answered before the next one
+/// arrives: three large reads at once must not pass for three rounds of work. An agent that reports its context is
+/// counted by its reports, wherever in a response they arrive, and needs no output between its calls.
+#[tokio::test]
+async fn the_calls_of_one_response_are_one_round_of_the_compaction_guard() {
+    let gated = gated_session().await;
+    let refills_at_once_after = async |responses: u64, reports: bool| {
+        let surface: Arc<dyn TurnSurface> = Arc::new(CloseProbeSurface::new(None, None));
+        let (launched, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = TurnContext { compaction_guard: mixdog_agent::limits::CompactionGuard::new(2), ..test_context(CancellationToken::new()) };
+        let mut reply = Reply::new(&gated.session, surface, &ctx, launched);
+        ctx.compaction_guard.record_compaction();
+        for response in 0..responses {
+            if !reports {
+                reply.thought("where next").await.expect("thought");
+            }
+            for (call, status) in ["a", "b", "c"].into_iter().flat_map(|call| [(call, "in_progress"), (call, "completed")]) {
+                let id = format!("{reports}-{responses}-{response}{call}");
+                reply.call_card(&json!({ "toolCallId": id, "title": "Read", "kind": "read", "status": status })).await.expect("call");
+                if reports && call == "a" && status == "in_progress" {
+                    let reading = ContextUse { used: 10_000 * (response + 1), size: 256_000 };
+                    reply.context_reported(&json!({ "sessionUpdate": "usage_update" }), Some((response + 1, reading)), true).await.expect("report");
+                }
+            }
+        }
+        ctx.compaction_guard.record_compaction()
+    };
+    assert!(refills_at_once_after(2, false).await, "six calls of two responses are two rounds");
+    assert!(!refills_at_once_after(3, false).await, "three responses are three rounds of work");
+    assert!(refills_at_once_after(2, true).await, "two reports are two rounds");
+    assert!(!refills_at_once_after(3, true).await, "calls with no output between them are told apart by the reports");
+}
+
 /// Defect caught: while an own call opened in the current step is open, model output/tool starts and multiple
 /// live `usage_update`s must neither seal/clear `appended` nor reset `batch_inline_chars`.
 #[tokio::test]
@@ -2905,6 +2938,212 @@ async fn mid_turn_rollover_retires_an_agent_that_ignores_cancel_even_after_withd
     }
 }
 
+struct ZeroClock;
+impl mixdog_agent::env::Clock for ZeroClock {
+    fn now_ms(&self) -> i64 {
+        0
+    }
+}
+
+/// What a turn's calls of Mixdog tools run on, with no tools yet and nothing refused, guarded or stored.
+fn handed_parts(name: &str) -> mixdog_agent::handed::HandedParts {
+    let tokens = mixdog_rt::testing::tokens();
+    mixdog_agent::handed::HandedParts {
+        tools: mixdog_agent::tools::ToolSet::new(Vec::new()),
+        tool_env: mixdog_agent::tools::ToolEnv {
+            thread_id: mixdog_protocol::ThreadId::from(format!("t-{name}").as_str()),
+            turn_id: TurnId::from(format!("turn-{name}").as_str()),
+            cwd: mixdog_core_api::domain::common::AbsPath::new(std::env::temp_dir()).expect("abs temp dir"),
+            surface: mixdog_core_api::domain::tool::SurfaceKind::Lead,
+            io: mixdog_core_api::domain::tool::ToolIo {
+                interactive: tokens.interactive_io,
+                durability: tokens.durability_io,
+                maintenance: tokens.maintenance_io,
+            },
+            approvals: Arc::new(mixdog_core_api::domain::mock::MockApprovalGate::default()),
+            files: Arc::new(mixdog_core_api::domain::mock::MockFileService::default()),
+            processes: Arc::new(mixdog_core_api::domain::mock::MockProcessManager::default()),
+            progress: Arc::new(mixdog_core_api::domain::mock::MockProgress::default()),
+            deadline_of: None,
+            notify: None,
+            review: None,
+            harness: Default::default(),
+            background: None,
+        },
+        gate: Arc::new(mixdog_agent::env::AllowAll),
+        hooks: None,
+        guards: Arc::new(mixdog_agent::env::NoGuards),
+        reuse: None,
+        clock: Arc::new(ZeroClock),
+        observer: Arc::new(mixdog_agent::env::NullObserver),
+        mcp: None,
+        live_cwd: None,
+        artifacts: None,
+        images: None,
+        failures: None,
+        repeat: Default::default(),
+        cancel: CancellationToken::new(),
+        signal: None,
+        slot: None,
+        asks: None,
+        limits: None,
+        hidden_agent: false,
+        vision: None,
+        reactions: None,
+    }
+}
+
+/// A generation that runs until the test ends, and tells when it started and whether its call was stopped.
+struct Generation {
+    spec: mixdog_core_api::domain::tool::ToolSpec,
+    started: CancellationToken,
+    stopped: Arc<std::sync::Mutex<Option<CancellationToken>>>,
+}
+
+#[async_trait::async_trait]
+impl mixdog_core_api::domain::tool::Tool for Generation {
+    fn spec(&self) -> &mixdog_core_api::domain::tool::ToolSpec {
+        &self.spec
+    }
+
+    async fn call(&self, ctx: &mixdog_core_api::domain::tool::ToolContext, _: Value) -> mixdog_core_api::domain::tool::ToolOutcome {
+        *self.stopped.lock().unwrap() = Some(ctx.cancel.clone());
+        self.started.cancel();
+        std::future::pending().await
+    }
+}
+
+/// A session's side of the hand-over that offers a [`Generation`] and keeps its background calls in the board.
+struct OffersMedia(mixdog_agent::agent_tool::board::JobBoard);
+
+#[async_trait::async_trait]
+impl crate::mcp::SessionTools for OffersMedia {
+    async fn definitions(&self, _: &mixdog_protocol::ThreadId) -> Result<Vec<mixdog_core_api::domain::provider::ToolDefinition>, String> {
+        let input_schema = json!({ "type": "object" });
+        Ok(vec![mixdog_core_api::domain::provider::ToolDefinition {
+            name: "media".into(),
+            description: "Media.".into(),
+            input_schema,
+            defer_loading: false,
+            freeform: None,
+        }])
+    }
+
+    fn tasks(&self) -> &mixdog_agent::agent_tool::board::JobBoard {
+        &self.0
+    }
+}
+
+/// How a turn ends under a generation of the agent's.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum GenerationCut {
+    /// "Send now" of a queued message the agent session takes.
+    SendNow,
+    /// "Send now" as a message that takes the turn over.
+    TakenOver,
+    /// "Send now" while the call still waits for the person's approval.
+    SendNowUnapproved,
+    /// The user's stop with a message in the queue.
+    Stopped,
+}
+
+struct NeverApproved;
+#[async_trait::async_trait]
+impl mixdog_agent::env::ToolGate for NeverApproved {
+    async fn check_call(&self, _call_id: &str, _call: &mixdog_agent::env::GateCall) -> mixdog_agent::env::GateDecision {
+        std::future::pending().await
+    }
+}
+
+/// A message sent now ends the turn and leaves its generation to go on as the session's one background task, which the answer
+/// names: it may be paid for already. The user's stop ends the generation with the turn, and nothing is left of one not started.
+#[tokio::test]
+async fn send_now_leaves_a_running_generation_to_go_on_as_one_task_and_a_stop_ends_it() {
+    for cut in [GenerationCut::SendNow, GenerationCut::TakenOver, GenerationCut::SendNowUnapproved, GenerationCut::Stopped] {
+        generation_cut(cut).await;
+    }
+}
+
+async fn generation_cut(cut: GenerationCut) {
+    let mut parts = handed_parts("send-now-media");
+    let thread = parts.tool_env.thread_id.clone();
+    let board = mixdog_agent::agent_tool::board::JobBoard::of_tool_calls(Arc::new(ZeroClock), None);
+    let (started, stopped) = (CancellationToken::new(), Arc::default());
+    let generation = Generation {
+        spec: mixdog_core_api::domain::tool::ToolSpec {
+            name: "media".into(),
+            title: None,
+            trigger: None,
+            public: true,
+            aliases: Vec::new(),
+            description: "Media.".into(),
+            input_schema: json!({ "type": "object" }),
+            annotations: Default::default(),
+            parallel_safe: true,
+            exclusive_with: Vec::new(),
+        },
+        started: started.clone(),
+        stopped: Arc::clone(&stopped),
+    };
+    let signal = mixdog_agent::cancel::Cancel::new();
+    parts.tools = mixdog_agent::tools::ToolSet::new(vec![Arc::new(generation)]);
+    parts.tool_env.background = Some(mixdog_agent::tools::ToolBackground { wake: None, calls: board.clone() });
+    if cut == GenerationCut::SendNowUnapproved {
+        parts.gate = Arc::new(NeverApproved);
+    }
+    parts.cancel = signal.token();
+    parts.signal = Some(signal.clone());
+    let calls = Arc::new(mixdog_agent::handed::HandedCalls::new(parts));
+    let (mut session, _written, _events, _incoming) = interactive_session().await;
+    let handover = crate::mcp::Handover { thread: thread.clone(), tools: Arc::new(OffersMedia(board.clone())), bridge: None };
+    Arc::get_mut(&mut session).expect("the test's own session").handed = Some(handover);
+    let mut ctx = test_context(signal.token());
+    ctx.calls = Some(calls);
+    let surface: Arc<dyn TurnSurface> = Arc::new(CloseProbeSurface::new(None, None));
+    let (launched, launched_rows) = tokio::sync::mpsc::unbounded_channel();
+    let mut reply = Reply::new(&session, surface.clone(), &ctx, launched);
+    let (answer, answered) = tokio::sync::oneshot::channel();
+    let arguments = json!({ "action": "generate", "kind": "image", "prompt": "a red fox" });
+    reply.handed(ToolAsk { name: "media".into(), arguments, received: tokio::time::Instant::now(), answer }).await.expect("the call is launched");
+    let approved = cut != GenerationCut::SendNowUnapproved;
+    if approved {
+        started.cancelled().await;
+    }
+
+    let (_agent, stream) = tokio::sync::mpsc::unbounded_channel();
+    let mut turn = TurnLoop {
+        prompt: Some(1),
+        replying: false,
+        backlog: false,
+        queued: VecDeque::new(),
+        stream,
+        launched_rows,
+        progress_rx: None,
+        stop: reply.stop.clone(),
+        taken_over: reply.taken_over.clone(),
+        pending_prompt_ack: None,
+        send_now_cancelling: None,
+        steering_fallback: false,
+        steering_check_needed: false,
+        in_flight_steering: None,
+    };
+    let abort = |reason| signal.abort_with(&mixdog_agent::cancel::Abort { message: "the turn ended".to_owned(), reason });
+    match cut {
+        GenerationCut::SendNow | GenerationCut::SendNowUnapproved => turn.send_now(&mut reply, mixdog_core_api::ids::QueuedId::from("queued-1")),
+        GenerationCut::TakenOver => abort(mixdog_agent::interrupt::AbortReason::TakenOver),
+        GenerationCut::Stopped => abort(mixdog_agent::interrupt::AbortReason::Interrupt),
+    }
+    reply.launches_ended(surface.as_ref(), &reply.stop.clone(), &mut turn.launched_rows).await;
+
+    let answer = answered.await.expect("the call's answer").to_string();
+    let goes_on = matches!(cut, GenerationCut::SendNow | GenerationCut::TakenOver);
+    assert_eq!(answer.contains("status: running"), goes_on, "{cut:?}: {answer}");
+    let listed = mixdog_tools::exec::AgentTasks::list(&board, &thread);
+    let tasks: Vec<_> = listed.iter().map(|task| (task.operation.as_str(), task.status.as_str())).collect();
+    assert_eq!(tasks, if goes_on { vec![("media", "running")] } else { Vec::new() }, "{cut:?}");
+    assert_eq!(stopped.lock().unwrap().as_ref().is_some_and(|stop: &CancellationToken| !stop.is_cancelled()), goes_on, "{cut:?}: the generation");
+}
+
 /// Unknown-outcome rule on `session/prompt`: when a continuation prompt carrying a queued entry is written
 /// to stdin and then the agent/connection drops (`Ended::Gone`) before any `session/update` or response,
 /// `on_flushed` does NOT run, the entry is NOT dequeued, and it stays held (`heldByStop: true`,
@@ -3080,7 +3319,7 @@ async fn acp_steering_injects_with_stable_id_and_falls_back_on_refusal_or_null()
                 let (prompt_sent, still_supported, response, sub_id) = (prompt_sent.clone(), still_supported.clone(), response.clone(), sub_id.clone());
                 Box::pin(async move {
                     start.port.input_durable().await.expect("input durable");
-                    let (session, mut written, event_tx, _incoming) = interactive_session().await;
+                    let (session, mut written, event_tx, mut incoming) = interactive_session().await;
                     session.set_steering_supported(true);
                     let surface: Arc<dyn TurnSurface> = Arc::new(start.port.clone());
                     let mut ctx = test_context(start.cancel.clone());
@@ -3103,8 +3342,19 @@ async fn acp_steering_injects_with_stable_id_and_falls_back_on_refusal_or_null()
                         let mut reply = response;
                         reply["jsonrpc"] = json!("2.0");
                         reply["id"] = json!(steer_rpc_id);
-                        let _ = event_tx.send(ProcessEvent::Output { seq: 1, stream: OutputStream::Stdout, bytes: format!("{reply}\n").into_bytes() });
-                        session_agent.take(prompt_ends(prompt_id, "end_turn"));
+                        // Both answers go through the agent's output in order, as one connection reads them: the steering
+                        // reply is taken before the prompt's end reaches the turn.
+                        let ends = json!({ "jsonrpc": "2.0", "id": prompt_id, "result": { "stopReason": "end_turn" } });
+                        let _ = event_tx.send(ProcessEvent::Output { seq: 1, stream: OutputStream::Stdout, bytes: format!("{reply}\n{ends}\n").into_bytes() });
+                        loop {
+                            match incoming.recv().await.expect("the prompt's end is read") {
+                                answer @ Incoming::Response { id, .. } if id == prompt_id => {
+                                    session_agent.take(answer);
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
                     });
 
                     let end = run(&session, surface, hi(), ctx).await;
@@ -3636,6 +3886,88 @@ async fn acp_steering_does_not_block_turn_events_and_skips_unsteerable_entries()
     assert!(blocks.is_none(), "image-only entry for agent without image support must not be steered: {blocks:?}");
 }
 
+/// An agent that never answers `_session/steering` does not hold the turn: its end abandons the pending request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_turn_ends_while_steering_request_goes_unanswered() {
+    use mixdog_core_api::ThreadHandle;
+    use mixdog_core_api::call::CallContext;
+    use mixdog_core_api::call::CoreRequest;
+    use mixdog_core_api::ids::Method;
+    use mixdog_core_api::ids::OpId;
+    use mixdog_core_api::ids::ThreadId;
+    use mixdog_core_session::session::RunOutcome;
+    use mixdog_core_session::session::SessionDirectory;
+    use mixdog_core_session::session::testing::Rig;
+
+    let _ = mixdog_rt::testing::tokens();
+    let rig = Rig::new();
+    let id = ThreadId::from("sess-acp-steer-unanswered");
+    let prompt_sent = Arc::new(tokio::sync::Notify::new());
+    rig.set_script(Arc::new({
+        let prompt_sent = prompt_sent.clone();
+        move |start| {
+            let prompt_sent = prompt_sent.clone();
+            Box::pin(async move {
+                start.port.input_durable().await.expect("input durable");
+                // The agent's output stays open for the whole turn: only the turn's end can release the steering request.
+                let (session, mut written, _event_tx, _incoming) = interactive_session().await;
+                session.set_steering_supported(true);
+                let surface: Arc<dyn TurnSurface> = Arc::new(start.port.clone());
+                let mut ctx = test_context(start.cancel.clone());
+                ctx.turn = start.turn.clone();
+                ctx.steer_port = Some(start.port.clone());
+                let session_agent = session.clone();
+                let agent = tokio::spawn(async move {
+                    let first = written.recv().await.expect("session/prompt");
+                    assert_eq!(first["method"], "session/prompt");
+                    let prompt_id = first["id"].as_u64().expect("prompt id");
+                    prompt_sent.notify_one();
+                    let steer_req = written.recv().await.expect("_session/steering");
+                    assert_eq!(steer_req["method"], "_session/steering");
+                    session_agent.take(prompt_ends(prompt_id, "end_turn"));
+                    steer_req["id"].as_u64().expect("steer rpc id")
+                });
+                let end = tokio::time::timeout(std::time::Duration::from_secs(30), run(&session, surface, hi(), ctx))
+                    .await
+                    .expect("the turn ends though the steering request is never answered");
+                let steer_id = agent.await.expect("agent");
+                assert!(matches!(end, TurnEnd::Completed { .. }), "{end:?}");
+                assert!(!session.connection.waits_for(steer_id), "the abandoned steering request is awaited no more");
+                RunOutcome::Completed(Default::default())
+            })
+        }
+    }));
+
+    let directory = SessionDirectory::new(rig.deps());
+    let header = json!({ "cwd": "/ws", "provider": "custom-harness", "model": "harness-model" }).as_object().cloned().expect("header");
+    directory.create_with_id(id.clone(), header, json!({})).await.expect("create");
+    let handle = directory.open_handle(&id, &CallContext::internal("test")).await.expect("open");
+    handle
+        .request(CoreRequest {
+            method: Method("turn/start"),
+            params: json!({ "threadId": id, "opId": "op-un-1", "input": { "prompt": "turn-1" } }),
+            op: Some(OpId::from("op-un-1")),
+            ctx: CallContext::internal("test"),
+        })
+        .await
+        .expect("turn 1");
+    prompt_sent.notified().await;
+    handle
+        .request(CoreRequest {
+            method: Method("turn/start"),
+            params: json!({ "threadId": id, "opId": "op-un-q", "input": { "prompt": "steer never answered" } }),
+            op: Some(OpId::from("op-un-q")),
+            ctx: CallContext::internal("test"),
+        })
+        .await
+        .expect("queue");
+    let completed = wait_until_notified(handle.stepped(), &rig.store.committed, || {
+        rig.feeds.frames(id.as_str()).iter().any(|(_, m, p)| m == "turn/completed" && p["turn"]["status"] == "completed")
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(60), completed).await.expect("the turn completes");
+    directory.shutdown().await;
+}
+
 /// Defect caught: a steered task notification was sent without the turn's tail reminder, so it (not the reminder and
 /// its language rule) was the last thing the agent read.
 #[tokio::test]
@@ -3658,6 +3990,27 @@ async fn steered_task_notification_ends_with_the_tail_reminder_when_there_is_one
     assert_eq!(with_tail.last(), Some(&json!({ "type": "text", "text": tail })), "{with_tail:?}");
     assert_eq!(&with_tail[..with_tail.len() - 1], bare.as_slice());
     assert!(bare.iter().all(|block| block["text"].as_str().is_none_or(|text| !text.contains("system-reminder"))), "{bare:?}");
+    assert!(bare.iter().all(|block| block["text"].as_str().is_none_or(|text| !text.contains("kind=\"steering\""))), "{bare:?}");
+}
+
+/// A message the user typed mid-turn reaches an ACP agent with the same steering note the other providers get.
+#[tokio::test]
+async fn steered_typed_message_carries_the_steering_note() {
+    let steer = mixdog_core_session::session::SteerInput {
+        queued_ids: vec![mixdog_core_api::ids::QueuedId::from("q-typed")],
+        content: json!("what is the status?"),
+        text: None,
+        mode: mixdog_agent::env::SteerMode::Prompt,
+        execution: None,
+        submitted_at: None,
+        message_id: None,
+        originals_missing: 0,
+        transcript_meta: Some(json!({ mixdog_agent::message_row::TYPED: true })),
+        redelivery: false,
+    };
+    let blocks = crate::runs::steer_prompt_blocks(&steer, (false, false), &crate::runs::NoAttachments, None).await.expect("steerable");
+    let note = format!("{}\n\nwhat is the status?", mixdog_agent::project::STEERING_NOTE);
+    assert_eq!(blocks, vec![json!({ "type": "text", "text": note })]);
 }
 
 /// Defect caught: passing raw `ask.name` (`"call_tool"`) instead of the wrapped target tool name caused
@@ -3672,12 +4025,6 @@ async fn budget_tool_name_resolves_call_tool_and_strips_mcp_prefix_for_runtime_b
     assert_eq!(budget_tool_name("mcp__plugin_mixdog_mixdog__call_tool", &json!({ "name": "skill_view" })), "skill_view");
     assert_eq!(budget_tool_name("call_tool", &json!({})), "call_tool");
 
-    struct ZeroClock;
-    impl mixdog_agent::env::Clock for ZeroClock {
-        fn now_ms(&self) -> i64 {
-            0
-        }
-    }
     struct RecordingStore(std::sync::Mutex<Vec<String>>);
     #[async_trait::async_trait]
     impl mixdog_agent::offload::ArtifactStore for RecordingStore {
@@ -3693,49 +4040,8 @@ async fn budget_tool_name_resolves_call_tool_and_strips_mcp_prefix_for_runtime_b
         }
     }
     let store = Arc::new(RecordingStore(std::sync::Mutex::default()));
-    let tokens = mixdog_rt::testing::tokens();
-    let calls = Arc::new(mixdog_agent::handed::HandedCalls::new(mixdog_agent::handed::HandedParts {
-        tools: mixdog_agent::tools::ToolSet::new(Vec::new()),
-        tool_env: mixdog_agent::tools::ToolEnv {
-            thread_id: mixdog_protocol::ThreadId::from("t-budget"),
-            turn_id: TurnId::from("turn-budget"),
-            cwd: mixdog_core_api::domain::common::AbsPath::new(std::env::temp_dir()).expect("abs temp dir"),
-            surface: mixdog_core_api::domain::tool::SurfaceKind::Lead,
-            io: mixdog_core_api::domain::tool::ToolIo {
-                interactive: tokens.interactive_io,
-                durability: tokens.durability_io,
-                maintenance: tokens.maintenance_io,
-            },
-            approvals: Arc::new(mixdog_core_api::domain::mock::MockApprovalGate::default()),
-            files: Arc::new(mixdog_core_api::domain::mock::MockFileService::default()),
-            processes: Arc::new(mixdog_core_api::domain::mock::MockProcessManager::default()),
-            progress: Arc::new(mixdog_core_api::domain::mock::MockProgress::default()),
-            deadline_of: None,
-            notify: None,
-            review: None,
-            harness: Default::default(),
-            background: None,
-        },
-        gate: Arc::new(mixdog_agent::env::AllowAll),
-        hooks: None,
-        guards: Arc::new(mixdog_agent::env::NoGuards),
-        reuse: None,
-        clock: Arc::new(ZeroClock),
-        observer: Arc::new(mixdog_agent::env::NullObserver),
-        mcp: None,
-        live_cwd: None,
-        artifacts: Some(store.clone()),
-        images: None,
-        failures: None,
-        repeat: Default::default(),
-        cancel: CancellationToken::new(),
-        slot: None,
-        asks: None,
-        limits: None,
-        hidden_agent: false,
-        vision: None,
-        reactions: None,
-    }));
+    let parts = mixdog_agent::handed::HandedParts { artifacts: Some(store.clone()), ..handed_parts("budget") };
+    let calls = Arc::new(mixdog_agent::handed::HandedCalls::new(parts));
 
     let gated = gated_session().await;
     let surface: Arc<dyn TurnSurface> = Arc::new(CloseProbeSurface::new(None, None));
@@ -3824,12 +4130,6 @@ async fn sanitize_plan_clamps_limits_and_empty_plan_clears_handed_todo() {
     assert!(empty_flag);
 
     // Verify `clear_handed_todo` clears an existing populated `TodoTool` store cleanly.
-    struct ZeroClock;
-    impl mixdog_agent::env::Clock for ZeroClock {
-        fn now_ms(&self) -> i64 {
-            0
-        }
-    }
     struct MemoryTodoStore(std::sync::Mutex<mixdog_tools::state::todo::TodoList>);
     #[async_trait::async_trait]
     impl mixdog_tools::state::todo::TodoStore for MemoryTodoStore {
@@ -3850,52 +4150,16 @@ async fn sanitize_plan_clamps_limits_and_empty_plan_clears_handed_todo() {
     }
     let store = Arc::new(MemoryTodoStore(std::sync::Mutex::default()));
     let tools = mixdog_agent::tools::ToolSet::new(vec![Arc::new(mixdog_tools::state::todo::TodoTool::new(store.clone()))]);
-    let tokens = mixdog_rt::testing::tokens();
-    let calls = Arc::new(mixdog_agent::handed::HandedCalls::new(mixdog_agent::handed::HandedParts {
-        tools,
-        tool_env: mixdog_agent::tools::ToolEnv {
-            thread_id: mixdog_protocol::ThreadId::from("t-plan"),
-            turn_id: TurnId::from("turn-plan"),
-            cwd: mixdog_core_api::domain::common::AbsPath::new(std::env::temp_dir()).expect("abs temp dir"),
-            surface: mixdog_core_api::domain::tool::SurfaceKind::Lead,
-            io: mixdog_core_api::domain::tool::ToolIo {
-                interactive: tokens.interactive_io,
-                durability: tokens.durability_io,
-                maintenance: tokens.maintenance_io,
-            },
-            approvals: Arc::new(mixdog_core_api::domain::mock::MockApprovalGate::default()),
-            files: Arc::new(mixdog_core_api::domain::mock::MockFileService::default()),
-            processes: Arc::new(mixdog_core_api::domain::mock::MockProcessManager::default()),
-            progress: Arc::new(mixdog_core_api::domain::mock::MockProgress::default()),
-            deadline_of: None,
-            notify: None,
-            review: None,
-            harness: Default::default(),
-            background: None,
-        },
-        gate: Arc::new(mixdog_agent::env::AllowAll),
-        hooks: None,
-        guards: Arc::new(mixdog_agent::env::NoGuards),
-        reuse: None,
-        clock: Arc::new(ZeroClock),
-        observer: Arc::new(mixdog_agent::env::NullObserver),
-        mcp: None,
-        live_cwd: None,
-        artifacts: None,
-        images: None,
-        failures: None,
-        repeat: Default::default(),
-        cancel: CancellationToken::new(),
-        slot: None,
-        asks: None,
-        limits: None,
-        hidden_agent: false,
-        vision: None,
-        reactions: None,
-    }));
+    let calls = Arc::new(mixdog_agent::handed::HandedCalls::new(mixdog_agent::handed::HandedParts { tools, ..handed_parts("plan") }));
+
+    // The same steps are over the limit as a `todo` call of the agent's model.
+    let plan = |id: &str| ToolCall { id: id.into(), name: "todo".into(), arguments: sanitized.clone(), native_type: None };
+    let refused = calls.call_by(plan("p-model"), None).await;
+    assert!(refused.failed && refused.message.text().contains("at most 12 steps (got 50)"), "{}", refused.message.text());
+    assert!(store.0.lock().unwrap().phases.is_empty());
 
     // Populate with sanitized 50-item plan (verifies `todo set` accepts sanitized output without error).
-    let set_outcome = calls.call_by(ToolCall { id: "p-set".into(), name: "todo".into(), arguments: sanitized, native_type: None }, None).await;
+    let set_outcome = calls.mirror_plan(plan("p-set")).await;
     assert!(!set_outcome.failed, "sanitized plan must succeed in todo set: {}", set_outcome.message.text());
     assert_eq!(store.0.lock().unwrap().phases.iter().map(|p| p.tasks.len()).sum::<usize>(), MAX_PLAN_ITEMS);
 
@@ -3937,6 +4201,9 @@ async fn mid_stream_surface_storage_failure_returns_save_failed_instead_of_inter
 #[derive(Clone, Default)]
 struct CommitCaptureSurface {
     commits: Arc<std::sync::Mutex<Vec<Value>>>,
+    /// A tool result committed on the turn's own surface cancels this token and is refused, as a stop landing mid-commit.
+    cancel_on_result: Option<CancellationToken>,
+    closing: bool,
 }
 
 #[async_trait::async_trait]
@@ -3957,6 +4224,13 @@ impl TurnSurface for CommitCaptureSurface {
         Ok(())
     }
     async fn commit(&self, item: mixdog_core_session::session::ItemCommit) -> Result<(), RunError> {
+        if !self.closing
+            && item.body["toolCallId"].is_string()
+            && let Some(cancel) = &self.cancel_on_result
+        {
+            cancel.cancel();
+            return Err(RunError::Cancelled);
+        }
         self.commits.lock().unwrap().push(item.body);
         Ok(())
     }
@@ -3988,8 +4262,36 @@ impl TurnSurface for CommitCaptureSurface {
         0
     }
     fn closing(&self) -> Arc<dyn TurnSurface> {
-        Arc::new(self.clone())
+        Arc::new(Self { closing: true, ..self.clone() })
     }
+}
+
+/// A stop landing while a finished call's result row is committed leaves the call open: the turn's close commits its
+/// result on the closing surface, so no tool_call card is left without one.
+#[tokio::test]
+async fn cancel_during_call_close_commit_still_closes_the_call() {
+    let gated = gated_session().await;
+    let cancel = CancellationToken::new();
+    let surface = CommitCaptureSurface { cancel_on_result: Some(cancel.clone()), ..CommitCaptureSurface::default() };
+    let feeder = gated.reply_to_next_prompt(vec![
+        agent_says(json!({ "sessionUpdate": "tool_call", "toolCallId": "tc-1", "title": "Run", "kind": "execute", "status": "in_progress" })),
+        agent_says(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc-1",
+            "status": "completed",
+            "content": [{ "type": "content", "content": { "type": "text", "text": "ok" } }],
+        })),
+        prompt_ends(1, "end_turn"),
+    ]);
+    let end = run(&gated.session, Arc::new(surface.clone()), hi(), test_context(cancel.clone())).await;
+    feeder.await.expect("feeder");
+    assert!(matches!(end, TurnEnd::Interrupted), "{end:?}");
+    let commits = surface.commits.lock().unwrap().clone();
+    let call_ids: HashSet<String> =
+        commits.iter().filter_map(|body| body["toolCalls"].as_array()).flatten().filter_map(|call| call["id"].as_str().map(str::to_owned)).collect();
+    let result_ids: HashSet<String> = commits.iter().filter_map(|body| body["toolCallId"].as_str().map(str::to_owned)).collect();
+    assert_eq!(call_ids.len(), 1, "{commits:?}");
+    assert_eq!(call_ids, result_ids, "every opened tool_call row gets a result: {commits:?}");
 }
 
 #[tokio::test]

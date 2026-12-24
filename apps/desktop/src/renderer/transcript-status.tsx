@@ -1,5 +1,6 @@
 import { ArrowLeftRight, FoldVertical, GitFork, ListTree, Network, Workflow, X } from 'lucide-react';
 import {
+  createContext,
   type ReactNode,
   memo,
   useCallback,
@@ -28,8 +29,7 @@ import { isPersistentEffort, PersistentGlyph } from './persistent-effort';
 import { modelDisplayName } from './provider-display';
 import { uiCurrency } from './ui-format';
 import { useClock } from './use-clock';
-import { loopWaitingOf, useTurnLoopEnd } from './turn-loop';
-import { lockDecorativeLoops } from './decorative-motion-sync';
+import { liveLoopOf, type LoopWaiting, loopWaitingOf, type TurnLoopEnd, useTurnLoopEnd } from './turn-loop';
 import { liveAgentRows } from './agent-activity-model';
 import { onSessionPreviewsDeleted } from './image-preview-store';
 import { goalHasBackgroundWork } from './session-goal-presentation';
@@ -38,7 +38,9 @@ import { NoticeDetailDisclosure } from './ErrorNotice';
 import { showLocalizedErrorToast } from './notifications';
 import { asRecord, formatElapsed, formatTurnDuration, publicThinkingSummary } from './text-format';
 import { BandDividerContext, completionTone, formatTokenCount, TextShimmer } from './transcript-primitives';
-import { defaultSessionLaneStore } from './session-lane-store';
+import { defaultSessionLaneStore, useSessionLaneSelector } from './session-lane-store';
+import type { ConversationView, SessionWorkFacts } from './desktop-snapshot-store';
+import type { SessionWork } from './session-work';
 import {
   effectiveSessionCompactEpoch,
   type ObservedCompactMeasurement,
@@ -619,14 +621,14 @@ function ContextUsagePopover({
   );
 }
 
-export function commandShowsActivity(snapshot: Snapshot): boolean {
+export function commandShowsActivity(snapshot: Pick<Snapshot, 'spinner' | 'commandStatus'>): boolean {
   if (snapshot.spinner && snapshot.spinner.active !== false) return true;
   const command = snapshot.commandStatus && snapshot.commandStatus.active !== false ? snapshot.commandStatus : null;
   return Boolean(command) && String(command?.mode || '') !== 'resuming';
 }
 
 /** When the activity `commandShowsActivity` reports began (ms); 0 when it reports none or names no time. */
-export function commandActivityStartedAt(snapshot: Snapshot): number {
+export function commandActivityStartedAt(snapshot: Pick<Snapshot, 'spinner' | 'commandStatus'>): number {
   if (!commandShowsActivity(snapshot)) return 0;
   const spinner = snapshot.spinner && snapshot.spinner.active !== false ? snapshot.spinner : null;
   const at = Number((spinner ?? snapshot.commandStatus)?.startedAt);
@@ -635,7 +637,7 @@ export function commandActivityStartedAt(snapshot: Snapshot): number {
 
 const LiveActivityIcon = memo(function LiveActivityIcon({ gradientId }: { gradientId: string }) {
   return (
-    <span className="live-activity-icon" aria-hidden="true" ref={lockDecorativeLoops}>
+    <span className="live-activity-icon" aria-hidden="true">
       <span className="live-activity-logo live-activity-arcs">
         <span className="live-activity-arc-strip" style={LIVE_ACTIVITY_ARC_STRIP_STYLE} />
       </span>
@@ -808,7 +810,7 @@ function liveActivityMeta({
   language,
 }: {
   activity: NonNullable<Snapshot['spinner'] | Snapshot['commandStatus']> | null;
-  snapshot: Snapshot;
+  snapshot: ConversationView;
   mode: string;
   streamAnchor: StreamAnchor | null;
   /** The time to name; 0 names none. */
@@ -945,7 +947,7 @@ export function LiveActivity({
   optimisticStartedAt = 0,
   turnKey = '',
 }: {
-  snapshot: Snapshot;
+  snapshot: ConversationView;
   optimisticStartedAt?: number;
   turnKey?: string;
 }) {
@@ -1184,7 +1186,7 @@ export function LiveActivity({
         data-animate={animateEnter ? 'true' : undefined}
       >
         {persistentTurn ? (
-          <span className="live-activity-icon live-activity-persistent" aria-hidden="true" ref={lockDecorativeLoops}>
+          <span className="live-activity-icon live-activity-persistent" aria-hidden="true">
             <PersistentGlyph />
           </span>
         ) : (
@@ -1319,17 +1321,43 @@ export function hadLiveActivity(sessionId: string, turnKey: string): boolean {
   return Boolean(key) && liveActivityTurns.has(key);
 }
 
-export type BackgroundWorkCounts = { shell: number; agent: number };
-
 /** Background work still running for the session, or undefined when none.
  *  Same facts as goalHasBackgroundWork: shell jobs plus non-queued agents. */
-export function backgroundWorkCounts(snapshot: Snapshot): BackgroundWorkCounts | undefined {
-  const agent = liveAgentRows(snapshot).filter((row) => !row.queued).length;
-  const shell = Math.max(Number(snapshot.shellJobs?.count) || 0, snapshot.shellJobs?.jobs?.length || 0);
-  return goalHasBackgroundWork(snapshot, agent > 0) ? { shell, agent } : undefined;
+export function backgroundWorkCounts(work: Omit<SessionWorkFacts, 'turnLoop'>): LoopWaiting | undefined {
+  const agent = liveAgentRows(work).filter((row) => !row.queued).length;
+  const shell = Math.max(Number(work.shellJobs?.count) || 0, work.shellJobs?.jobs?.length || 0);
+  return goalHasBackgroundWork(work, agent > 0) ? { shell, agent } : undefined;
 }
 
-function backgroundWaitingLabel({ shell, agent }: BackgroundWorkCounts): string {
+export type TurnEndWork = SessionWork & {
+  /** The end the session's own work is named at while no turn runs (an end stored before loops were recorded). */
+  latest: TranscriptItem | undefined;
+};
+export const TurnEndWorkContext = createContext<TurnEndWork | null>(null);
+
+function openLoopWork(work: SessionWorkFacts): LoopWaiting | undefined {
+  const { open } = liveLoopOf(work, false);
+  return open ? { shell: open.shells, agent: open.agents } : undefined;
+}
+const sameWork = (left: LoopWaiting | undefined, right: LoopWaiting | undefined): boolean =>
+  left?.shell === right?.shell && left?.agent === right?.agent;
+
+/** What the footer of the turn end `item` waits on now. */
+export function useTurnEndWaiting(item: TranscriptItem, loop: TurnLoopEnd | undefined): LoopWaiting | undefined {
+  const work = useContext(TurnEndWorkContext);
+  const inOpenLoop = Boolean(loop?.waiting);
+  const heard = inOpenLoop || (loop?.waiting === undefined && work?.latest === item) ? work : null;
+  const waiting = useSessionLaneSelector<LoopWaiting | undefined>(
+    heard?.sessionId ?? '',
+    (lane) => (heard ? (inOpenLoop ? openLoopWork : backgroundWorkCounts)(heard.of(lane)) : undefined),
+    defaultSessionLaneStore,
+    sameWork,
+    Boolean(heard)
+  );
+  return heard ? loopWaitingOf(undefined, waiting) : loopWaitingOf(loop);
+}
+
+function backgroundWaitingLabel({ shell, agent }: LoopWaiting): string {
   if (shell > 0 && agent > 0) return t('Waiting on {{shell}} shell jobs · {{agent}} agents', { shell, agent });
   if (shell > 0) return t('Waiting on {{shell}} shell jobs', { shell });
   return t('Waiting on {{agent}} agents', { agent });
@@ -1448,18 +1476,18 @@ function completedLabel(item: TranscriptItem, label: string): string {
 export function CompletionStatus({
   item,
   completionActivityKey: activityKey = '',
-  backgroundWork,
+  toolless = false,
 }: {
   item: TranscriptItem;
   completionActivityKey?: string;
-  backgroundWork?: BackgroundWorkCounts;
+  /** The turn did no tool work: a finished turn's "Worked for" stays out. */
+  toolless?: boolean;
 }) {
   useLayoutEffect(() => {
     if (!activityKey) return;
     liveActivityTurns.delete(activityKey);
   }, [activityKey]);
-  const loop = useTurnLoopEnd(item);
-  const waitingOn = loopWaitingOf(loop, backgroundWork);
+  const waitingOn = useTurnEndWaiting(item, useTurnLoopEnd(item));
   const tone = completionTone(item);
   const label = String(item.label || item.status || '');
   const divider = item.kind === 'statusdone' ? sessionChangeDivider(item) : null;
@@ -1478,6 +1506,7 @@ export function CompletionStatus({
       </div>
     );
   }
+  if (toolless && item.kind === 'turndone') return null;
   const displayDetail = translateStatusDetail(item.detail);
   return (
     <div className="turn-status complete" role="status">

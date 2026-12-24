@@ -5,6 +5,113 @@ la sección Unreleased esté vacía, y la marca con la versión publicada.
 
 ## Unreleased
 
+## v1.5.9 - 2026-12-24
+
+Esta versión te permite iniciar sesión en sitios web dentro de la aplicación mientras trabaja un agente, mantiene estables los chats y paneles a medida que llega el contenido y abre páginas grandes en teléfonos en alrededor de un segundo.
+
+### Nuevas funciones
+
+- **Iniciar sesión dentro de la aplicación** — Se añadió el inicio de sesión desde el panel del navegador de la aplicación cuando un agente lo solicita: inicia sesión en la página y pulsa Listo para continuar, elige una cuenta guardada o escríbela en la tarjeta, o termínalo desde un teléfono o para un PC conectado de forma remota (#680).
+- **Lista de mensajes** — Se añadió una lista junto a los chats de escritorio que muestra tus mensajes. Haz clic en uno para saltar hasta él, o pulsa `Alt+Up`/`Alt+Down` (`Cmd+Option+Up`/`Cmd+Option+Down` en macOS) (#600).
+- **Nombrar nuevas tareas** — Se añadió la posibilidad de poner nombre a una Nueva tarea antes de su primer mensaje, desde el menú de pestaña o el encabezado en escritorio y teléfonos (#671, #674, thanks @Lahai-Roi).
+- **Edición del harness con Mixy** — Se añadió la opción de pedir a Mixy que lea y edite las instrucciones de Configuración del harness, así como las propias instrucciones y la personalidad de Mixy (#673).
+- **Listas de modelos en vivo** — Se añadió la actualización automática de la lista de modelos para que los nuevos aparezcan en los selectores abiertos sin reiniciar.
+
+### Cambios
+
+- Las sesiones de tareas iniciadas por un bot informan una sola vez, cuando terminan todos los comandos en segundo plano de esa solicitud (#640, #681).
+- La lista de tareas ahora incluye solo los pasos necesarios para la solicitud actual, con un máximo de 12.
+- La creación de imágenes, vídeos, voz y música sigue en marcha cuando envías otro mensaje; el resultado aparece en el chat al terminar.
+- Las páginas grandes y visualizaciones en teléfonos muestran primero el inicio mientras cargan el resto (5 MB en 4 Mbps: ~0.5 s en lugar de 9 s).
+- La aplicación móvil abre de inmediato su página guardada, muestra la conversación antes que la lista de chats y carga menos archivos para la primera pantalla.
+- La aplicación móvil cambia a una versión nueva solo cuando tocas Actualizar, en lugar de recargarse sola.
+- Ver la pantalla de tu PC o el navegador integrado desde un teléfono se mantiene al día en conexiones lentas y se detiene al salir.
+- Las aprobaciones, la escritura y Detener siguen respondiendo en teléfonos mientras se transfieren archivos grandes.
+- Las respuestas largas, la escritura, el cambio de chat y el arrastre de divisores redibujan menos para ofrecer una pantalla más fluida.
+- Las ejecuciones con varios agentes consumen menos tiempo de procesador y evitan redibujar cada segundo conversaciones largas enteras o las listas de agentes y comandos.
+- Tras 30 segundos sin actividad, el estado del chat muestra «Sigue pensando» en lugar de «Sin respuesta nueva».
+- Las respuestas sin herramientas muestran solo la hora y Copiar. También se quitaron los marcos de fondo de los botones de icono en tarjetas de objetivos, emparejamiento móvil, puertos del servidor y Studio.
+- Cuando «Inicio de sesión automático» está desactivado, los agentes preguntan primero en lugar de usar cuentas guardadas por su cuenta.
+- La importación automática de Chrome ya no sobrescribe los inicios de sesión que hiciste en la aplicación.
+- «Acceso al PC», que permite gestionar las confirmaciones de administrador desde un teléfono, ya no puede activarse por primera vez. Los PC que ya lo tienen activado siguen funcionando.
+- El panel Uso muestra primero la cuenta en uso (#686).
+- Las conexiones desde el teléfono que empiezan a través de un servidor de retransmisión cambian automáticamente a una conexión directa en cuanto está disponible.
+- Studio cuenta los trabajos simultáneos por separado para cada proveedor: hasta 10 en Dreamina, 8 en OpenAI, Gemini, xAI y NanoGPT, y 4 en el resto.
+- En los chats de bots, las opciones de copiar, cancelar, «Enviar ahora» y la hora aparecen ahora en una sola línea debajo del mensaje que enviaste, y se dejó de mostrar el nombre del dispositivo emisor en todas las conversaciones.
+- Las conversaciones solo redibujan las líneas que cambian mientras llega una respuesta o se ejecuta una herramienta, de modo que las conversaciones largas pesan menos en la aplicación.
+- Las visualizaciones en movimiento se dibujan aparte de la ventana de la aplicación para que escribir junto a una ya no dé tirones.
+
+### Correcciones de errores
+
+- Los chats, la barra lateral, los títulos de pestaña, las vistas previas de archivos, Cambios y la configuración saltaban al llegar contenido o al redimensionar paneles.
+- Al deshacer y volver a rehacer en el editor de archivos se corrompía un archivo tras recargarlo desde el disco con otros saltos de línea.
+- El texto del cuadro de mensaje temblaba de arriba abajo al escribir en coreano (#679).
+- El uso de OAuth se quedaba bloqueado al completar costes faltantes y mostraba límites de proveedor obsoletos. Los errores ahora muestran un mensaje con Reintentar en lugar de quedarse cargando.
+- El PC entraba en suspensión mientras había trabajo en curso y la barra de tareas no parpadeaba al terminar una respuesta en segundo plano.
+- El navegador integrado congelaba la aplicación en páginas con salida de consola sin fin y se cerraba inesperadamente al cerrar una pestaña o ventana emergente (#672, #676).
+- El selector de host de la barra de título en macOS quedaba detrás de los botones de la ventana (#677).
+- Los teléfonos plegables desplegados mantenían el diseño de teléfono y perdían la barra lateral guardada (#670).
+- Se mostraban notificaciones duplicadas cuando una tarea terminaba una solicitud procedente de otra sesión (#675).
+- Los mensajes de progreso escritos entre llamadas a herramientas en Claude Opus 5.5 y 5.6, así como las respuestas a mensajes enviados mientras Mixdog trabajaba, quedaban ocultos en lugar de aparecer en la conversación. Ahora se muestran durante el turno, al terminar, al volver a abrir el chat y al copiar una respuesta.
+- Los modelos mencionaban repetidamente en sus respuestas el recordatorio automático de la lista de tareas mientras trabajaban.
+- Los agentes externos (ACP) se quedaban bloqueados ante un mensaje enviado al final de un turno y cerraban las tarjetas de herramientas sin guardarlas (#670).
+- Los comandos `gh` que comentan, revisan, fusionan o eliminan en GitHub omitían las comprobaciones de aprobación, incluso entre comillas o caracteres de escape (#670).
+- Guardar y buscar recuerdos agotaba el tiempo de espera mientras el modelo de memoria local estaba ocupado.
+- El nombre de un chat establecido durante su primera respuesta quedaba sobrescrito por el título automático (#670).
+- La compactación aplicaba un resumen obsoleto tras iniciarse un nuevo turno o fallaba con un mensaje muy grande (#670).
+- El cambio a un modelo de respaldo se quedaba bloqueado cuando una cuenta había agotado su cuota y otra tenía la sesión cerrada (#670).
+- La cancelación de un comando en segundo plano figuraba como confirmada antes de que el comando terminara realmente (#670).
+- Las llamadas a herramientas MCP agotaban el tiempo de espera en un PC ocupado incluso después de llegar la respuesta.
+- Los objetivos se detenían en lugar de avanzar cuando terminaba un comando en segundo plano tras deshacer.
+- Los gráficos y diagramas aparecían en blanco en las pestañas Visualizar en teléfonos, y las páginas incrustadas dentro de otra mostraban «Unauthorized.».
+- Una versión antigua de la aplicación móvil se quedaba bloqueada en la pantalla de carga.
+- Al volver a la aplicación móvil, la carga tardaba demasiado o la conexión se reiniciaba al ponerse al día; ahora obtiene solo el estado más reciente y lo muestra mucho antes.
+- La aplicación de escritorio se congelaba brevemente cuando el disco iba lento.
+- «Esperando a agentes» contaba las solicitudes de seguimiento como agentes adicionales o permanecía tras un reinicio. También se corrigieron las etiquetas de estado de agentes que saltaban de línea y el parpadeo de la barra de desplazamiento del selector de modelos.
+- Antigravity llenaba el disco con un nuevo archivo de sesión cada vez que se leía su lista de modelos; los archivos sobrantes se limpian en segundo plano (#682).
+- Modelos habituales como GPT-6-Luna y GPT-6.1-Terra faltaban en la lista de modelos de OpenAI API una vez que se lanzaron sus versiones Healthcare (#683).
+- El proceso en segundo plano se cerraba e interrumpía todas las tareas en curso cuando el disco estaba lleno. Si se agota el espacio al guardar, un archivo abierto en el editor o una visualización en restauración conserva su contenido anterior en lugar de dañarse.
+- Aparecía la ventana «Es necesario recuperar la aplicación» mientras la aplicación funcionaba con normalidad cuando una página en Visualizar iba lenta.
+- Los botones Cancelar y Enviar ahora bajo los mensajes en espera aparecían desalineados. También se corrigió el tirón de la barra lateral móvil al cerrarse.
+- Se cerró una brecha que podía permitir leer contraseñas guardadas desde una ruta externa a la aplicación.
+- Google rechazaba el inicio de sesión en el navegador integrado.
+- Al importar desde Chrome se omitían algunos inicios de sesión. Tras actualizar, pulsa Importar una vez.
+- No se encontraban los inicios de sesión guardados para direcciones que empiezan por `www.`.
+- Faltaban los iconos de sitios como Google, Naver y Notion.
+- Las imágenes de vista previa de páginas web y visualizaciones aparecían en blanco.
+- En Android se ignoraba el primer toque justo después de abrir un panel lateral.
+- «Cancelación no confirmada» permanecía visible tras cancelar un agente (#684).
+- Los botones laterales del ratón pulsados fuera de la ventana cambiaban de chat.
+- Las páginas de visualización que no estabas mirando consumían memoria y recursos del PC; ahora se descargan tras unos 10 segundos y vuelven al mismo punto conservando el texto escrito.
+- Al iniciar un nuevo chat, un agente podía desconocer los archivos modificados en el repositorio.
+- En la aplicación para iPhone, tocar una notificación no abría su chat y sus botones Permitir y Denegar no hacían nada.
+- La compactación automática se desactivaba durante tareas largas que solo leen y buscan sin editar archivos.
+- En Uso, el valor estimado del 1 % de un plan y el total convertido a partir de él podían quedar demasiado bajos tras un único paso pequeño; ahora ambos se calculan con el uso de todo el periodo.
+- `mixdog exec` terminaba con la respuesta anterior en lugar de esperar a que finalizara un comando en segundo plano; ahora la respuesta posterior se devuelve como respuesta final.
+- Las rutas de Windows en las respuestas (como `C:\Users\me\.config`) perdían barras invertidas o no se abrían al hacer clic, incluidas las carpetas con espacios.
+- Por seguridad, las direcciones de carpetas compartidas (como `\\server\share`) que aparecen en las respuestas ya no se contactan automáticamente; solo se abren al hacer clic en ellas.
+- Con un aspecto claro sobre un tema oscuro, los enlaces, el código, el estado y el recuento de líneas cambiadas resultaban difíciles de leer. Ahora también se leen con claridad las etiquetas «Nuevo» y de versión en las vistas previas.
+- Los avisos de advertencia y error carecían de fondo sobre una imagen de aspecto. Además, con un tema claro la imagen de aspecto aparece también en Windows 10, versiones anteriores de Windows 11, macOS y Linux.
+- El dictado por voz en la aplicación para Android ya no corta el final de la grabación. Ahora empieza a grabar en el momento en que el dedo toca el botón para que la primera palabra se corte menos, la música se pausa al grabar y, si entra una llamada o sales de la aplicación, lo dicho hasta ese momento sigue transcribiéndose.
+- En una ventana estrecha o en el teléfono, la lista de comandos en ejecución sobre el cuadro de mensaje dividía los comandos largos en dos líneas y juntaba los elementos contiguos; ahora cada comando ocupa una sola línea.
+- Al compactar una conversación, especialmente en agentes que habían leído muchos archivos, el contenido anterior podía desaparecer sin que se escribiera un resumen.
+- Justo después de enviar un mensaje, o cuando llegaba el informe de un subagente mientras se escribía una respuesta, la conversación subía y volvía a bajar.
+- Tener una pestaña de Studio abierta en segundo plano hacía que escribir y hacer clic fuera lento, y la creación de miniaturas mantenía las imágenes originales en memoria.
+- La terminal se quedaba en blanco tras un restablecimiento gráfico; ahora conserva su texto y sigue funcionando.
+- `Ctrl+W` y `Ctrl+Q` cerraban la conversación visible cuando las pestañas de sesión estaban configuradas en «Una sola pestaña».
+- Las respuestas a tarjetas de preguntas situadas muy arriba en una conversación larga aparecían con retraso en lugar de al instante.
+- Las líneas de traspaso entre agentes aparecían en la fila equivocada después de enviar un mensaje mientras trabajaba un agente.
+- Los trabajos de Dreamina fallaban si fallaba la descarga de una imagen terminada; ahora vuelven a descargarla sin cobrar de nuevo, indican por qué se rechazó un trabajo y permiten la cancelación en lote.
+- La conversación caía de golpe cuando terminaba o se detenía una respuesta, o cuando un bot continuaba con otro mensaje.
+- Las líneas de herramientas desaparecían y volvían a aparecer, haciendo que la conversación saltara.
+- El contador de las líneas de herramientas temblaba de arriba abajo cada vez que se ejecutaba una herramienta.
+- Los enlaces, las tablas y el código volvían a mostrarse por un instante como texto sin formato mientras llegaba una respuesta.
+- La aplicación se detenía un momento al abrir una conversación con una respuesta larga.
+- Una página de inicio de sesión se quedaba igual tras importar inicios de sesión desde Chrome; ahora vuelve a abrir la página a la que ibas.
+- Las terminales y los comandos no se iniciaban en Windows mientras ya estaba en ejecución PowerShell 7 de Microsoft Store (#689).
+- El objetivo se pausaba al enviar con «Enviar ahora» un mensaje en espera mientras había una tarea en curso (#691).
+- Una sesión que esperaba a un agente se quedaba detenida en lugar de continuar su trabajo cuando este terminaba (#688).
+
 ## v1.5.8 - 2026-12-20
 
 El harness de agentes mejorado de Mixdog permite personalizar todos sus prompts en Configuración y reutiliza más texto almacenado para aumentar la tasa de aciertos de la caché de prompts.

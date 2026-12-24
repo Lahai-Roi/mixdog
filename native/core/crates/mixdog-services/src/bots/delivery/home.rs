@@ -18,7 +18,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{Semaphore, watch};
 
 use super::env::{DeliveryConfig, HomeAgent, HomeDirectory, HomeThreads, LiveSlot, Presence, RetryTimer, RoomRelay, ThreadSnapshot};
-use super::queue::{AddOptions, RoutineResultQueue, WatchError, answer_key};
+use super::queue::{RoutineResultQueue, WatchError};
 use super::rows::{
     QueuedRow, bounded_reply, delivered_row, js_str, message_id_of, posted_message, routine_omitted_message, routine_result_notice, routine_run_notice,
     routine_summary, str_of, truthy, wakes_agent,
@@ -29,7 +29,7 @@ use crate::bots::routine::RoutineKind;
 use crate::scheduler::Clock;
 
 /// Task report statuses that post a row and wake nobody.
-const QUIET_TASK_STATUSES: [&str; 3] = ["started", "blocked", "working"];
+const QUIET_TASK_STATUSES: [&str; 2] = ["started", "blocked"];
 
 /// A coding task session's report into the home of the agent that created it (`report` of
 /// `enqueueTask`).
@@ -47,15 +47,8 @@ pub struct TaskReport {
     pub hop: f64,
     /// The send this report ends.
     pub watch_id: String,
-    /// Every send this one turn answered; `watch_id` is the first of them.
-    pub watch_ids: Vec<String>,
-    /// The progress update that carried this final report's answer, if one did.
-    pub progress_run_id: String,
     /// The session the work was sent from (a room member's own work reports to its member session).
     pub from: String,
-    /// A progress update moves its send's watch mark to the turn it carries.
-    pub progress_watch_id: String,
-    pub answer_id: String,
 }
 
 /// The queued item of one task report (`taskReportItem`).
@@ -79,17 +72,11 @@ fn task_report_item(report: &TaskReport, now: i64) -> Value {
     if !report.watch_id.is_empty() {
         item.insert("sendId".into(), json!(report.watch_id));
     }
-    if report.watch_ids.len() > 1 {
-        item.insert("sendIds".into(), json!(report.watch_ids));
-    }
     if !report.files.is_empty() {
         item.insert("files".into(), Value::Array(report.files.clone()));
         if report.omitted > 0.0 {
             item.insert("omitted".into(), mixdog_js::json_number(report.omitted));
         }
-    }
-    if !report.progress_run_id.is_empty() {
-        item.insert("progressRunId".into(), json!(report.progress_run_id));
     }
     item.insert("roundTrip".into(), json!(!QUIET_TASK_STATUSES.contains(&report.status.as_str())));
     if report.hop > 0.0 {
@@ -256,9 +243,8 @@ impl AgentHomeDelivery {
         );
     }
 
-    /// Runs `work` as the thread's posting turn: push queued rows, save the thread, dequeue them,
-    /// and a final report's check whether its answer already went out as a progress update. No
-    /// pass ever dequeues rows another pushed but has not saved yet.
+    /// Runs `work` as the thread's posting turn: push queued rows, save the thread, dequeue them.
+    /// No pass ever dequeues rows another pushed but has not saved yet.
     pub(super) async fn posting_for<T>(&self, home: &str, work: impl Future<Output = T>) -> T {
         let gate = Arc::clone(lock(&self.posting).entry(home.to_string()).or_insert_with(|| Arc::new(Semaphore::new(1))));
         // The gate is never closed, so a refusal cannot happen; the work runs either way.
@@ -271,17 +257,6 @@ impl AgentHomeDelivery {
             gates.remove(home);
         }
         out
-    }
-
-    /// Whether progress row `run_id`, or another carrying the same answer, is in thread `home`.
-    async fn posted_in(&self, home: &str, run_id: &str) -> Result<bool, String> {
-        let Some(thread) = self.threads.load(home).await? else { return Ok(false) };
-        let key = answer_key(run_id);
-        let own = message_id_of(run_id);
-        Ok(thread.messages.iter().any(|message| {
-            let id = str_of(message.pointer("/meta/transcript/messageId"));
-            id == own || (!key.is_empty() && answer_key(id) == key)
-        }))
     }
 
     // --- intake ---
@@ -308,7 +283,7 @@ impl AgentHomeDelivery {
             row.insert("paused".into(), json!(true));
         }
         row.insert("at".into(), json!(self.now_ms()));
-        self.queue.add(&home, Value::Object(row), AddOptions::default()).await?;
+        self.queue.add(&home, Value::Object(row), Vec::new()).await?;
         drop(self.drain(&home));
         Ok(home)
     }
@@ -325,46 +300,30 @@ impl AgentHomeDelivery {
         let Some(id) = held.get("id").filter(|id| truthy(id)).map(mixdog_js::value_to_string) else { return Err("held request: id required".into()) };
         let status = held.get("status").filter(|s| truthy(s)).map_or_else(|| "pending".to_string(), mixdog_js::value_to_string);
         let item = json!({ "runId": format!("{id}_{status}"), "kind": "held-request", "held": held, "at": self.now_ms() });
-        self.queue.add(&home, item, AddOptions::default()).await?;
+        self.queue.add(&home, item, Vec::new()).await?;
         drop(self.drain(&home));
         Ok(home)
     }
 
     /// Persists one report of a coding task session `agent_id` created for its home thread, then
     /// starts draining it. `started` and `blocked` only post a line; a turn's end also wakes the
-    /// agent.
-    pub async fn enqueue_task(self: &Arc<Self>, agent_id: &str, report: &TaskReport) -> Result<String, String> {
+    /// agent. The thread, and whether the report was queued: one that ends a send (`watch_id`) is
+    /// queued only while that send's watch is still stored, and consumes it in the same write.
+    pub async fn enqueue_task(self: &Arc<Self>, agent_id: &str, report: &TaskReport) -> Result<(String, bool), String> {
         let home = Self::home_of(agent_id);
         if report.run_id.is_empty() || report.task_session_id.is_empty() {
             return Err("task report: runId and taskSessionId required".into());
         }
         let report = &TaskReport { text: self.redacted(&report.task_session_id, &report.text), ..report.clone() };
         let item = task_report_item(report, self.now_ms());
-        let mut unwatch: Vec<String> = Vec::new();
-        for id in std::iter::once(&report.watch_id).chain(report.watch_ids.iter()) {
-            if !id.is_empty() && !unwatch.contains(id) {
-                unwatch.push(id.clone());
-            }
-        }
+        let unwatch = if report.watch_id.is_empty() { Vec::new() } else { vec![report.watch_id.clone()] };
         // A room member's own work reports to its member session, never its home.
         let target = if room_member_of_session(&report.from).is_some_and(|member| member.agent_id == agent_id) { report.from.clone() } else { home };
-        if report.progress_run_id.is_empty() {
-            // A progress update moves its send's watch mark to the turn it carries, in the same
-            // write: a restart never reports it again.
-            let progressed = (!report.progress_watch_id.is_empty()).then(|| (report.progress_watch_id.clone(), report.answer_id.clone()));
-            self.queue.add(&target, item, AddOptions { unwatch, progress_posted: false, progressed }).await?;
-        } else {
-            // Whether its answer already went out as that progress update is decided in the
-            // thread's posting turn, against the thread itself: a row being posted (or posted
-            // before a crash, not dequeued yet) counts as posted, never as still queued.
-            let add = async {
-                let posted = self.posted_in(&target, &report.progress_run_id).await?;
-                self.queue.add(&target, item, AddOptions { unwatch, progress_posted: posted, progressed: None }).await
-            };
-            self.posting_for(&target, add).await?;
+        let queued = self.queue.add(&target, item, unwatch).await?;
+        if queued {
+            drop(self.drain(&target));
         }
-        drop(self.drain(&target));
-        Ok(target)
+        Ok((target, queued))
     }
 
     /// Persists `text`, the agent's own reply from turn `run_id` it ran outside its thread, for
@@ -376,7 +335,7 @@ impl AgentHomeDelivery {
             return Err("agent message: runId and text required".into());
         }
         let item = json!({ "runId": run_id, "kind": "agent-message", "text": mixdog_js::js_trim(text), "at": self.now_ms() });
-        self.queue.add(&home, item, AddOptions::default()).await?;
+        self.queue.add(&home, item, Vec::new()).await?;
         drop(self.drain(&home));
         Ok(home)
     }
@@ -539,8 +498,8 @@ impl AgentHomeDelivery {
     }
 
     /// Right before a turn of thread `home` takes its prompt (whatever started it: the user, a
-    /// routine, a wake): posts its queued rows that wake nobody — progress updates of the sessions
-    /// its agent handed work to, start and wait lines, held requests, routine results — in queue
+    /// routine, a wake): posts its queued rows that wake nobody — start and wait lines of the sessions
+    /// its agent handed work to, held requests, routine results — in queue
     /// order, so the turn reads them before its prompt. Rows that wake the agent stay for the drain
     /// after the turn. A failure is logged; the turn goes on and the drain posts the rows later.
     pub async fn post_before_turn(&self, home: &str) {

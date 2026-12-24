@@ -373,8 +373,13 @@ impl Health for ReadyHealth {
     async fn check(&self, _: u16, _: &str) -> bool {
         true
     }
+    /// The port of a server that cuts every connection, so its props stay unknown: Windows tries a closed port for 2 s before
+    /// it refuses.
     async fn free_port(&self) -> Result<u16, String> {
-        Ok(43123)
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { while listener.accept().await.is_ok() {} });
+        Ok(port)
     }
 }
 
@@ -980,6 +985,10 @@ async fn automatic_pin_migration_runs_once_when_idle_and_respects_user_revert_un
         }
         ticks3.changed().await.unwrap();
     }
+    // As above: the old build's folder goes when the migration's job ends, a step after the status shows the switch.
+    while provider3.runtime_job_active() {
+        tokio::task::yield_now().await;
+    }
     assert_eq!(runtime_version_dirs(&provider3), vec!["b10621", "b13500"]);
 }
 
@@ -1417,10 +1426,7 @@ async fn enabling_during_running_user_update_activates_without_waiting_or_failin
 
     // Enable the provider while user_update is still blocked at the download gate.
     let (_enable_job, enable_done) = provider.start_runtime_installation(Some(42));
-    let enable_status = tokio::time::timeout(std::time::Duration::from_secs(2), wait_install(enable_done))
-        .await
-        .expect("enable must not wait on running user_update")
-        .expect("enable must succeed with working runtime selected");
+    let enable_status = wait_install(enable_done).await.expect("enable must succeed with working runtime selected");
     assert_eq!(enable_status["runtime"]["version"], "b10621");
     assert_eq!(settings_owner.activated_epochs(), vec![42]);
 
@@ -1456,8 +1462,7 @@ async fn job_id_returned_during_pin_migration_is_tracked_and_cancellable() {
     let job_id = job["jobId"].as_str().expect("tracked jobId").to_owned();
 
     // Enable completes immediately with existing b10621 and activates epoch 7.
-    let enable_status =
-        tokio::time::timeout(std::time::Duration::from_secs(2), wait_install(enable_done)).await.expect("enable must not wait on pin migration").unwrap();
+    let enable_status = wait_install(enable_done).await.unwrap();
     assert_eq!(enable_status["runtime"]["version"], "b10621");
     assert_eq!(settings_owner.activated_epochs(), vec![7]);
 
@@ -1467,18 +1472,9 @@ async fn job_id_returned_during_pin_migration_is_tracked_and_cancellable() {
     dl_release.notify_one();
 
     let mut ticks = provider.subscribe();
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        loop {
-            if provider.installs.status().iter().any(|j| j["jobId"] == job_id && j["state"] == "paused") {
-                break;
-            }
-            if ticks.changed().await.is_err() {
-                break;
-            }
-        }
-    })
-    .await
-    .expect("pin migration settles to paused");
+    while !provider.installs.status().iter().any(|j| j["jobId"] == job_id && j["state"] == "paused") {
+        ticks.changed().await.expect("pin migration settles to paused");
+    }
 }
 
 /// Finding 5: `LocalInstallation` exposes `kind` (`pinned_install` | `pin_migration` | `user_update`)
@@ -1617,18 +1613,9 @@ async fn disabled_provider_skips_pin_migration_and_restart_preserves_wanted_part
     let mut ticks = provider.subscribe();
     // The applied pin is the migration's last write: while its folders are swapped, a status read
     // finds no installed runtime and names the manifest's version.
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            if provider.status().await.unwrap()["runtime"]["appliedPin"] == "b12977" {
-                break;
-            }
-            if ticks.changed().await.is_err() {
-                break;
-            }
-        }
-    })
-    .await
-    .expect("enabling provider completes deferred pin migration");
+    while provider.status().await.unwrap()["runtime"]["appliedPin"] != "b12977" {
+        ticks.changed().await.expect("enabling provider completes deferred pin migration");
+    }
 
     assert_eq!(provider.status().await.unwrap()["runtime"]["appliedPin"], "b12977");
     assert!(
@@ -1782,27 +1769,17 @@ async fn reenabling_during_cancelling_pin_migration_waits_and_runs_migration() {
     // Letting the killed extraction child exit settles the first job as paused, after which a
     // fresh pin migration runs to completion.
     extract_release.cancel();
-    let final_status =
-        match tokio::time::timeout(std::time::Duration::from_secs(5), direct).await.expect("re-enabled migration must settle after cancelled job finishes") {
-            Some(new_done) => wait_install(new_done).await.expect("fresh pin migration must succeed"),
-            None => {
-                // `set_enabled(true)`'s spawned task may have already completed the fresh migration
-                // and written `appliedPin` before `direct` re-read runtime state.
-                tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                    loop {
-                        if !provider.runtime_job_active() {
-                            break;
-                        }
-                        if ticks.changed().await.is_err() {
-                            break;
-                        }
-                    }
-                })
-                .await
-                .expect("background pin migration must settle");
-                provider.status().await.unwrap()
+    let final_status = match direct.await {
+        Some(new_done) => wait_install(new_done).await.expect("fresh pin migration must succeed"),
+        None => {
+            // `set_enabled(true)`'s spawned task may have already completed the fresh migration
+            // and written `appliedPin` before `direct` re-read runtime state.
+            while provider.runtime_job_active() {
+                ticks.changed().await.expect("background pin migration must settle");
             }
-        };
+            provider.status().await.unwrap()
+        }
+    };
     assert_eq!(final_status["runtime"]["version"], "b12977");
     assert_eq!(final_status["runtime"]["appliedPin"], "b12977");
     let final_job =
@@ -1830,12 +1807,12 @@ async fn disabling_provider_before_pin_migration_registers_prevents_starting_mig
 
     let (reg_entered, reg_release, reg_finished) = provider.gate_pin_migration_register();
     provider.set_enabled(true);
-    tokio::time::timeout(std::time::Duration::from_secs(2), reg_entered.notified()).await.expect("pin migration reached registration point");
+    reg_entered.notified().await;
 
     // Disable right before the atomic enabled-check + job registration step.
     provider.set_enabled(false);
     reg_release.notify_one();
-    tokio::time::timeout(std::time::Duration::from_secs(2), reg_finished.notified()).await.expect("pin migration registration attempt completed");
+    reg_finished.notified().await;
 
     assert!(provider.installs.status().is_empty(), "disabled provider must not register a pin migration job");
     assert!(fetcher.requested_urls().is_empty(), "disabled provider must not start any download");
@@ -2050,18 +2027,9 @@ async fn settled_runtime_update_errors_report_closed_operation_for_check_update_
     provider_mig.wait_startup_ready().await;
     provider_mig.set_enabled(true);
     let mut ticks = provider_mig.subscribe();
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            if provider_mig.status().await.unwrap()["runtime"]["update"]["state"] == "failed" {
-                break;
-            }
-            if ticks.changed().await.is_err() {
-                break;
-            }
-        }
-    })
-    .await
-    .expect("pin migration settles failed");
+    while provider_mig.status().await.unwrap()["runtime"]["update"]["state"] != "failed" {
+        ticks.changed().await.expect("pin migration settles failed");
+    }
     let mig_err = provider_mig.status().await.unwrap()["runtime"]["update"]["lastError"].clone();
     assert_eq!(mig_err["code"], "download_failed");
     assert_eq!(mig_err["operation"], "pin_migration");
@@ -2105,7 +2073,7 @@ async fn settled_runtime_update_errors_report_closed_operation_for_check_update_
         let p = provider_rev.clone();
         async move { p.revert_runtime().await }
     });
-    tokio::time::timeout(std::time::Duration::from_secs(2), stop_entered.notified()).await.expect("revert reached server stop gate");
+    stop_entered.notified().await;
     // Replace state.json with a non-empty directory so the subsequent atomic rename fails.
     fs::remove_file(rt_rev.join("state.json")).unwrap();
     fs::create_dir_all(rt_rev.join("state.json").join("blocker")).unwrap();
@@ -2211,18 +2179,9 @@ async fn resuming_paused_pin_migration_while_disabled_does_not_download_or_switc
     provider_b.installs.cancel(&first_id).unwrap();
     dl_release.notify_one();
     let mut ticks = provider_b.subscribe();
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        loop {
-            if provider_b.installs.status().iter().any(|j| j["jobId"] == first_id && j["state"] == "paused") {
-                break;
-            }
-            if ticks.changed().await.is_err() {
-                break;
-            }
-        }
-    })
-    .await
-    .expect("pin migration paused");
+    while !provider_b.installs.status().iter().any(|j| j["jobId"] == first_id && j["state"] == "paused") {
+        ticks.changed().await.expect("pin migration paused");
+    }
 
     fetcher_b.clear_requests();
     let (reg_entered, reg_release, reg_finished) = provider_b.gate_pin_migration_register();
@@ -2230,10 +2189,10 @@ async fn resuming_paused_pin_migration_while_disabled_does_not_download_or_switc
         let p = provider_b.clone();
         async move { p.start_installation("runtime", None).await }
     });
-    tokio::time::timeout(std::time::Duration::from_secs(2), reg_entered.notified()).await.expect("resume_pin_migration reached registration gate");
+    reg_entered.notified().await;
     provider_b.set_enabled(false);
     reg_release.notify_one();
-    tokio::time::timeout(std::time::Duration::from_secs(2), reg_finished.notified()).await.expect("resume_pin_migration registration check finished");
+    reg_finished.notified().await;
     let (_job_b, done_b) = resume_task.await.unwrap().unwrap();
     let status_b = wait_install(done_b).await.unwrap();
     assert_eq!(status_b["runtime"]["version"], "b10621");

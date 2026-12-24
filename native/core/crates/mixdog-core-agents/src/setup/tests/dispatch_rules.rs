@@ -25,6 +25,8 @@ impl SetupActions for Accepts {
             "save_automation",
             "read_definition",
             "connect_connector",
+            "read_harness_text",
+            "save_harness_text",
         ]
     }
     async fn run(&self, call: &SetupCall<'_>) -> Result<Value, PortError> {
@@ -139,6 +141,38 @@ async fn an_agent_definition_changes_only_from_mixy_the_person_or_a_session_acti
     // A room member and a background run are told what they are, not what Mixy is.
     as_caller(&world, "room");
     assert_eq!(settings_call(&service, &create).await.unwrap_err(), "A group-room member cannot change settings (setup create_definition)");
+}
+
+#[tokio::test]
+async fn a_harness_text_is_saved_only_from_mixy_or_the_persons_own_session_and_read_by_any() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = Arc::new(World::default());
+    let service = gate(dir.path(), &world).await;
+    let save = json!({ "action": "save_harness_text", "harnessText": { "group": "role", "id": "lead", "body": "b", "expectedRevision": "r" } });
+    let denied = "Only Mixy (the representative agent) or the user's own session can change harness instruction texts (setup save_harness_text); ask the user to do it with Mixy or in Settings → Harness configuration";
+    for (who, refusal) in [
+        ("human", None),
+        ("mixy_acting", None),
+        // Another bot's chat, and an agent's thread (a bot or a sub-agent).
+        ("acting", Some(denied.to_owned())),
+        ("agent", Some(denied.to_owned())),
+        ("unattended", Some("An unattended run cannot change settings (setup save_harness_text)".to_owned())),
+        ("room", Some("A group-room member cannot change settings (setup save_harness_text)".to_owned())),
+        ("headless", Some("A background run cannot change settings (setup save_harness_text)".to_owned())),
+        // The heartbeat of this world runs as an agent's thread: the editor rule refuses it before the heartbeat rule.
+        ("heartbeat", Some(denied.to_owned())),
+    ] {
+        as_caller(&world, who);
+        match (settings_call(&service, &save).await, refusal) {
+            (Ok(saved), None) => assert_eq!(saved["ran"], "save_harness_text", "{who}"),
+            (Err(error), Some(refusal)) => assert_eq!(error, refusal, "{who}"),
+            (other, refusal) => panic!("{who}: {other:?}, expected {refusal:?}"),
+        }
+    }
+    // Reading changes nothing: an agent's thread may read.
+    as_caller(&world, "agent");
+    let read = settings_call(&service, &json!({ "action": "read_harness_text", "harnessText": { "group": "role", "id": "lead" } })).await.unwrap();
+    assert_eq!(read, json!({ "ran": "read_harness_text" }));
 }
 
 #[tokio::test]
@@ -623,7 +657,7 @@ async fn workflow_definitions_are_created_saved_and_deleted_through_the_setup_to
     let callers = Arc::new(Callers(world));
     let workflow_service: Arc<dyn mixdog_core_api::service::DomainService> = workflow.clone();
     let setup = service
-        .with_actions(Arc::new(DefinitionSetup::new(agents, callers, workflow_service, Arc::new(UnusedDomainService))))
+        .with_actions(Arc::new(DefinitionSetup::new(agents, callers, workflow_service, Arc::new(UnusedDomainService), Arc::new(UnusedDomainService))))
         .with_status(Arc::new(WorkflowStatus::new(Arc::new(LiveWorkflowFacts(workflow.clone())), Arc::new(UnusedDomainCalls))));
     let tool = mixdog_tools::orch::service::ServiceTool::setup(Arc::new(setup));
 
@@ -696,4 +730,93 @@ async fn workflow_definitions_are_created_saved_and_deleted_through_the_setup_to
     let after_delete = setup_tool_call(&tool, dir.path(), "call_status_2", json!({ "action": "status", "domain": "workflow" })).await;
     let remaining_ids: Vec<&str> = after_delete["workflows"].as_array().unwrap().iter().filter_map(|row| row["id"].as_str()).collect();
     assert!(!remaining_ids.contains(&"release-flow"), "release-flow should be deleted: {remaining_ids:?}");
+}
+
+fn answered(approved: bool) -> mixdog_protocol::ApprovalResolution {
+    mixdog_protocol::ApprovalResolution::Decided {
+        decision: mixdog_protocol::ToolApprovalDecision {
+            approved,
+            reason: None,
+            answers: None,
+            reply: None,
+            response: None,
+            edited_args: None,
+            remember: None,
+            scope: None,
+        },
+        device: "phone".into(),
+        connection_kind: mixdog_protocol::ConnectionKind::Phone,
+        at: 1,
+    }
+}
+
+/// `set_desktop_settings` with `patch` over the `stored` desktop settings, inside a turn whose gate answers `answer`;
+/// also answers the requests that reached the gate.
+async fn set_desktop(
+    stored: Value,
+    patch: Value,
+    answer: mixdog_protocol::ApprovalResolution,
+) -> (Result<Value, String>, Vec<mixdog_core_api::domain::approval::ApprovalAsk>) {
+    use mixdog_tools::orch::service::{CallApprovals, with_call_approvals};
+
+    let dir = tempfile::tempdir().unwrap();
+    let world = Arc::new(World::default());
+    as_caller(&world, "agent");
+    let (service, ..) = settings_service(dir.path(), json!({ "agent": {}, "desktop": stored }), &world, false).await;
+    let gate = Arc::new(mixdog_core_api::domain::mock::MockApprovalGate { script: Mutex::new([answer].into()), asks: Mutex::default() });
+    let approvals = CallApprovals { gate: gate.clone(), call_id: mixdog_protocol::ToolCallId::from("call-1") };
+    let args = json!({ "action": "set_desktop_settings", "desktop": patch });
+    let result = with_call_approvals(approvals, settings_call(&service, &args)).await;
+    let asks = std::mem::take(&mut *gate.asks.lock().unwrap());
+    (result, asks)
+}
+
+#[tokio::test]
+async fn turning_a_saved_login_switch_on_runs_only_after_the_user_approves_once() {
+    for (key, name) in [("browserAutoSignIn", "Auto login"), ("saveChatLogins", "Save logins entered in chat")] {
+        let (result, asks) = set_desktop(json!({ key: false }), json!({ key: true }), answered(true)).await;
+        assert_eq!(result.unwrap()["desktopHandled"], "set_desktop_settings", "{key}");
+        assert_eq!(asks.len(), 1, "{key}");
+        assert_eq!(asks[0].reason.as_deref(), Some(format!("The agent wants to turn on: {name}").as_str()));
+        assert_eq!(asks[0].payload["args"]["desktop"], json!({ key: true }));
+        assert!(asks[0].remember.is_empty() && asks[0].payload["grantAction"].is_null(), "nothing is remembered");
+    }
+}
+
+#[tokio::test]
+async fn a_saved_login_switch_the_user_did_not_approve_keeps_the_whole_change_out() {
+    use mixdog_protocol::ApprovalResolution;
+    for (answer, why) in [
+        (answered(false), "the user did not approve it"),
+        (ApprovalResolution::Withdrawn { at: 1 }, "the user did not approve it"),
+        (ApprovalResolution::TimedOut { at: 1 }, "the approval card timed out"),
+        (ApprovalResolution::Unavailable { at: 1 }, "nobody is here to approve it"),
+    ] {
+        let (result, _) = set_desktop(json!({ "browserAutoSignIn": false }), json!({ "keepAwake": true, "browserAutoSignIn": true }), answer).await;
+        assert_eq!(result.unwrap_err(), format!("Auto login stays off and nothing was changed: {why}. The user can turn it on in Settings → Authentication."));
+    }
+}
+
+#[tokio::test]
+async fn turning_a_saved_login_switch_on_outside_a_turn_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = Arc::new(World::default());
+    as_caller(&world, "human");
+    let (service, ..) = settings_service(dir.path(), json!({ "agent": {}, "desktop": { "browserAutoSignIn": false } }), &world, false).await;
+    let args = json!({ "action": "set_desktop_settings", "desktop": { "browserAutoSignIn": true } });
+    assert!(settings_call(&service, &args).await.unwrap_err().contains("nobody is here to approve it"));
+}
+
+#[tokio::test]
+async fn turning_a_saved_login_switch_off_or_leaving_it_on_asks_nobody() {
+    for (stored, patch) in [
+        (json!({}), json!({ "browserAutoSignIn": false, "saveChatLogins": false })),
+        (json!({ "browserAutoSignIn": false }), json!({ "browserAutoSignIn": false })),
+        (json!({}), json!({ "browserAutoSignIn": true })),
+        (json!({ "browserAutoSignIn": false }), json!({ "keepAwake": true })),
+    ] {
+        let (result, asks) = set_desktop(stored, patch.clone(), answered(false)).await;
+        assert_eq!(result.unwrap()["echo"]["desktop"], patch);
+        assert!(asks.is_empty(), "{patch}");
+    }
 }

@@ -270,30 +270,44 @@ pub(super) fn send_kill(runtime: &ExecRuntime, processes: &dyn ProcessManager, j
 
 async fn cancel_outcome(runtime: &ExecRuntime, processes: &dyn ProcessManager, job: &Job) -> CancelOutcome {
     if job.survivors {
-        if !runtime.cancel_survivors_intent(job) && !job.termination_pending() {
-            return CancelOutcome::NotFound;
-        }
-        let terminated = match &runtime.config.survivors {
-            Some(watch) => watch.kill(&job.handle).await,
-            None => false,
-        };
-        if !terminated {
-            return CancelOutcome::Pending;
-        }
-        runtime.finish_survivors(job).await;
-        return CancelOutcome::Cancelled;
+        return cancel_survivors(runtime, job).await;
     }
-    // Node answers a cancel of a task it still retains with the success text.
-    if !job.is_running() {
-        return CancelOutcome::Cancelled;
-    }
-    let was_queued = job.cancel_queued();
-    if !send_kill(runtime, processes, job) && !was_queued {
-        return CancelOutcome::Unconfirmed;
+    // A command that already ended may still be handing the processes it left to a survivors task: the cancel waits for
+    // that hand-off to settle, then reaches them through the successor. Node answers a cancel of a task it still retains
+    // with the success text.
+    if job.is_running() {
+        let was_queued = job.cancel_queued();
+        if !send_kill(runtime, processes, job) && !was_queued {
+            return CancelOutcome::Unconfirmed;
+        }
     }
     if mixdog_rt::time::timeout(runtime.kill_verify(), job.settled()).await.is_err() {
         return CancelOutcome::Unconfirmed;
     }
+    // The command exited but left processes running: the cancel is confirmed only once they are gone too.
+    match job.survivor_successor() {
+        Some(next) if cancel_survivors(runtime, &next).await == CancelOutcome::Pending => CancelOutcome::Pending,
+        Some(_) => CancelOutcome::Cancelled,
+        // Settled, but what it left is not handed to a survivors task yet: reach it through the command's own tree.
+        None => match &runtime.config.survivors {
+            Some(watch) if watch.survivors(&job.handle).is_some() && !watch.kill(&job.handle).await => CancelOutcome::Pending,
+            _ => CancelOutcome::Cancelled,
+        },
+    }
+}
+
+async fn cancel_survivors(runtime: &ExecRuntime, job: &Job) -> CancelOutcome {
+    if !runtime.cancel_survivors_intent(job) && !job.termination_pending() {
+        return CancelOutcome::NotFound;
+    }
+    let terminated = match &runtime.config.survivors {
+        Some(watch) => watch.kill(&job.handle).await,
+        None => false,
+    };
+    if !terminated {
+        return CancelOutcome::Pending;
+    }
+    runtime.finish_survivors(job).await;
     CancelOutcome::Cancelled
 }
 

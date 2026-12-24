@@ -3,11 +3,12 @@ import type { TranscriptEntryWait } from '../shared/transcript-read-diagnostics'
 import { itemPlacesById, type PendingPromptItem } from './conversation-prompt-items';
 import { useMobileRemoteSurface } from './mobile-surface';
 import { transcriptTurnKeys } from './renderer-logic.mjs';
-import type { Snapshot } from './desktop-types';
+import type { ConversationView } from './desktop-snapshot-store';
+import type { TranscriptItem } from './desktop-types';
 import { commandActivityStartedAt, commandShowsActivity } from './transcript-status';
 import { useConversationFollowEffects } from './use-conversation-follow-effects';
 import type { TranscriptRowModel } from './transcript-rows';
-import { useTranscriptRows } from './use-conversation-rows';
+import { cardsWithCallsAbove, placeOfFirstRecord, useTranscriptRows } from './use-conversation-rows';
 import type { ConversationTranscriptSource } from './use-conversation-transcript-source';
 import type { ConversationViewport } from './use-conversation-viewport';
 import { TRANSCRIPT_HISTORY_TOP_PX, useTranscriptHistoryFill } from './use-transcript-history';
@@ -129,7 +130,7 @@ export function useConversationTimeline({
   };
   sessionKey: string;
   draftMode: boolean;
-  snapshot: Snapshot;
+  snapshot: ConversationView;
   pendingItems: PendingPromptItem[];
   /** Messages sent while the turn runs that the model has not read yet. */
   steerItems?: PendingPromptItem[];
@@ -164,10 +165,10 @@ export function useConversationTimeline({
   const previous = shown.current;
   const head = idOf(frame.items[0]);
   const tail = idOf(frame.items.at(-1));
-  // A reread may drop even the first record on screen (a page can fold into one tool row). Reuse just the
-  // missing prefix, before projecting rows, so a partly held tool group stays whole and new replies still arrive.
+  // A reread, or the snapshot the core sends a reader too far behind its feed, holds the newest records alone and may drop
+  // even the first record on screen (a page can fold into one tool row). Reuse just the missing prefix, before projecting
+  // rows, so a partly held tool group stays whole and new replies still arrive.
   const overlap =
-    phone &&
     following &&
     readerAt &&
     previous?.identity === identity &&
@@ -182,14 +183,14 @@ export function useConversationTimeline({
     !source.transcriptHistoryFailed &&
     !source.transcriptOlderCapped &&
     head !== undefined &&
-    tail !== undefined &&
-    !itemPlacesById(frame.items).has(previous.first)
-      ? itemPlacesById(previous.items).get(head)
+    tail !== undefined
+      ? placeOfFirstRecord(previous.items, frame.items[0] as TranscriptItem)
       : undefined;
+  const { at: joinAt = 0, calls: joinCalls = 0 } = overlap ?? {};
   const gap =
     previous !== null &&
     overlap !== undefined &&
-    overlap > (itemPlacesById(previous.items).get(previous.first) ?? Infinity);
+    joinAt + (joinCalls > 0 ? 1 : 0) > (itemPlacesById(previous.items).get(previous.first) ?? Infinity);
   // The retained prefix fills the pane, so the ordinary extent check cannot ask for this page. Release on a
   // refused or exhausted read (same window, no read outstanding) just as for a cold entry.
   const [asked, setAsked] = useState('');
@@ -203,34 +204,43 @@ export function useConversationTimeline({
   const retained = gap && (ask || source.transcriptOlderReading) ? previous.items : null;
   const { settledItems, settledRowItems } = useMemo(() => {
     if (!retained) return { settledItems: source.settledItems, settledRowItems: source.settledRowItems };
-    const prefix = retained.slice(0, overlap);
-    const items = prefix.concat(source.settledItems);
+    const above = retained.slice(0, joinAt);
+    const card = retained[joinAt];
+    const under = (items: readonly TranscriptItem[]): TranscriptItem[] => {
+      const [first, ...rest] = items;
+      return card && first && joinCalls > 0
+        ? [...above, ...cardsWithCallsAbove(card, joinCalls, first), ...rest]
+        : above.concat(items);
+    };
+    const items = under(source.settledItems);
     return {
       settledItems: items,
-      settledRowItems: source.settledRowItems === source.settledItems ? items : prefix.concat(source.settledRowItems),
+      settledRowItems: source.settledRowItems === source.settledItems ? items : under(source.settledRowItems),
     };
-  }, [retained, overlap, source.settledItems, source.settledRowItems]);
+  }, [retained, joinAt, joinCalls, source.settledItems, source.settledRowItems]);
   // The state's own turn keys are the live rows': a history window, or rows read above the live ones, makes its own.
   const ownTurnKeys = settledItems === liveSettledItems ? snapshot.transcriptTurnKeys : undefined;
-  const { settledTurnKeys, transcriptRows, turnPastEnd, pastLastEnd, trailingCheckpointShown } = useTranscriptRows({
-    identity,
-    sessionKey,
-    settledItems,
-    liveSettledItems,
-    settledRowItems,
-    failedTurnKeys: snapshot.failedTurnKeys,
-    precomputedTurnKeys: ownTurnKeys,
-    pendingItems,
-    steerItems,
-    liveItem,
-    busy: snapshot.busy,
-    commandBusy: snapshot.commandBusy,
-    commandActivityVisible: commandShowsActivity(snapshot),
-    commandActivityStartedAt: commandActivityStartedAt(snapshot),
-    optimisticActivityStartedAt,
-    room,
-    footerFollowsCards: !agentMode,
-  });
+  const { settledTurnKeys, transcriptRows, turnPastEnd, pastLastEnd, turnSettled, trailingCheckpointShown } =
+    useTranscriptRows({
+      identity,
+      sessionKey,
+      settledItems,
+      liveSettledItems,
+      settledRowItems,
+      failedTurnKeys: snapshot.failedTurnKeys,
+      precomputedTurnKeys: ownTurnKeys,
+      pendingItems,
+      steerItems,
+      liveItem,
+      busy: snapshot.busy,
+      commandBusy: snapshot.commandBusy,
+      commandActivityVisible: commandShowsActivity(snapshot),
+      commandActivityStartedAt: commandActivityStartedAt(snapshot),
+      optimisticActivityStartedAt,
+      room,
+      footerFollowsCards: !agentMode,
+      bandRest: !agentMode && !source.transcriptHasNewer,
+    });
   const liveTurnKeys = useMemo(() => {
     if (settledItems === liveSettledItems) return settledTurnKeys;
     const stated = snapshot.transcriptTurnKeys;
@@ -455,7 +465,14 @@ export function useConversationTimeline({
     return () => onTranscriptHiddenChange?.(false);
   }, [onTranscriptHiddenChange, transcriptRevealed]);
   const followedFrame = useRef<typeof frame | null>(null);
-  followedFrame.current = phone && following && transcriptRevealed ? frame : null;
+  followedFrame.current = following && transcriptRevealed ? frame : null;
+  // A row that changes in its place moves nothing the reader reports by: what was on screen is the frame painted last.
+  useLayoutEffect(() => {
+    const reported = shown.current;
+    const now = followedFrame.current;
+    if (!retained && reported && now?.identity === reported.identity && now.visit === reported.visit)
+      shown.current = { ...now, first: reported.first };
+  });
   // A positioned transcript pages by where the reader is: the pane says so on every scroll and whenever the window shown
   // changes; the window decides what that view is near.
   /** Tells the window where the reader is: the rows under the viewport as it stands when this is called, which is where a
@@ -540,9 +557,14 @@ export function useConversationTimeline({
     settledTurnKeys,
     /** The turn keys of the live rows (`source.liveSettledItems`). */
     liveTurnKeys,
-    /** What the row renderer reads (useConversationRowRenderer): the rows shown with their own turn keys, and the live
-     *  rows. */
-    rowItems: { settledItems, settledTurnKeys, liveItems: liveSettledItems },
+    /** What the row renderer reads (useConversationRowRenderer): the rows shown with their own turn keys, the live rows,
+     *  and whether the last turn's end stands at their live end with no other turn begun. */
+    rowItems: {
+      settledItems,
+      settledTurnKeys,
+      liveItems: liveSettledItems,
+      turnSettled: turnSettled && !source.transcriptHasNewer,
+    },
     /** What runs is past the last turn's end and has settled no row yet (use-conversation-rows.ts). */
     turnPastEnd,
     /** What runs is past the last turn's end, whether or not it has settled rows since. */

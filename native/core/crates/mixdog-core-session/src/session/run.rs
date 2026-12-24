@@ -402,6 +402,8 @@ pub enum CallMark {
     ToolArgs(u64),
     /// An attempt of the model call starts: a thinking block it streams counts from here.
     Attempt,
+    /// The attempt was cut in its calls, and the text it said before them is committed next: their cards wait for the retry.
+    AttemptCallsCut,
     /// The attempt failed and will not be kept: what it streamed is streamed again or not at all, save the text it kept
     /// (its length in UTF-16 units).
     AttemptDiscarded(u64),
@@ -1161,6 +1163,8 @@ pub(crate) enum ProducerMsg {
     Header {
         turn: TurnId,
         change: mixdog_store::schema::record::HeaderChange,
+        /// A fallback title: written only if the live header still has no title of its own (one the user gave meanwhile wins).
+        untitled_only: bool,
         ack: oneshot::Sender<Result<(), RunError>>,
     },
     /// Answered once everything the session accepted so far is on disk, or once a write of it fails: an ack of a run's
@@ -1397,7 +1401,14 @@ impl RunPort {
     /// writes nothing for keys that already agree.
     pub async fn save_header(&self, change: mixdog_store::schema::record::HeaderChange) -> Result<(), RunError> {
         let (ack, rx) = oneshot::channel();
-        self.call(ProducerMsg::Header { turn: self.turn.clone(), change, ack }, rx).await?
+        self.call(ProducerMsg::Header { turn: self.turn.clone(), change, untitled_only: false, ack }, rx).await?
+    }
+
+    /// Saves a fallback title change unless the session holds a title of its own by the time it is written: the change was
+    /// computed from an earlier header, and a rename since (`thread/name/set`) is kept.
+    pub async fn save_fallback_title(&self, change: mixdog_store::schema::record::HeaderChange) -> Result<(), RunError> {
+        let (ack, rx) = oneshot::channel();
+        self.call(ProducerMsg::Header { turn: self.turn.clone(), change, untitled_only: true, ack }, rx).await?
     }
 
     /// The Goal reminder a pre-send compaction gives the kept latest request: the session's pending reminder is

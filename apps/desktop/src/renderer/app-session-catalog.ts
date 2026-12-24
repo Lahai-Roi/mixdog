@@ -4,7 +4,6 @@
 import { startTransition, useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 
 import type { DesktopSessionRecord, DesktopSessionSummary } from '../shared/contract';
-import { normalizeSessionTitle, sessionSummaryTitle } from '../shared/session-title.mjs';
 import {
   IncompleteCatalogError,
   isPartialCatalog,
@@ -17,6 +16,7 @@ import { publishAgentModeSessions, seedAgentModeSessions } from './agent-chat-mo
 import { publishCatalogApprovalSessions } from './session-catalog-approvals';
 import { publishSessionGlances, seedSessionGlances } from './session-glance-store';
 import { readCachedSessionCatalog, scheduleCachedSessionCatalogWrite } from './session-catalog-cache';
+import { readShowAgents } from './session-sidebar-show-agents';
 
 /** Sessions the core announced deleted (`thread/deleted`) and no catalog since has listed again: not openable. */
 const deletedSessions = new Set<string>();
@@ -36,6 +36,13 @@ const unlistedSessions = new Map<string, DesktopSessionRecord>();
 let openSessionViews: ReadonlySet<string> = new Set();
 /** The rows the catalog last published: what `publishSessionStores` lays the held ones beside outside a catalog commit. */
 let listedSessions: readonly DesktopSessionSummary[] = [];
+/** Writes the startup cache from the catalog now held; the mounted catalog owner's. */
+let persistHeldCatalog: (() => void) | null = null;
+
+/** Which of the held rows the next start can show changed without a catalog: the sidebar's agent filter, or the tabs. */
+export function persistStartupRows(): void {
+  persistHeldCatalog?.();
+}
 
 function publishSessionStores(rows: readonly DesktopSessionSummary[]): void {
   listedSessions = rows;
@@ -57,7 +64,10 @@ function pruneHostListedSessions(listed: ReadonlySet<string>): void {
 
 /** The sessions every pane's tabs show now: what is held for a session goes with its last view. */
 export function setOpenSessionViews(sessionIds: Iterable<string>): void {
+  const shownBefore = openSessionViews;
   openSessionViews = new Set(sessionIds);
+  if (listedSessions.some((row) => row.agentSession && shownBefore.has(row.id) !== openSessionViews.has(row.id)))
+    persistStartupRows();
   let released = false;
   for (const id of [...unlistedSessions.keys()]) {
     if (!openSessionViews.has(id)) released = unlistedSessions.delete(id) || released;
@@ -94,20 +104,6 @@ export function takeSessionRecord(sessionId: string, record: DesktopSessionRecor
   publishSessionStores(listedSessions);
 }
 
-export interface PendingSessionRename {
-  title: string;
-  /** True once the rename RPC succeeded and only stale fallback rows should remain masked. */
-  committed?: boolean;
-  /** Prompt-derived fallback title to keep masking after commit until the core echoes the user title. */
-  fallbackTitle?: string;
-  /** Every fallback title the core or renderer may push for the prompt before the rename lands. */
-  fallbackTitles?: readonly string[];
-  /** `Date.now()` after which a committed entry no longer masks fallback rows. */
-  committedUntil?: number;
-  /** Cancels the timer that ends the committed mask. */
-  cancelExpiry?: () => void;
-}
-
 interface SessionCatalog {
   sessions: DesktopSessionSummary[];
   setSessions: Dispatch<SetStateAction<DesktopSessionSummary[]>>;
@@ -116,7 +112,7 @@ interface SessionCatalog {
   stageCreatedSession: (session: DesktopSessionSummary) => void;
   refreshSessions: () => Promise<DesktopSessionSummary[]>;
   /** Sessions renamed locally but not yet reconciled with the engine. */
-  pendingRenames: React.MutableRefObject<Map<string, PendingSessionRename>>;
+  pendingRenames: React.MutableRefObject<Map<string, { title: string }>>;
   /** Sessions archived/restored locally but not yet reconciled with the engine. */
   pendingArchives: React.MutableRefObject<Map<string, { archived: boolean }>>;
   /** Sessions deleted locally but not yet gone from the engine listing. */
@@ -147,17 +143,31 @@ export function useSessionCatalog(
     return cached;
   });
   const sessionsRef = useRef<DesktopSessionSummary[]>(sessions);
-  const pendingRenames = useRef(new Map<string, PendingSessionRename>());
+  const pendingRenames = useRef(new Map<string, { title: string }>());
   const pendingArchives = useRef(new Map<string, { archived: boolean }>());
   const pendingDeletes = useRef(new Set<string>());
   const pendingCreates = useRef(new Map<string, DesktopSessionSummary>());
   const refreshVersion = useRef(0);
   const removalListeners = useRef(new Set<(sessionIds: string[]) => void>());
-  /** The rows the next startup paints first: never a renderer-staged create, which is presentation state until a host
-   *  catalog confirms the id. */
+  /** The rows the next startup can paint: an agent's worker session only where a tab shows it (its title) or the sidebar
+   *  lists agents, and never a renderer-staged create, which is presentation state until a host catalog confirms the id. */
   const persistCatalog = useCallback((rows: readonly DesktopSessionSummary[]) => {
-    scheduleCachedSessionCatalogWrite(rows.filter((session) => !pendingCreates.current.has(session.id)));
+    const showAgents = readShowAgents();
+    scheduleCachedSessionCatalogWrite(
+      rows.filter(
+        (session) =>
+          !pendingCreates.current.has(session.id) &&
+          (!session.agentSession || showAgents || openSessionViews.has(session.id))
+      )
+    );
   }, []);
+  useEffect(() => {
+    const persistHeld = () => persistCatalog(sessionsRef.current);
+    persistHeldCatalog = persistHeld;
+    return () => {
+      if (persistHeldCatalog === persistHeld) persistHeldCatalog = null;
+    };
+  }, [persistCatalog]);
   const invalidateInFlight = useCallback(() => {
     refreshVersion.current += 1;
   }, []);
@@ -165,37 +175,20 @@ export function useSessionCatalog(
 
   // Engine rows carry no knowledge of a local mutation still in flight, so the
   // optimistic title/archive/removal is re-applied on top of every catalog.
-  const projectSessionRows = useCallback((next: DesktopSessionSummary[] | null | undefined, settle = true) => {
+  const projectSessionRows = useCallback((next: DesktopSessionSummary[] | null | undefined) => {
     const rows = (Array.isArray(next) ? next : [])
       .filter((session) => !pendingDeletes.current.has(session.id))
       .map((session) => {
         // The first durable sighting takes over the already-mounted optimistic
         // row by id. Until then, an early watcher scan that still omits the
         // just-created file may not blink the row back out.
-        if (settle) pendingCreates.current.delete(session.id);
+        pendingCreates.current.delete(session.id);
         const rename = pendingRenames.current.get(session.id);
         const archive = pendingArchives.current.get(session.id);
-        let effectiveRename = rename;
-        if (rename?.committed) {
-          const incomingTitle = sessionSummaryTitle(session, '');
-          const expectedTitle = normalizeSessionTitle(rename.title, '');
-          const staleFallback =
-            !incomingTitle ||
-            (Boolean(rename.fallbackTitle) && incomingTitle === rename.fallbackTitle) ||
-            Boolean(rename.fallbackTitles?.includes(incomingTitle));
-          const expired = rename.committedUntil !== undefined && Date.now() >= rename.committedUntil;
-          if (incomingTitle === expectedTitle || !staleFallback || expired) {
-            if (settle) {
-              pendingRenames.current.delete(session.id);
-              rename.cancelExpiry?.();
-            }
-            effectiveRename = undefined;
-          }
-        }
-        if (!effectiveRename && !archive) return session;
+        if (!rename && !archive) return session;
         return {
           ...session,
-          ...(effectiveRename ? { title: effectiveRename.title } : {}),
+          ...(rename ? { title: rename.title } : {}),
           ...(archive ? { archived: archive.archived } : {}),
         };
       });
@@ -318,9 +311,8 @@ export function useSessionCatalog(
         }
         if (isPartialCatalog(next)) throw new IncompleteCatalogError();
       }
-      const current = version === refreshVersion.current;
-      const rows = projectSessionRows(next, current);
-      const answered = current ? commitProjectedRows(rows, lowPriority) : rows;
+      const rows = projectSessionRows(next);
+      const answered = version === refreshVersion.current ? commitProjectedRows(rows, lowPriority) : rows;
       // A push may already hold this list in a transition that has not rendered (a late subscriber's replay, one
       // that superseded this read): whatever the caller renders on this answer, it renders with that list and its
       // matching unread revision in the same commit.
@@ -370,7 +362,6 @@ export function useSessionCatalog(
     if (typeof host?.subscribeSessionDeleted !== 'function') return;
     return host.subscribeSessionDeleted((sessionId) => {
       deletedSessions.add(sessionId);
-      pendingRenames.current.delete(sessionId);
       // A listing still in flight was read before the deletion.
       refreshVersion.current += 1;
       unlistedSessions.delete(sessionId);

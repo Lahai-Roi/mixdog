@@ -17,6 +17,7 @@ const { PANE_SPLIT_SHORTCUT, WORKSPACE_SHORTCUT_SPECS, useWorkspaceShortcuts } =
   './app-workspace-shortcuts.ts'
 );
 const { registerMonacoChordProbe } = await import('./monaco-chord-state.ts');
+const { setSessionTabMode } = await import('./session-tab-mode.ts');
 const { SHORTCUT_GROUPS } = await import('./settings/capability-panels.tsx');
 
 function Harness({ actions }) {
@@ -116,6 +117,28 @@ test('Ctrl+T and Ctrl+` remain unclaimed', async (t) => {
     events.map((event) => event.defaultPrevented),
     [false, false]
   );
+});
+
+test('with a single tab Ctrl+W and Ctrl+Q close nothing, neither the tab nor, unhandled, the window', async (t) => {
+  await mountKeymap(t);
+  let closes = 0;
+  const onClose = () => {
+    closes += 1;
+  };
+  window.addEventListener('mixdog:close-active-tab', onClose);
+  t.after(() => {
+    window.removeEventListener('mixdog:close-active-tab', onClose);
+    setSessionTabMode('multiple');
+  });
+  const press = (key) => {
+    const event = new window.KeyboardEvent('keydown', { key, ctrlKey: true, bubbles: true, cancelable: true });
+    window.dispatchEvent(event);
+    return event.defaultPrevented;
+  };
+  setSessionTabMode('single');
+  assert.deepEqual([press('w'), press('q'), closes], [true, true, 0]);
+  setSessionTabMode('multiple');
+  assert.deepEqual([press('w'), press('q'), closes], [true, true, 2]);
 });
 
 async function mountAppKeys(t) {
@@ -437,7 +460,10 @@ test('mouse buttons 3/4 walk back/forward, including over the code editor, excep
   const { host, composer, surfaces, calls } = await mountHistorySurfaces(t);
   const click = async (target, button) => {
     const event = new window.MouseEvent('mouseup', { button, bubbles: true, cancelable: true });
-    await act(async () => target.dispatchEvent(event));
+    await act(async () => {
+      target.dispatchEvent(new window.MouseEvent('mousedown', { button, bubbles: true, cancelable: true }));
+      target.dispatchEvent(event);
+    });
     return event.defaultPrevented;
   };
   assert.equal(await click(host, 3), true);
@@ -456,6 +482,42 @@ test('mouse buttons 3/4 walk back/forward, including over the code editor, excep
     assert.equal(await click(target, 4), false, name);
   }
   assert.deepEqual(calls, []);
+});
+
+test('a side button released without its press here, or after typing, leaves the conversation where it is', async (t) => {
+  const { composer, surfaces, calls } = await mountHistorySurfaces(t);
+  const mouse = (type, button) => new window.MouseEvent(type, { button, bubbles: true, cancelable: true });
+  const release = async (before) => {
+    const event = mouse('mouseup', 3);
+    await act(async () => {
+      before();
+      composer.dispatchEvent(event);
+    });
+    return event.defaultPrevented;
+  };
+  const down = (button) => composer.dispatchEvent(mouse('mousedown', button));
+  const typed = { key: 'Process', keyCode: 229, isComposing: true, bubbles: true };
+  assert.equal(await release(() => {}), true, "Chromium's own step is cancelled all the same");
+  await release(() => {
+    down(3);
+    composer.dispatchEvent(new window.KeyboardEvent('keydown', typed));
+  });
+  await release(() => {
+    down(3);
+    window.dispatchEvent(new window.Event('blur'));
+  });
+  await release(() => {
+    down(3);
+    const chord = { key: ']', code: 'BracketRight', ctrlKey: true, bubbles: true, cancelable: true };
+    composer.dispatchEvent(new window.KeyboardEvent('keydown', chord));
+  });
+  assert.deepEqual(calls.splice(0), ['forward'], 'the shortcut ran, the button did not');
+  const { editor: _editor, ...own } = surfaces;
+  for (const surface of Object.values(own)) await release(() => surface.dispatchEvent(mouse('mousedown', 3)));
+  await release(() => down(4));
+  assert.deepEqual(calls, []);
+  await release(() => down(3));
+  assert.deepEqual(calls, ['back']);
 });
 
 test('Ctrl+Alt+N starts a task without a project; Ctrl+N is unchanged; AltGr is not claimed', async (t) => {

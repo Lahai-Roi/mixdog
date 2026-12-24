@@ -130,13 +130,7 @@ function ExplorerHeaderActions({
       <button type="button" aria-label={t('New folder')} data-tooltip={t('New Folder…')} onClick={onNewFolder}>
         <FolderPlus size={16} aria-hidden="true" />
       </button>
-      <button
-        type="button"
-        aria-label={t('Refresh files')}
-        data-tooltip={t('Refresh Explorer')}
-        disabled={refreshing}
-        onClick={onRefresh}
-      >
+      <button type="button" aria-label={t('Refresh files')} data-tooltip={t('Refresh Explorer')} onClick={onRefresh}>
         <RefreshCw size={16} className={refreshing ? 'spin' : undefined} aria-hidden="true" />
       </button>
       <button
@@ -157,7 +151,6 @@ export interface ExplorerControls {
   collapseAll(): void;
   newFile(): void;
   newFolder(): void;
-  refreshing: boolean;
   canCollapseAll: boolean;
 }
 
@@ -327,8 +320,8 @@ export const FilesRootPane = memo(function FilesRootPane({
     newFolder: () => latestControls.current?.newFolder(),
   });
   useEffect(() => {
-    onControls?.({ ...controlsHandle.current, refreshing, canCollapseAll });
-  }, [onControls, refreshing, canCollapseAll]);
+    onControls?.({ ...controlsHandle.current, canCollapseAll });
+  }, [onControls, canCollapseAll]);
   if (!projectPath)
     return (
       <p className="utility-dock-empty mx-empty-state" ref={emptyStateHost}>
@@ -581,7 +574,6 @@ export const FilesRootPane = memo(function FilesRootPane({
     collapseAll,
     newFile: () => beginCreate(false),
     newFolder: () => beginCreate(true),
-    refreshing,
     canCollapseAll,
   };
   const rootExpanded = Boolean(dirs.get('')?.expanded);

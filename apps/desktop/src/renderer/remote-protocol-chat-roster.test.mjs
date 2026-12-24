@@ -6,7 +6,7 @@ import { rowsEqual } from './remote-roster-feed.ts';
 import { createCapabilityLane } from '../main/protocol/capability-route.ts';
 import { routeService } from '../main/protocol/service-route.ts';
 import { coreErrorForWindow } from '../main/protocol/core-error.ts';
-import { summariesOfThreadRows } from '../main/protocol/thread-rows.ts';
+import { createThreadRowSummaries } from '../main/protocol/thread-rows.ts';
 import { normalizedProviderModels } from '../main/desktop-support.ts';
 import { remoteToolOutput } from '../main/remote-transcript.ts';
 import { createProtocolRouter } from './remote-shim-protocol.ts';
@@ -59,6 +59,54 @@ test('edges reach the phone on the catalog clock: 400 ms after the first, no soo
     { at: 10_400, rows: ['s:b'] },
     { at: 12_400, rows: ['s:c'] },
   ]);
+});
+
+test('each published list is in catalog order and carries over the rows that did not change, a list read again included', async () => {
+  const timers = [];
+  const published = [];
+  const feed = createRosterFeed({
+    summaries: createThreadRowSummaries(),
+    publish: (rows) => published.push(rows),
+    timers: { now: () => 0, setTimeout: (run) => timers.push(run) },
+  });
+  const at = (id, activityAt, extra) => ({ id, title: id, messageCount: 2, updatedAt: 1, activityAt, ...extra });
+  const page = () => ({ data: [at('s_a', 30), at('s_b', 20), at('s_c', 10)] });
+  let listener;
+  const client = {
+    call: async () => page(),
+    on: (l) => {
+      listener = l;
+      return () => undefined;
+    },
+    store: { subscribe: () => () => undefined },
+  };
+  feed.attach(client);
+  const listed = await feed.list(client);
+  const edge = (method, params) => {
+    listener({ type: 'notification', notification: { method, params } });
+    while (timers.length) timers.shift()();
+    return published.at(-1);
+  };
+  const ids = (rows) => rows.map(({ id }) => id);
+
+  const renamed = edge('thread/summary/updated', { thread: at('s_b', 20, { title: 'Renamed' }) });
+  assert.deepEqual(ids(renamed), ['s_a', 's_b', 's_c']);
+  assert.equal(renamed[1].title, 'Renamed');
+  assert.deepEqual([renamed[0] === listed[0], renamed[2] === listed[2]], [true, true]);
+
+  const moved = edge('thread/summary/updated', { thread: at('s_c', 40) });
+  assert.deepEqual(ids(moved), ['s_c', 's_a', 's_b']);
+  assert.equal(moved[2], renamed[1]);
+
+  const grown = edge('thread/started', { thread: at('s_d', 25) });
+  assert.deepEqual(ids(grown), ['s_c', 's_a', 's_d', 's_b']);
+  const shrunk = edge('thread/deleted', { threadId: 's_c' });
+  assert.deepEqual(ids(shrunk), ['s_a', 's_d', 's_b']);
+
+  const again = await feed.list(client);
+  assert.deepEqual(ids(again), ['s_a', 's_b', 's_c']);
+  assert.equal(again[0], listed[0], 'equal to the row held');
+  assert.equal(again[1].title, 's_b', 'the listing outranks the row held');
 });
 
 test('structural roster diffing skips unchanged edges with differing key order or undefined fields and publishes real changes', async () => {
@@ -166,7 +214,7 @@ async function writtenThrough(wire = (adapter) => adapter) {
       return { ...sharedOf(handed), remoteToolOutput };
     },
     remoteSession: () => undefined,
-    roster: { summaries: (rows) => summariesOfThreadRows(rows) },
+    roster: { summaries: createThreadRowSummaries() },
   });
   const host = { ctx: { sessionsCatalog: { publish() {} } }, client: () => client, declareLane() {} };
   const router = createProtocolRouter([wire(adapter, client)], {
@@ -229,7 +277,7 @@ test("getSnapshot is null until a start, then the start's blank snapshot with th
   const adapter = createChatAdapter({
     sharedFor: sharedOf,
     remoteSession: () => remote,
-    roster: { summaries: (rows) => summariesOfThreadRows(rows) },
+    roster: { summaries: createThreadRowSummaries() },
   });
   const host = { ctx: { sessionsCatalog: { publish() {} } }, client: () => client, declareLane() {} };
   assert.equal(await adapter.calls.getSnapshot([], host), null, 'no shell before a start');
@@ -261,7 +309,7 @@ test("a pool the core publishes as a stub is read through the router: listAgentP
   const adapter = createChatAdapter({
     sharedFor: sharedOf,
     remoteSession: () => undefined,
-    roster: { summaries: (list) => summariesOfThreadRows(list) },
+    roster: { summaries: createThreadRowSummaries() },
   });
   const host = { ctx: { sessionsCatalog: { publish() {} } }, client: () => client, declareLane() {} };
   const router = createProtocolRouter([adapter], {

@@ -23,6 +23,8 @@ const {
   readCachedModelCatalog,
   releaseSettledModelCatalogRequest,
   requestModelCatalog,
+  revalidateSharedModelCatalog,
+  SHARED_MODEL_CATALOG_REVALIDATE_MS,
   routePickerModel,
   subscribeModelCatalogInvalidation,
   writeCachedModelCatalog,
@@ -57,6 +59,10 @@ function stubApi({ failures = 0 } = {}) {
     },
   };
 }
+
+const settle = async () => {
+  for (let round = 0; round < 10; round += 1) await new Promise((resolve) => setImmediate(resolve));
+};
 
 test.beforeEach(() => {
   storage.clear();
@@ -182,6 +188,109 @@ test('opening a picker after the catalog answered asks the daemon again, and onc
   await Promise.all([reopened.full, reopened.setup]);
   assert.deepEqual(api.calls.modelOptions, [{ quick: true }, { quick: false }, { quick: true }, { quick: false }]);
 });
+
+test('an aged catalog answers at once, is read again once behind it, and its readers take the new rows', async (t) => {
+  const api = stubApi();
+  let rows = CATALOG;
+  api.listProviderModels = async (options) => {
+    api.calls.modelOptions.push(options);
+    return rows;
+  };
+  const held = requestModelCatalog(api);
+  await Promise.all([held.full, held.setup]);
+  await new Promise((resolve) => setImmediate(resolve));
+  const landed = new Promise((resolve) => t.after(subscribeModelCatalogInvalidation(resolve)));
+
+  rows = [...CATALOG, { provider: 'anthropic', model: 'claude-opus-5-6', display: 'Claude Opus 5.6' }];
+  const realNow = Date.now;
+  t.after(() => {
+    Date.now = realNow;
+  });
+  const aged = realNow() + SHARED_MODEL_CATALOG_REVALIDATE_MS;
+  Date.now = () => aged;
+  assert.equal(requestModelCatalog(api), held, 'the aged catalog answers at once');
+  assert.equal(requestModelCatalog(api), held, 'and a second read while it is read again asks nothing more');
+  await landed;
+
+  const revalidated = requestModelCatalog(api);
+  assert.notEqual(revalidated, held);
+  assert.deepEqual(
+    (await revalidated.full).map((entry) => entry.model),
+    [CATALOG[0].model, 'claude-opus-5-6']
+  );
+  assert.deepEqual(api.calls.modelOptions, [{ quick: true }, { quick: false }, { quick: true }, { quick: false }]);
+});
+
+test('a catalog read again behind the held one keeps it when the read fails', async () => {
+  const api = stubApi();
+  const held = requestModelCatalog(api);
+  await Promise.all([held.full, held.setup]);
+  await new Promise((resolve) => setImmediate(resolve));
+  let told = 0;
+  const stop = subscribeModelCatalogInvalidation(() => {
+    told += 1;
+  });
+  const asked = new Promise((resolve) => {
+    api.listProviderModels = async () => {
+      resolve();
+      throw new Error('catalog boom');
+    };
+  });
+  revalidateSharedModelCatalog();
+  await asked;
+  await new Promise((resolve) => setImmediate(resolve));
+  stop();
+  assert.equal(requestModelCatalog(api), held, 'the held catalog stays');
+  assert.equal(told, 0, 'nothing is told');
+});
+
+for (const during of ['the first read', 'a read behind the held catalog']) {
+  test(`rows pushed during ${during} are read once more when it settles`, async (t) => {
+    const api = stubApi();
+    let rows = CATALOG;
+    let open;
+    let gate;
+    const hold = () => {
+      gate = new Promise((resolve) => {
+        open = resolve;
+      });
+    };
+    api.listProviderModels = async (options) => {
+      api.calls.modelOptions.push(options);
+      const answer = rows;
+      if (!options.quick) await gate;
+      return answer;
+    };
+    t.after(subscribeModelCatalogInvalidation(() => {}));
+    if (during === 'the first read') hold();
+    requestModelCatalog(api);
+    await settle();
+    if (during !== 'the first read') {
+      hold();
+      revalidateSharedModelCatalog();
+      await settle();
+    }
+    const before = api.calls.modelOptions.length;
+
+    rows = [...CATALOG, { provider: 'anthropic', model: 'claude-opus-5-6', display: 'Claude Opus 5.6' }];
+    // Every mounted reader hears the one push.
+    revalidateSharedModelCatalog();
+    revalidateSharedModelCatalog();
+    await settle();
+    assert.equal(api.calls.modelOptions.length, before, 'nothing is asked while the read is on its way');
+    open();
+    await settle();
+    assert.deepEqual(
+      (await requestModelCatalog(api).full).map((entry) => entry.model),
+      [CATALOG[0].model, 'claude-opus-5-6']
+    );
+    assert.deepEqual(
+      api.calls.modelOptions.slice(before),
+      [{ quick: true }, { quick: false }],
+      'one more read, no loop'
+    );
+  });
+}
 
 /** Runs the rest of a test as a server (ssh) window, whose provider setup is
  *  proxied from the desktop. */
@@ -329,6 +438,52 @@ test('a partial full catalog expires at its retry time, wakes consumers, and ref
   );
   assert.equal(api.calls.models, 4, 'the refetch goes to the daemon instead of the 30s answer cache');
   assert.equal(requestModelCatalog(api), next, 'a complete answer is shared again');
+});
+
+test('a partial catalog taken behind the held one expires at its retry time, whatever reads behind it are not taken', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10_000_000 });
+  const partialRows = () =>
+    CATALOG.map((row) => ({ ...row, catalogPartial: true, catalogRetryAt: Date.now() + 30_000 }));
+  let rows = CATALOG;
+  const api = stubApi();
+  api.listProviderModels = async () => rows;
+  let woken = 0;
+  t.after(
+    subscribeModelCatalogInvalidation(() => {
+      woken += 1;
+    })
+  );
+  const complete = requestModelCatalog(api);
+  await settle();
+  rows = partialRows();
+  revalidateSharedModelCatalog();
+  await settle();
+  const held = requestModelCatalog(api);
+  assert.notEqual(held, complete, 'the partial catalog is taken');
+  woken = 0;
+
+  t.mock.timers.tick(10_000);
+  rows = [];
+  revalidateSharedModelCatalog();
+  await settle();
+  assert.equal(requestModelCatalog(api), held, 'an empty answer is not taken');
+
+  t.mock.timers.tick(10_000);
+  rows = partialRows();
+  api.invokeCapability = async () => {
+    throw new Error('setup boom');
+  };
+  revalidateSharedModelCatalog();
+  await settle();
+  assert.equal(requestModelCatalog(api), held, 'nor is one whose setup read failed');
+
+  t.mock.timers.tick(9_999);
+  await settle();
+  assert.equal(woken, 0);
+  t.mock.timers.tick(1);
+  await settle();
+  assert.equal(woken, 1, "mounted pickers are woken at the held catalog's retry time");
+  assert.notEqual(requestModelCatalog(api), held);
 });
 
 test('a completed catalog fetch survives in browser storage', async () => {

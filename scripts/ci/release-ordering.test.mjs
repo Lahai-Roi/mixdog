@@ -202,6 +202,79 @@ test('macOS packages use separate native runners for Apple Silicon and Intel', (
   assert.equal(load('desktop-package.yml').jobs.package['runs-on'], '${{ inputs.runner }}');
 });
 
+// Run 51484707385: a hosted Mac stayed unassigned until GitHub cancelled the job, and the deploy with it.
+test('the macOS jobs of a release take the project’s own Mac while it is on, and a hosted one otherwise', () => {
+  const runnerOf = (expression, context) =>
+    new Function('needs', 'inputs', 'matrix', 'contains', 'format', `return (${/^\$\{\{(.*)\}\}$/.exec(expression)[1]});`)(
+      context.needs,
+      context.inputs,
+      context.matrix,
+      (text, part) => String(text ?? '').includes(part),
+      (template, value) => template.replace('{0}', value)
+    );
+  const graph = load('graph-release.yml').jobs;
+  const signer = load('server-cores-build.yml').jobs['sign-darwin'];
+  const install = release.jobs['verify-npm-install'];
+  const runners = (online) => {
+    const needs = { gate: { outputs: { own_runners: online } }, identity: { outputs: { own_runners: online } } };
+    const legs = (job, key) =>
+      job.strategy.matrix.include.map((matrix) => [matrix[key], runnerOf(job['runs-on'], { needs, matrix })]);
+    return Object.fromEntries([
+      ...legs(graph.build, 'pkey'),
+      ...legs(install, 'key').map(([key, runner]) => [`install ${key}`, runner]),
+      ['sign', runnerOf(signer['runs-on'], { needs, inputs: { online_runners: online } })],
+    ]);
+  };
+  const hosted = {
+    'win32-x64': 'windows-2022',
+    'win32-arm64': 'windows-2022',
+    'linux-x64': 'ubuntu-22.04',
+    'linux-arm64': 'ubuntu-22.04-arm',
+    'darwin-x64': 'macos-15',
+    'darwin-arm64': 'macos-15',
+    'install linux-arm64': 'ubuntu-22.04-arm',
+    'install darwin-arm64': 'macos-15',
+    'install win32-x64': 'windows-2022',
+    sign: 'macos-15',
+  };
+  assert.deepEqual(runners(',,'), hosted);
+  assert.deepEqual(runners(',mixdog-pc,mixdog-m4-build2,mixdog-m4-gate,'), {
+    ...hosted,
+    'darwin-x64': 'mixdog-m4-build2',
+    'darwin-arm64': 'mixdog-m4-build2',
+    'install darwin-arm64': 'mixdog-m4-build2',
+    sign: 'mixdog-m4-gate',
+  });
+  assert.equal(graph.gate.outputs.own_runners, '${{ steps.own-runners.outputs.online }}');
+  assert.equal(load('deploy.yml').jobs.graph.secrets.RUNNER_STATUS_TOKEN, '${{ secrets.RUNNER_STATUS_TOKEN }}');
+  assert.equal(release.jobs['server-cores'].with.online_runners, '${{ needs.identity.outputs.own_runners }}');
+  // The signer's runner is the app package's: two jobs that sign never share that user's keychain search list.
+  assert.equal(release.jobs['desktop-darwin-arm64'].with.runner, 'mixdog-m4-gate');
+  assert.ok(ancestors(release.jobs, 'desktop-darwin-arm64').has('server-cores'));
+  // The project's own cargo registry is neither overwritten by the hosted runners' cache nor saved into it.
+  for (const step of graph.build.steps.filter((step) => /^actions\/cache\//.test(step.uses ?? '')))
+    assert.match(step.if, /^runner\.environment == 'github-hosted'/, step.name);
+});
+
+test('the Intel prepare job saves the node_modules its package job restores, as npm ci wrote it', () => {
+  const { prepare, package: pack } = load('desktop-package.yml').jobs;
+  const restore = (steps) => steps.find((step) => step.id === 'desktop-node-modules');
+  assert.equal(restore(pack.steps).with.key, restore(prepare.steps).with.key);
+  // The key holds the runner and the lockfile digest: only Intel packages of the same lockfile restore what Intel saved.
+  assert.match(
+    restore(prepare.steps).with.key,
+    /\$\{\{ inputs\.runner \}\}.*\$\{\{ steps\.runtime-dependencies\.outputs\.npm_key \}\}/
+  );
+  const at = (name) => prepare.steps.findIndex((step) => step.name === name);
+  const save = prepare.steps[at('Save desktop node_modules')];
+  assert.ok(save.uses.startsWith('actions/cache/save@'));
+  assert.equal(save.with.path, 'apps/desktop/node_modules');
+  assert.equal(save.with.key, '${{ steps.desktop-node-modules.outputs.cache-primary-key }}');
+  assert.equal(save.if, "inputs.runner == 'macos-15-intel' && steps.desktop-node-modules.outputs.cache-hit != 'true'");
+  assert.ok(at('Install desktop dependencies') < at('Save desktop node_modules'));
+  assert.ok(at('Save desktop node_modules') < at('Prepare platform runtime'));
+});
+
 test('macOS packaging overlaps npm ci with runtime staging after artifact downloads and keeps cleanup before verify', async (t) => {
   const steps = load('desktop-package.yml').jobs.package.steps;
   const mustIdx = (fn, label) => {

@@ -1,6 +1,10 @@
 /** `signal`: the caller stops waiting, and the call leaves the call queue (remote-protocol-queue.ts `run`). */
 export type Call = <T = unknown>(method: string, params?: unknown[], signal?: AbortSignal) => Promise<T>;
 
+export function isPreviewCancelled(error: unknown): boolean {
+  return (error as { name?: unknown } | null)?.name === 'AbortError';
+}
+
 /** Raw bytes requested per range (host clamps to 4 MiB): ~1.33 MiB of base64 JSON per answer, or the bytes themselves on a
  *  binary-record session. */
 export const REMOTE_PREVIEW_CHUNK_BYTES = 1024 * 1024;

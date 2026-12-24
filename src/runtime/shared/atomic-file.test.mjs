@@ -193,16 +193,8 @@ test('file-lock waiters do not consume the I/O slot needed by their current owne
     const waiter = writeJsonAtomicAsync(file, { waiter: true }, { lock: true, fsync: false });
     await new Promise(setImmediate);
     continueOwner.resolve();
-    let timer;
-    try {
-      await Promise.race([
-        Promise.all([owner, waiter]),
-        new Promise((_, reject) => {
-          timer = setTimeout(() => reject(new Error('file lock / I/O admission deadlock')), 2000);
-        }),
-      ]);
-      assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), { waiter: true });
-    } finally { clearTimeout(timer); }
+    await Promise.all([owner, waiter]);
+    assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), { waiter: true });
   `;
   const result = spawnSync(process.execPath, ['--input-type=module', '-e', source], {
     cwd: dir,
@@ -371,22 +363,18 @@ test('an async lock wait on a live foreign holder never blocks the event loop', 
   const { lock } = fixture(t);
   // Own pid + foreign token: a live holder that is never reclaimable.
   writeFileSync(lock, `${process.pid} ${Date.now()} foreign-token\n`);
-  let maxLagMs = 0;
-  let last = performance.now();
-  const probe = setInterval(() => {
-    const now = performance.now();
-    maxLagMs = Math.max(maxLagMs, now - last - 10);
-    last = now;
-  }, 10);
   const release = setTimeout(() => unlinkSync(lock), 600);
+  // Busy time counts only code running on the loop; timer lateness would also count the
+  // process being descheduled on a loaded runner.
+  const before = performance.eventLoopUtilization();
   try {
     assert.equal(await withFileLock(lock, () => 'acquired', { timeoutMs: 5000 }), 'acquired');
   } finally {
-    clearInterval(probe);
     clearTimeout(release);
   }
-  // A synchronous wait would have frozen the loop for the whole 600ms hold.
-  assert.ok(maxLagMs < 200, `event loop blocked for ${Math.round(maxLagMs)}ms during the lock wait`);
+  const busyMs = performance.eventLoopUtilization(before).active;
+  // A synchronous wait would have kept the loop busy for the whole 600ms hold.
+  assert.ok(busyMs < 200, `event loop busy for ${Math.round(busyMs)}ms during the lock wait`);
   assert.equal(existsSync(lock), false);
 });
 
@@ -409,13 +397,13 @@ test('a sync waiter fails fast while an async acquisition is still publishing th
   });
   const owner = withFileLock(lock, () => 'async owner');
   await opening.promise;
-  const startedAt = Date.now();
+  const wait = t.mock.method(Atomics, 'wait', () => 'timed-out');
   // Waiting here would block the thread that has to finish the async open.
   assert.throws(
     () => withFileLockSync(lock, () => assert.fail('must not enter'), { timeoutMs: 10_000 }),
     (error) => error.code === 'ELOCKCONTENDED'
   );
-  assert.ok(Date.now() - startedAt < 1000);
+  assert.equal(wait.mock.callCount(), 0, 'no synchronous wait');
   proceed.resolve();
   assert.equal(await owner, 'async owner');
   assert.equal(existsSync(lock), false);

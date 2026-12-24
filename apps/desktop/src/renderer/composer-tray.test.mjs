@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test, { after } from 'node:test';
 import { installTestDom } from './test-support/test-dom.mjs';
+import { followContentDigests } from './test-support/content-digests.mjs';
 
 const resizeObservers = new Set();
 const frames = new Map();
@@ -120,6 +121,46 @@ function rectOf(height, width = 400) {
   return { width, height, top: 0, left: 0, right: width, bottom: height };
 }
 
+/** The textarea's resize as the engine reports it: the field takes the border box, the content box leaves out padding. */
+function reportBorderBox(area, blockSize) {
+  for (const observer of [...resizeObservers]) {
+    if (!observer.targets.has(area)) continue;
+    observer.callback(
+      [
+        {
+          target: area,
+          contentRect: { width: 380, height: blockSize - 8 },
+          borderBoxSize: [{ inlineSize: 400, blockSize }],
+        },
+      ],
+      observer
+    );
+  }
+}
+
+const HELD = `round(var(${SLOT_HEIGHT}), 1px)`;
+const RELEASED = 'calc-size(auto, round(size, 1px))';
+
+// jsdom's style parser drops calc-size(): keep the field's inline height as written.
+function keepWrittenHeight(el) {
+  const { style } = el;
+  let written = style.height;
+  const removeProperty = style.removeProperty.bind(style);
+  Object.defineProperty(style, 'height', {
+    configurable: true,
+    get: () => written,
+    set: (value) => {
+      written = value;
+    },
+  });
+  style.removeProperty = (name) => {
+    if (name !== 'height') return removeProperty(name);
+    const was = written;
+    written = '';
+    return was;
+  };
+}
+
 function samplePin(note = 'tighten gap') {
   return {
     tabId: 't1',
@@ -167,8 +208,10 @@ function attachDynamicTrayMetrics() {
   };
 }
 
+const digestsSettled = followContentDigests();
 const settleMicrotasks = async (rounds = 8) => {
   for (let i = 0; i < rounds; i += 1) await act(async () => new Promise((resolve) => setTimeout(resolve, 5)));
+  await digestsSettled();
 };
 
 test('ComposerTray snaps without remounting on snapKey change, cancels in-flight WAAPI motion, and keeps animating otherwise', async (t) => {
@@ -571,6 +614,7 @@ test('the composer text field eases to the textarea border box, and the dock wit
   await view.render({ sessionId: 'field-ease' });
   const area = view.host.querySelector('form.composer textarea');
   const field = area.parentElement;
+  keepWrittenHeight(field);
   assert.equal(field.classList.contains('composer-text-field'), true);
   const report = (blockSize, inlineSize = 400) => {
     for (const observer of [...resizeObservers]) {
@@ -592,20 +636,20 @@ test('the composer text field eases to the textarea border box, and the dock wit
   // jsdom lays nothing out: the field mounts as a hidden one does (0×0), holding no height of 0px.
   assert.equal(field.style.height, '', 'a field mounted hidden holds no height');
   assert.equal(field.style.getPropertyValue(SLOT_HEIGHT), '');
-  // Shown: taken at once, then held at its exact measured resting height.
+  // Shown: taken at once, then held at its eased height.
   report(32);
   assert.equal(field.style.getPropertyValue(SLOT_HEIGHT), '32px');
-  assert.equal(field.style.height, `var(${SLOT_HEIGHT})`, 'the field holds its exact resting height');
+  assert.equal(field.style.height, HELD, 'the field holds its eased height, in whole pixels');
   assert.equal(onField().length, 0);
-  // A pasted block grows the field from where it was painted, rounding only while animating.
+  // A pasted block grows the field from where it was painted.
   report(152);
   assert.equal(onField().length, 1);
   assert.deepEqual(onField()[0].keyframes, [{ [SLOT_HEIGHT]: '32px' }, { [SLOT_HEIGHT]: '152px' }]);
-  assert.equal(field.style.height, `round(var(${SLOT_HEIGHT}), 1px)`, 'intermediate motion frames round to whole pixels');
   assert.equal(field.hasAttribute('data-motion'), true);
+  assert.equal(field.style.height, HELD, 'the same whole-pixel hold while it eases');
   onField()[0].onfinish?.();
   assert.equal(field.hasAttribute('data-motion'), false);
-  assert.equal(field.style.height, `var(${SLOT_HEIGHT})`, 'restores exact resting height once motion finishes');
+  assert.equal(field.style.height, HELD, 'and at rest');
   // Shrunk by anything but a send (a block cut away): it eases back down too.
   report(32);
   assert.equal(onField().length, 2);
@@ -614,7 +658,7 @@ test('the composer text field eases to the textarea border box, and the dock wit
   onField()[1].onfinish?.();
   report(32);
   assert.equal(onField().length, 2);
-  // A typed line break lands with the text's own layout and stays released across subsequent keystrokes/IME steps.
+  // A typed line break lands with the text's own layout: the field lets go of its height first and starts no motion.
   const setValue = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
   const type = (value, inputType) =>
     act(async () => {
@@ -622,90 +666,81 @@ test('the composer text field eases to the textarea border box, and the dock wit
       area.dispatchEvent(new window.InputEvent('input', { bubbles: true, inputType }));
     });
   await type('one\ntwo', 'insertLineBreak');
-  assert.equal(field.style.height, '', 'released before the new line is laid out');
+  assert.equal(field.style.height, RELEASED, 'released before the new line is laid out');
   report(56);
   assert.equal(onField().length, 2);
   assert.equal(field.style.getPropertyValue(SLOT_HEIGHT), '56px');
-  assert.equal(field.style.height, '', 'stays released across typing without per-keystroke height toggling');
-  // Repeated Korean IME composition updates neither mutate field's style attribute nor schedule re-hold frames.
-  const framesBeforeIme = frames.size;
-  let styleMutations = 0;
-  const styleObserver = new window.MutationObserver(() => {
-    styleMutations += 1;
-  });
-  styleObserver.observe(field, { attributes: true, attributeFilter: ['style'] });
-  await act(async () => {
-    area.dispatchEvent(new window.Event('compositionstart', { bubbles: true }));
-  });
-  await type('one\ntwoㅊ', 'insertCompositionText');
-  await type('one\ntwo처', 'insertCompositionText');
-  await type('one\ntwo철', 'insertCompositionText');
-  await type('one\ntwo처러', 'insertCompositionText');
-  await Promise.resolve();
-  styleObserver.disconnect();
-  assert.equal(styleMutations, 0, 'IME composition steps must not mutate field style (neither setProperty nor assignment)');
-  assert.equal(frames.size, framesBeforeIme, 'IME composition steps must not schedule rAF re-hold loops');
-  // Native beforeinput re-locks a released field before the browser mutates textarea.value for paste/cut.
-  await act(async () => {
-    area.dispatchEvent(new window.InputEvent('beforeinput', { bubbles: true, inputType: 'insertFromPaste' }));
-  });
-  assert.equal(field.style.height, `var(${SLOT_HEIGHT})`, 'beforeinput paste re-locks before layout');
+  assert.equal(field.style.height, HELD, 'held again once laid out');
+  // Pasted lines keep the held height and ease.
   await type('one\ntwo\nthree\nfour', 'insertFromPaste');
-  assert.equal(field.style.height, `var(${SLOT_HEIGHT})`);
+  assert.equal(field.style.height, HELD);
   report(104);
   assert.equal(onField().length, 3);
-  assert.equal(field.style.height, `round(var(${SLOT_HEIGHT}), 1px)`);
-  onField()[2].onfinish?.();
-  // Blur re-locks a released field so external/restored edits still ease, and fractional heights stay exact.
-  await type('one\ntwo\nthree', 'deleteContentBackward');
-  assert.equal(field.style.height, '');
-  report(99.21875);
-  assert.equal(field.style.height, '');
-  await act(async () => {
-    area.focus();
-    area.blur();
-  });
-  assert.equal(field.style.getPropertyValue(SLOT_HEIGHT), '99.21875px');
-  assert.equal(field.style.height, `var(${SLOT_HEIGHT})`, 'fractional resting height is held without 1px rounding drift');
-  // Blur arriving before ResizeObserver delivers a typed line change syncs the live border-box height so no motion runs.
-  const origAreaRect = area.getBoundingClientRect;
-  area.getBoundingClientRect = () => rectOf(124);
-  await type('one\ntwo\nthree\nfour', 'insertLineBreak');
-  assert.equal(field.style.height, '');
-  const animsBeforeEarlyBlur = onField().length;
-  await act(async () => {
-    area.focus();
-    area.blur();
-  });
-  assert.equal(field.style.getPropertyValue(SLOT_HEIGHT), '124px');
-  assert.equal(field.style.height, `var(${SLOT_HEIGHT})`);
-  report(124);
-  assert.equal(onField().length, animsBeforeEarlyBlur, 'blur before ResizeObserver must not animate a typed line change');
-  // Same-frame edit (e.g. undo) reverting an unobserved typed resize back to the last ResizeObserver height must still reconcile.
-  area.getBoundingClientRect = () => rectOf(152);
-  await type('one\ntwo\nthree\nfour\nfive', 'insertLineBreak');
-  assert.equal(field.style.height, '');
-  await act(async () => {
-    area.dispatchEvent(new window.InputEvent('beforeinput', { bubbles: true, inputType: 'historyUndo' }));
-  });
-  assert.equal(field.style.getPropertyValue(SLOT_HEIGHT), '152px');
-  // Undo returns the textarea to 124px in the same frame so ResizeObserver sees no change from 124px and stays silent.
-  area.getBoundingClientRect = () => rectOf(124);
-  const animsBeforeUndoReconcile = onField().length;
-  flushFrames();
-  assert.equal(field.style.getPropertyValue(SLOT_HEIGHT), '124px', 'next-frame reconcile recovers reverted same-frame undo height');
-  assert.equal(onField().length, animsBeforeUndoReconcile + 1);
-  assert.deepEqual(onField().at(-1).keyframes, [{ [SLOT_HEIGHT]: '152px' }, { [SLOT_HEIGHT]: '124px' }]);
-  onField().at(-1).onfinish?.();
-  assert.equal(field.style.height, `var(${SLOT_HEIGHT})`);
-  area.getBoundingClientRect = origAreaRect;
   // Hidden under a docked card, the field holds no height, so it shows again at its own in the layout that shows it.
   report(0, 0);
   assert.equal(field.style.height, '', 'a hidden field keeps no stale height');
   report(104);
-  assert.equal(field.style.height, `var(${SLOT_HEIGHT})`);
+  assert.equal(field.style.height, HELD);
   assert.equal(field.style.getPropertyValue(SLOT_HEIGHT), '104px');
-  assert.equal(onField().length, animsBeforeUndoReconcile + 1, 'shown again at once, with no motion');
+  assert.equal(onField().length, 3, 'shown again at once, with no motion');
+});
+
+test('IME composition at a fractional natural height keeps the text field on one whole-pixel height', async (t) => {
+  const view = dockFixture(t);
+  await view.render({ sessionId: 'field-ime' });
+  const area = view.host.querySelector('form.composer textarea');
+  const field = area.parentElement;
+  keepWrittenHeight(field);
+  const natural = 33.6;
+  const whole = Math.round(natural);
+  reportBorderBox(area, natural);
+  // The height the field takes, resolved as the engine would: released to its own, or held to the slot's.
+  const resolved = () => {
+    const held = field.style.height;
+    if (held === RELEASED) return Math.round(natural);
+    if (held === HELD) return Math.round(Number.parseFloat(field.style.getPropertyValue(SLOT_HEIGHT)));
+    throw new Error(`unexpected held height ${held}`);
+  };
+  assert.equal(resolved(), whole);
+  const setValue = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+  for (const value of ['ㅎ', '하', '한']) {
+    await act(async () => {
+      setValue.call(area, value);
+      area.dispatchEvent(new window.InputEvent('input', { bubbles: true, inputType: 'insertCompositionText' }));
+    });
+    assert.equal(field.style.height, RELEASED, `released for ${value}`);
+    assert.equal(resolved(), whole, `released for ${value}`);
+    await act(async () => flushFrames());
+    assert.equal(resolved(), whole, `one frame on for ${value}`);
+    await act(async () => flushFrames());
+    assert.equal(field.style.height, HELD, `held again for ${value}`);
+    assert.equal(resolved(), whole, `held again at the same height for ${value}`);
+  }
+  assert.equal(field.hasAttribute('data-motion'), false);
+});
+
+test('a motion to a fractional height ends where the field rests, with no step on finish', async (t) => {
+  const view = dockFixture(t);
+  await view.render({ sessionId: 'field-fraction' });
+  const area = view.host.querySelector('form.composer textarea');
+  const field = area.parentElement;
+  keepWrittenHeight(field);
+  // The held value resolved as the engine would, for a given --island-slot-height.
+  const resolve = (held, slot) => {
+    if (held === HELD) return Math.round(slot);
+    throw new Error(`unexpected held height ${held}`);
+  };
+  reportBorderBox(area, 42);
+  reportBorderBox(area, 69.6);
+  const motion = view.metrics.animations.filter((anim) => anim.target === field).at(-1);
+  assert.deepEqual(motion.keyframes, [{ [SLOT_HEIGHT]: '42px' }, { [SLOT_HEIGHT]: '69.6px' }]);
+  assert.equal(field.hasAttribute('data-motion'), true);
+  const lastFrame = resolve(field.style.height, Number.parseFloat(motion.keyframes[1][SLOT_HEIGHT]));
+  motion.onfinish?.();
+  assert.equal(field.hasAttribute('data-motion'), false);
+  const rest = resolve(field.style.height, Number.parseFloat(field.style.getPropertyValue(SLOT_HEIGHT)));
+  assert.equal(rest, 70);
+  assert.equal(lastFrame, rest, 'the last motion frame is the resting height');
 });
 
 test('a sent draft clears the text field in the send commit, with no easing for the transcript to ride', async (t) => {
@@ -713,6 +748,7 @@ test('a sent draft clears the text field in the send commit, with no easing for 
   await view.render({ sessionId: 'field-send' });
   const area = view.host.querySelector('form.composer textarea');
   const field = area.parentElement;
+  keepWrittenHeight(field);
   const report = (blockSize, inlineSize = 400) => {
     for (const observer of [...resizeObservers]) {
       if (!observer.targets.has(area)) continue;
@@ -745,40 +781,37 @@ test('a sent draft clears the text field in the send commit, with no easing for 
   });
   await settleMicrotasks(6);
   assert.equal(area.value, '', 'the draft cleared');
-  assert.equal(field.style.height, '', 'released before the cleared draft is laid out');
+  assert.equal(field.style.height, RELEASED, 'released before the cleared draft is laid out');
   report(32);
   assert.equal(onField().length, before, 'no motion for the cleared draft');
   assert.equal(field.hasAttribute('data-motion'), false);
   assert.equal(field.style.getPropertyValue(SLOT_HEIGHT), '32px');
-  assert.equal(field.style.height, `var(${SLOT_HEIGHT})`, 're-held after sent-draft clear so subsequent unfocused restores ease');
-  // An external/restored multiline draft arriving while unfocused after a send still eases cleanly.
-  report(104);
-  assert.equal(onField().length, before + 1, 'external multiline restore after unfocused send eases');
-  assert.deepEqual(onField().at(-1).keyframes, [{ [SLOT_HEIGHT]: '32px' }, { [SLOT_HEIGHT]: '104px' }]);
-  onField().at(-1).onfinish?.();
-  // A single-line send (no height change) also re-holds after two animation frames so the field never sticks released.
+});
+
+test('an engine without calc-size() releases the text field to auto on a typed line break and on send', async (t) => {
+  // jsdom's style parser drops calc-size() as such an engine does: no keepWrittenHeight here.
+  const view = dockFixture(t);
+  await view.render({ sessionId: 'field-no-calc-size' });
+  const area = view.host.querySelector('form.composer textarea');
+  const field = area.parentElement;
+  reportBorderBox(area, 32);
+  assert.equal(field.style.height, HELD);
+  const setValue = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
   await act(async () => {
-    setValue.call(area, 'short');
-    area.dispatchEvent(new window.InputEvent('input', { bubbles: true, inputType: 'insertText' }));
+    setValue.call(area, 'one\ntwo');
+    area.dispatchEvent(new window.InputEvent('input', { bubbles: true, inputType: 'insertLineBreak' }));
   });
-  report(32);
-  await act(async () => {
-    area.focus();
-    area.blur();
-  });
+  assert.equal(field.style.height, '', 'a typed line break leaves no stale lock');
+  reportBorderBox(area, 56);
+  assert.equal(field.style.height, HELD);
   await act(async () => {
     view.host
       .querySelector('form.composer')
       .dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
   });
   await settleMicrotasks(6);
-  assert.equal(field.style.height, '', 'single-line send releases before layout');
-  flushFrames();
-  flushFrames();
-  assert.equal(field.style.height, `var(${SLOT_HEIGHT})`, 'single-line send re-holds after two frames when height did not change');
-  const beforeUnfocusedRestore = onField().length;
-  report(104);
-  assert.equal(onField().length, beforeUnfocusedRestore + 1, 'unfocused restore after unchanged-height send eases');
+  assert.equal(area.value, '', 'the draft cleared');
+  assert.equal(field.style.height, '', 'a send leaves no stale lock');
 });
 
 test('ConversationComposerDock snaps the queue tray on promotion to settled or steer, not on cancel', async (t) => {
@@ -849,6 +882,8 @@ test('ConversationComposerDock snaps the queue tray on promotion to settled or s
 });
 
 test('ComposerDock snaps the goal island closed and resyncs dockInset when goalSubmissionId retires a completed goal', async (t) => {
+  // An emptied island closes when its grace timer ends: it does not end here.
+  t.mock.method(window, 'setTimeout', () => 0);
   const host = document.createElement('div');
   document.body.append(host);
   const metrics = attachDynamicTrayMetrics();

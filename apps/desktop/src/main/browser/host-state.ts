@@ -29,6 +29,13 @@ class GuestConsoleLedger extends BrowserConsoleLedger {
   }
 }
 
+const freshConsoleFlood = (): BrowserGuestState['consoleFlood'] => ({
+  windowStart: 0,
+  count: 0,
+  tripped: false,
+  muted: false,
+});
+
 export class BrowserGuestStateStore {
   private readonly states = new WeakMap<WebContents, BrowserGuestState>();
   private lastIssued = 0;
@@ -49,6 +56,12 @@ export class BrowserGuestStateStore {
    *  file chooser it recorded straight into the record). */
   changed(guest: WebContents, reason: GuestChangeReason): void {
     this.emit(guest, { kind: 'changed', reason });
+  }
+
+  /** A person, on this PC or a paired client, presses, taps or types in the page, or moves it on. Scrolling it is only
+   *  looking. */
+  personActed(guest: WebContents): void {
+    this.emit(guest, { kind: 'personActed' });
   }
 
   /** The next notification number of the page. */
@@ -102,6 +115,7 @@ export class BrowserGuestStateStore {
       cdpSessions: new Map(),
       browserComponentContexts: new Set(),
       consoleReplay: { seen: new Map(), floor: new Map() },
+      consoleFlood: freshConsoleFlood(),
       fault: '',
     };
     this.states.set(guest, created);
@@ -134,6 +148,8 @@ export class BrowserGuestStateStore {
     // The guest's numbers were issued globally when its record was made, so
     // none was ever used under any tab id: only the id changes.
     (this.for(guest) as { pageId: string }).pageId = pageId;
+    // Given out before this store was made (the browser was built again): no later page may get it too.
+    this.nextPageId = Math.max(this.nextPageId, Number(pageId.slice(1)) || 0);
   }
 
   private issue(): number {
@@ -177,6 +193,7 @@ export class BrowserGuestStateStore {
     const state = this.states.get(guest);
     if (!state) return;
     const ended = (owner: string | undefined) => sessionId === undefined || owner === sessionId;
+    state.requestTypes.forgetSubmits(sessionId);
     if (sessionId === undefined) {
       state.cdpSessions.clear();
       state.browserComponentContexts.clear();
@@ -296,20 +313,24 @@ export class BrowserGuestStateStore {
     state.dismissedDialogAt = undefined;
     state.userInputAt = undefined;
     state.windowOpens = [];
+    // Only a committed replacement ends a flood: until then the flooding page is still the one running.
+    state.consoleFlood = freshConsoleFlood();
     state.documentCommits += 1;
+    state.requestTypes.forgetSubmits();
     this.changed(guest, 'document');
   }
 
   /** What reclaiming the page would lose because only its live document has
    *  it: a person's edits, a dialog or file chooser waiting for an answer, a
-   *  secret typed for a sign-in, and while `turnLive` (its session's turn is
-   *  running or waiting on the user) the agent's own edits. Every idle
-   *  reclaim keeps such a page. */
+   *  secret typed for a sign-in, a hand-over to the user still open, and while
+   *  `turnLive` (its session's turn is running or waiting on the user) the
+   *  agent's own edits. Every idle reclaim keeps such a page. */
   holdsUnfinishedWork(guest: WebContents, turnLive: boolean): boolean {
     const state = this.states.get(guest);
     return Boolean(
       state &&
-        (state.userEdits ||
+        (state.handedOver ||
+          state.userEdits ||
           (turnLive && state.agentEdits) ||
           state.pendingDialog ||
           state.pendingFileChooser ||
@@ -344,6 +365,12 @@ export class BrowserGuestStateStore {
  *  navigation retires it, so nothing observed before can act afterwards. */
 export function browserDocumentId(state: Pick<BrowserGuestStateStore, 'pageId' | 'for'>, guest: WebContents): string {
   return `${state.pageId(guest)}:${state.for(guest).documentGeneration}`;
+}
+
+/** The document a page loaded: a reload or navigation retires it, an address
+ *  changed inside the document (a hash, pushState, replaceState) does not. */
+export function browserLoadId(state: Pick<BrowserGuestStateStore, 'pageId' | 'for'>, guest: WebContents): string {
+  return `${state.pageId(guest)}:${state.for(guest).loadGeneration}`;
 }
 
 /** An edit about to reach the page `record` describes, a person's

@@ -95,8 +95,14 @@ impl SessionActor {
             }
             let Some(ready) = self.outbox.pop_ready() else { break };
             match ready {
-                Ready::Release(entry, ordinal) => header_moved |= self.release(entry, ordinal, &mut notes),
-                Ready::Show(entry) => header_moved |= self.release(entry, None, &mut notes),
+                Ready::Release(entry, ordinal) => {
+                    let folded = self.folded_header(&entry.change);
+                    header_moved |= self.release(entry, ordinal, folded, &mut notes);
+                }
+                Ready::Show(entry) => {
+                    let folded = self.folded_header(&entry.change);
+                    header_moved |= self.release(entry, None, folded, &mut notes);
+                }
                 Ready::Settle(entry, ordinal) => self.settle(entry, ordinal),
             }
             // A history change is out, and the grants rebased ([`Self::publish_notes`]), before anything released after
@@ -108,8 +114,12 @@ impl SessionActor {
         }
         self.releasing = false;
         // Both states have folded everything accepted, each into a copy of its own header: they say the same again, and hold
-        // it once.
-        if self.outbox.is_empty() && !Arc::ptr_eq(&self.projected.header, &self.acked.header) && self.projected.header == self.acked.header {
+        // it once. The usage books waiting for their write are in the projected one alone.
+        if self.outbox.is_empty()
+            && self.usage_unsaved.is_none()
+            && !Arc::ptr_eq(&self.projected.header, &self.acked.header)
+            && self.projected.header == self.acked.header
+        {
             self.projected.header = self.acked.header.clone();
         }
         if self.outbox.is_empty() {
@@ -200,10 +210,18 @@ impl SessionActor {
         }
     }
 
+    /// The projected state's header, when it is the one `change` leaves in the acked state: nothing accepted beside it moves
+    /// the header.
+    fn folded_header(&self, change: &Change) -> Option<Arc<Header>> {
+        let meta = matches!(change, Change::Record { record, .. } if matches!(**record, Record::Meta(_)));
+        (meta && self.usage_unsaved.is_none() && !self.outbox.changes().any(super::super::state::moves_header)).then(|| self.projected.header.clone())
+    }
+
     /// Applies a released entry to the acked state; `true` when it changed the stored header. The view (`thread/read`, a
     /// snapshot's summary) is published then even when no note carries the change: Node's rows read the live session
-    /// (`session-catalog.mjs`), as after a compaction that shows nothing live.
-    pub(super) fn release(&mut self, mut entry: Entry, ordinal: Option<u64>, notes: &mut Vec<Note>) -> bool {
+    /// (`session-catalog.mjs`), as after a compaction that shows nothing live. `folded`: [`Self::folded_header`], from a
+    /// caller whose projected state holds what the outbox does.
+    pub(super) fn release(&mut self, mut entry: Entry, ordinal: Option<u64>, folded: Option<Arc<Header>>, notes: &mut Vec<Note>) -> bool {
         let first_note = notes.len();
         // The workspace shown carries the Project move of the header as released, whatever was accepted since it was read: a
         // move whose record is not released, or whose save failed, is never shown.
@@ -215,13 +233,13 @@ impl SessionActor {
         let queue_rows = self.acked.queued_rows();
         let asked = |acked: &SessionState| acked.sections.approvals.as_ref().and_then(|approvals| approvals.handoff_questions.clone());
         let asked_before = asked(&self.acked);
-        // A settled segment shows only when no row of its item is in view now (`Change::Settled`): its note is told then.
+        // A settled segment shows only when no record or row holds it now (`Change::Settled`): its note is told then.
         // A positioned subscription is sent no row by it: the text is its reply's record's, which reaches it as that
         // record's unit, and until then it holds the text as it streamed.
         if let Change::Settled { turn, item } = &entry.change
-            && !self.acked.window.iter().any(|row| row.item.id() == item.id())
+            && !self.acked.holds_text(item.id())
         {
-            let told = ItemNotificationParams { thread_id: self.id.clone(), turn_id: turn.clone(), item: item.clone(), room_view: None };
+            let told = ItemNotificationParams { thread_id: self.id.clone(), turn_id: turn.clone(), item: item.clone(), room_view: None, texts: Vec::new() };
             notes.push(Note::new("item/completed", &told).of_record(self.acked.history_rev, &self.id, turn));
         }
         let header_before = self.acked.header.clone();
@@ -252,7 +270,15 @@ impl SessionActor {
             self.early_results.remove(call_id);
             Arc::make_mut(&mut self.calls).released(call_id);
         }
-        self.acked.apply(&entry.change, ordinal);
+        let dequeues = matches!(
+            &entry.change,
+            Change::Record { record, .. }
+                if matches!(&**record, Record::WorkStop(_) | Record::Queue(QueueRecord { action: QueueAction::Dequeue, .. }))
+        );
+        let queued: Vec<(String, String)> =
+            if dequeues { self.acked.queue.iter().map(|q| q.qid.clone()).zip(submissions_of(&self.acked.queue)).collect() } else { Vec::new() };
+        self.acked.apply_folded(&entry.change, ordinal, folded);
+        self.let_go_of_unrun(queued);
         if let Change::Archived(ordinals) = &entry.change {
             self.share_archived_with_tail(ordinals);
         }
@@ -285,7 +311,16 @@ impl SessionActor {
             self.publish_live_header();
             self.refresh_surface();
             // `sessionRecords.onChange`: this session's stored record changed.
-            self.deps.agent_signals.session_record(self.id.as_str());
+            let figures = matches!(
+                &entry.change,
+                Change::Record { record, .. }
+                    if matches!(&**record, Record::Meta(MetaRecord { change: Slot::Inline(change), .. }) if super::super::usage_books::figures_alone(change))
+            );
+            if figures {
+                self.deps.agent_signals.session_figures(self.id.as_str());
+            } else {
+                self.deps.agent_signals.session_record(self.id.as_str());
+            }
             self.sync_wake_pending();
         } else if !Arc::ptr_eq(&header_before, &self.acked.header) {
             // A fold of its own changed the header (a completion's receipt, a Stop's `stoppedWork` and `owedStops`): the cell

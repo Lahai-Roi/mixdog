@@ -117,6 +117,8 @@ pub(super) struct PortObserver {
     pub(super) requests: std::sync::atomic::AtomicU32,
     /// The tool calls the current request's response streamed, `{ id, name, arguments }`.
     pub(super) streamed_calls: Mutex<Vec<Value>>,
+    /// What the names of the current attempt's cards end in ([`Self::card`]).
+    pub(super) attempt: Mutex<uuid::Uuid>,
     /// The batch's `task wait` calls not settled yet, by call id, with the task each waits on (`activeTaskWaitCallIds`).
     pub(super) task_waits: Mutex<TaskWaits>,
     /// Writes the run's draft (`checkpoint.schedule`) as the record above changes.
@@ -127,6 +129,13 @@ pub(super) struct PortObserver {
 }
 
 impl PortObserver {
+    /// The name of the card `card` (`call:<call id>`) beyond its attempt. A provider may give the id of a cut call again, in a
+    /// retry or, as no message holds that call, in any later turn; the name of a card, which its row is stored under, is never
+    /// another's.
+    fn card(&self, card: &str) -> ItemId {
+        ItemId::from(format!("{card}:{}", lock(&self.attempt).simple()))
+    }
+
     /// Resolves once every report sent so far has been handed to the port.
     pub(super) fn barrier(&self) -> tokio::sync::oneshot::Receiver<()> {
         let (done, reached) = tokio::sync::oneshot::channel();
@@ -256,12 +265,13 @@ impl PortObserver {
             let _ = self.out.send(Shown::ReasoningDone(id, text));
         }
     }
-    pub(super) fn text(&self, text: String) {
+    /// `text` is shown: the reply's own, or an `update`.
+    pub(super) fn text(&self, text: String, update: bool) {
         // An empty delta opens no segment: a segment is text shown.
         if text.is_empty() {
             return;
         }
-        let (id, opened) = lock(&self.streaming).extend(&text);
+        let (id, opened) = lock(&self.streaming).extend(&text, update);
         if opened {
             let item =
                 ThreadItem::AgentMessage { id: id.clone(), text: MaybeBlob::Inline(String::new()), imported_tool_runs: Vec::new(), meta: ItemMeta::default() };
@@ -315,10 +325,16 @@ impl RunObserver for PortObserver {
             }
             RunEvent::ProviderSendStarted => {
                 self.end_reasoning();
+                // Updates still open are of a response that left no message (cut at its token limit): the next one's text is a
+                // row of its own after them.
+                if lock(&self.streaming).updates {
+                    self.settle_text();
+                }
                 lock(&self.observed).tools = false;
                 self.sink.draft(true);
                 let index = self.requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 lock(&self.streamed_calls).clear();
+                *lock(&self.attempt) = uuid::Uuid::new_v4();
                 lock(&self.task_waits).begin_send();
                 let _ = self.out.send(Shown::ModelRequest(index, mixdog_app_protocol::v2::thread::ModelRequestPhase::Started, None));
             }
@@ -334,17 +350,24 @@ impl RunObserver for PortObserver {
                 self.end_reasoning();
                 self.thinking_updates.store(false, std::sync::atomic::Ordering::Relaxed);
                 self.settle_text();
-                if let Some(item) = observe_tool_call(&mut lock(&self.streamed_calls), &mut lock(&self.streaming), &call, provisional, replaces.as_deref()) {
+                let item = observe_tool_call(&mut lock(&self.streamed_calls), &mut lock(&self.streaming), &call, provisional, replaces.as_deref());
+                if let Some(mut item) = item {
+                    if let ThreadItem::ToolCall { id, .. } = &mut item {
+                        *id = self.card(id.as_str());
+                    }
                     let _ = self.out.send(Shown::Started(item));
                 }
             }
-            // The session shows it on the call's provisional card (`call:<id>`, `provisional_tool_item`), if one is shown.
+            // The session shows it on the call's provisional card (`provisional_tool_item`), if one is shown.
             RunEvent::ToolCallArgsPreview { id, preview } => {
-                let _ = self.out.send(Shown::ToolArgs(ItemId::from(format!("call:{id}")), preview));
+                let _ = self.out.send(Shown::ToolArgs(self.card(&format!("call:{id}")), preview));
             }
             RunEvent::ToolArgsStreamed(units) => {
                 self.thinking_updates.store(false, std::sync::atomic::Ordering::Relaxed);
                 let _ = self.out.send(Shown::Call(mixdog_core_session::session::run::CallMark::ToolArgs(units)));
+            }
+            RunEvent::AttemptCallsCut => {
+                let _ = self.out.send(Shown::Call(mixdog_core_session::session::run::CallMark::AttemptCallsCut));
             }
             RunEvent::AttemptDiscarded { kept_units } => {
                 let _ = self.out.send(Shown::Call(mixdog_core_session::session::run::CallMark::AttemptDiscarded(kept_units)));
@@ -376,6 +399,8 @@ impl RunObserver for PortObserver {
                 self.end_reasoning();
                 if self.thinking_updates.swap(false, std::sync::atomic::Ordering::Relaxed) {
                     let _ = self.out.send(Shown::Call(mixdog_core_session::session::run::CallMark::ThinkingUpdates(false)));
+                    // The reply's own text is a row of its own after its updates: the last row of a turn is its answer.
+                    self.settle_text();
                 }
                 self.chunked.delta_quiet(&self.progress_tx, self.clock.as_ref(), StreamKind::Text);
                 if !text.is_empty() {
@@ -384,9 +409,9 @@ impl RunObserver for PortObserver {
                     observed.text.push_str(&text);
                 }
                 self.sink.draft(false);
-                self.text(text);
+                self.text(text, false);
             }
-            // `relayProgressUpdate`: shown as the reply's text is, in the same segment; the reply's own text does not hold it.
+            // `relayProgressUpdate`: shown as the reply's text is; the reply's own text does not hold it.
             // An interrupted request keeps it as text it had shown (Node relays it through the callback its interruption
             // snapshot records).
             RunEvent::ProgressDelta(text) => {
@@ -400,11 +425,9 @@ impl RunObserver for PortObserver {
                     let mut observed = lock(&self.observed);
                     observed.started = true;
                     observed.text.push_str(&text);
-                    drop(observed);
-                    lock(&self.streaming).update();
                 }
                 self.sink.draft(false);
-                self.text(text);
+                self.text(text, true);
             }
             RunEvent::ReasoningDelta(text) => {
                 self.chunked.delta_quiet(&self.progress_tx, self.clock.as_ref(), StreamKind::Reasoning);
@@ -421,6 +444,7 @@ impl RunObserver for PortObserver {
                 let reasoning = lock(&self.reasoning).take();
                 let segments = lock(&self.streaming).drain_display();
                 self.sink.jobs.settle(segments, reasoning);
+                *lock(&self.attempt) = uuid::Uuid::new_v4();
             }
             RunEvent::Stage(Stage::Notice { message, tone }) => {
                 let _ = self.out.send(Shown::Notice(message, tone, None));
@@ -569,6 +593,12 @@ impl RunObserver for PortObserver {
 
     fn early_result_superseded(&self, generation: u64, message: AgentMessage) {
         self.early_notice(Some(generation), message, false);
+    }
+
+    fn handed_on(&self, answer: AgentMessage) {
+        let mut observed = lock(&self.observed);
+        observed.results.retain(|early| early.tool_call_id() != answer.tool_call_id());
+        observed.results.push(answer);
     }
 
     /// The draft holds the result of a call's last execution: what an earlier run of `call_id` left there is taken back

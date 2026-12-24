@@ -94,7 +94,7 @@ import {
 import { useComposerStyle, useRouteLabelParts } from './composer-route-label';
 import { useMobileRemoteSurface } from './mobile-surface';
 import { useOneLineOverflow } from './composer-card-layout';
-import { ComposerTray, useEasedHeight } from './ComposerTray';
+import { ComposerTray, EASED_BOX_STYLE, useEasedHeight } from './ComposerTray';
 import { useSurfaceActive } from './surface-activity';
 import { useNativeImagePaste } from './native-image-paste';
 import { CapabilityIcon } from './CapabilityIcon';
@@ -334,27 +334,14 @@ export const Composer = memo(function Composer(props: ComposerProps) {
   const textarea = useRef<HTMLTextAreaElement>(null);
   // A pasted block or a restored draft eases the field, and the dock with it; a keystroke's line and a sent draft's
   // clear land at once, so the transcript pinned above the dock does not ride the clear.
-  const easedHeight = useEasedHeight(textarea, identityScope);
-  // Native beforeinput runs before the browser mutates textarea.value, so non-typed edits (paste, cut, drop) can
-  // re-lock the field height before layout while typing/IME keeps it released without per-keystroke style churn.
-  useEffect(() => {
-    const element = textarea.current;
-    if (!element) return undefined;
-    const onBeforeInput = (event: InputEvent) => {
-      if (!event.inputType) return;
-      if (typedInput(event.inputType)) easedHeight.follow();
-      else easedHeight.hold({ sync: true });
-    };
-    element.addEventListener('beforeinput', onBeforeInput);
-    return () => element.removeEventListener('beforeinput', onBeforeInput);
-  }, [easedHeight]);
+  const followTyping = useEasedHeight(textarea, identityScope);
   const onTrayCleared = useCallback(
     (kind: 'attachments' | 'store' | 'draft') => {
       if (kind === 'attachments') setAttachmentTraySnap((count) => count + 1);
-      else if (kind === 'draft') easedHeight.snap();
+      else if (kind === 'draft') followTyping();
       else storeTraySnapRef.current += 1;
     },
-    [easedHeight]
+    [followTyping]
   );
   const paletteAnchor = useRef<HTMLFormElement>(null);
   const composingRef = useRef(false);
@@ -972,9 +959,8 @@ export const Composer = memo(function Composer(props: ComposerProps) {
 
   const onTextareaChange = (event: React.ChangeEvent<HTMLTextAreaElement>) => {
     sampleKeystrokePaint(composerPaintSamplePending);
-    const inputType = (event.nativeEvent as InputEvent).inputType;
-    if (typedInput(inputType)) easedHeight.follow();
-    else if (inputType) easedHeight.hold();
+    const { inputType, isComposing } = event.nativeEvent as InputEvent;
+    if (typedInput(inputType)) followTyping(!isComposing && !inputType.includes('Composition'));
     const value = event.currentTarget.value;
     draftRef.current = value;
     setDraft(value);
@@ -989,7 +975,6 @@ export const Composer = memo(function Composer(props: ComposerProps) {
   const onTextareaBlur = () => {
     composingRef.current = false;
     suppressImeLineBreakRef.current = false;
-    easedHeight.hold({ sync: true });
     setComposerFocused(false);
   };
   const onTextareaKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -1248,7 +1233,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
               </button>
             </span>
           )}
-          <div className="composer-text-field">
+          <div className="composer-text-field" style={EASED_BOX_STYLE}>
             {skillHighlight.layer}
             {/* Claude desktop's ghost: the textarea keeps the caret at the start, the guess reads under it on one line. */}
             {suggestion.text && (
@@ -1264,7 +1249,6 @@ export const Composer = memo(function Composer(props: ComposerProps) {
               spellCheck={false}
               className={skillHighlight.active ? 'has-skill-mentions' : undefined}
               value={draft}
-              onCompositionStart={easedHeight.follow}
               onChange={onTextareaChange}
               onFocus={() => setComposerFocused(true)}
               onBlur={onTextareaBlur}
@@ -1279,6 +1263,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
               placeholder={suggestion.text ? '' : placeholder}
               disabled={transitioning}
               readOnly={undoLocked}
+              data-text-kept=""
               aria-controls={palettes.paletteId}
               aria-expanded={slash.open || mention.open || skillMention.open}
               aria-activedescendant={palettes.activeDescendant}

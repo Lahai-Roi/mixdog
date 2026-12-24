@@ -23,6 +23,7 @@ import {
   desktopToolActivityUnitLabel,
   desktopToolDisplayIdentity,
   carriedOutputFacts,
+  reportedGeneration,
   toolCallOutcome,
   toolItemDone,
   uiDiffDigest,
@@ -920,6 +921,12 @@ function presentationOutputText(normalizedName: string, rawOutput: unknown): str
   );
 }
 
+/** The text a session's own report hands over, shown in place of its receipt; null for any other call. */
+function sessionReportText(normalizedName: string, args: Record<string, unknown>): string | null {
+  if (normalizedName !== 'session' || toolActivityFirstText(args, 'action').toLowerCase() !== 'report') return null;
+  return presentationOutputText(normalizedName, args.prompt);
+}
+
 function presentationSections(
   normalizedName: string,
   outputText: string,
@@ -964,11 +971,12 @@ function presentationSubjectKind(
 }
 
 export function desktopToolActivityItemPresentation(
-  wireItem: TranscriptItem,
+  row: TranscriptItem,
   nowMs = Date.now(),
   /** `visualizeTabTitle`: the title of the tab a visualize call acts on. */
   options: { visualizeTabTitle?: string } = {}
 ): DesktopToolActivityItemPresentation {
+  const wireItem = reportedGeneration(row);
   // A bridged call presents as the tool it runs; the transcript keeps the wire call.
   const identity = desktopToolDisplayIdentity(wireItem.name, wireItem.args);
   const item: TranscriptItem = identity.via ? { ...wireItem, name: identity.name, args: identity.args } : wireItem;
@@ -996,7 +1004,6 @@ export function desktopToolActivityItemPresentation(
       ? toolActivityCommand(args)
       : '';
   const category = desktopToolActivityCategory(name, item.args);
-  const fields = presentationFields(args, normalizedName, category);
   const targetPath = toolActivityFirstText(args, 'file_path', 'filePath', 'path', 'file', 'target');
   const callDiffPatch = presentationDiffPatch(item, args, normalizedName, targetPath);
   // A phone's digest-only diff counts as a diff wherever the text's presence
@@ -1012,6 +1019,9 @@ export function desktopToolActivityItemPresentation(
     args
   );
   const { tone, state, foregroundShellFailure } = presentationTone(item, model, normalizedName, backgroundTask);
+  // A report that did not go through keeps its error as the output and its text as an argument.
+  const reportText = tone === 'neutral' ? sessionReportText(normalizedName, args) : null;
+  const fields = reportText === null ? presentationFields(args, normalizedName, category) : [];
   const body = presentationOutputBody({
     normalizedName,
     outputText: rawOutputText,
@@ -1046,8 +1056,9 @@ export function desktopToolActivityItemPresentation(
     shellFailure: facts.shellFailure,
   });
   const { patchSummary } = outcome;
+  const callOutputText = reportText ?? outcome.outputText;
   // Only text that parses is JSON: a log line opening with "[warn]" is not.
-  const outputLanguage = outcome.outputText && !command && isJsonText(outcome.outputText) ? 'json' : '';
+  const outputLanguage = callOutputText && !command && isJsonText(callOutputText) ? 'json' : '';
   const {
     outputText,
     outputNote: commandNote,
@@ -1056,7 +1067,7 @@ export function desktopToolActivityItemPresentation(
     normalizedName,
     command,
     tone,
-    outputText: outcome.outputText,
+    outputText: callOutputText,
     outputNote: body.outputNote,
     diffPatch: callDiffPatch,
     rawOutput,
@@ -1121,7 +1132,7 @@ export function desktopToolActivityItemPresentation(
     verb: lateResult ? t('Result of {{call}}', { call: callVerb }) : callVerb,
     subject,
     targets,
-    resultLabel: describe ? describeResultLabel(describe) : outcome.resultLabel,
+    resultLabel: describe ? describeResultLabel(describe) : reportText === null ? outcome.resultLabel : '',
     pending: model.pending,
     tone,
     command,

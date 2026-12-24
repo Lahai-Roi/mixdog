@@ -745,7 +745,7 @@ impl SessionHandle {
         // The resume's release drains what an earlier process left queued (`resume.mjs:72`) and restarts the idle clock, a full
         // control lane or not.
         self.cell.deliver(super::control::Ctl::Resumed);
-        Ok(Reply::Subscribe(Subscribe { result: json!({ "thread": view.summary }), feed, window, resume_from }))
+        Ok(Reply::Subscribe(Subscribe { result: json!({ "thread": *view.summary }), feed, window, resume_from }))
     }
 
     /// The model conversation (`session.messages`), for the core's own ports: what is stored, then what is held in memory
@@ -760,9 +760,7 @@ impl SessionHandle {
         reason = "on a replay's virtual clock mixdog_rt::time stops the replay at the count wait and starts the full-history read there; tokio's timer does not"
     )]
     pub async fn model_messages(&self, wanted: Option<&(dyn Fn(&serde_json::Value) -> bool + Sync)>) -> Result<Vec<serde_json::Value>, CoreError> {
-        let (tx, rx) = oneshot::channel();
-        self.send_to_actor(Inbox::UnsavedRows { tx }).await?;
-        let unsaved = rx.await.map_err(|_| self.closing())?;
+        let unsaved = self.unsaved_rows().await?;
         let context = self.history_context();
         // The count waits for a held store (a save that failed), which the whole read does not: a count that does not come at
         // once reads the whole conversation, the answer the tail would have given.
@@ -793,9 +791,29 @@ impl SessionHandle {
         }
     }
 
+    /// The model messages held in memory unsaved, in accept order: each its record's id and body, and whether it amends a row.
+    pub(super) async fn unsaved_rows(&self) -> Result<Vec<(String, serde_json::Value, bool)>, CoreError> {
+        let (tx, rx) = oneshot::channel();
+        self.send_to_actor(Inbox::UnsavedRows { tx }).await?;
+        rx.await.map_err(|_| self.closing())
+    }
+
+    /// The acked view with everything published so far. While a reply streams the feed runs ahead of the view: a client on the
+    /// feed is given the frames between, and for a reader that is not the actor brings the view up to them.
+    pub(super) async fn current_view(&self) -> Arc<super::view::SessionView> {
+        if self.cell.view_behind.load(std::sync::atomic::Ordering::SeqCst) {
+            let (tx, rx) = oneshot::channel();
+            self.cell.deliver(Ctl::View(tx));
+            if let Ok(view) = rx.await {
+                return view;
+            }
+        }
+        self.cell.view.load_full()
+    }
+
     /// `thread/read`: the acked view, encoded on cpu-interactive (it can be a 2 MiB window).
     async fn read(&self, req: &CoreRequest) -> Result<Reply, CoreError> {
-        let view = self.cell.view.load_full();
+        let view = self.current_view().await;
         let viewer_device = match &req.ctx.caller {
             Caller::Connection(connection) => Some(self.deps.devices.describe(*connection).device),
             Caller::Internal(_) => None,

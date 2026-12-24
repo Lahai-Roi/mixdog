@@ -291,12 +291,12 @@ struct PoolTap {
     input: Arc<std::sync::OnceLock<crate::domain_seams::notify_producer::NotifierInput>>,
 }
 
-impl mixdog_core_api::state::StatePublisher for PoolTap {
-    fn publish(&self, section: mixdog_protocol::SectionName, key: Option<String>, change: mixdog_core_api::state::SectionChange) {
+impl PoolTap {
+    fn tell(&self, section: mixdog_protocol::SectionName, change: &mixdog_core_api::state::SectionChange) {
         if section == mixdog_protocol::SectionName::AgentPool
             && let Some(input) = self.input.get().cloned()
         {
-            match &change {
+            match change {
                 mixdog_core_api::state::SectionChange::Set(bytes) => {
                     if let Ok(rows) = serde_json::from_slice::<Vec<serde_json::Value>>(bytes) {
                         input.agent_pool(rows);
@@ -313,7 +313,18 @@ impl mixdog_core_api::state::StatePublisher for PoolTap {
                 mixdog_core_api::state::SectionChange::Removed => {}
             }
         }
+    }
+}
+
+impl mixdog_core_api::state::StatePublisher for PoolTap {
+    fn publish(&self, section: mixdog_protocol::SectionName, key: Option<String>, change: mixdog_core_api::state::SectionChange) {
+        self.tell(section, &change);
         self.inner.publish(section, key, change);
+    }
+
+    fn publish_rows(&self, section: mixdog_protocol::SectionName, key: Option<String>, value: bytes::Bytes, rows: mixdog_core_api::state::RowsChange) {
+        self.tell(section, &mixdog_core_api::state::SectionChange::Set(value.clone()));
+        self.inner.publish_rows(section, key, value, rows);
     }
 }
 
@@ -1565,8 +1576,12 @@ impl Real {
     pub fn sweep_store(&self, data_dir: &std::path::Path, stop: tokio_util::sync::CancellationToken) -> Arc<crate::sweep_store::DirectorySweepStore> {
         let rows = Arc::new(crate::sweep_store::CatalogSweepRows::new(self.catalog_index.clone(), data_dir.join("sessions")));
         let scratch = crate::sweep_store::ScratchReaper::new(data_dir, self.maintenance_io);
+        let probes = mixdog_ai::providers::antigravity_cli::ProbeLeftovers::new(data_dir, self.maintenance_io);
         Arc::new(
-            crate::sweep_store::DirectorySweepStore::new(rows, self.directory.clone(), stop).with_scratch(scratch).with_agent_storage(self.acp_storage.clone()),
+            crate::sweep_store::DirectorySweepStore::new(rows, self.directory.clone(), stop)
+                .with_scratch(scratch)
+                .with_agent_storage(self.acp_storage.clone())
+                .with_probe_leftovers(probes),
         )
     }
 
@@ -1619,14 +1634,12 @@ impl Real {
     /// (`disconnectAll` has no caller on that path); they end with the process.
     pub fn runtime_stop_steps(&self, reason: Arc<crate::compose::StopReasonCell>) -> Vec<StopStep> {
         let agent_index = workers_step(self.workers.clone(), self.log.clone());
-        let (ledgers, log) = (self.ledgers.clone(), self.log.clone());
+        let ledgers = self.ledgers.clone();
         let drain: StopStep = (
             "usage ledger",
             Box::pin(async move {
-                if let Some(open) = ledgers.if_open()
-                    && let Err(error) = open.writer.settle_writes().await
-                {
-                    log.log(&format!("durable write drain failed: {error}"));
+                if let Some(open) = ledgers.if_open() {
+                    open.writer.settle_writes().await;
                 }
                 ledgers.close_all();
             }),
@@ -2530,6 +2543,14 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
         state.publisher.clone(),
         provider_sync.applied.clone(),
     );
+    b.catalog.on_revalidated({
+        let feed = Arc::downgrade(&model_catalog);
+        move || {
+            if let Some(feed) = feed.upgrade() {
+                feed.revalidated();
+            }
+        }
+    });
     let web_search_models = Arc::new(mixdog_core_domains::domains::ai_admin::web_search_models::WebSearchModelsService::new(
         b.catalog.clone(),
         config.clone(),
@@ -3158,8 +3179,13 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
                 // where the route service and the directory exist.
                 owners.push(route_setup_actions.clone());
                 owners.push(agent_settings_actions.clone());
+                // `list_harness_texts`, `read_harness_text`, `save_harness_text`: over the instructions service the Harness configuration page uses.
+                owners.push(Arc::new(mixdog_core_domains::domains::instructions::setup_actions::HarnessTextSetup::new(
+                    crate::late_setup_actions::DomainCoreCalls(pre.late.clone()),
+                )));
                 owners
             },
+            instructions: Arc::new(crate::late_setup_actions::DomainCoreCalls(pre.late.clone())),
             automation: channel_admin.clone(), // `schedules` / `webhooks` status and actions (`AutomationActions`)
             // wp-config's `ConfigStatus` (the config-backed domains) first, then each other owner's reader; one reader per domain.
             other_status: {
@@ -3258,7 +3284,7 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
     // session's backend go through it.
     let takeover_holds: Arc<dyn mixdog_core_session::session::secret_input::TakeoverHolds> = Arc::new(crate::late_session::LateHolds(late.clone()));
     let human_only = Arc::new(mixdog_core_session::session::secret_input::HumanOnlyLock::new(takeover_holds.clone()));
-    // The core's takeover owner (the engine's `TakeoverPort`, `takeover/ready`): the takeover card and the sign-in window ask it whether the person may act.
+    // The core's takeover owner (the engine's `TakeoverPort`, `takeover/ready`): the takeover card asks it whether the person may act.
     let takeover = Arc::new(crate::takeover_port::CoreTakeover::new(takeover_holds.clone()).with_computer_drain(human_only.clone()));
     // The human-only holds of the core's own cards (review-SINGLETONS-CORE: the Browser Use approval only); the browser engine's
     // approval port takes one for a card's life.
@@ -3517,6 +3543,11 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
                     let thread = mixdog_core_api::ids::ThreadId::from(session);
                     async move { callers.user_attends(&thread).await }
                 }
+            })
+            // A confirmed stop cancels the running work before the stop's own steps request the close.
+            .with_closing({
+                let (closing, lifecycle) = (close_requested.clone(), late_lifecycle.clone());
+                move || closing.is_cancelled() || lifecycle.cancels().is_aborting()
             }),
         ),
         tidy: Arc::new(mixdog_services::tidy::front::TidyToolService(mixdog_services::tidy::tool::TidyTool::new(
@@ -4366,7 +4397,8 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
             let late_live_workspace = late_live_workspace.clone();
             let late_draft_settings = late_draft_settings.clone();
             let (reuses, side_store, late_live_rooms, session_ext_host) = (reuses.clone(), side_store.clone(), late_live_rooms.clone(), b.ext_host.clone());
-            let office_startup = crate::office_startup::OfficeStartup::new(handoff_hub.clone(), b.ext_host.clone(), b.data_dir.to_string_lossy().into_owned());
+            let office_startup =
+                crate::office_startup::OfficeStartup::new(handoff_hub.clone(), b.ext_host.clone(), b.tokens.maintenance_io, b.data_dir.clone());
             let mcp_glue = mcp.glue.clone();
             // The sessions' lifecycle hooks (`SessionStart`, `UserPromptSubmit`, `Stop`, `StopFailure`, `SessionEnd`, `CwdChanged`) over the one bus; a moved folder reconciles the session's MCP scope.
             let lifecycle: Arc<dyn mixdog_core_session::session::lifecycle_hooks::LifecycleHooks> =
@@ -4690,12 +4722,17 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
     let live_slot = mixdog_services::bots::delivery::env::LiveSlot::new();
     live_slot.set(Some(live_surface.clone()));
     let scheduler_clock: Arc<dyn mixdog_services::scheduler::Clock> = Arc::new(mixdog_services::scheduler::SystemClock);
+    // The report follows of this process; the watch store ends the follow of every watch a write removes.
+    let live_watches = Arc::new(mixdog_services::task_reports::host::LiveWatches::default());
     let routine_queue = Arc::new(mixdog_services::bots::delivery::queue::RoutineResultQueue::new(
         mixdog_services::bots::state_json::StateJson::new(b.data_dir.join("routine-results.json"), b.tokens.durability_io),
         mixdog_services::bots::delivery::queue::HOME_QUEUE_LIMIT,
         mixdog_services::bots::delivery::queue::QUEUE_CAPS,
         scheduler_clock.clone(),
-        mixdog_core_session::session::delegated_host::HostHandoffs::new(delegated.clone()),
+        Arc::new(mixdog_services::task_reports::host::WatchEnds {
+            handoffs: mixdog_core_session::session::delegated_host::HostHandoffs::new(delegated.clone()),
+            live: live_watches.clone(),
+        }),
     ));
     // Node's `agentRoomHost()` registry: the delivery asks it on every relay, and it refuses with Node's text while no host is registered. The rooms stack below
     // registers its `MemberRelay` once the rooms are recovered, and `Real::runtime_stop_steps` unregisters it (the desktop service's dispose in Node).
@@ -5254,7 +5291,7 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
     builder.register(page_documents)?;
     builder.register(secret.service.clone())?; // `approval/provideSecret`: the same `SecretSlots` as `SecretFill`
     builder.register(Arc::new(mixdog_core_session::session::secret_input::HumanOnlyService::new(human_only)))?; // `host/humanOnly/*`: the desktop's holds on the one human-only lock
-    builder.register(Arc::new(crate::takeover_port::TakeoverReadyService::new(takeover.clone()).with_secret_slots(secret.slots.clone())))?; // `takeover/ready`: the takeover card and the sign-in window ask whether the person may act
+    builder.register(Arc::new(crate::takeover_port::TakeoverReadyService::new(takeover.clone()).with_secret_slots(secret.slots.clone())))?; // `takeover/ready`: the takeover card asks whether the person may act
     builder.register(Arc::new(crate::statusline_port::StatuslineService::new(
         b.data_dir.clone(),
         crate::statusline_port::StatuslineService::claude_config_dir(&|name| (b.env)(name).map(std::ffi::OsString::from), std::env::home_dir()),
@@ -5896,7 +5933,7 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
     // there; the watches an earlier process left are re-attached at start. The same `BotWork` the list overlay reads; the `session` tool's send reports through it.
     {
         let pending_queue = pending_rows(&directory, clock.clone()).queue;
-        let report_host = mixdog_services::task_reports::host::TaskReportHost::new(
+        let report_host = mixdog_services::task_reports::host::TaskReportHost::with_live(
             Arc::new(home_delivery.clone()),
             Arc::new(mixdog_core::run_host::task_report_store::DirectoryReportSessions {
                 directory: directory.clone(),
@@ -5916,6 +5953,7 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
             }),
             bot_work.clone(),
             Arc::new(mixdog_services::bots::delivery::env::SleepRetry),
+            live_watches,
         );
         let process_token = uuid::Uuid::now_v7().to_string();
         let tasks = mixdog_services::task_reports::send::TaskSends::new(
@@ -6365,6 +6403,7 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
         Arc::new(crate::live_view::ViewFrameClaimants(b.outgoing.clone())),
     ));
     let _ = live_view_slot.set(Arc::downgrade(&live_view));
+    live_view.follow_presence(built_remote.registry.clone());
     browser_input.bind(Arc::new(crate::live_view::LiveInputGate(Arc::downgrade(&live_view))));
     visualize_panes
         .bind_push(Arc::new(crate::domain_seams::remote::VisualizeNotifications { notifier: b.notifier.clone(), registry: built_remote.registry.clone() }));

@@ -1,22 +1,33 @@
 import { DESKTOP_CAPABILITIES, DESKTOP_READ_CAPABILITIES } from '../shared/contract-capabilities';
 import { FILE_DOWNLOAD_RANGES_IN_FLIGHT } from '../shared/file-downloads';
 
+// Visualize commands by what they do (keyed at the dispatch site): a card's picture is read, and the panel's own commands show,
+// close or report something and touch no file; they keep their order among themselves. `restore`, `export` and `network` stay
+// ordinary mutations.
+const VISUALIZE_THUMBNAIL_CALL = 'visualizeCommand:thumbnail';
+const VISUALIZE_PANEL_CALL = 'visualizeCommand:panel';
+const VISUALIZE_PANEL_ACTIONS: ReadonlySet<unknown> = new Set([
+  'activate',
+  'close',
+  'version',
+  'history',
+  'reopen',
+  'render',
+  'blocked',
+]);
+
 const PARALLEL_READS = new Set([
   'getSnapshot',
   'listProjects',
-  'listSessions',
   'listAgentPool',
   'listProjectDir',
   'listHostDirectories',
-  'readProjectFile',
   'statProjectFile',
   // Remote file preview: its meta read (its ranges ride PREVIEW_RANGE_READS).
   'previewProjectFile',
-  // `mutation: none` on the core (methods.rs): a page lease only its own URL uses (serve.rs `lease_url`), a stored image or its
-  // scaled copy (`blob/read`, `desktop/attachment/thumbnail`), and the undo plan (undo_to_point
-  // "preview (read-only)").
+  // `mutation: none` on the core (methods.rs): a page lease only its own URL uses (serve.rs `lease_url`), and the undo plan
+  // (undo_to_point "preview (read-only)").
   'localPageUrl',
-  'readAttachmentThumbnail',
   'previewUndo',
   // Validated to read-only capabilities (ipc-validation) and served by the
   // control session's read path, so it need not fence later calls.
@@ -27,13 +38,15 @@ const PARALLEL_READS = new Set([
   'gitBranches',
   'gitShow',
   'gitShowDiff',
-  // Agent visualize panel: the tab list and inline panes (pane byte ranges ride PREVIEW_RANGE_READS).
+  // Agent visualize panel: the tab list (its panes ride PANE_READS).
   'visualizeState',
-  'visualizePaneInline',
+  VISUALIZE_THUMBNAIL_CALL,
   // A phone's resume reads. As unknown-method barriers each one waited for
   // every in-flight read (a 3-6s usage sweep) and then ran one at a time,
   // holding the transcript's getSnapshot ~3s behind them.
   'readSettings',
+  // Two round trips of plain reads: as an unknown-method barrier it held every call behind it for them.
+  'getNotificationPreferences',
   'readActivityRailPins',
   'readHostDisplayPreferences',
   'getUpdaterState',
@@ -49,6 +62,11 @@ const PARALLEL_READS = new Set([
 
 // The model catalog is 140 KB and takes seconds while a provider is slow or offline; in the general lane one boot-time load held 14 calls for 3.7s.
 const CATALOG_READS = new Set(['listProviderModels']);
+
+// The session list is 400 KB for 2,000 sessions, in pages asked for one after the other: seconds on a slow link. In the general lane
+// every call that is no known read waited for all of it and held what came after, a restored conversation's rows included. What a call
+// changes meanwhile outranks the list (remote-roster-feed.ts `edges`).
+const SESSION_LIST_READS = new Set(['listSessions']);
 
 const SEARCH_READS = new Set(['searchProjectFiles']);
 
@@ -85,13 +103,9 @@ const SLOW_READS = new Set([
   // Full-text scan of every stored conversation (session_search schema).
   'searchSessionContent',
   'previewDocumentPages',
-  // A visualize Office pane converts the document before answering.
-  'visualizePaneFile',
   // A page rendered in the PC's hidden window (up to 4s, file-snapshot.ts); `mutation: none`, its cache is its own.
   'captureFileSnapshot',
-  // Visualize page images (rasterized) and PNG/PDF exports (rendered in a
-  // hidden window into a temp file; nothing in the project changes).
-  'visualizePanePages',
+  // PNG/PDF exports (rendered in a hidden window into a temp file; nothing in the project changes).
   'visualizeExport',
   // GitHub CLI reads (gh process + GitHub API round trip). Observed at 20s as
   // an unknown-method barrier, holding Settings reads ~10s behind it.
@@ -121,17 +135,66 @@ const SLOW_READS = new Set([
 // fences or crowds out the calls the screen waits on.
 const DOWNLOAD_READS: ReadonlySet<string> = new Set(['fileDownloadRange']);
 
-// A preview's or pane's ranges (remote-file-range.ts): a file's first range, then up to three read ahead within the page's shared
+// A preview's ranges (remote-file-range.ts): a file's first range, then up to three read ahead within the page's shared
 // byte budget. A range read ahead holds its share of that budget until it is answered, so it waits for a slot only behind other
 // ranges, never behind an interactive call or a bulk read that itself waits for the budget.
 const PREVIEW_RANGE_READS: ReadonlySet<string> = new Set(['previewProjectFileRange', 'visualizePaneRange']);
 // The three ranges read ahead and one file's first range.
 const PREVIEW_RANGE_CONCURRENCY = 4;
 
+// What a visualize pane is opened with, in slots of their own: no worktree diff, quota sweep or write a phone has out holds the
+// pane back. A file changed after a pane read it is announced as a new revision, which reads it again, so these and the pane's
+// ranges wait for no write.
+const PANE_READS: ReadonlySet<string> = new Set(['visualizePaneFile', 'visualizePaneAssets', 'visualizePaneInline']);
+// A project's page in the full-window viewer, in the panes' slots: nothing reads it again, so it waits for the writes before it.
+const PAGE_READS: ReadonlySet<string> = new Set(['previewProjectPage', 'previewProjectPageFiles']);
+// The panes of two split tabs.
+const PANE_CONCURRENCY = 6;
+// A PDF or Office pane's page images: the PC renders each.
+const PANE_PAGE_READS: ReadonlySet<string> = new Set(['visualizePanePages']);
+const PANE_PAGE_CONCURRENCY = 3;
+
 // A local file read whole for an attachment (remote-protocol-attachments.ts): its ranges wait for the same byte budget as
 // previews, so it holds no general slot and fences no preview range while it waits.
 const LOCAL_FILE_READS: ReadonlySet<string> = new Set(['readLocalFile']);
 const LOCAL_FILE_CONCURRENCY = 2;
+
+// A file read whole into the editor, a conversation's pictures and the icons of its sites: seconds on a slow link, in slots of
+// their own. A call that may change files still waits for the ones asked before it.
+const FILE_READS: ReadonlySet<string> = new Set(['readProjectFile', 'readAttachmentThumbnail', 'browserPageIdentity']);
+const FILE_READ_CONCURRENCY = 4;
+
+// What the user does in a conversation changes no file, so it waits for no file read.
+const CONVERSATION_CALLS: ReadonlySet<string> = new Set([
+  'prefetchSession',
+  'submitToSession',
+  'submitNewTask',
+  'abortSession',
+  'takeOverTurn',
+  'markSessionRead',
+]);
+
+// An answer a running turn waits for: it names the request it answers, so its order among other calls says nothing, and a message
+// still uploading its pictures must not hold it.
+const TURN_ANSWERS: ReadonlySet<string> = new Set([
+  'resolveToolApprovalForSession',
+  'answerApprovalNotification',
+  'provideSecretInput',
+]);
+
+// A picked picture's original on its way to the PC (composer-attachments.ts `stageOriginalImage`): megabytes that change nothing
+// another call reads. The message that names it waits for it in the composer.
+const UPLOADS: ReadonlySet<string> = new Set(['invokeCapability:stageAttachmentOriginal']);
+
+// The steps of a download beside its ranges: a grant changes nothing another call reads, and a folder's is zipped first.
+const DOWNLOAD_STEPS: ReadonlySet<string> = new Set([
+  'attachmentOpen',
+  'fileDownloadAuthorize',
+  'fileDownloadBegin',
+  'fileDownloadFinish',
+  'fileDownloadAbort',
+]);
+const BESIDE_CONCURRENCY = 4;
 
 // A transcription runs for seconds.
 const VOICE_CALLS: ReadonlySet<string> = new Set([
@@ -234,24 +297,40 @@ export function createRemoteCallQueue(
   const voice = createCallLane(voiceConcurrency);
   const side = createCallLane(2);
   const catalog = createCallLane(2);
+  const sessionList = createCallLane(2);
   const search = createCallLane(searchConcurrency);
   const terminal = createCallLane(1);
   const turnChanges = createCallLane(TURN_CHANGES_CONCURRENCY);
   const download = createCallLane(FILE_DOWNLOAD_RANGES_IN_FLIGHT);
   const previewRanges = createCallLane(PREVIEW_RANGE_CONCURRENCY);
+  const paneReads = createCallLane(PANE_CONCURRENCY);
+  const panePages = createCallLane(PANE_PAGE_CONCURRENCY);
+  const panel = createCallLane(1);
   const localFiles = createCallLane(LOCAL_FILE_CONCURRENCY);
+  const fileReads = createCallLane(FILE_READ_CONCURRENCY);
+  const turnAnswers = createCallLane(BESIDE_CONCURRENCY);
+  const uploads = createCallLane(BESIDE_CONCURRENCY);
+  const downloadSteps = createCallLane(BESIDE_CONCURRENCY);
   const lanes = [
     general,
     slow,
     voice,
     side,
     catalog,
+    sessionList,
     search,
     terminal,
     turnChanges,
     download,
     previewRanges,
+    paneReads,
+    panePages,
+    panel,
     localFiles,
+    fileReads,
+    turnAnswers,
+    uploads,
+    downloadSteps,
   ];
   // key -> supersede hooks of the calls under that key not yet started: a
   // session's side questions, or one search scope's queries.
@@ -267,6 +346,11 @@ export function createRemoteCallQueue(
       signal?: AbortSignal
     ): Promise<void> {
       if (TERMINAL_METHODS.has(method)) return terminal.run(method, task);
+      if (TURN_ANSWERS.has(method)) return turnAnswers.run(method, task);
+      if (method === VISUALIZE_PANEL_CALL) return panel.run(method, task);
+      if (PANE_READS.has(method)) return paneReads.run(method, task, signal);
+      if (PANE_PAGE_READS.has(method)) return panePages.run(method, task, signal);
+      if (method === 'visualizePaneRange') return previewRanges.run(method, task, signal);
       if (call && 'sessionId' in call && call.sessionId) {
         if (method === SIDE_QUESTION_CANCEL_CALL) supersedeWaiting(waitingSide, call.sessionId);
         else if (SIDE_QUESTION_CALLS.has(method))
@@ -281,11 +365,24 @@ export function createRemoteCallQueue(
       else if (VOICE_CALLS.has(method)) lane = voice;
       else if (SIDE_QUESTION_CALLS.has(method)) lane = side;
       else if (CATALOG_READS.has(method)) lane = catalog;
+      else if (SESSION_LIST_READS.has(method)) lane = sessionList;
       else if (SEARCH_READS.has(method)) lane = search;
       else if (DOWNLOAD_READS.has(method)) lane = download;
       else if (PREVIEW_RANGE_READS.has(method)) lane = previewRanges;
+      else if (PAGE_READS.has(method)) lane = paneReads;
       else if (LOCAL_FILE_READS.has(method)) lane = localFiles;
-      if (!lane) return general.run(method, task, signal);
+      else if (FILE_READS.has(method)) lane = fileReads;
+      else if (UPLOADS.has(method)) lane = uploads;
+      else if (DOWNLOAD_STEPS.has(method)) lane = downloadSteps;
+      if (!lane) {
+        if (isRead(method) || CONVERSATION_CALLS.has(method)) return general.run(method, task, signal);
+        const reads = fileReads.pending();
+        if (!reads) return general.run(method, task, signal);
+        return general.run(method, async () => {
+          await reads;
+          await task();
+        });
+      }
       const writes = general.writesSettled();
       return lane.run(
         method,
@@ -314,6 +411,27 @@ export function createRemoteCallQueue(
   };
 }
 
+/** Whether `method` runs beside the calls of its lane; any other is a barrier there. */
+const isRead = (method: string): boolean =>
+  PARALLEL_READS.has(method) ||
+  method === TURN_CHANGES_CALL ||
+  SLOW_READS.has(method) ||
+  CATALOG_READS.has(method) ||
+  SESSION_LIST_READS.has(method) ||
+  SEARCH_READS.has(method) ||
+  VOICE_CALLS.has(method) ||
+  SIDE_QUESTION_CALLS.has(method) ||
+  DOWNLOAD_READS.has(method) ||
+  PREVIEW_RANGE_READS.has(method) ||
+  PANE_READS.has(method) ||
+  PAGE_READS.has(method) ||
+  PANE_PAGE_READS.has(method) ||
+  LOCAL_FILE_READS.has(method) ||
+  FILE_READS.has(method) ||
+  TURN_ANSWERS.has(method) ||
+  UPLOADS.has(method) ||
+  DOWNLOAD_STEPS.has(method);
+
 function createCallLane(concurrency: number) {
   type Entry = {
     read: boolean;
@@ -330,6 +448,7 @@ function createCallLane(concurrency: number) {
   let closed = false;
   // Settles once every mutation queued so far has finished or been dropped.
   let lastWrite: Promise<void> = Promise.resolve();
+  let lastCall: Promise<void> = Promise.resolve();
   const pump = (): void => {
     if (closed || writing) return;
     while (queued.length && active < concurrency) {
@@ -360,17 +479,7 @@ function createCallLane(concurrency: number) {
   return {
     run(method: string, task: () => Promise<void>, signal?: AbortSignal): Promise<void> {
       if (closed) return Promise.reject(new Error('Remote client disconnected.'));
-      const read =
-        PARALLEL_READS.has(method) ||
-        method === TURN_CHANGES_CALL ||
-        SLOW_READS.has(method) ||
-        CATALOG_READS.has(method) ||
-        SEARCH_READS.has(method) ||
-        VOICE_CALLS.has(method) ||
-        SIDE_QUESTION_CALLS.has(method) ||
-        DOWNLOAD_READS.has(method) ||
-        PREVIEW_RANGE_READS.has(method) ||
-        LOCAL_FILE_READS.has(method);
+      const read = isRead(method);
       // A mutation holds its place to the end: what is queued after it relies on its order.
       const stops = read ? signal : undefined;
       if (stops?.aborted) return Promise.reject(abortError());
@@ -390,17 +499,21 @@ function createCallLane(concurrency: number) {
         queued.push(entry);
         stops?.addEventListener('abort', entry.withdraw, { once: true });
       });
-      if (!read) {
-        lastWrite = result.then(
-          () => undefined,
-          () => undefined
-        );
-      }
+      const ended = result.then(
+        () => undefined,
+        () => undefined
+      );
+      if (!read) lastWrite = ended;
+      lastCall = Promise.all([lastCall, ended]).then(() => undefined);
       pump();
       return result;
     },
     writesSettled(): Promise<void> {
       return lastWrite;
+    },
+    /** Settles once every call queued so far has; null when none is out. */
+    pending(): Promise<void> | null {
+      return queued.length || active ? lastCall : null;
     },
     stats(): { queued: number; active: number } {
       return { queued: queued.length, active };
@@ -444,8 +557,13 @@ function callCapabilities(method: string, params: unknown): string[] {
   });
 }
 
-/** The per-minute call summary key: the method, plus its capability names (`remoteCallStatName`). */
+/** The per-minute call summary key: the method, plus its capability names (`remoteCallStatName`), or a visualize command's kind. */
 function remoteCallStatName(method: string, params: unknown): string {
+  if (method === 'visualizeCommand') {
+    const action = (Array.isArray(params) ? (params[0] as { action?: unknown } | null) : null)?.action;
+    if (action === 'thumbnail') return VISUALIZE_THUMBNAIL_CALL;
+    return VISUALIZE_PANEL_ACTIONS.has(action) ? VISUALIZE_PANEL_CALL : method;
+  }
   const capabilities = callCapabilities(method, params);
   if (!capabilities.length) return method;
   const name = `${method}:${capabilities.join('+')}`;
@@ -463,8 +581,11 @@ function remoteCallQueueKey(method: string, statName: string): string {
   if (
     statName === TURN_CHANGES_CALL ||
     statName === TURN_CHANGES_PATCH_CALL ||
+    statName === VISUALIZE_THUMBNAIL_CALL ||
+    statName === VISUALIZE_PANEL_CALL ||
     REVIEW_FILE_PATCH_CALLS.has(statName) ||
     VOICE_CALLS.has(statName) ||
+    UPLOADS.has(statName) ||
     SIDE_QUESTION_CALLS.has(statName) ||
     statName === SIDE_QUESTION_CANCEL_CALL
   ) {
@@ -495,15 +616,19 @@ function searchLatestKey(method: string, params: unknown[]): string | undefined 
 export const replacesAttach = (method: string, params: readonly unknown[]): boolean =>
   method === 'prefetchSession' && (params[3] as { retry?: unknown } | null | undefined)?.retry === true;
 
+/** Shows the page a thread's state again from what this phone holds of it (one resume when it holds none). A conversation on screen
+ *  waits for it, and nothing a queued call does is in what it answers. */
+const SHOWN_STATE_CALL = 'refreshSessionState';
+
 /**
  * The one entry of a phone connection's calls into its queue, as Node's dispatch was (`remote-relay-client-calls.ts`, `callQueue.run`):
  * the router (remote-shim-protocol.ts) sends EVERY call of EVERY adapter through here, so a later chat mutation cannot overtake an
  * unfinished file mutation. The call's lane, its newest-wins search scope and its side-question session are read off the call itself,
  * as Node read them; `task` is the whole handler, its argument checks included, which run in the call's slot as Node's did.
  * A search or side question a newer one replaced before it started rejects with Node's text.
- * The one exception is the Retry of a transcript (`replacesAttach`), which runs beside the queue: any call ahead of it, a read
- * or a mutation, may hold its slot until the attach the Retry replaces is answered. It changes nothing on the core but the
- * thread's subscription.
+ * Two calls run beside the queue. The Retry of a transcript (`replacesAttach`): any call ahead of it, a read or a mutation, may hold
+ * its slot until the attach the Retry replaces is answered. It changes nothing on the core but the thread's subscription. And
+ * `SHOWN_STATE_CALL`: behind the reads of a launch, a conversation already here stayed blank for as long.
  */
 export function runQueued<T>(
   connection: object,
@@ -512,7 +637,7 @@ export function runQueued<T>(
   task: () => T | Promise<T>,
   signal?: AbortSignal
 ): Promise<T> {
-  if (replacesAttach(method, params)) return Promise.resolve().then(task);
+  if (method === SHOWN_STATE_CALL || replacesAttach(method, params)) return Promise.resolve().then(task);
   return new Promise<T>((resolve, reject) => {
     const run = async (): Promise<void> => {
       try {

@@ -4,9 +4,12 @@
  * tabs are sent as `host/state/set{key:'browserTabs', value:{tabs}}`.
  * `publish` is the browser host's `publishRemoteTabs`; while the host role is
  * held the tab watch runs, and the full list is sent again on every claim.
+ * `sites` beside them names the sites whose pictures changed since a paired
+ * device asked for them.
  */
 import type { HostStateSetParams } from '../../../../../packages/protocol/src/index.ts';
 import type { DesktopRemoteBrowserTab } from '../../shared/contract-browser';
+import { onRemoteSiteChange, remoteSiteChanges } from '../browser/remote-page-pictures';
 import type { HostConnection } from './connection';
 
 export const HOST_STATE_SET = 'host/state/set';
@@ -27,27 +30,35 @@ export function createBrowserTabsReporter(
   /** Ego Lite's tabs for a paired phone: empty unless the PC opted in; listed after the browser's own. */
   egoTabs: () => DesktopRemoteBrowserTab[] = () => []
 ) {
-  let browserTabs: DesktopRemoteBrowserTab[] = [];
+  /** The browser's own tabs only: Ego Lite's are read again on every send. */
+  let shown: DesktopRemoteBrowserTab[] = [];
   const send = (tabs: DesktopRemoteBrowserTab[]): Promise<void> => {
-    browserTabs = tabs;
-    // The copy is what makes each tab a plain JSON object for the generated `JsonValue`.
+    shown = tabs;
+    const sites = remoteSiteChanges();
     return sendHostState(connection, {
       key: 'browserTabs',
-      value: { tabs: [...tabs, ...egoTabs()].map((tab) => ({ ...tab })) },
+      // The copies are what makes each entry plain JSON for the generated `JsonValue`.
+      value: {
+        tabs: [...tabs, ...egoTabs()].map((tab) => ({ ...tab })),
+        ...(sites.length ? { sites: sites.map((site) => [...site]) } : {}),
+      },
     });
   };
   let watching = false;
+  let stopSites = () => {};
   return {
     /** The browser host's `publishRemoteTabs`. */
     publish: send,
     /** The Ego tabs changed: the list goes out again with the browser's last tabs. */
     publishEgo(): void {
-      if (watching) void send(browserTabs).catch(() => undefined);
+      if (watching) void send(shown).catch(() => undefined);
     },
     start(): void {
       watching = true;
       const loaded = control();
       void send(loaded ? loaded.remoteTabsWatch(true) : []).catch(() => undefined);
+      stopSites();
+      stopSites = onRemoteSiteChange(() => void send(shown).catch(() => undefined));
     },
     /** Called once a lazily created browser host attaches while the host role is already claimed. */
     sync(loaded: BrowserTabsControl): void {
@@ -56,6 +67,7 @@ export function createBrowserTabsReporter(
     },
     stop(): void {
       watching = false;
+      stopSites();
       control()?.remoteTabsWatch(false);
     },
   };

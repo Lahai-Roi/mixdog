@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import React, { act } from 'react';
+import React, { act, useRef } from 'react';
 import { createRoot } from 'react-dom/client';
 import { installTestDom } from './test-support/test-dom.mjs';
 
@@ -21,7 +21,9 @@ globalThis.ResizeObserver = window.ResizeObserver = class {
 };
 globalThis.MutationObserver ??= window.MutationObserver;
 
-const { WorkspaceTabStrip } = await import('./WorkspaceTabStrip.tsx');
+const { workspaceMobileTabPill, WorkspaceTabStrip } = await import('./WorkspaceTabStrip.tsx');
+const { useTabRename } = await import('./workspace-tab-strip-state.ts');
+const { useDraftPanePreferences } = await import('./use-draft-pane-preferences.ts');
 const { useComposerFocus } = await import('./use-composer-focus.ts');
 
 const sessionTab = { key: 'session:s1', title: 'Old title', selection: { kind: 'session', id: 's1' } };
@@ -46,9 +48,10 @@ async function mount(tabs, calls) {
         onPinTab: (tab) => calls.pinned.push(tab.key),
         onRenameSession: (id, title) => calls.renamed.push([id, title]),
         ...(calls.draftRenamed
-          ? { onRenameDraft: (draftKey, title) => calls.draftRenamed.push([draftKey, title]) }
+          ? { onRenameDraft: (draft, title) => calls.draftRenamed.push([draft.draftId, title]) }
           : {}),
         onNewTask() {},
+        sessions: [{ id: 's1', title: 'Old title', preview: '', updatedAt: 1, messageCount: 1 }],
       })
     )
   );
@@ -198,8 +201,9 @@ test("clicking a terminal tab focuses that tab's terminal", async () => {
   }
 });
 
-test('a New task draft tab names the draft on double-click; an emptied name drops its title', async () => {
-  const draftTab = { key: 'new:d1', title: 'New task', selection: { kind: 'new', draftId: 'd1' } };
+const draftTab = { key: 'new:d1', title: 'New task', selection: { kind: 'new', draftId: 'd1' } };
+
+test('a New task draft tab names the draft on double-click; an emptied name drops it', async () => {
   const calls = { pinned: [], renamed: [], draftRenamed: [] };
   const view = await mount([draftTab, sessionTab], calls);
   try {
@@ -212,14 +216,15 @@ test('a New task draft tab names the draft on double-click; an emptied name drop
     assert.equal(input.value, 'New task');
     await act(async () => type(input, ' Release plan '));
     await act(async () => key(input, 'Enter'));
-    assert.deepEqual(calls.draftRenamed, [['new:d1', 'Release plan']]);
+    assert.deepEqual(calls.draftRenamed, [['d1', 'Release plan']]);
 
     input = await open();
     await act(async () => type(input, '   '));
     await act(async () => key(input, 'Enter'));
-    assert.deepEqual(calls.draftRenamed.at(-1), ['new:d1', '']);
+    assert.deepEqual(calls.draftRenamed.at(-1), ['d1', '']);
 
     input = await open();
+    await act(async () => type(input, 'Discarded'));
     await act(async () => key(input, 'Escape'));
     assert.equal(calls.draftRenamed.length, 2, 'Escape names nothing');
     assert.deepEqual(calls.renamed, [], 'a draft never renames a session');
@@ -229,13 +234,135 @@ test('a New task draft tab names the draft on double-click; an emptied name drop
 });
 
 test('without a draft rename a New task tab opens no rename field', async () => {
-  const draftTab = { key: 'new:d1', title: 'New task', selection: { kind: 'new', draftId: 'd1' } };
   const view = await mount([draftTab], { pinned: [], renamed: [] });
   try {
     await act(async () => dblclick(view.tab(draftTab.key).querySelector('.workspace-tab-main')));
     assert.equal(view.host.querySelector('.workspace-tab-title-input'), null);
   } finally {
     await view.unmount();
+  }
+});
+
+test('the tab menu offers Rename on session and draft tabs and opens the same field', async () => {
+  const calls = { pinned: [], renamed: [], draftRenamed: [] };
+  // A sub-agent's session opened as a tab is not in the catalog: no rename reaches it.
+  const agentTab = { key: 'session:agent-1', title: 'worker', selection: { kind: 'session', id: 'agent-1' } };
+  const view = await mount([draftTab, sessionTab, fileTab, agentTab], calls);
+  const menuItems = () => [...document.querySelectorAll('[role="menu"] [role="menuitem"]')];
+  const openMenu = (tabKey) =>
+    act(async () =>
+      view
+        .tab(tabKey)
+        .dispatchEvent(new window.MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 10 }))
+    );
+  const rename = async (tabKey, title) => {
+    await openMenu(tabKey);
+    await act(async () =>
+      menuItems()
+        .find((item) => item.textContent === 'Rename')
+        .click()
+    );
+    assert.equal(menuItems().length, 0, 'choosing Rename closes the menu');
+    const input = view.tab(tabKey).querySelector('.workspace-tab-title-input');
+    assert.equal(document.activeElement, input, 'the field takes the caret');
+    await act(async () => type(input, title));
+    await act(async () => key(input, 'Enter'));
+  };
+  try {
+    await rename(draftTab.key, 'Release plan');
+    assert.deepEqual(calls.draftRenamed, [['d1', 'Release plan']]);
+    await rename(sessionTab.key, 'Renamed session');
+    assert.deepEqual(calls.renamed, [['s1', 'Renamed session']]);
+
+    for (const other of [fileTab, agentTab]) {
+      await openMenu(other.key);
+      assert.ok(menuItems().length > 0);
+      assert.equal(
+        menuItems().some((item) => item.textContent === 'Rename'),
+        false,
+        `${other.key} has no Rename`
+      );
+      await act(async () => document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape' })));
+    }
+  } finally {
+    await view.unmount();
+  }
+});
+
+test('phone: tapping a New task pill names the draft in the app’s draft store; a session pill’s tap selects', async () => {
+  window.localStorage.clear();
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  const selects = [];
+  let drafts = null;
+  function Pill({ tab, activeKey = tab.key }) {
+    const selectionRef = useRef(draftTab.selection);
+    drafts = useDraftPanePreferences({
+      selection: draftTab.selection,
+      selectionRef,
+      snapshot: {},
+      projectCatalogValidated: false,
+      preferredDraftProjectPath: '',
+      effectiveDraftProjectPath: (candidate) => candidate,
+    });
+    const tabRename = useTabRename(() => {}, drafts.renameDraft);
+    const title = (tab.selection.kind === 'new' && drafts.draftTitleFor(tab.selection)) || tab.title;
+    return workspaceMobileTabPill({
+      tabs: [{ ...tab, title }],
+      activeKey,
+      activeBusy: false,
+      workingSessionIds: new Set(),
+      pendingNewTask: false,
+      onSelectTab: (selected) => selects.push(selected.key),
+      tabRename,
+    });
+  }
+  const render = (props) => act(async () => root.render(React.createElement(Pill, props)));
+  const pill = () => host.querySelector('button.workspace-tab-compact-current');
+  const field = () => host.querySelector('.workspace-tab-compact-title-input');
+  const tap = () => act(async () => pill().click());
+  const stored = () => drafts.draftTitleFor(draftTab.selection);
+  try {
+    await render({ tab: sessionTab });
+    await tap();
+    assert.equal(field(), null, 'a session pill opens no field');
+    assert.deepEqual(selects, [sessionTab.key]);
+
+    await render({ tab: draftTab, activeKey: 'session:gone' });
+    await tap();
+    assert.equal(field(), null, 'a pill whose tab is not the active one does nothing');
+
+    await render({ tab: draftTab });
+    await tap();
+    assert.equal(field().value, 'New task');
+    assert.equal(document.activeElement, field());
+    assert.deepEqual(selects, [sessionTab.key], 'the tap names the draft instead of re-selecting it');
+    await act(async () => type(field(), '  Release plan '));
+    await act(async () => key(field(), 'Enter'));
+    assert.equal(field(), null);
+    assert.equal(pill().textContent, 'Release plan');
+    assert.equal(stored(), 'Release plan');
+
+    await tap();
+    assert.equal(field().value, 'Release plan');
+    await act(async () => type(field(), 'Discarded'));
+    await act(async () => key(field(), 'Escape'));
+    assert.equal(stored(), 'Release plan', 'Escape keeps the name');
+
+    await tap();
+    await act(async () => type(field(), 'Launch checklist'));
+    await act(async () => field().blur());
+    assert.equal(stored(), 'Launch checklist', 'leaving the field saves');
+
+    await tap();
+    await act(async () => type(field(), ''));
+    await act(async () => key(field(), 'Enter'));
+    assert.equal(pill().textContent, 'New task', 'an emptied name returns to the default title');
+    assert.equal(stored(), '');
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
   }
 });
 

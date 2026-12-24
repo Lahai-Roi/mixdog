@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, rmSync, watch as watchDirectory, writeFileSync } from 'node:fs';
+import { existsSync, rmSync, watch as watchDirectory, writeFileSync } from 'node:fs';
 import * as nodeModule from 'node:module';
 import { constants as osConstants, freemem, hostname, setPriority, totalmem } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { setMainOutputDir } from './built-paths';
 import { createLocalRelayHost } from './local-relay-host';
 import { loginTakeoverOf } from './browser/login-takeover-snapshot';
@@ -28,7 +28,7 @@ import {
   webContents,
 } from 'electron';
 
-import { TAKEOVER_EXPIRED_REASON, takeoverGate } from './takeover-gate';
+import { type CoreTakeoverState, takeoverGate } from './takeover-gate';
 import {
   allowsTaskbarFlash,
   decideNotification,
@@ -39,8 +39,9 @@ import { createPcNotificationView } from './pc-notification-view';
 import { captureTakeoverOrDecline } from './takeover-capture';
 import { createTakeoverFeed } from './takeover-feed';
 import { observeCoreForMain } from './core-observers';
-import { createTakeoverStateHandler } from './takeover-state';
-import { createComputerStart, createLoginPopupStart, createVisualizeIpcProxy } from './lazy-start';
+import { observeCoreWork } from './core-work';
+import { createTakeoverState } from './takeover-state';
+import { createComputerStart, createVisualizeIpcProxy } from './lazy-start';
 import { electronWindowForNativeId } from './computer/observation/window-handles';
 import {
   ConnectionPool,
@@ -69,7 +70,7 @@ import { createDesktopQuitSequence, stopCoreForQuit } from './quit-sequence';
 import { loginShellOverrides, readLoginShellEnvironment, withHomebrewPath } from './login-shell-environment';
 import { createTurnAttention, type TurnAttention } from './turn-attention';
 import type { InitializeResponse, WindowFocusEntry } from '../../../../packages/protocol/src/index.ts';
-import { paintedSessionIds, screenSessionIds, watchScreenSessions } from './screen-sessions';
+import { paintedSessionIds, screenSessionIds, watchScreenSessions, windowHasSessionOpen } from './screen-sessions';
 import { micaLibraryPath } from './window-mica';
 import { onProtocolAttached, publishScreenSessions } from './protocol/screen-sessions-publish';
 import { adoptProfileIfBehind } from './protocol/profile-adopt';
@@ -113,11 +114,12 @@ import {
   type GpuFallbackEnvironment,
 } from './gpu-recovery';
 import { registerDesktopIpc } from './ipc';
-import type { BrowserIpcHost, BrowserLoginIpcHost } from './ipc-browser';
+import type { BrowserIpcHost } from './ipc-browser';
 import { HOST_CAPABILITIES } from './host/connection';
 import { notifyHostListsChanged } from './host-lists-changed';
 import { watchHostListsFeed } from './remote-hosts';
 import { createProtocolConnection } from './protocol/connection';
+import { recordProcessFaults } from './process-faults';
 import { readOrCreateHostId, createLocalHostRole } from './protocol/desktop-host-wiring';
 import { openCore } from './protocol/open-core';
 import type { WsEndpoint } from './protocol/ws-connector';
@@ -138,6 +140,7 @@ import {
 } from './protocol/local-core';
 import { coreLaunches, createCoreControl, ctlWaitExit } from './updater-core';
 import { adoptServingCore, DESKTOP_INSTANCE_FILE, handOffCore } from './core-handoff';
+import { watchQuitRequest } from './quit-request-watch';
 import { watchCore } from '../../../../packages/protocol-client/src/launch/ensure-core.mjs';
 import { createOpenRequestedHandler } from './protocol/open-requested';
 import { createVisualizePublisher } from './protocol/visualize-publish';
@@ -148,7 +151,6 @@ import { reportDefaultsSeparation } from './protocol/defaults-separation';
 import { ensurePrivateRuntimeRoot, resolveRuntimeRoot } from '../shared/core-src/runtime/shared/runtime-root.mjs';
 import type { BrowserHost } from './browser/host-types';
 import { claimResources } from './host/claim-resources';
-import type { BrowserLoginPopup } from './browser/login-popup';
 import type { ComputerHost } from './computer';
 import type { ComputerCommand } from './computer/shared/types';
 import { bridgeDiscoveryDirectory } from './bridge/discovery-file';
@@ -197,6 +199,7 @@ import {
   setTranscriptReadDiagnosticSink,
 } from '../shared/transcript-read-diagnostics';
 import {
+  interfaceStaysHung,
   normalizeRendererComposerActionDiagnostic,
   normalizeRendererDiagnostic,
   normalizeRendererFollowReleaseDiagnostic,
@@ -301,8 +304,7 @@ if (!holdsSingleInstanceLock) {
 // It holds the pid of the app asked to quit, if any, and `release-core` after it for a deploy that replaces only this app
 // (dev-update-windows.ps1): the quit hands the core off to the next app instead of stopping it (core-handoff.ts).
 // `desktop-instance.json` tells the deploy this app can, and how to ask.
-const QUIT_REQUEST_RELEASES_CORE = 'release-core';
-let quitRequestTimer: ReturnType<typeof setInterval> | null = null;
+let stopQuitRequestWatch: (() => void) | null = null;
 let releaseCoreAtQuit = false;
 if (holdsSingleInstanceLock) {
   const quitRequestPath = join(desktopUserData, 'quit-request');
@@ -313,40 +315,17 @@ if (holdsSingleInstanceLock) {
       `${JSON.stringify({ pid: process.pid, releasesCoreBy: 'quit-request' })}\n`
     );
   } catch {}
-  // The request last read and not yet taken: one is taken only once two reads in a row agree, so a writer that does not
-  // rename it into place is never read mid-write (empty, or the pid without `release-core`) as an ordinary quit.
-  let unsettledRequest: string | null = null;
-  quitRequestTimer = setInterval(() => {
-    if (!existsSync(quitRequestPath)) {
-      unsettledRequest = null;
-      return;
-    }
-    let releasing = false;
-    try {
-      const raw = readFileSync(quitRequestPath, 'utf8');
-      if (raw !== unsettledRequest) {
-        unsettledRequest = raw;
-        return;
-      }
-      const [pid = '', mode] = raw.trim().split(/\s+/);
-      if (/^\d+$/.test(pid) && Number(pid) !== process.pid) return;
-      releasing = mode === QUIT_REQUEST_RELEASES_CORE;
-    } catch {
-      return;
-    }
-    try {
-      rmSync(quitRequestPath, { force: true });
-    } catch {}
-    if (quitRequestTimer) {
-      clearInterval(quitRequestTimer);
-      quitRequestTimer = null;
-    }
-    releaseCoreAtQuit = releasing;
-    noteQuitCause(releasing ? 'quit-request-file-release-core' : 'quit-request-file');
-    quitApproved = true;
-    app.quit();
-  }, 150);
-  quitRequestTimer.unref();
+  stopQuitRequestWatch = watchQuitRequest({
+    path: quitRequestPath,
+    pid: process.pid,
+    onQuit: (releasesCore) => {
+      stopQuitRequestWatch = null;
+      releaseCoreAtQuit = releasesCore;
+      noteQuitCause(releasesCore ? 'quit-request-file-release-core' : 'quit-request-file');
+      quitApproved = true;
+      app.quit();
+    },
+  });
 }
 
 let crashReporterStatus = process.platform === 'win32' ? 'start-failed' : 'not-required';
@@ -481,9 +460,9 @@ if (acceptanceDebugPort && /^\d+$/.test(acceptanceDebugPort)) {
 if (process.env.MIXDOG_DESKTOP_PERF === '1') installSyncSpawnDiagnostics(() => app.getPath('userData'));
 
 let diagnostics: DesktopDiagnostics | null = null;
-// An uncaught exception is recorded and the app keeps running. With no listener Electron shows a modal error box that
+// What nothing handled is recorded and the app keeps running. With no listener Electron shows a modal error box that
 // stops the main event loop until it is dismissed: the core's ping deadline passes and this window loses its host.
-process.on('uncaughtException', (error) => {
+recordProcessFaults((error) => {
   console.error('Mixdog desktop uncaught exception:', error);
   diagnostics?.write('uncaught-exception', { name: error.name, message: error.message, stack: error.stack });
 });
@@ -611,7 +590,7 @@ const connectionDependencies: DesktopConnectionDependencies = {
         log: linkLog,
         resolve,
         version: app.getVersion(),
-        capabilities: { approvalsInbox: true, host: HOST_CAPABILITIES },
+        capabilities: { approvalsInbox: true, sectionPatches: true, host: HOST_CAPABILITIES },
         onInitialized: (reply) => {
           coreInitialized.set(connection.id, reply);
           if (reportsDefaults) reportDefaultsSeparation(reply, bootTimeline.defaultsSeparationFailed);
@@ -993,9 +972,8 @@ function refreshCorePageOrigin(): void {
 // while the window is closed on macOS and through renderer reloads.
 const awakeService = new AgentAwakeService(powerSaveBlocker);
 let turnAttention: TurnAttention | null = null;
-let unsubscribeAwake: (() => void) | null = null;
+let unsubscribeCoreWork: (() => void) | null = null;
 let unsubscribeServiceSettings: (() => void) | null = null;
-let unsubscribeTakeovers: (() => void) | null = null;
 let unsubscribeUpdaterRelay: (() => void) | null = null;
 let unsubscribeCoreObservers: (() => void) | null = null;
 const pcNotificationView = createPcNotificationView({ snapshot: () => localProtocol.snapshot() });
@@ -1163,86 +1141,38 @@ function applyComputerObserveOnlySetting(enabled: boolean): void {
   computerObserveOnly = enabled;
   computerStart.host()?.setObserveOnly(computerObserveOnly);
 }
-let browserLoginQueue: Promise<void> = Promise.resolve();
-const browserLoginStart = createLoginPopupStart<BrowserLoginPopup>({
-  // Without the host the sign-in would miss last run's cookies and its own would go unsaved, then be overwritten by
-  // the host's restore when it starts.
-  startHost: ensureBrowserHost,
-  onHostFailed: (error) => console.error('Browser sign-in continues without the Browser Use host:', error),
-  createPopup: () =>
-    loadBrowserSubsystem().then((mod) => {
-      if (appClosing()) {
-        throw new Error('Browser login is unavailable while the app is closing.');
-      }
-      return mod.createBrowserLoginPopup({
-        parent: () => mainWindow,
-        session: () => browserHost?.ensurePartitionSession() ?? session.fromPartition(mod.BROWSER_PARTITION),
-        partitionReady: () => browserHost?.partitionReady() ?? Promise.resolve(),
-        urlPolicy: mod.browserUrlPolicyFromEnvironment({ remote: false }),
-        ready: (sessionId, id) => takeoverGate.ready(sessionId, id),
-        settle: (sessionId, id) =>
-          localService.resolveToolApprovalForSession(sessionId, id, { approved: true, response: 'done' }),
-        afterSignIn: (sessionId, id) => browserHost?.reloadAfterSignIn(sessionId, id),
-      });
-    }),
-});
-
-function ensureBrowserLogin(): Promise<BrowserLoginPopup> {
-  if (appClosing()) {
-    return Promise.reject(new Error('Browser login is unavailable while the app is closing.'));
-  }
-  return browserLoginStart.ensure();
-}
-
-const browserLoginProxy: BrowserLoginIpcHost & { sync(sessionId: string, login: unknown): void } = {
-  sync(sessionId, login) {
-    if (!browserLoginStart.started() && !login) return;
-    browserLoginQueue = browserLoginQueue
-      .then(async () => {
-        const popup = await ensureBrowserLogin();
-        popup.sync(sessionId, login as Parameters<BrowserLoginPopup['sync']>[1]);
-      })
-      .catch(() => undefined);
-  },
-  async status(sessionId, id) {
-    await browserLoginQueue;
-    const popup = browserLoginStart.current();
-    if (!popup) return { state: 'unavailable' };
-    return popup.status(sessionId, id);
-  },
-  async open(sessionId, id) {
-    await browserLoginQueue;
-    return (await ensureBrowserLogin()).open(sessionId, id);
-  },
+const takeoverReport = (event: string, details: Record<string, unknown>): void => {
+  diagnostics?.write(event, details);
+  console.error(`[mixdog-takeover] ${event}`, details);
 };
-takeoverGate.onExpire((sessionId, id) => {
-  browserHost?.endTakeoverPage(sessionId, '');
-  return localService.resolveToolApprovalForSession(sessionId, id, {
-    approved: false,
-    reason: TAKEOVER_EXPIRED_REASON,
-  });
-});
-const takeoverCapture = {
-  capture: (sessionId: string, id: string, tab: string) => browserHost?.captureTakeoverPage(sessionId, id, tab),
-  decline: (sessionId: string, id: string, reason: string) =>
-    localService.resolveToolApprovalForSession(sessionId, id, { approved: false, reason }),
-  report: (event: string, details: Record<string, unknown>) => {
-    diagnostics?.write(event, details);
-    console.error(`[mixdog-takeover] ${event}`, details);
-  },
-};
-const onTakeoverState = createTakeoverStateHandler({
+const takeovers = createTakeoverState({
   gate: takeoverGate,
-  login: browserLoginProxy,
   loginOf: loginTakeoverOf,
+  // Both sides have stopped the agent: this process's own commands and the core's.
+  ready: async (sessionId, id) =>
+    (await takeoverGate.ready(sessionId, id)) &&
+    ((await localProtocol.call('takeover/ready', { sessionId, takeoverId: id })) as { ready?: unknown } | null)
+      ?.ready === true,
   browser: () => browserHost,
-  openForTakeover: (sessionId, id) =>
-    void ensureBrowserHost()
-      .then((host) => host.openForTakeover(sessionId, id))
-      .catch((error: unknown) => console.error('Failed to open the browser for a takeover:', error)),
-  capture: (sessionId, id, tab) => captureTakeoverOrDecline(takeoverCapture, sessionId, id, tab),
+  ensureBrowser: ensureBrowserHost,
+  capture: (sessionId, takeover) =>
+    captureTakeoverOrDecline(
+      {
+        capture: () => browserHost?.captureTakeoverPage(sessionId, takeover),
+        decline: (_sessionId, id, reason) =>
+          localService.resolveToolApprovalForSession(sessionId, id, { approved: false, reason }),
+        report: takeoverReport,
+      },
+      sessionId,
+      takeover.id,
+      takeover.tab
+    ),
+  publish: (state) => hostRole.host.reports.loginTakeovers(state),
+  tell: (state) => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(DESKTOP_IPC.browserTakeoverState, state);
+  },
+  onOpenFailed: (sessionId, id, message) => takeoverReport('takeover-open-failed', { sessionId, id, message }),
 });
-unsubscribeTakeovers = localService.subscribeSessionStates(onTakeoverState);
 unsubscribeServiceSettings = localService.subscribeDesktopEvents(({ name, value }) => {
   if (name === 'desktop-settings-changed' && value && typeof value === 'object') {
     applyDesktopSettings(value as DesktopSettings);
@@ -1319,6 +1249,7 @@ const hostRole = createLocalHostRole({
       execute: (command) => ready.execute(command),
       command: (command) => ready.command(command),
       exportForDevice: (command) => ready.exportForDevice(command),
+      paneText: (sessionId, tabId, pane) => ready.paneText(sessionId, tabId, pane),
       snapshot: () => ready.hostSnapshot(),
     };
   },
@@ -1329,6 +1260,7 @@ const hostRole = createLocalHostRole({
           execute: (command) => ready.execute(command),
           command: (command) => ready.command(command),
           exportForDevice: (command) => ready.exportForDevice(command),
+          paneText: (sessionId, tabId, pane) => ready.paneText(sessionId, tabId, pane),
           snapshot: () => ready.hostSnapshot(),
         }
       : null;
@@ -1343,7 +1275,7 @@ const hostRole = createLocalHostRole({
       ...errorDiagnosticFields(error),
     }),
   files: () => ({
-    captureFileSnapshot: (root, rel, grant) => fileSnapshots.capture(root, rel, grant),
+    captureFileSnapshot: (root, rel, grant, signal) => fileSnapshots.capture(root, rel, grant, signal),
     trashItem: (path) => shell.trashItem(path),
   }),
   resolveProxy: (url) => session.defaultSession.resolveProxy(url),
@@ -1566,8 +1498,28 @@ localProtocol.onEvent((event) => {
   else if (typeof thread.id === 'string' && thread.id) turnEdgesBeforeVisualize.add(thread.id);
 });
 // The core owns a takeover card as a server request: it starts the takeover here, and its resolution - an answer, or the
-// card's own 15-minute expiry - ends it and the page it handed over.
-localProtocol.onEvent(createTakeoverFeed((update) => onTakeoverState(update)));
+// card's own 15-minute limit - ends it and the page it handed over. A session snapshot never does: it shows one card of a
+// chat, not every takeover open.
+const takeoverFeed = createTakeoverFeed(
+  (update) => takeovers.onState(update),
+  (bindingId) => void import('./secret-input').then(({ secretInputs }) => secretInputs.discard(bindingId))
+);
+localProtocol.onEvent(takeoverFeed.onEvent);
+onProtocolAttached(localProtocol, () => {
+  const followed = takeoverFeed.following();
+  if (!followed.length) return;
+  // The answer comes after the requests the core still has open were offered again.
+  void localProtocol
+    .call('takeover/state', { secretRequestIds: [] })
+    .then((state) =>
+      takeoverFeed.reconcile(
+        followed,
+        localProtocol.pendingServerRequests().map(({ id }) => id),
+        (state as CoreTakeoverState).held
+      )
+    )
+    .catch((error: unknown) => console.warn('[takeover] reading the open takeovers failed:', error));
+});
 localProtocol.onEvent(
   createOpenRequestedHandler({
     // Not delivered here: this process's browser host handed the request to its window directly before it reported it
@@ -1619,7 +1571,7 @@ function appQuitting(): boolean {
 function appClosing(): boolean {
   return desktopDisposing || appQuitting();
 }
-/** Each window's reload of its interface on the user's request (the hang prompt, the tray). */
+/** Each window's reload of its interface, for the tray's request. */
 const interfaceReloads = new WeakMap<BrowserWindow, () => void>();
 let desktopTray: DesktopTray | null = null;
 const backgroundWindow = createBackgroundWindow({
@@ -1958,16 +1910,13 @@ function disposeDesktopResources(): Promise<void> {
     diagnosticsEventLoopTimer = null;
   }
   windowIdleReclaims.dispose();
-  unsubscribeAwake?.();
-  unsubscribeAwake = null;
+  unsubscribeCoreWork?.();
+  unsubscribeCoreWork = null;
   unsubscribeSessionSources?.();
   unsubscribeSessionSources = null;
   unsubscribeServiceSettings?.();
   unsubscribeServiceSettings = null;
-  unsubscribeTakeovers?.();
-  unsubscribeTakeovers = null;
   resolveLocalWindowReady?.();
-  browserLoginStart.current()?.dispose();
   takeoverGate.dispose();
   unsubscribeUpdaterRelay?.();
   unsubscribeUpdaterRelay = null;
@@ -2148,6 +2097,68 @@ async function stopLocalCore(): Promise<void> {
   });
 }
 
+function quitProcessSnapshot(withElectron: boolean): Record<string, unknown> {
+  const snapshot: Record<string, unknown> = {};
+  try {
+    if (withElectron) {
+      snapshot.windows = BrowserWindow.getAllWindows().map((window) => ({
+        id: window.id,
+        destroyed: window.isDestroyed(),
+        visible: !window.isDestroyed() && window.isVisible(),
+      }));
+      snapshot.appProcesses = app
+        .getAppMetrics()
+        .filter((metric) => metric.pid !== process.pid)
+        .map((metric) => ({
+          pid: metric.pid,
+          type: metric.type,
+          ...(metric.serviceName ? { service: metric.serviceName } : {}),
+        }));
+    }
+    snapshot.activeResources = process.getActiveResourcesInfo().reduce<Record<string, number>>((counts, type) => {
+      counts[type] = (counts[type] ?? 0) + 1;
+      return counts;
+    }, {});
+    const handles = (process as unknown as { _getActiveHandles?: () => unknown[] })._getActiveHandles?.() ?? [];
+    snapshot.childProcesses = handles
+      .filter((handle): handle is { pid?: number; spawnfile?: string } => handle?.constructor?.name === 'ChildProcess')
+      .map((child) => ({ pid: child.pid ?? null, file: child.spawnfile ? basename(child.spawnfile) : null }));
+    snapshot.corePid = localCoreProcess?.pid ?? null;
+    snapshot.coreHandedOff = coreHandedOff;
+  } catch (error) {
+    snapshot.snapshotError = error instanceof Error ? error.message : String(error);
+  }
+  return snapshot;
+}
+
+// After app.quit() the deploy force-kills a main process that lingers, losing the async queue: these lines are written synchronously.
+function traceQuitExit(): void {
+  const log = diagnostics;
+  if (!log) return;
+  const exitAt = Date.now();
+  const since = () => Date.now() - exitAt;
+  log.writeSync('quit-exit-called', {
+    listeners: { beforeQuit: app.listenerCount('before-quit'), willQuit: app.listenerCount('will-quit') },
+  });
+  // Registered last, so each sees whether an earlier listener prevented the quit.
+  app.once('before-quit', (event) => {
+    log.writeSync('quit-before-quit', { sinceExitMs: since(), defaultPrevented: event.defaultPrevented });
+  });
+  app.once('will-quit', (event) => {
+    log.writeSync('quit-will-quit', {
+      sinceExitMs: since(),
+      defaultPrevented: event.defaultPrevented,
+      ...quitProcessSnapshot(true),
+    });
+  });
+  app.once('quit', (_event, exitCode) => {
+    log.writeSync('quit-event', { sinceExitMs: since(), exitCode });
+  });
+  process.once('exit', (code) => {
+    log.writeSync('process-exit', { sinceExitMs: since(), code, ...quitProcessSnapshot(false) });
+  });
+}
+
 // Windows vanish the moment a quit begins; detach, daemon stop and the
 // PostgreSQL behind it finish in this still-running main process afterwards.
 const localRelayHost = createLocalRelayHost();
@@ -2181,6 +2192,7 @@ const quitSequence = createDesktopQuitSequence({
   },
   exit: () => {
     quitAfterDispose = true;
+    traceQuitExit();
     app.quit();
   },
   relaunch: (sessionId) => relaunchWithoutSessionLink(app, process.argv, sessionId),
@@ -2565,45 +2577,21 @@ function installRendererCrashRecovery(
   });
 }
 
-/** A window whose renderer stopped answering says so: the user reloads the interface or keeps waiting, and the prompt goes
- *  when the renderer answers again or a quit begins. */
-function installRendererHangPrompt(window: BrowserWindow, reloadInterface: () => void): void {
-  let open: AbortController | null = null;
+/** A window reported as unresponsive is asked itself: a framed page that does not take its input is reported the same way.
+ *  Only an interface that runs nothing for the whole wait is ended, and the crash recovery loads it again. */
+function installRendererHangRecovery(window: BrowserWindow): void {
+  // A renderer paused in the developer tools is not hung.
+  const exempt = () => appQuitting() || window.isDestroyed() || window.webContents.isDevToolsOpened();
+  let asking = false;
   window.on('unresponsive', () => {
-    // A renderer paused in the developer tools is not hung.
-    if (open || appQuitting() || window.isDestroyed() || window.webContents.isDevToolsOpened()) {
-      return;
-    }
-    const prompt = new AbortController();
-    open = prompt;
-    void dialog
-      .showMessageBox(window, {
-        type: 'warning',
-        title: nativeT('Mixdog needs to recover'),
-        message: nativeT('Mixdog needs to recover'),
-        detail: nativeT('Your active task remains in the desktop host. Reload the interface to continue.'),
-        buttons: [nativeT('Reload interface'), nativeT('Cancel')],
-        defaultId: 0,
-        cancelId: 1,
-        noLink: true,
-        signal: prompt.signal,
-      })
-      .then(({ response }) => {
-        if (response !== 0 || prompt.signal.aborted) return;
-        diagnostics?.write('renderer-unresponsive-reload');
-        reloadInterface();
-      })
-      .catch(() => {})
-      .finally(() => {
-        if (open === prompt) open = null;
-      });
-  });
-  const dismiss = () => open?.abort();
-  window.on('responsive', dismiss);
-  app.on('before-quit', dismiss);
-  window.on('closed', () => {
-    dismiss();
-    app.off('before-quit', dismiss);
+    if (asking || exempt()) return;
+    asking = true;
+    void interfaceStaysHung(() => window.webContents.mainFrame.executeJavaScript('0')).then((hung) => {
+      asking = false;
+      if (!hung || exempt()) return;
+      diagnostics?.write('renderer-unresponsive-reload');
+      window.webContents.forcefullyCrashRenderer();
+    });
   });
 }
 
@@ -3087,6 +3075,7 @@ function createLocalBrowserHost(
     publishRemoteTabs: (tabs) => hostRole.host.publishRemoteTabs(tabs),
     // The streamed page's document and geometry reach the core as `host/browser/page`.
     onStreamedPageChanged: (sessionId) => hostRole.host.streamedPageChanged(sessionId),
+    onTakeoverChanged: (sessionId, takeover) => takeovers.pageChanged(sessionId, takeover),
     publishRemoteImportProgress: async (progress) => {
       await localService.invokeDesktopOperation('browserRemoteImportProgress', [progress]);
     },
@@ -3112,10 +3101,11 @@ function attachLocalWindowLifecycle(
   target: LocalWindowTarget,
   stopScreenSessions: () => void
 ): void {
-  // Taskbar attention: flash/bounce when the active turn finishes while this
-  // window is unfocused; focusing it clears the signal.
+  // Taskbar attention: flash/bounce when a turn this window has open finishes while
+  // it is unfocused; focusing it clears the signal.
   turnAttention = createTurnAttention({
     isFocused: () => !window.isDestroyed() && window.isFocused(),
+    shows: (sessionId) => windowHasSessionOpen(window, sessionId),
     allows: (sessionId) => allowsTaskbarFlash(pcNotificationView(), notificationConversation(sessionId), Date.now()),
     flashFrame: (flag) => {
       if (!window.isDestroyed()) window.flashFrame(flag);
@@ -3131,6 +3121,8 @@ function attachLocalWindowLifecycle(
   window.on('focus', () => {
     turnAttention?.onFocus();
   });
+  // A renderer that starts over is told of the sign-ins still open.
+  window.webContents.on('did-finish-load', () => takeovers.retell());
   window.on('close', (event) => {
     backgroundWindow.onClose(event, () => window.hide());
   });
@@ -3145,8 +3137,6 @@ function attachLocalWindowLifecycle(
     // dispose is idempotent, so a later quit-time dispose is a no-op.
     const windowBrowserHost = target.host;
     if (windowBrowserHost && browserHost === windowBrowserHost) browserHost = null;
-    // The partition's guards go with the host: a sign-in popup on that partition must not outlive them.
-    browserLoginStart.current()?.closeWindows();
     const disposeWindowHost = windowBrowserHost
       ? windowBrowserHost.dispose()
       : target.creating
@@ -3375,7 +3365,7 @@ async function createWindow(connection: DesktopConnection): Promise<void> {
     window.webContents.forcefullyCrashRenderer();
   };
   interfaceReloads.set(window, reloadInterface);
-  installRendererHangPrompt(window, reloadInterface);
+  installRendererHangRecovery(window);
   // The title bar's reload, from this window's own page only.
   const onReloadRequest = (event: Electron.IpcMainEvent): void => {
     if (window.isDestroyed() || event.sender !== window.webContents) return;
@@ -3488,7 +3478,7 @@ function installWindowIpc(
     ...(windowBrowserHost
       ? {
           browserHost: windowBrowserHost,
-          browserLogin: browserLoginProxy,
+          browserTakeovers: takeovers,
           decideBrowserApproval: async (sender, id, decision, reason) => {
             const mod = await loadBrowserSubsystem();
             mod.decideBrowserApproval(sender, id, decision, reason);
@@ -3633,12 +3623,13 @@ function startDesktopDiagnostics(appReadyAt: number): void {
 }
 
 /** Keep-awake, taskbar attention and the turn notifier feed on
- *  the session state, roster and agent pool lanes. */
+ *  the core's session rows, roster and background jobs. */
 function subscribeSessionLanes(): void {
-  // Keep-awake + taskbar attention feed on the same session state lane.
-  unsubscribeAwake = localService.subscribe((snapshot) => {
-    awakeService.onSnapshot(snapshot);
-    turnAttention?.onSnapshot(snapshot);
+  unsubscribeCoreWork = observeCoreWork({
+    connection: localProtocol,
+    subscribeSessions: (listener) => localService.subscribeSessions(listener),
+    holdUntil: (until) => awakeService.holdUntil(until),
+    turnEnded: (sessionId) => turnAttention?.onTurnEnd(sessionId),
   });
   // Every session's roster, not just the active pane:
   // the final-answer rule needs background work as well as turn state.
@@ -3835,10 +3826,8 @@ app.on('before-quit', (event) => {
   // Every quit entry (menu, tray, Cmd+Q, last window) quits without asking;
   // the flag lets a window hidden to the tray close for real.
   quitApproved = true;
-  if (quitRequestTimer) {
-    clearInterval(quitRequestTimer);
-    quitRequestTimer = null;
-  }
+  stopQuitRequestWatch?.();
+  stopQuitRequestWatch = null;
   // The handler outlives a quitting main process; its normal exit is not a loss.
   stopCrashHandlerWatch?.();
   stopCrashHandlerWatch = null;

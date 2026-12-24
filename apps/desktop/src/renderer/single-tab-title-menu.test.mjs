@@ -65,7 +65,9 @@ async function mount(t, tab = releaseTab, withDraftRename = false) {
           onFavoriteSession: async (id, favorite) => {
             calls.favorites.push([id, favorite]);
           },
-          ...(withDraftRename ? { onRenameDraft: (key, title) => calls.draftRenames.push([key, title]) } : {}),
+          ...(withDraftRename
+            ? { onRenameDraft: (draft, title) => calls.draftRenames.push([draft.draftId, title]) }
+            : {}),
         })
       )
     );
@@ -204,16 +206,16 @@ test('single tab: a New task draft’s title names the draft in place, with no m
   assert.ok(field, 'the title turns into a field');
   assert.equal(field.value, 'New task');
   assert.equal(document.activeElement, field);
-  await typeAndPress(field, 'Release plan', 'Enter');
-  assert.deepEqual(calls.draftRenames, [['new:d1', 'Release plan']]);
+  await typeAndPress(field, ' Release plan ', 'Enter');
+  assert.deepEqual(calls.draftRenames, [['d1', 'Release plan']]);
   assert.equal(document.activeElement, title(), 'focus returns to the title');
 
-  // The app hands the named draft back under its title; it stays editable.
+  // The app hands the named draft back under its name; emptying it drops the name.
   await render({ ...draft, title: 'Release plan' });
   assert.equal(title().textContent, 'Release plan');
   await act(async () => title().click());
   await typeAndPress(host.querySelector('.workspace-tab-compact-title-input'), '', 'Enter');
-  assert.deepEqual(calls.draftRenames.at(-1), ['new:d1', ''], 'an emptied name drops the draft’s title');
+  assert.deepEqual(calls.draftRenames.at(-1), ['d1', '']);
 
   await act(async () => title().click());
   await typeAndPress(host.querySelector('.workspace-tab-compact-title-input'), 'Discarded', 'Escape');

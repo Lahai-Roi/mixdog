@@ -1,15 +1,7 @@
 import { useSyncExternalStore } from 'react';
 import { nativeAppInfo } from '../shared/native-app';
 import { remoteWindowInfo } from '../shared/remote-window';
-import {
-  isIosDevice,
-  isPhoneDevice,
-  isTouchDevice,
-  readSurfaceProbe,
-  SURFACE_TABLET_PHONE_MAX_WIDTH,
-  UNFOLDED_FOLDABLE_VIEWPORT_QUERY,
-  usesPhoneLayout,
-} from '../shared/surface-class';
+import { isIosDevice, isPhoneScreen, isTouchDevice, readSurfaceProbe, usesPhoneLayout } from '../shared/surface-class';
 import { isRemoteBrowserRenderer } from './remote-ui-projection';
 export { isMobileBudgetSurface } from './mobile-budget-surface';
 
@@ -52,47 +44,14 @@ export function usePhoneSurfaceMarked(): boolean {
   return useSyncExternalStore(subscribePhoneMarker, isPhoneSurfaceMarked, () => false);
 }
 
-// Tracks the unfolded layout width of windows carrying a stale Android `Mobile` UA,
-// so opening the soft keyboard on the unfolded inner screen (which shrinks viewport
-// height while keeping width unchanged) never flips back to phone layout, while
-// folding directly to either portrait (~412px) or landscape (~915px) cover screen
-// changes width and immediately clears the latch.
-const unfoldedAndroidWindowWidthLatch = new WeakMap<Window, number>();
-const UNFOLDED_WIDTH_DRIFT_TOLERANCE = 4;
-
-function isAndroidMobileUa(userAgent: string): boolean {
-  return /Android/iu.test(userAgent) && /Mobile/iu.test(userAgent);
-}
-
 /** Phone layout predicate (layout only; see `isRemoteHostRenderer` for the host role). */
 export function isMobileRemoteSurface(): boolean {
   return inRemoteBrowser(() => {
     const probe = readSurfaceProbe(navigator, window);
-    if (isAndroidMobileUa(probe.userAgent)) {
-      if (probe.unfoldedFoldableViewport) {
-        const width = surfaceViewportWidth();
-        if (probe.unfoldedViewportMatch && width >= SURFACE_TABLET_PHONE_MAX_WIDTH) {
-          unfoldedAndroidWindowWidthLatch.set(window, width);
-        } else if (width > 0 && width < SURFACE_TABLET_PHONE_MAX_WIDTH) {
-          unfoldedAndroidWindowWidthLatch.delete(window);
-        }
-        return usesPhoneLayout(probe, width);
-      }
-      const latchedWidth = unfoldedAndroidWindowWidthLatch.get(window);
-      if (latchedWidth !== undefined) {
-        const width = surfaceViewportWidth();
-        if (
-          width >= SURFACE_TABLET_PHONE_MAX_WIDTH &&
-          Math.abs(width - latchedWidth) <= UNFOLDED_WIDTH_DRIFT_TOLERANCE
-        ) {
-          return usesPhoneLayout({ ...probe, unfoldedFoldableViewport: true }, width);
-        }
-        if (width > 0) unfoldedAndroidWindowWidthLatch.delete(window);
-      }
-    }
-    return isPhoneDevice(probe) || usesPhoneLayout(probe, surfaceViewportWidth());
+    return isPhoneScreen(probe) || usesPhoneLayout(probe, surfaceViewportWidth());
   });
 }
+
 /** Device class, independent of layout width: phones, tablets and other
  *  coarse-touch devices. Install/entry gates and the service worker key on
  *  this; the phone LAYOUT keys on `isMobileRemoteSurface` (width-based), so a
@@ -101,29 +60,14 @@ export function isMobileDeviceSurface(): boolean {
   return inRemoteBrowser(() => isTouchDevice(readSurfaceProbe(navigator, window)));
 }
 
-function subscribeFoldableViewportMedia(listener: () => void): () => void {
-  try {
-    const media = window.matchMedia?.(UNFOLDED_FOLDABLE_VIEWPORT_QUERY);
-    if (media && typeof media.addEventListener === 'function') {
-      media.addEventListener('change', listener);
-      return () => media.removeEventListener?.('change', listener);
-    }
-  } catch {
-    /* matchMedia unsupported in synthetic environments */
-  }
-  return () => {};
-}
-
 /** Subscribe to anything that can flip the phone/tablet layout at runtime. */
 export function subscribeMobileSurface(listener: () => void): () => void {
   const visual = window.visualViewport;
-  const unsubMedia = subscribeFoldableViewportMedia(listener);
   window.addEventListener('resize', listener);
   window.addEventListener('orientationchange', listener);
   window.addEventListener('pageshow', listener);
   visual?.addEventListener('resize', listener);
   return () => {
-    unsubMedia();
     window.removeEventListener('resize', listener);
     window.removeEventListener('orientationchange', listener);
     window.removeEventListener('pageshow', listener);
@@ -223,13 +167,11 @@ export function installMobileSurfaceMarker(): () => void {
   };
   apply();
   const visual = window.visualViewport;
-  const unsubMedia = subscribeFoldableViewportMedia(sync);
   window.addEventListener('resize', sync);
   window.addEventListener('orientationchange', sync);
   window.addEventListener('pageshow', sync);
   visual?.addEventListener('resize', sync);
   return () => {
-    unsubMedia();
     if (frame !== 0) window.cancelAnimationFrame?.(frame);
     frame = 0;
     window.removeEventListener('resize', sync);

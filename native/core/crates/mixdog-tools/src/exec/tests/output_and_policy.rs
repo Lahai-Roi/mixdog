@@ -78,6 +78,19 @@ async fn a_foreground_only_shell_rejects_background_options_before_starting() {
     assert!(rig.processes.seen.lock().unwrap().is_empty());
 }
 
+/// Every job that goes to the background names itself to the task-report chain, started there or moved there at the end of
+/// its hold; a command that ended within its call names nothing.
+#[tokio::test(start_paused = true)]
+async fn every_backgrounded_job_and_no_foreground_run_carries_the_report_meta() {
+    let rig = rig();
+    let started = rig.shell.call(&ctx(&rig, "b1"), serde_json::json!({"command": "sleep 100", "background": true})).await.unwrap();
+    assert_eq!(started.meta, Some(serde_json::json!({"code": "shell-report", "executionId": "task-b1"})));
+    let promoted = rig.shell.call(&ctx(&rig, "p1"), serde_json::json!({"command": "run-limited", "timeout_ms": 4000, "wait_ms": 1000})).await.unwrap();
+    assert_eq!(promoted.meta, Some(serde_json::json!({"code": "shell-report", "executionId": "task-p1"})));
+    let foreground = rig.shell.call(&ctx(&rig, "f1"), serde_json::json!({"command": "echo hi"})).await.unwrap();
+    assert_eq!(foreground.meta.as_ref().and_then(|meta| meta.get("code")), None, "{:?}", foreground.meta);
+}
+
 #[tokio::test]
 async fn held_command_moves_to_background_and_task_cancels_it() {
     let rig = rig();

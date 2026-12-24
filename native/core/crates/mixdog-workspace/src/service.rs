@@ -944,6 +944,7 @@ pub struct WorkspaceService {
     transfers: Arc<Transfers>,
     /// The text reads answered a window at a time, each held as the one read of its file ([`crate::readwindow`]).
     read_windows: crate::readwindow::ReadWindows,
+    page_turns: crate::visualize_pane::PageTurns,
     watcher: Arc<FolderWatcher>,
     router: Arc<Router>,
     next_watch_id: AtomicU64,
@@ -2339,6 +2340,7 @@ impl WorkspaceService {
             paths: path_claims(),
             transfers,
             read_windows: crate::readwindow::ReadWindows::default(),
+            page_turns: crate::visualize_pane::PageTurns::new(deps.lanes.interactive),
             watcher,
             router,
             next_watch_id: AtomicU64::new(1),
@@ -2824,6 +2826,30 @@ impl WorkspaceService {
         let length =
             if (1..=crate::preview::RANGE_MAX).contains(&length) { length } else { return Err(self.map_error(req, WsError::invalid("length is invalid."))) };
         run_fallible(self.lanes.interactive, &req.ctx.cancel, move || crate::visualize_pane::range(&scope, &rel, offset, length))
+            .await
+            .map_err(|error| self.map_error(req, error))
+    }
+
+    /// A paired phone's read of an HTML pane with its page (`visualize_pane::page`).
+    pub async fn visualize_pane_page(
+        &self,
+        req: &CoreRequest,
+        scope: crate::visualize_pane::PaneScope,
+        index: usize,
+        ask: crate::visualize_pane::PageAsk,
+    ) -> Result<Value, CoreError> {
+        self.page_turns.run(&req.ctx.cancel, ask, move |ask| crate::visualize_pane::page(&scope, index, ask)).await.map_err(|error| self.map_error(req, error))
+    }
+
+    /// A paired phone's read of many of a page's files at once (`visualize_pane::assets`).
+    pub async fn visualize_pane_assets(
+        &self,
+        req: &CoreRequest,
+        scope: crate::visualize_pane::PaneScope,
+        asks: Vec<crate::visualize_pane::AssetAsk>,
+        room: u64,
+    ) -> Result<Value, CoreError> {
+        run_fallible(self.lanes.interactive, &req.ctx.cancel, move || Ok(crate::visualize_pane::assets(&scope, &asks, room)))
             .await
             .map_err(|error| self.map_error(req, error))
     }

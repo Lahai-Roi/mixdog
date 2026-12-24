@@ -20,13 +20,19 @@ import {
   createRemoteTransportMediaClient,
   type RemoteTransportMediaClient,
 } from '../../desktop/src/renderer/remote-transport-media-client.ts';
-import { FRAME_NOT_SENT_MESSAGE, remoteTransportWithBase64 } from '../../desktop/src/shared/remote-transport.ts';
+import { SILENT_CALL_PROBE_MS } from '../../desktop/src/renderer/remote-shim-call-watch.ts';
+import {
+  FRAME_NOT_SENT_MESSAGE,
+  REMOTE_TRANSPORT_CHUNK_BYTES,
+  remoteTransportWithBase64,
+} from '../../desktop/src/shared/remote-transport.ts';
 import {
   CLOSE_DESKTOP_OFFLINE,
   DEVICE_KEY_REQUIRED_CLOSE,
   DEVICE_KEY_UNAVAILABLE,
   DEVICE_KEY_WITHHELD,
   deviceKeysOn,
+  isVersionRefusedClose,
   terminalOfClose,
 } from './phone-status.ts';
 import type { RelayConnectorDeps, RelaySocket } from './relay-connector.ts';
@@ -104,6 +110,8 @@ export const closeCategory = (reason: string): string =>
 const KEEPALIVE_TICK_MS = 5_000;
 const SILENCE_BEFORE_PING_MS = 25_000;
 const PONG_DEADLINE_MS = 10_000;
+/** The longest silence any leg is allowed: what the keepalive allows one. */
+const MAX_ALLOWANCE_MS = SILENCE_BEFORE_PING_MS + PONG_DEADLINE_MS;
 /** A foreground wake probes at once; frames still arriving this long after the probe prove a live leg, earlier ones may be a frozen page's backlog. */
 const WAKE_PROBE_MS = 2_500;
 export const WAKE_TRAFFIC_PROOF_MS = 1_000;
@@ -194,6 +202,13 @@ export class RelaySession {
   private pingSentMono: number;
   private awaitingPong = false;
   private wakeTimer: ReturnType<typeof setTimeout> | undefined;
+  /** The watch on a leg a call waits on, in front: the moment its silence counts from, and the next look (none while a probe is out). */
+  private silence: { readonly from: number; readonly timer: ReturnType<typeof setTimeout> | undefined } | undefined;
+  /** Legs given up as silent since the line last proved itself (`allowance`). */
+  private silentLegs = 0;
+  /** A leg went quiet for longer than normal under a waiting call and then delivered: the line is slow, until a full frame crosses it in
+   *  normal time. */
+  private slow = false;
   private deadline: ReturnType<typeof setTimeout> | undefined;
   private inbound: Promise<void> = Promise.resolve();
   private outbound: Promise<void> = Promise.resolve();
@@ -241,16 +256,10 @@ export class RelaySession {
     this.writer = {
       send: (text, claim) => this.send(JSON.parse(text) as Frame, claim),
       // A Uint8Array field goes raw on a binary-record session, as standard base64 on any other.
-      sendValue: (frame, claim) => this.send(frame, claim),
+      sendValue: (frame, claim, wire) => this.send(frame, claim, wire),
+      link: () => this.peer?.link(),
       close: (code, reason) => this.fail(code, reason),
-      // The receive work already accepted: this session's own chain, then the transport peer's (authentication, assembly).
-      settled: async () => {
-        for (let chain = this.inbound; ; chain = this.inbound) {
-          await chain.catch(() => undefined);
-          await this.peer?.settled().catch(() => undefined);
-          if (chain === this.inbound) return;
-        }
-      },
+      settled: () => this.settled(),
     };
     // A socket silent for a while is probed; one whose probe stays unanswered is half dead and is recycled.
     this.keepalive = setInterval(() => this.keepaliveTick(), KEEPALIVE_TICK_MS);
@@ -277,12 +286,40 @@ export class RelaySession {
   /** One frame of the socket that carries the session, handled in arrival order. */
   private received(data: unknown): void {
     const wakeGeneration = this.wakeGeneration;
+    const before = this.lastTrafficMono;
     this.lastTrafficAt = Date.now();
     this.lastTrafficMono = this.now();
     this.lastTrafficGeneration = wakeGeneration;
+    this.awaitingPong = false;
+    this.gauge(before, typeof data === 'string' ? 0 : (data as ArrayBuffer).byteLength);
     this.inbound = this.inbound
       .then(() => (this.finished ? undefined : this.handle(data, wakeGeneration)))
       .catch(() => this.fail(CLOSE_PROTOCOL_ERROR, 'frame failed', true));
+  }
+
+  /** What the frame that just came, `before` being when the one ahead of it did, says of the line's speed. */
+  private gauge(before: number, bytes: number): void {
+    if (this.silence && this.lastTrafficMono - Math.max(before, this.silence.from) > SILENT_CALL_PROBE_MS) {
+      this.slow = true;
+    } else if (bytes >= REMOTE_TRANSPORT_CHUNK_BYTES && this.lastTrafficMono - before <= SILENT_CALL_PROBE_MS) {
+      this.slow = false;
+      if (this.silentLegs === 0) return;
+      this.silentLegs = 0;
+      this.watchSilence();
+    }
+  }
+
+  /** The receive work already accepted is done: this session's own chain, then the transport peer's (authentication, assembly). */
+  private async settled(): Promise<void> {
+    for (let chain = this.inbound; ; chain = this.inbound) {
+      await chain.catch(() => undefined);
+      await this.peer?.settled().catch(() => undefined);
+      if (chain === this.inbound) return;
+    }
+  }
+
+  private visible(): boolean {
+    return this.deps.visible?.() ?? true;
   }
 
   private endsWith(ws: RelaySocket): void {
@@ -299,6 +336,11 @@ export class RelaySession {
       if (keyRequired && this.keyUnavailable) {
         this.keyEnd = 'unavailable';
         this.finish(CLOSE_PROTOCOL_ERROR, DEVICE_KEY_UNAVAILABLE, true);
+        return;
+      }
+      // No leg resumes a session the PC refused this page's version on; the refusal, if it came, is handled before the close.
+      if (isVersionRefusedClose(event.code, event.reason)) {
+        void this.settled().then(() => this.finish(event.code, event.reason, true));
         return;
       }
       // The network or the relay ended a leg the PC keeps the session of: the next leg resumes it.
@@ -326,6 +368,7 @@ export class RelaySession {
     this.kept = true;
     this.deps.kept?.();
     this.clearWakeTimer();
+    this.unwatch();
     this.awaitingPong = false;
     this.unproven = false;
     const ws = this.ws;
@@ -340,7 +383,7 @@ export class RelaySession {
    *  session is kept. */
   resumeKept(): boolean {
     if (!this.kept || this.finished) return false;
-    if (this.resuming || !(this.deps.visible?.() ?? true)) return true;
+    if (this.resuming || !this.visible()) return true;
     let ws: RelaySocket;
     try {
       ws = this.deps.createSocket(this.url);
@@ -423,6 +466,9 @@ export class RelaySession {
     this.pingSentMono = this.lastTrafficMono;
     this.endsWith(attempt.ws);
     this.peer?.resumeRelay();
+    this.watchSilence();
+    // The PC's proof of the session on this leg is fresh word from it.
+    this.sink.progress?.();
     this.deps.resumed?.();
   }
 
@@ -464,10 +510,17 @@ export class RelaySession {
     this.unproven = true;
     this.wakeGeneration += 1;
     this.clearWakeTimer();
+    this.unwatch();
+    // The page may come back on another network: what this line was like says nothing of that one.
+    this.silentLegs = 0;
+    this.slow = false;
   }
 
-  /** False for a socket that is still opening or handshaking: nothing to prove yet, and a wake must not recycle a healthy first dial. */
-  probe(): boolean {
+  /** False for a socket that is still opening or handshaking: nothing to prove yet, and a wake must not recycle a healthy first dial.
+   *  `proofMs`: how long after the probe a frame must come to prove the leg. A `patient` probe, a waiting call's, gives the leg up on
+   *  the session's one judgement of silence: nothing came for its `allowance`, nor for the pong's own time after the probe. A return
+   *  to the front asks for the pong's time alone: it comes once per return, so a slow line loses no more than that one leg to it. */
+  probe(proofMs = WAKE_TRAFFIC_PROOF_MS, patient = true): boolean {
     if (this.finished || !this.ready || this.kept) return false;
     if (this.wakeTimer !== undefined) return true;
     this.unproven = true;
@@ -475,21 +528,70 @@ export class RelaySession {
     const wakeGeneration = this.wakeGeneration;
     const sentAt = this.now();
     this.pingSentMono = sentAt;
-    this.awaitingPong = true;
     this.sendPing();
-    this.wakeTimer = setTimeout(() => {
+    const judge = (): void => {
       this.wakeTimer = undefined;
       if (this.wakeGeneration !== wakeGeneration) return;
       // A leg still delivering a backlog queues the pong behind it.
-      if (this.lastTrafficGeneration === wakeGeneration && this.lastTrafficMono - sentAt >= WAKE_TRAFFIC_PROOF_MS) {
+      if (this.lastTrafficGeneration === wakeGeneration && this.lastTrafficMono - sentAt >= proofMs) {
         this.proven();
         return;
       }
-      this.awaitingPong = false;
-      this.deps.unresponsive?.();
-      this.recycle(CLOSE_NORMAL, 'wake probe unanswered');
-    }, WAKE_PROBE_MS);
+      const left = patient ? this.lastTrafficMono + this.allowance() + WAKE_PROBE_MS - this.now() : 0;
+      if (left > 0) this.wakeTimer = setTimeout(judge, left);
+      else this.giveUpLeg('wake probe unanswered', patient);
+    };
+    this.wakeTimer = setTimeout(judge, WAKE_PROBE_MS);
     return true;
+  }
+
+  /** How long a leg of this session may deliver nothing before it is asked whether it lives. Each leg given up as silent doubles it, up to
+   *  the keepalive's bound: a line whose single frames take longer than one allowance gets them within the next. It is normal again once
+   *  the line proved itself: a full frame crossed in normal time (`gauge`), or everything asked was answered on a line never seen slow
+   *  (`deliver`), so that the legs given up were dead ones. */
+  private allowance(): number {
+    return Math.min(SILENT_CALL_PROBE_MS * 2 ** this.silentLegs, MAX_ALLOWANCE_MS);
+  }
+
+  /** `silent`: it stayed silent for its whole allowance, which the next leg is given more of. */
+  private giveUpLeg(reason: string, silent = true): void {
+    if (silent) this.silentLegs += 1;
+    this.deps.unresponsive?.();
+    this.recycle(CLOSE_NORMAL, reason);
+  }
+
+  /** While a call waits in front, a leg silent for its allowance is probed, whatever arrived since the call left. Only a resumable
+   *  session's: the PC pings its relay leg every 2 s, so silence means the leg is gone or one frame takes that long to cross, and giving
+   *  a leg up costs no more than a redial. */
+  private watchSilence(): void {
+    const watched = this.silence;
+    this.unwatch();
+    if (this.inflight.size === 0 || !this.resumable() || this.suspending || !this.visible()) return;
+    const now = this.now();
+    const allowed = this.allowance();
+    const from = watched?.from ?? (now - this.lastTrafficMono < allowed ? this.lastTrafficMono : now);
+    const due = Math.max(this.lastTrafficMono, from) + allowed;
+    const look = (): void => {
+      // A direct path in use answers the calls and has its own watch: the relay's silence counts from here.
+      if (!this.onRelay()) this.unwatch();
+      else if (this.now() - Math.max(this.lastTrafficMono, from) >= allowed) {
+        this.probe(0);
+        return;
+      }
+      this.watchSilence();
+    };
+    // A probe's own verdict starts the next look.
+    const timer = this.wakeTimer === undefined ? setTimeout(look, Math.max(0, due - now)) : undefined;
+    this.silence = { from, timer };
+  }
+
+  private onRelay(): boolean {
+    return this.peer?.diagnostics().path === 'relay';
+  }
+
+  private unwatch(): void {
+    clearTimeout(this.silence?.timer);
+    this.silence = undefined;
   }
 
   restartIfStale(force: boolean): boolean {
@@ -551,6 +653,7 @@ export class RelaySession {
     this.quiet = true;
     this.wakeGeneration += 1;
     this.clearWakeTimer();
+    this.unwatch();
     if (this.kept) {
       this.giveUpDial();
       return;
@@ -594,6 +697,7 @@ export class RelaySession {
     clearTimeout(this.deadline);
     this.deadline = undefined;
     this.clearWakeTimer();
+    this.unwatch();
     clearInterval(this.keepalive);
     if (this.state.current === this) this.state.current = null;
   }
@@ -702,17 +806,14 @@ export class RelaySession {
   }
 
   private keepaliveTick(): void {
-    if (this.finished || this.kept || !(this.deps.visible?.() ?? true)) {
+    // A probe that is out judges the leg itself.
+    if (this.finished || this.kept || this.wakeTimer !== undefined || !this.visible()) {
       this.awaitingPong = false;
       return;
     }
     const now = this.now();
     if (this.awaitingPong) {
-      if (now - this.pingSentMono >= PONG_DEADLINE_MS) {
-        this.awaitingPong = false;
-        this.deps.unresponsive?.();
-        this.recycle(CLOSE_NORMAL, 'keepalive timed out');
-      }
+      if (now - this.pingSentMono >= PONG_DEADLINE_MS) this.giveUpLeg('keepalive timed out');
       return;
     }
     if (now - Math.max(this.lastTrafficMono, this.pingSentMono) >= SILENCE_BEFORE_PING_MS) {
@@ -722,9 +823,10 @@ export class RelaySession {
     }
   }
 
-  /** The leg answered a wake probe: it is live again. */
+  /** The leg answered a probe: it is live. Traffic proves it too, whose pong may still be queued behind more of it. */
   private proven(): void {
     this.unproven = false;
+    this.watchSilence();
     this.deps.probeAnswered?.();
   }
 
@@ -732,7 +834,6 @@ export class RelaySession {
 
   /** The relay's own cleartext words: a pong answers a probe, `resync: desktop-gone` says the desktop leg left. */
   private clearWord(word: Record<string, unknown>, wakeGeneration: number): boolean {
-    if (wakeGeneration === this.wakeGeneration) this.awaitingPong = false;
     if ('pong' in word) {
       if (this.wakeTimer !== undefined && wakeGeneration === this.wakeGeneration) {
         this.clearWakeTimer();
@@ -774,7 +875,10 @@ export class RelaySession {
     }
     if (!this.channel) throw new Error('relay data before the encryption handshake');
     if (this.peer) throw new Error('relay sent a plain frame on a transport session');
-    this.deliver(await this.channel.decryptJson(sealed));
+    this.deliver(
+      await this.channel.decryptJson(sealed),
+      typeof data === 'string' ? data.length : (data as ArrayBuffer).byteLength
+    );
   }
 
   private async answerChallenge(challenge: RelayE2EEChallenge): Promise<void> {
@@ -836,8 +940,8 @@ export class RelaySession {
       sessionId,
       relay: { send: (bytes) => this.ws.send(bytes), bufferedAmount: () => this.ws.bufferedAmount },
       // The media lane's windows travel on this stream (`transport-media`); everything else is the client's.
-      deliver: (message) => {
-        if (!this.media?.receive(message)) this.deliver(message);
+      deliver: (message, bytes) => {
+        if (!this.media?.receive(message)) this.deliver(message, bytes);
       },
       deliverMedia: (id, frame) => this.media?.receiveFrame(id, frame),
       // Each newly authenticated record of a message still arriving is the core's progress (the peer reports it once, before
@@ -860,7 +964,7 @@ export class RelaySession {
   }
 
   /** One authenticated application message, whichever lane carried it. */
-  private deliver(message: unknown): void {
+  private deliver(message: unknown, bytes?: number): void {
     if (this.finished) return;
     if (!this.ready) {
       this.confirmReady(message);
@@ -868,8 +972,12 @@ export class RelaySession {
     }
     const answered = message as { id?: unknown; method?: unknown } | null;
     if (answered && answered.id !== undefined && answered.method === undefined) this.inflight.delete(answered.id);
+    if (this.inflight.size === 0 && this.silence) {
+      if (!this.slow && this.onRelay()) this.silentLegs = 0;
+      this.unwatch();
+    }
     // The value is already parsed (the channel or the transport did): it is handed over as it is.
-    if (this.sink.message) this.sink.message(message);
+    if (this.sink.message) this.sink.message(message, bytes);
     else this.sink.frame(JSON.stringify(remoteTransportWithBase64(message)));
   }
 
@@ -900,7 +1008,7 @@ export class RelaySession {
     this.wsDeparture.enqueue(typeof data === 'string' ? textEncoder.encode(data).byteLength : data.byteLength);
   }
 
-  private send(request: Frame, claim?: SentClaim): void {
+  private send(request: Frame, claim?: SentClaim, wire?: (bytes: number) => void): void {
     // The call that wrote this request frame handed its own claim down with it; that call alone learns when the frame left.
     // "Left" is local departure: the frame handed to the carrier and the carrier's own buffer empty again (the socket's
     // `bufferedAmount`, or the peer's carrier), never the admission of the frame to a queue and never the core's answer.
@@ -920,10 +1028,14 @@ export class RelaySession {
       .then(async () => {
         const channel = this.channel;
         if (this.finished || !channel) return notLeft?.(new Error(FRAME_NOT_SENT_MESSAGE));
-        if (isRequest) this.inflight.add(request?.id);
+        if (isRequest) {
+          this.inflight.add(request?.id);
+          this.watchSilence();
+        }
         if (this.peer) {
           // Admission resolves here, so later frames keep their order; the departure follows on its own.
-          const { departed } = await this.peer.sendDeparting(request);
+          const { departed, bytes } = await this.peer.sendDeparting(request);
+          wire?.(bytes);
           if (left) departed.then(left, notLeft);
         } else {
           const plain = remoteTransportWithBase64(request);
@@ -931,6 +1043,7 @@ export class RelaySession {
           // The leg may have ended while the frame was sealing: it never reaches the relay, and its call is not told it left.
           if (this.finished) return notLeft?.(new Error(FRAME_NOT_SENT_MESSAGE));
           this.sendPlain(sealed);
+          wire?.(sealed.length);
           if (left) this.wsDeparture.since(this.wsDeparture.position()).then(left, notLeft);
         }
       })

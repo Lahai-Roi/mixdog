@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { JSDOM } from 'jsdom';
@@ -7,8 +9,22 @@ import { buildSync } from 'esbuild';
 import { fileURLToPath } from 'node:url';
 import { SUPPORTED_UI_LANGUAGES, UI_LANGUAGE_STORAGE_KEY } from '../shared/ui-language';
 import { generatedCatalogs } from '../../scripts/i18n/native-catalogs.mjs';
+import { appMetaElement, stampAppMeta } from '../../scripts/app-meta.mjs';
 
 const source = readFileSync(new URL('./public/boot.js', import.meta.url), 'utf8');
+const PAGE = '<!doctype html><html><body><div id="root"></div></body></html>';
+
+/** The page as the build ships it: the renderer build's own stamp fills in the version and changelogs. */
+function stampedPage() {
+  const dir = mkdtempSync(join(tmpdir(), 'mixdog-boot-page-'));
+  try {
+    writeFileSync(join(dir, 'index.html'), PAGE.replace('<body>', `<head>${appMetaElement({})}</head><body>`));
+    stampAppMeta(dir);
+    return readFileSync(join(dir, 'index.html'), 'utf8');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
 
 test('inlined recovery catalogs cannot break out of their script element', async () => {
   const payload = '</script><script>window.translationInjected = true</script>';
@@ -35,8 +51,8 @@ test('inlined recovery catalogs cannot break out of their script element', async
   }
 });
 
-function harness(installed = false, { language, systemLanguages, url = 'https://mixdog.test/' } = {}) {
-  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
+function harness(installed = false, { language, systemLanguages, url = 'https://mixdog.test/', page = PAGE } = {}) {
+  const dom = new JSDOM(page, {
     runScripts: 'outside-only',
     url,
   });
@@ -172,6 +188,35 @@ test('errors raised after the app has started are not collected for the start-up
   }
 });
 
+test('a file that fails to load reloads the page only when that takes no unsent input with it', async () => {
+  const h = harness();
+  try {
+    h.document.getElementById('root').append(h.document.createElement('main'));
+    await Promise.resolve();
+    let recoveries = 0;
+    h.dom.window.caches = {
+      delete: () => {
+        recoveries += 1;
+        return new Promise(() => undefined);
+      },
+    };
+    let unsent = true;
+    h.dom.window.mixdogHasUnsentInput = () => unsent;
+    const link = h.document.createElement('link');
+    link.href = 'https://mixdog.test/assets/gone.js';
+    h.document.head.append(link);
+    const fail = () => link.dispatchEvent(new h.dom.window.Event('error'));
+    fail();
+    assert.equal(recoveries, 0);
+    assert.equal(h.pending(400), 0, 'nor does the start-up dialog cover it');
+    unsent = false;
+    fail();
+    assert.equal(recoveries, 1, 'the next failure recovers as before');
+  } finally {
+    h.dom.window.close();
+  }
+});
+
 test('installed iOS keeps the first-paint gate until the thirty-second fallback', () => {
   const h = harness(true);
   try {
@@ -263,10 +308,11 @@ test('the real pre-React pairing screen uses early catalogs and treats translati
     write: false,
     logLevel: 'silent',
   }).outputFiles[0].text;
+  const page = stampedPage();
   for (const { value: language } of SUPPORTED_UI_LANGUAGES) {
     const catalog =
       language === 'en' ? {} : JSON.parse(readFileSync(new URL(`./locales/${language}.json`, import.meta.url)));
-    const h = harness(false, { language, url: 'https://mixdog.test/d/abcdef0123456789/' });
+    const h = harness(false, { language, url: 'https://mixdog.test/d/abcdef0123456789/', page });
     try {
       h.dom.window.TextEncoder = TextEncoder;
       h.dom.window.TextDecoder = TextDecoder;
@@ -282,7 +328,7 @@ test('the real pre-React pairing screen uses early catalogs and treats translati
       h.dom.window.close();
     }
   }
-  const h = harness(false, { url: 'https://mixdog.test/d/abcdef0123456789/' });
+  const h = harness(false, { url: 'https://mixdog.test/d/abcdef0123456789/', page });
   try {
     h.dom.window.bootT = () => '<img src=x onerror="throw 1">';
     Object.defineProperty(h.dom.window, 'crypto', { value: globalThis.crypto });

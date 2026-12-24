@@ -67,6 +67,7 @@ use super::seams::check_turn_read_cancel;
 use super::seams::turn_read_cancelled;
 use super::transcript::displayed_id;
 use super::transcript::position_of_id;
+use super::transcript::transcript_rows::texts_unshown;
 use super::view::meta;
 
 pub(super) const HISTORY_POSITION: &str = "historyPosition";
@@ -206,6 +207,8 @@ pub(super) struct Window {
     pub named: u64,
     /// The record id of each entry of `units`, in their order.
     pub iids: Vec<String>,
+    /// The streamed texts the record of each entry of `units` took that it shows no row of ([`texts_unshown`]).
+    pub texts: Vec<Vec<ItemId>>,
     /// The compaction boundaries of a page of occurrences, oldest first ([`PageRows::boundaries`](super::seams::PageRows)).
     pub boundaries: Vec<super::seams::PageBoundary>,
     /// The oldest and newest stored records in this window (including records that emitted no shown rows).
@@ -300,6 +303,8 @@ pub(crate) struct WireTranscriptUnit<'a> {
     items: SharedItems<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ordinal: Option<u64>,
+    #[serde(skip_serializing_if = "<[ItemId]>::is_empty")]
+    texts: &'a [ItemId],
 }
 
 /// One stored record as the positioned projection holds it: its rows as a page shows them (the archived mark and the
@@ -309,6 +314,8 @@ pub(crate) struct StoredUnit {
     pub ordinal: u64,
     pub position: Arc<str>,
     pub items: Vec<Arc<ThreadItem>>,
+    /// The streamed texts the record took that `items` shows no row of ([`texts_unshown`]).
+    pub texts: Vec<ItemId>,
     /// The unit's encoded length.
     pub bytes: usize,
 }
@@ -325,11 +332,20 @@ impl StoredUnit {
     }
 
     pub(crate) fn unmeasured(ordinal: u64, position: impl Into<Arc<str>>, items: Vec<Arc<ThreadItem>>) -> Self {
-        Self { ordinal, position: position.into(), items, bytes: 0 }
+        Self { ordinal, position: position.into(), items, texts: Vec::new(), bytes: 0 }
+    }
+
+    /// The unit of a record that took `texts` and shows no row of them.
+    pub(crate) fn taking(mut self, texts: Vec<ItemId>) -> Self {
+        if !texts.is_empty() {
+            self.texts = texts;
+            self.measure();
+        }
+        self
     }
 
     pub(crate) fn wire(&self) -> WireTranscriptUnit<'_> {
-        WireTranscriptUnit { position: &self.position, items: SharedItems(&self.items), ordinal: Some(self.ordinal) }
+        WireTranscriptUnit { position: &self.position, items: SharedItems(&self.items), ordinal: Some(self.ordinal), texts: &self.texts }
     }
 
     pub(crate) fn to_transcript_unit(&self) -> mixdog_app_protocol::v2::thread::TranscriptUnit {
@@ -337,6 +353,7 @@ impl StoredUnit {
             position: self.position.to_string(),
             items: self.items.iter().map(|item| (**item).clone()).collect(),
             ordinal: Some(self.ordinal),
+            texts: self.texts.clone(),
         }
     }
 
@@ -345,6 +362,7 @@ impl StoredUnit {
             position: self.position.to_string(),
             items: self.items.into_iter().map(Arc::unwrap_or_clone).collect(),
             ordinal: Some(self.ordinal),
+            texts: self.texts,
         }
     }
 
@@ -447,13 +465,13 @@ pub(super) async fn transcript_units(
         // Records and boundaries are one order by ordinal: a boundary stands where its compaction's record does.
         let mut boundaries = read.boundaries.iter().peekable();
         let mut row_slots: Vec<Option<ThreadItem>> = read.rows.into_iter().map(|(item, _)| Some(item)).collect();
-        for ((ordinal, rows), iid) in read.units.iter().zip(&read.iids) {
+        for (((ordinal, rows), iid), texts) in read.units.iter().zip(&read.iids).zip(read.texts) {
             job.check()?;
             while let Some(boundary) = boundaries.next_if(|boundary| boundary.ordinal < *ordinal) {
                 units.push(boundary_unit(boundary));
             }
             let items: Vec<Arc<ThreadItem>> = rows.clone().filter_map(|idx| row_slots[idx].take().map(Arc::new)).collect();
-            units.push(StoredUnit::new(*ordinal, record_position(iid), items));
+            units.push(StoredUnit::new(*ordinal, record_position(iid), items).taking(texts));
         }
         units.extend(boundaries.map(boundary_unit));
         Ok::<_, CoreError>(Units { rev: read.rev, units, reaches_start: read.reaches_start, reaches_end: read.reaches_end })
@@ -545,6 +563,7 @@ async fn page_shown(
         let mut rows: Vec<(ThreadItem, usize)> = Vec::new();
         let mut units = Vec::new();
         let mut iids = Vec::new();
+        let mut texts = Vec::new();
         let mut named_rows = 0..0;
         let mut first_rows = 0..0;
         let mut last_rows = 0..0;
@@ -580,6 +599,7 @@ async fn page_shown(
             if let Some(ordinal) = read.ordinals.get(at).filter(|_| rows.len() > from) {
                 units.push((*ordinal, from..rows.len()));
                 iids.push(record.iid.as_str().to_owned());
+                texts.push(texts_unshown(record, rows[from..].iter().map(|(item, _)| item)));
             }
             if named && at == if back { last } else { 0 } {
                 named_rows = from..rows.len();
@@ -603,6 +623,7 @@ async fn page_shown(
             reaches_end,
             named: read.named,
             iids,
+            texts,
             boundaries,
             oldest_edge,
             newest_edge,
@@ -1296,6 +1317,22 @@ pub(super) fn holds_final_turn(rows: &[Value]) -> bool {
     rows.iter().filter(|row| row.get("kind") == Some(&json!("turndone"))).take(2).count() == 2
 }
 
+/// Header field of who asked for the work of the newest admitted turn, stored with its start:
+/// `{ turnId, requester: "user" | "session" }`.
+pub(super) const TURN_REQUESTER: &str = "turnRequester";
+pub(super) const REQUESTED_BY_USER: &str = "user";
+/// Another session asked for the turn's work and relays its answer itself.
+pub(super) const REQUESTED_BY_SESSION: &str = "session";
+
+/// The stored [`TURN_REQUESTER`] of `fields`: the turn it names, and who asked for that turn's work. A session that
+/// stored none (one older than the field) is the user's.
+pub(super) fn turn_requester(fields: &serde_json::Map<String, Value>) -> (Option<&str>, &'static str) {
+    let stored = fields.get(TURN_REQUESTER);
+    let turn = stored.and_then(|stored| stored.get("turnId")).and_then(Value::as_str);
+    let session = stored.and_then(|stored| stored.get("requester")).and_then(Value::as_str) == Some(REQUESTED_BY_SESSION);
+    (turn, if session { REQUESTED_BY_SESSION } else { REQUESTED_BY_USER })
+}
+
 /// `sessionFinalAnswer(snapshot, startedAt)` over display rows: the answer of the turn that
 /// ended at or after `started_at`, by id; `None` while it is pending (a busy thread, a newer
 /// prompt, a streaming or blank answer). `result` is the newest turn's result as its record
@@ -1806,7 +1843,10 @@ impl DirInner {
         self.open_running(id, items.iter_mut());
         match req.method.as_str() {
             "thread/items/read" => {
-                let shown = self.loaded(id).map(|handle| handle.cell.view.load_full());
+                let shown = match self.loaded(id) {
+                    Some(handle) => Some(handle.current_view().await),
+                    None => None,
+                };
                 let live_shown = shown.as_deref().map_or(&[][..], |view| view.items.as_ref());
                 items_read(id, &items, &stored_ids, live_shown, params(req, "ThreadItemsReadParams")?)
             }
@@ -1830,12 +1870,16 @@ impl DirInner {
             if complete || holds_final_turn(&shown) {
                 // The record's result is the newest ended turn's only when it names that turn.
                 let ended = rows.iter().rev().find_map(|(item, _)| matches!(item, ThreadItem::TurnEnd { .. }).then(|| meta(item).turn_id.clone()).flatten());
-                let kept = self.stored_fields(id, &["lastHandoff", "lastHandoffTurn"]).await.unwrap_or_default();
-                let result = kept
-                    .get("lastHandoff")
-                    .and_then(Value::as_str)
-                    .filter(|_| ended.is_some_and(|turn| kept.get("lastHandoffTurn").and_then(Value::as_str) == Some(turn.as_str())));
-                return Ok(Reply::Value(final_answer(&shown, self.busy(id), p.started_at, result).unwrap_or(Value::Null)));
+                let kept = self.stored_fields(id, &["lastHandoff", "lastHandoffTurn", TURN_REQUESTER]).await.unwrap_or_default();
+                let names_ended = |turn: Option<&str>| ended.as_ref().is_some_and(|ended| turn == Some(ended.as_str()));
+                let result = kept.get("lastHandoff").and_then(Value::as_str).filter(|_| names_ended(kept.get("lastHandoffTurn").and_then(Value::as_str)));
+                let mut answer = final_answer(&shown, self.busy(id), p.started_at, result);
+                // The session that asked for the ended turn's work relays its answer itself (`requester`); the user's names none.
+                let (requested, requester) = turn_requester(&kept);
+                if let Some(answer) = answer.as_mut().filter(|_| requester == REQUESTED_BY_SESSION && names_ended(requested)) {
+                    answer["requester"] = json!(REQUESTED_BY_SESSION);
+                }
+                return Ok(Reply::Value(answer.unwrap_or(Value::Null)));
             }
             want = want.saturating_mul(2);
         }
@@ -2332,13 +2376,16 @@ mod occurrence_tests {
             imported_tool_runs: Vec::new(),
             meta: mixdog_protocol::ItemMeta::default(),
         };
-        let stored = StoredUnit::from_items(7, record_position("m1"), vec![msg]);
-        let owned = stored.to_transcript_unit();
-        let wire_bytes = serde_json::to_vec(&stored.wire()).expect("wire unit serializes");
-        let owned_bytes = serde_json::to_vec(&owned).expect("protocol unit serializes");
-        assert_eq!(wire_bytes, owned_bytes, "WireTranscriptUnit must match TranscriptUnit byte-for-byte");
-        assert_eq!(stored.bytes, owned_bytes.len(), "measured bytes match exact JSON byte length");
-        assert_eq!(stored.bytes, json_bytes(&owned));
-        assert_eq!(stored.into_transcript_unit(), owned, "owned conversion preserves exact TranscriptUnit");
+        for texts in [Vec::new(), vec![ItemId::from("m1-b")]] {
+            let stored = StoredUnit::from_items(7, record_position("m1"), vec![msg.clone()]).taking(texts.clone());
+            let owned = stored.to_transcript_unit();
+            let wire_bytes = serde_json::to_vec(&stored.wire()).expect("wire unit serializes");
+            let owned_bytes = serde_json::to_vec(&owned).expect("protocol unit serializes");
+            assert_eq!(wire_bytes, owned_bytes, "WireTranscriptUnit must match TranscriptUnit byte-for-byte");
+            assert_eq!(stored.bytes, owned_bytes.len(), "measured bytes match exact JSON byte length");
+            assert_eq!(stored.bytes, json_bytes(&owned));
+            assert_eq!(owned.texts, texts);
+            assert_eq!(stored.into_transcript_unit(), owned, "owned conversion preserves exact TranscriptUnit");
+        }
     }
 }

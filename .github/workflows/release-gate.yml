@@ -78,7 +78,7 @@ env:
 #   changes (includes rustfmt) ---> core-build-linux ---> core-tests-linux (N legs), core-list-linux, core-pg (a leg per profile), core-entry
 #      +--------------------------> core-tests-macos (one job: build, listing, tests, pg, hand-off)
 #      +--------------------------> core-tests-windows (one job: build, listing, tests, hand-off)
-#      +--------------------------> mixdogd-linux ---> core-entry, runtime-slow, core-real-dev;  mixdogd-windows ---> desktop-computer
+#      +--------------------------> mixdogd-linux ---> core-entry, runtime-slow, core-real-dev;  mixdogd-windows ---> desktop-computer-boot
 #      +--> core-lint (clippy + plain stable compile in one pass)   core-doctests   core-real
 #      +--> runtime, runtime-macos, desktop*, relay*, spawn, packages, patch, graph, ... (independent)
 #
@@ -111,6 +111,10 @@ jobs:
       desktop_computer: ${{ steps.paths.outputs.desktop_computer }}
       desktop_css_only: ${{ steps.paths.outputs.desktop_css_only }}
       desktop_tests: ${{ steps.paths.outputs.desktop_tests }}
+      # desktop_tests less a change of the desktop's test files alone: what the phone typecheck (packages) reads.
+      desktop_sources: ${{ steps.paths.outputs.desktop_sources }}
+      # desktop_sources, or a change of a suite the Windows legs run: desktop-computer, desktop-computer-boot and its Windows mixdogd.
+      desktop_windows: ${{ steps.paths.outputs.desktop_windows }}
       browser_import: ${{ steps.paths.outputs.browser_import }}
       graph: ${{ steps.paths.outputs.graph }}
       mobile: ${{ steps.paths.outputs.mobile }}
@@ -140,6 +144,9 @@ jobs:
       core_filter: ${{ steps.core.outputs.core_filter }}
       core_pg: ${{ steps.core.outputs.core_pg || 'false' }}
       core_entry: ${{ steps.core.outputs.core_entry || 'false' }}
+      # A partial selection built and tested on the project's own Linux machine in one job (core-build-linux): its single test
+      # leg is that machine (core-select.mjs test_matrix_linux), so the archive need not travel.
+      core_linux_in_place: ${{ steps.core.outputs.core_scope == 'packages' && contains(steps.core.outputs.build_matrix_linux, '"runner":"mixdog-pc-linux"') && contains(steps.core.outputs.test_matrix_linux, '"runner":"mixdog-pc-linux"') }}
       core_pg_matrix: ${{ steps.core.outputs.core_pg_matrix || '{"include":[]}' }}
       core_pg_macos_profiles: ${{ steps.core.outputs.core_pg_macos_profiles || '[]' }}
       # Empty only when the step did not run (a generated release commit, where no lane is selected): a discovery that fails fails `changes`.
@@ -206,7 +213,7 @@ jobs:
             echo "Release workflow owns validation for this generated version commit."
             echo "release_commit=true" >> "$GITHUB_OUTPUT"
             echo "full=false" >> "$GITHUB_OUTPUT"
-            for name in browser_import computer core_scripts desktop desktop_computer desktop_css_only desktop_tests graph mobile packages patch relay runtime rustfmt secure_desktop spawn window; do
+            for name in browser_import computer core_scripts desktop desktop_computer desktop_css_only desktop_sources desktop_tests desktop_windows graph mobile packages patch relay runtime rustfmt secure_desktop spawn window; do
               echo "${name}=false" >> "$GITHUB_OUTPUT"
             done
             exit 0
@@ -214,7 +221,7 @@ jobs:
           if [[ "$PROVEN" == true ]]; then
             echo "The base of this release commit passed the full gate: no lane is selected."
             echo "full=false" >> "$GITHUB_OUTPUT"
-            for name in browser_import computer core_scripts desktop desktop_computer desktop_css_only desktop_tests graph mobile packages patch relay runtime rustfmt secure_desktop spawn window; do
+            for name in browser_import computer core_scripts desktop desktop_computer desktop_css_only desktop_sources desktop_tests desktop_windows graph mobile packages patch relay runtime rustfmt secure_desktop spawn window; do
               echo "${name}=false" >> "$GITHUB_OUTPUT"
             done
             : > /tmp/changed
@@ -224,7 +231,8 @@ jobs:
           if [[ "$EVENT_NAME" == pull_request ]]; then BASE=$PR_BASE; fi
           # A base that cannot be fetched (force-pushed away) falls through to
           # the full file list below, exactly as a missing base always has.
-          if [[ -n "$BASE" && ! "$BASE" =~ ^0+$ ]]; then git fetch --no-tags --depth=1 origin "$BASE" || true; fi
+          # Without its blobs: the diff below compares names and object ids alone.
+          if [[ -n "$BASE" && ! "$BASE" =~ ^0+$ ]]; then git fetch --no-tags --depth=1 --filter=blob:none origin "$BASE" || true; fi
           if [[ -z "$BASE" || "$BASE" =~ ^0+$ ]] || ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
             git ls-files > /tmp/changed
           else
@@ -238,22 +246,23 @@ jobs:
           # and every file outside the crates that a core-*/mixdogd-* job runs or reads, with the modules those import
           # (scripts/ci/release-gate-wiring.slow.test.mjs derives that set from this workflow and checks it).
           SHARED_RE='^(\.github/|scripts/ci/|scripts/rust-core/|rust-toolchain\.toml$|native/rustfmt\.toml$|native/\.config/|native/core/(Cargo\.(toml|lock)$|clippy\.toml$|\.cargo/|\.config/|build-support/|vendor/|crates/mixdog-workspace-hack/)|package(-lock)?\.json$|bin/|scripts/(cargo-cache-key|rust-crates-notice|check-npm-packages|check-release-version|npm-platforms|npm-runtime-assets)\.mjs$|apps/desktop/scripts/(core-layout|deploy-core-artifact|macho-signature|remote-js-roots|stage-core|stage-js-bundle)\.mjs$|apps/desktop/src/main/ssh/server-manifest\.mjs$|benchmarks/token-lang/|benchmarks/terminal-bench-2\.1/harness/(anthropic_oauth_preflight_rust|prebake-rust)\.)'
-          if [[ "$EVENT_NAME" == push ]] && grep -Eq "$SHARED_RE" /tmp/changed; then FULL_GATE=true; fi
+          # A Node test under scripts/rust-core is run by core-real alone, which a push of it selects (core_scripts): on its own it
+          # is no shared input, and its push runs core-real on Linux instead of the full gate.
+          grep -Ev '^scripts/rust-core/.*\.test\.mjs$' /tmp/changed > /tmp/changed-shared || true
+          if [[ "$EVENT_NAME" == push ]] && grep -Eq "$SHARED_RE" /tmp/changed-shared; then FULL_GATE=true; fi
           # The full gate (a push of shared inputs, a call, a manual run that asks for it) runs every lane on every system it is
           # declared for, and the reconciliation in `complete` then requires the evidence of all of them; any other push and a
           # pull request run the lanes their change can affect.
           if [[ "$FULL_GATE" == true ]]; then echo "full=true" >> "$GITHUB_OUTPUT"; else echo "full=false" >> "$GITHUB_OUTPUT"; fi
           if [[ "$FULL_GATE" == true ]]; then
             : > /tmp/changed
-            for name in browser_import computer core_scripts desktop desktop_computer desktop_tests graph mobile packages patch relay runtime rustfmt secure_desktop spawn window; do
+            for name in browser_import computer core_scripts desktop desktop_computer desktop_sources desktop_tests desktop_windows graph mobile packages patch relay runtime rustfmt secure_desktop spawn window; do
               echo "${name}=true" >> "$GITHUB_OUTPUT"
             done
             echo "desktop_css_only=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          # Gate selection patterns (grep -E). deploy.yml's RELEASE_CRITICAL_PATHS
-          # (native, scripts, src, packages, bin and the package manifests) is the
-          # set of roots RUNTIME_RE selects from; keep the two in step.
+          # Gate selection patterns (grep -E).
           MANIFESTS='package\.json$|package-lock\.json$'
           # What every job that compiles or runs through this workflow consumes: the workflow itself and, for the jobs that build
           # Rust, the toolchain pin. The core's own jobs take both from core-select.mjs (WHOLE). A change to either selects each
@@ -264,10 +273,19 @@ jobs:
           COMPUTER_HELPER='native/mixdog-computer/'
           STANDALONE_NEXTEST_CONFIG='native/\.config/nextest-standalone\.toml$'
           STANDALONE_NEXTEST_INPUTS="${TOOLCHAIN}|${WORKFLOW}|\.github/actions/install-nextest/action\.yml$|${STANDALONE_NEXTEST_CONFIG}"
-          DESKTOP_RE="^(${WORKFLOW}|apps/desktop/|apps/mobile/src/|apps/relay/lib/(feedback-attachments|media-http|relay-close-codes)\.mjs$|native/core/|packages/|src/|vendor/|LICENSES/|README\.md$|NOTICE\.md$|CHANGELOG\.md$|changelog/[^/]*\.md$|${MANIFESTS}|scripts/(prune-desktop-runtime|prune-embedding-runtime|native-binary-arch|native-tool-download|runtime-dependency-cache-key)(\.test)?\.mjs$)"
+          # What the desktop's build and suites read from the core: the bundled browser-engine page assets, the protocol schema and
+          # fixtures, the native module's crates (build-test-native.mjs), the parity data, and the few sources its tests parse. The
+          # rest of the core is tested by the core's own jobs.
+          DESKTOP_CORE='native/core/(Cargo\.(toml|lock)$|vendor/(icu_collator|regress)/|crates/(mixdog-app-protocol|mixdog-browser-engine|mixdog-browser-rules|mixdog-js|mixdog-office-design|mixdog-testkit/parity|mixdog-tui/src|mixdog-workspace/src/pageserver|mixdog-tools/src/orch/defs)/|crates/mixdog-agent/src/tail_rules\.rs$|crates/mixdog-core-api/src/browser_actions\.json$|crates/mixdog-core-config/src/config/settings\.rs$|crates/mixdog-core-domains/src/domains/diagnostics\.rs$|crates/mixdog-services/src/memory/pg/cluster\.rs$)'
+          DESKTOP_RE="^(${WORKFLOW}|apps/desktop/|apps/mobile/src/|apps/relay/lib/(feedback-attachments|media-http|relay-close-codes)\.mjs$|${DESKTOP_CORE}|packages/|src/|vendor/|LICENSES/|README\.md$|NOTICE\.md$|CHANGELOG\.md$|changelog/[^/]*\.md$|${MANIFESTS}|scripts/(prune-desktop-runtime|prune-embedding-runtime|native-binary-arch|native-tool-download|runtime-dependency-cache-key)(\.test)?\.mjs$)"
           # The Rust toolchain pin is not here: it selects the Rust core's jobs (core-select.mjs), the only ones that
-          # compile. bin/ is the npm launcher; its test is in the root lane.
-          RUNTIME_RE="^(\.github/workflows/|native/|scripts/|src/|packages/|apps/mixdogd-npm/|bin/|benchmarks/terminal-bench-2\.1/analysis/|benchmarks/terminal-bench-2\.1/harness/score-grep-terminal\.|apps/mobile/fixtures/|${MANIFESTS})"
+          # compile. bin/ is the npm launcher; its test is in the root lane. Of the core, the root lanes read the protocol crates,
+          # the parity data and the programs the npm package check starts (mixdogd-linux builds them), and the build's own inputs;
+          # every standalone tool under native/ is theirs.
+          RUNTIME_CORE='native/core/(Cargo\.(toml|lock)$|\.cargo/|\.config/|build-support/|fixtures/|vendor/|crates/(mixdog-app-protocol|mixdog-app-server-client|mixdog-askpass|mixdog-cli|mixdog-entry|mixdog-office-design|mixdog-testkit/parity)/|crates/mixdog-migrate/src/desktop_profile/supplement\.rs$)'
+          RUNTIME_RE="^(\.github/workflows/|native/[^c/][^/]*/|native/[^/]*$|${RUNTIME_CORE}|scripts/|src/|packages/|apps/mixdogd-npm/|bin/|benchmarks/terminal-bench-2\.1/analysis/|benchmarks/terminal-bench-2\.1/harness/score-grep-terminal\.|apps/mobile/fixtures/|${MANIFESTS})"
+          # For the check that these two cover every core path the lanes' tests read (scripts/ci/lane-core-reads.mjs).
+          printf 'desktop_re=%s\nruntime_re=%s\n' "$DESKTOP_RE" "$RUNTIME_RE" >> "$GITHUB_OUTPUT"
           # Native patch changes are tested from the checkout, not the published binary.
           PATCH_RE="^(native/mixdog-patch/|${STANDALONE_NEXTEST_INPUTS}|${MANIFESTS})"
           MOBILE_RE="^(apps/mobile/|\.github/workflows/release-gate\.yml$|\.github/workflows/mobile-[^/]*\.yml$)"
@@ -300,11 +318,21 @@ jobs:
             echo "desktop_css_only=false" >> "$GITHUB_OUTPUT"
           fi
           # The desktop's test legs run unless the change is renderer CSS alone.
+          desktop_tests=false
           if [[ "$EVENT_NAME" == workflow_dispatch ]] || { grep -Eq "$DESKTOP_RE" /tmp/changed && { [[ ! -s /tmp/changed ]] || grep -qvE '^apps/desktop/src/renderer/.*\.css$' /tmp/changed; }; }; then
-            echo "desktop_tests=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "desktop_tests=false" >> "$GITHUB_OUTPUT"
+            desktop_tests=true
           fi
+          echo "desktop_tests=$desktop_tests" >> "$GITHUB_OUTPUT"
+          # A change of the desktop's test files alone runs the desktop's own legs and no more: the phone typecheck (packages)
+          # reads the desktop's sources, never a test file, and the Windows legs (desktop-computer, and desktop-computer-boot with
+          # the Windows mixdogd it boots) run no test file but the suites listed here, their own.
+          DESKTOP_TEST_FILE='^apps/desktop/.*\.test\.(mjs|cjs|js|ts|tsx)$'
+          WINDOWS_DESKTOP_TESTS='^apps/desktop/(src/main/computer/|.*\.electron\.test\.|src/renderer/(compact-chrome-layout|live-activity-layout|workspace-tab-motion)\.slow\.test\.mjs$|src/main/(crash-handler-watch|browser/profile-import-saved-key)\.slow\.test\.mjs$|src/main/browser/profile-import-own-cookies\.test\.mjs$|scripts/(direct-e2e-isolation\.test|dev-fast-snapshot\.slow\.test|dev-isolated-lifecycle\.slow\.test)\.mjs$)'
+          desktop_sources=$desktop_tests
+          if [[ "$desktop_tests" == true && "$EVENT_NAME" != workflow_dispatch ]] && ! grep -qvE "$DESKTOP_TEST_FILE" /tmp/changed; then desktop_sources=false; fi
+          desktop_windows=$desktop_sources
+          if [[ "$desktop_tests" == true ]] && grep -Eq "$WINDOWS_DESKTOP_TESTS" /tmp/changed; then desktop_windows=true; fi
+          printf 'desktop_sources=%s\ndesktop_windows=%s\n' "$desktop_sources" "$desktop_windows" >> "$GITHUB_OUTPUT"
           flag graph "^(native/mixdog-graph/|${STANDALONE_NEXTEST_INPUTS})"
           flag browser_import "^(native/mixdog-browser-import/|${STANDALONE_NEXTEST_INPUTS})"
           flag secure_desktop "^(native/mixdog-secure-desktop/|${STANDALONE_NEXTEST_INPUTS})"
@@ -333,16 +361,62 @@ jobs:
         if: steps.paths.outputs.release_commit != 'true'
         shell: bash
         run: echo "version=$(sed -n 's/^channel = "\([^" ]*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      # In the background: the steps up to its `wait` need no Rust.
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        id: toolchain
+        background: true
         if: steps.paths.outputs.release_commit != 'true'
         with:
           toolchain: ${{ steps.rust-pin.outputs.version }}
           components: rustfmt
-      # Cheap deterministic format check runs inside `changes` (reusing the checkout and Rust toolchain already installed
-      # above) before any downstream job fans out, so a rustfmt failure stops the gate in ~30 s instead of letting 65 jobs
+      # The shards of the root default Node lane (scripts/ci/node-shards.mjs, sized by the number of test files the lane
+      # discovers). Discovery needs no install: this checkout has no node_modules to walk.
+      # scripts/test.mjs globs with node:fs/promises `glob` (Node 22): the runner image's own node is older.
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        if: steps.paths.outputs.release_commit != 'true'
+        with:
+          node-version: "22"
+      - name: Size the runtime lane's shards
+        id: shards
+        if: steps.paths.outputs.release_commit != 'true'
+        env:
+          FULL_COVERAGE: ${{ (inputs.ref != '' && steps.proof.outputs.proven != 'true') || steps.paths.outputs.full == 'true' }}
+          PROTOCOL_IN_PACKAGES: ${{ steps.paths.outputs.packages == 'true' || steps.paths.outputs.relay == 'true' || steps.paths.outputs.desktop_sources == 'true' }}
+        # An explicit bash runs with pipefail: a discovery that dies must not be hidden by the tee.
+        shell: bash
+        run: node scripts/ci/node-shards.mjs | tee -a "$GITHUB_OUTPUT"
+
+      # A push of core sources selects the desktop and root lanes only for the core paths they read (step `paths`): a test of
+      # theirs that reads a path the patterns miss fails here. The root test that reads every crate runs here, on every event.
+      - name: Check that the lanes' patterns cover the core paths their tests read
+        if: steps.paths.outputs.desktop_re != ''
+        env:
+          DESKTOP_RE: ${{ steps.paths.outputs.desktop_re }}
+          RUNTIME_RE: ${{ steps.paths.outputs.runtime_re }}
+        run: node scripts/ci/lane-core-reads.mjs
+      - name: Check the crates' versions against the release version
+        if: steps.paths.outputs.release_commit != 'true'
+        run: node --test scripts/set-core-version.test.mjs
+
+      # Deploy refuses to reuse the published voice runtime once its build
+      # inputs changed without a runtimeVersion bump; catch that on push.
+      - name: Verify the voice runtime build inputs match the published runtime
+        run: node scripts/check-voice-runtime-inputs.mjs
+
+      # A tracked file that carries a developer-machine path (a build checkout, a project checkout, a user profile)
+      # leaks the author's layout into the public repository and the npm package. Reads the tracked files, so it
+      # needs no install; it runs on every event, release commits included.
+      - name: Check the tracked files for developer-machine paths
+        run: node scripts/check-machine-paths.mjs
+
+      - name: Wait for the Rust toolchain
+        wait: toolchain
+      # Cheap deterministic format check runs inside `changes`, beside the core's selection: its `wait` below fails the job
+      # before any downstream job fans out, so a rustfmt failure stops the gate instead of letting 65 jobs
       # run for 39 minutes (deploy rehearsal 46230793486).
       - name: Format check (rustfmt)
         id: rustfmt
+        background: true
         if: steps.paths.outputs.release_commit != 'true' && ((inputs.ref != '' && steps.proof.outputs.proven != 'true') || steps.paths.outputs.full == 'true' || steps.paths.outputs.rustfmt == 'true')
         env:
           # Bypass rust-toolchain.toml (which lists clippy) so rustup uses the minimal rustfmt toolchain installed above without downloading clippy.
@@ -436,14 +510,13 @@ jobs:
         if: steps.paths.outputs.release_commit != 'true'
         env:
           EVENT_NAME: ${{ github.event_name }}
-          SHIPPING_DISPATCH: ${{ github.event_name == 'workflow_dispatch' && inputs.full_gate }}
           FULL: ${{ (inputs.ref != '' && steps.proof.outputs.proven != 'true') || steps.paths.outputs.full == 'true' }}
           SHIPPED: ${{ steps.proof.outputs.proven == 'true' }}
           RELEASE_CALL: ${{ inputs.ref != '' }}
           # The runtime slow lane needs the dev programs; core-select adds them independently for the entry tests.
           MIXDOGD_DEV: ${{ steps.paths.outputs.runtime == 'true' }}
-          # The Windows leg (desktop-computer) boots the built app against this run's Windows dev daemon.
-          MIXDOGD_WINDOWS: ${{ steps.paths.outputs.desktop_tests == 'true' || steps.paths.outputs.desktop_computer == 'true' }}
+          # The Windows boot (desktop-computer-boot) boots the built app against this run's Windows dev daemon.
+          MIXDOGD_WINDOWS: ${{ steps.paths.outputs.desktop_windows == 'true' || steps.paths.outputs.desktop_computer == 'true' }}
           RUSTUP_TOOLCHAIN: ${{ steps.rust-pin.outputs.version }}
           RUNNER_STATUS_TOKEN: ${{ secrets.RUNNER_STATUS_TOKEN }}
           PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
@@ -451,13 +524,27 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # The selection below trusts that no core source reads a path outside native/core that core-inputs.mjs does not declare,
+          # that INPUT_READERS there names every crate that reads the inputs it lists, and TEST_PROGRAMS every test that starts a
+          # program of another package.
+          # The root slow lane checks it too, but a push of core sources alone no longer selects that lane.
+          node --input-type=module -e '
+            import { execFileSync } from "node:child_process";
+            import { readFileSync } from "node:fs";
+            import { inputProblems } from "./scripts/ci/core-inputs.mjs";
+            import { programProblems, readerProblems } from "./scripts/ci/input-readers.mjs";
+            const tracked = execFileSync("git", ["ls-files", "-z"], { encoding: "utf8", maxBuffer: 1 << 28 }).split("\0").filter(Boolean);
+            const read = (path) => readFileSync(path, "utf8");
+            const problems = [...inputProblems(tracked, read), ...readerProblems(tracked, read), ...programProblems(tracked, read)];
+            for (const problem of problems) console.log(`::error::${problem}`);
+            process.exit(problems.length ? 1 : 0);
+          '
           args=(--changed /tmp/changed --mixdogd-dev "$MIXDOGD_DEV" --mixdogd-windows "$MIXDOGD_WINDOWS")
           if [[ "$FULL" == true ]]; then args+=(--all); fi
           # A proved release commit: no crate is built or tested, and core-real boots the shipped mixdogd of every system.
           if [[ "$SHIPPED" == true ]]; then args+=(--shipped); fi
           # On a release/caller run, keep mixdog-pc2 and mixdog-pc-linux2 free for mixdogd-build.yml.
           if [[ "$RELEASE_CALL" == true ]]; then args+=(--release); fi
-          if [[ "$SHIPPING_DISPATCH" == true ]]; then args+=(--shipping-dispatch); fi
           # The project's own machines build an archive (and the dev daemon when core-build-<os> is not using it)
           # only while they are on (core-select.mjs SYSTEMS `buildRunner`): eligible runners, read with a token that may
           # list them (the workflow's own may not). Without the token, for a pull request from a fork and on a failed read,
@@ -533,34 +620,6 @@ jobs:
           done
           cat "$RUNNER_TEMP/align.txt" >> "$GITHUB_OUTPUT"
 
-      # The shards of the root default Node lane (scripts/ci/node-shards.mjs, sized by the number of test files the lane
-      # discovers). Discovery needs no install: this checkout has no node_modules to walk.
-      # scripts/test.mjs globs with node:fs/promises `glob` (Node 22): the runner image's own node is older.
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        if: steps.paths.outputs.release_commit != 'true'
-        with:
-          node-version: "22"
-      - name: Size the runtime lane's shards
-        id: shards
-        if: steps.paths.outputs.release_commit != 'true'
-        env:
-          FULL_COVERAGE: ${{ (inputs.ref != '' && steps.proof.outputs.proven != 'true') || steps.paths.outputs.full == 'true' }}
-          PROTOCOL_IN_PACKAGES: ${{ steps.paths.outputs.packages == 'true' || steps.paths.outputs.relay == 'true' || steps.paths.outputs.desktop_tests == 'true' }}
-        # An explicit bash runs with pipefail: a discovery that dies must not be hidden by the tee.
-        shell: bash
-        run: node scripts/ci/node-shards.mjs | tee -a "$GITHUB_OUTPUT"
-
-      # Deploy refuses to reuse the published voice runtime once its build
-      # inputs changed without a runtimeVersion bump; catch that on push.
-      - name: Verify the voice runtime build inputs match the published runtime
-        run: node scripts/check-voice-runtime-inputs.mjs
-
-      # A tracked file that carries a developer-machine path (a build checkout, a project checkout, a user profile)
-      # leaks the author's layout into the public repository and the npm package. Reads the tracked files, so it
-      # needs no install; it runs on every event, release commits included.
-      - name: Check the tracked files for developer-machine paths
-        run: node scripts/check-machine-paths.mjs
-
       # The gate runs on this clean checkout. A tracked file that .gitignore also covers is not in a clean checkout of the change,
       # so a tracked Node test that reads one passes in the working tree that has it and fails here, or, when it skips a missing
       # file, passes without testing: this names it before any lane runs. Every event.
@@ -578,6 +637,8 @@ jobs:
       - name: Point at tests that return early without reporting a skip
         continue-on-error: true
         run: node scripts/ci/scan-silent-returns.mjs
+      - name: Take the format check's result
+        wait: rustfmt
 
   # The denominator of the release proof: every case the tracked source of the exact commit defines (scripts/ci/coverage/inventory.mjs),
   # from `git ls-files` and the syntax of the files, never from a lane's arguments or a run. HEAD must equal the commit this run is for
@@ -970,7 +1031,7 @@ jobs:
             return 1
           }
           apt_retry 120 update -qq
-          apt_retry 300 install -y -qq --no-install-recommends xvfb openbox zenity at-spi2-core libatk-adaptor dbus-x11 xinput x11-utils
+          apt_retry 300 install -y -qq --no-install-recommends xvfb openbox zenity at-spi2-core libatk-adaptor dbus-x11 xinput
       - name: Drive a real X11 desktop through the backend
         if: runner.os == 'Linux'
         run: |
@@ -990,16 +1051,15 @@ jobs:
             xvfb_pid=$!
             read -r -t 15 display_num <"$tmp/display"
             export DISPLAY=":$display_num"
-            openbox &
+            mkfifo "$tmp/wm"
+            exec 4<>"$tmp/wm"
+            # Openbox runs --startup only once it serves requests; a window mapped before that
+            # (its _NET_SUPPORTING_WM_CHECK is already set) has its MapRequest left unhandled on a quiet display.
+            openbox --startup "sh -c \"echo started >$tmp/wm\"" &
             openbox_pid=$!
-            wm_ready=0
-            # Every root property is watched: xprop drops a named one whose atom the window manager has not made yet.
-            while IFS= read -r line; do
-              case "$line" in
-                _NET_SUPPORTING_WM_CHECK*"window id #"*) wm_ready=1; break ;;
-              esac
-            done < <(timeout 15 xprop -root -spy)
-            test "$wm_ready" -eq 1
+            read -r -t 15 -u 4 wm_state || { echo "::error::openbox did not finish starting within 15 s" >&2; exit 1; }
+            exec 4<&-
+            test "$wm_state" = started
             kill -0 "$openbox_pid"
             dbus-send --session --print-reply --dest=org.a11y.Bus /org/a11y/bus org.freedesktop.DBus.Properties.Set string:org.a11y.Status string:IsEnabled variant:boolean:true >/dev/null
             dbus-send --session --print-reply --dest=org.a11y.Bus /org/a11y/bus org.a11y.Bus.GetAddress >/dev/null
@@ -1019,7 +1079,7 @@ jobs:
         with:
           name: ${{ format('{0}-computer-1of1', startsWith(matrix.runner, 'ubuntu') && 'linux' || startsWith(matrix.runner, 'macos') && 'macos' || 'windows') }}
 
-  # Also built for a helper-only change: the Windows boot test in desktop-computer runs the bundle this job leaves.
+  # Also built for a helper-only change: the Windows boot test in desktop-computer-boot runs the bundle this job leaves.
   desktop:
     needs: changes
     if: needs.changes.outputs.desktop == 'true' || needs.changes.outputs.desktop_computer == 'true'
@@ -1052,7 +1112,7 @@ jobs:
         if: needs.changes.outputs.desktop_css_only != 'true'
         shell: bash
         run: |
-          manifest=$(node scripts/manifest-cache-key.mjs package-lock.json apps/desktop/package-lock.json)
+          manifest=$(node scripts/manifest-cache-key.mjs package-lock.json apps/desktop/package-lock.json apps/desktop/package.json)
           echo "manifest=$manifest" >> "$GITHUB_OUTPUT"
       # Restored by every run; saved (below, once the build succeeded) by a push or a manual run only, so a pull
       # request never leaves a copy of its own in the repository's cache budget.
@@ -1064,9 +1124,6 @@ jobs:
           path: apps/desktop/out
           key: >-
             desktop-out-v8-${{ steps.desktop-key.outputs.manifest }}-${{ hashFiles(
-              'CHANGELOG.md',
-              'changelog/*.md',
-              'apps/desktop/package.json',
               'apps/desktop/src/**',
               'apps/desktop/scripts/**',
               'apps/desktop/electron.vite.config.ts',
@@ -1151,11 +1208,27 @@ jobs:
         env:
           MIXDOG_RECEIPT: ${{ runner.temp }}/receipts/css-regressions.json
         run: node scripts/ci/check-skips.mjs receipts "$MIXDOG_RECEIPT"
+      # `npm run build` is the typecheck and then the bundle; neither reads the other's output (the typecheck emits nothing),
+      # so they run side by side, each waited on by its own PID so either failure fails the step.
       - name: Build desktop
         if: >-
           needs.changes.outputs.desktop_css_only != 'true'
           && steps.desktop-out.outputs.cache-hit != 'true'
-        run: npm run build --prefix apps/desktop
+        shell: bash
+        working-directory: apps/desktop
+        run: |
+          npm run typecheck &
+          typecheck_pid=$!
+          npm run build:fast &
+          bundle_pid=$!
+          status=0
+          wait "$typecheck_pid" || status=1
+          wait "$bundle_pid" || status=1
+          exit "$status"
+      # The key leaves out the version and changelogs (apps/desktop/scripts/app-meta.mjs): a restored output gets this commit's.
+      - name: Stamp the app version and changelogs
+        if: needs.changes.outputs.desktop_css_only != 'true'
+        run: node apps/desktop/scripts/app-meta.mjs --out=apps/desktop/out
       - name: Save the release desktop output
         if: >-
           github.event_name != 'pull_request'
@@ -1165,7 +1238,7 @@ jobs:
         with:
           path: apps/desktop/out
           key: ${{ steps.desktop-out.outputs.cache-primary-key }}
-      # The Windows app-start boot (desktop-computer) runs this exact bundle rather than building it again.
+      # The Windows app-start boot (desktop-computer-boot) runs this exact bundle rather than building it again.
       - name: Hand the desktop output to the Windows boot
         if: needs.changes.outputs.desktop_css_only != 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -1177,21 +1250,24 @@ jobs:
           if-no-files-found: error
 
   # Every *.test.mjs under apps/desktop runs here by existing. The fast lane is
-  # split in three; the slow lane (*.slow.test.mjs, git-cli owns minutes of real
-  # git process work) is its own job (desktop-slow), in five shards; the gate finishes at the longest of them.
-  # Depends on nothing a producer builds, so its receipts do not wait on or die with the Windows boot's inputs (desktop-computer).
+  # split in four; the slow lane (*.slow.test.mjs, git-cli owns minutes of real
+  # git process work) is its own job (desktop-slow), in seven shards; the gate finishes at the longest of them.
+  # Depends on nothing a producer builds, so its receipts do not wait on or die with the Windows boot's inputs (desktop-computer-boot).
   desktop-tests:
     needs: changes
     if: needs.changes.outputs.desktop_tests == 'true'
     timeout-minutes: 15
     runs-on: ubuntu-22.04
     env:
-      MIXDOG_LEG: linux/desktop-fast/${{ matrix.shard }}of3
+      MIXDOG_LEG: linux/desktop-fast/${{ matrix.shard }}of4
       MIXDOG_LEG_OS: linux
+      # Modules that import `electron` are loaded here and none launches it. Without its binary the package fetches one on first
+      # import, and two test processes doing so at once fail on each other's files: a named folder is taken as it is.
+      ELECTRON_OVERRIDE_DIST_PATH: /electron-not-installed
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -1263,12 +1339,12 @@ jobs:
           wait "$desktop_pid" || status=1
           wait "$root_pid" || status=1
           exit "$status"
-      - name: Run the desktop fast lane (shard ${{ matrix.shard }}/3)
+      - name: Run the desktop fast lane (shard ${{ matrix.shard }}/4)
         shell: bash
         env:
           MIXDOG_RECEIPT: ${{ runner.temp }}/receipts/desktop-fast.json
         # --expose-gc: two session-lane suites measure retention with globalThis.gc and skip without it.
-        run: npm test --prefix apps/desktop -- --expose-gc --shard-weights ../../scripts/ci/desktop-shard-weights.json --test-shard=${{ matrix.shard }}/3 --exclude-path src/main/protocol/event-loop-lag.test.mjs
+        run: npm test --prefix apps/desktop -- --expose-gc --shard-weights ../../scripts/ci/desktop-shard-weights.json --test-shard=${{ matrix.shard }}/4 --exclude-path src/main/protocol/event-loop-lag.test.mjs
       # The main-loop bound of event-loop-lag.test.mjs is wall time: beside the shard's other test processes, the time the OS gives
       # them reads as a blocked loop (52.6 ms against 50 on run 44959677392), so that file runs once by itself on shard 1.
       - name: Run the main-loop bound by itself
@@ -1302,19 +1378,23 @@ jobs:
       - name: Upload the evidence of this leg
         uses: ./.github/actions/upload-evidence
         with:
-          name: linux-desktop-fast-${{ matrix.shard }}of3
+          name: linux-desktop-fast-${{ matrix.shard }}of4
 
-  # The Windows computer leg, and the real offscreen boot (app-start.electron.test.mjs, in its electron lane): the built app of
-  # `desktop` against the Windows mixdogd of `mixdogd`, neither built again here. It is its own job so that producer
-  # dependencies gate only this leg and never the independent Linux fast receipts above.
+  # The Windows computer leg in two shards that wait for no producer, balanced by measured time: shard 1 the Computer Use fast
+  # suites and the Electron lane, shard 2 the Computer Use slow suites, the small Windows slow suites in one invocation, and the
+  # Windows-only fast and root suites. The boot of the built app is desktop-computer-boot.
   desktop-computer:
-    needs: [changes, desktop, mixdogd-windows]
-    if: needs.changes.outputs.desktop_tests == 'true' || needs.changes.outputs.desktop_computer == 'true'
+    needs: [changes]
+    if: needs.changes.outputs.desktop_windows == 'true' || needs.changes.outputs.desktop_computer == 'true'
     timeout-minutes: 15
     runs-on: windows-latest
     env:
-      MIXDOG_LEG: windows/desktop-computer/1of1
+      MIXDOG_LEG: windows/desktop-computer/${{ matrix.shard }}of2
       MIXDOG_LEG_OS: windows
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -1324,21 +1404,25 @@ jobs:
           cache-dependency-path: |
             package-lock.json
             apps/desktop/package-lock.json
+      # RUSTUP_TOOLCHAIN names the pinned toolchain alone: without it rustup also installs the components rust-toolchain.toml
+      # lists (clippy, rustfmt), which nothing here runs.
       - name: Read the repository Rust toolchain
         id: rust-pin
         shell: bash
-        run: echo "version=$(sed -n 's/^channel = "\([^" ]*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
-        with:
-          toolchain: ${{ steps.rust-pin.outputs.version }}
+        run: |
+          version=$(sed -n 's/^channel = "\([^" ]*\)"/\1/p' rust-toolchain.toml)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "RUSTUP_TOOLCHAIN=$version" >> "$GITHUB_ENV"
       # The cache holds Electron's zip alone: it follows the locked electron package, not every package of the lock.
-      - name: Resolve Electron download key
+      - &computer-electron-key
+        name: Resolve Electron download key
         id: electron-key
         shell: bash
         run: |
           key=$(node scripts/dependency-lock-cache-key.mjs apps/desktop/package-lock.json --packages electron)
           echo "key=$key" >> "$GITHUB_OUTPUT"
-      - name: Restore the Electron download
+      - &computer-electron-restore
+        name: Restore the Electron download
         id: electron
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -1350,7 +1434,8 @@ jobs:
       # treats a root tree without the rest as "nothing to compare". strip-ansi and unpdf are imported by the renderer
       # sources the tab-motion probe bundles (protocol-client tool-card model, attachment-card). tsx is the loader
       # scripts/test.mjs always imports (scripts/test-tsx.mjs), for the root-tree invocation of the suites below.
-      - name: Install dependencies
+      - &computer-install
+        name: Install dependencies
         shell: bash
         run: |
           npm_ci() {
@@ -1371,7 +1456,8 @@ jobs:
           wait "$desktop_pid" || status=1
           wait "$root_pid" || status=1
           exit "$status"
-      - name: Stage the root packages and the PPTX runtime files the dev core install reads
+      - &computer-stage
+        name: Stage the root packages and the PPTX runtime files the dev core install reads
         shell: bash
         run: |
           cp -R ci-boot-subset/node_modules node_modules
@@ -1379,17 +1465,13 @@ jobs:
           test -f node_modules/onnxruntime-node/package.json
           test -f node_modules/tsx/package.json
           for file in pptxgen.cjs.js jszip.min.js LICENSE-pptxgenjs LICENSE-jszip.markdown; do test -f "data/pptxgenjs/$file"; done
-      # The entry computer-backend (windows) saves: the same key, so the helper's dependencies are not compiled again here.
-      - name: Restore the compiled Computer Use backend
-        id: computer-cargo
+      # The helper of these sources, as the build below leaves it: on a hit neither the toolchain nor the build runs.
+      - name: Restore the built Computer Use helper
+        id: computer-exe
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            native/mixdog-computer/target
-          key: computer-cargo-${{ runner.os }}-${{ hashFiles('native/mixdog-computer/Cargo.lock', 'rust-toolchain.toml') }}-${{ hashFiles('native/mixdog-computer/src/**') }}
-          restore-keys: computer-cargo-${{ runner.os }}-${{ hashFiles('native/mixdog-computer/Cargo.lock', 'rust-toolchain.toml') }}-
+          path: native/mixdog-computer/target/debug/mixdog-computer.exe
+          key: computer-exe-${{ runner.os }}-${{ hashFiles('native/mixdog-computer/Cargo.toml', 'native/mixdog-computer/Cargo.lock', 'rust-toolchain.toml') }}-${{ hashFiles('native/mixdog-computer/src/**') }}
       - name: Resolve the version-neutral main-native Cargo key
         id: main-native-key
         shell: bash
@@ -1407,59 +1489,86 @@ jobs:
             native/mixdog-main-native/target
           key: main-native-cargo-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-pin.outputs.version }}-${{ steps.main-native-key.outputs.key }}-${{ hashFiles('native/mixdog-main-native/Cargo.toml', 'native/mixdog-main-native/.cargo/config.toml') }}-${{ hashFiles('native/mixdog-main-native/build.rs', 'native/mixdog-main-native/src/**', 'native/core/crates/mixdog-browser-rules/**', 'native/core/crates/mixdog-js/**', 'native/core/vendor/icu_collator/**') }}
           restore-keys: main-native-cargo-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-pin.outputs.version }}-${{ steps.main-native-key.outputs.key }}-${{ hashFiles('native/mixdog-main-native/Cargo.toml', 'native/mixdog-main-native/.cargo/config.toml') }}-
+      # On an exact cache hit the cached .dll predates this checkout's mtimes; touch it so build-test-native.mjs skips cargo.
+      - name: Reuse cached main native module when up to date
+        id: main-native-ready
+        if: steps.main-native.outputs.cache-hit == 'true'
+        shell: bash
+        run: |
+          if [ -f native/mixdog-main-native/target/release/mixdog_main_native.dll ]; then
+            touch native/mixdog-main-native/target/release/mixdog_main_native.dll
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        if: steps.computer-exe.outputs.cache-hit != 'true' || steps.main-native-ready.outputs.ready != 'true'
+        with:
+          toolchain: ${{ steps.rust-pin.outputs.version }}
+      # The entry computer-backend (windows) saves: the same key, so the helper's dependencies are not compiled again here.
+      - name: Restore the compiled Computer Use backend
+        id: computer-cargo
+        if: steps.computer-exe.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            native/mixdog-computer/target
+          key: computer-cargo-${{ runner.os }}-${{ hashFiles('native/mixdog-computer/Cargo.lock', 'rust-toolchain.toml') }}-${{ hashFiles('native/mixdog-computer/src/**') }}
+          restore-keys: computer-cargo-${{ runner.os }}-${{ hashFiles('native/mixdog-computer/Cargo.lock', 'rust-toolchain.toml') }}-
       - name: Build the native Computer Use helper
+        if: steps.computer-exe.outputs.cache-hit != 'true'
         shell: bash
         run: cargo build --locked --manifest-path native/mixdog-computer/Cargo.toml --bin mixdog-computer --target-dir native/mixdog-computer/target
-      - name: Download the Windows mixdogd of this run
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: mixdogd-dev-${{ env.GATE_KEY }}-windows
-          path: mixdogd-dev
-      - name: Download the built desktop app of this run
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: desktop-out-${{ env.GATE_KEY }}
-          path: apps/desktop/out
       - name: Run the Computer Use suites on Windows
         shell: bash
         env:
-          MIXDOGD_BIN: ${{ github.workspace }}/mixdogd-dev/mixdogd.exe
+          SHARD: ${{ matrix.shard }}
           RECEIPTS: ${{ runner.temp }}/receipts
           MIXDOG_COMPUTER_BIN: ${{ github.workspace }}/native/mixdog-computer/target/debug/mixdog-computer.exe
-        # One receipt per invocation (scripts/ci/receipt.mjs): each command leaves its own, and the check below names all eight.
+        # One receipt per invocation (scripts/ci/receipt.mjs): each command leaves its own, and the check below names them all.
         run: |
-          MIXDOG_SLOT=computer-fast MIXDOG_RECEIPT="$RECEIPTS/computer-fast.json" npm test --prefix apps/desktop -- src/main/computer/
-          MIXDOG_SLOT=computer-slow MIXDOG_RECEIPT="$RECEIPTS/computer-slow.json" npm run test:slow --prefix apps/desktop -- src/main/computer/
-          # Every *.electron.test.mjs (the default lane excludes them), not
-          # only the Computer Use ones: page zoom runs here too.
-          MIXDOG_SLOT=computer-electron MIXDOG_RECEIPT="$RECEIPTS/computer-electron.json" npm run test:electron --prefix apps/desktop
-          # Headless Linux Chrome has no hover pointer, so the hover-gated
-          # reveal in this suite is only asserted here.
-          MIXDOG_SLOT=computer-compact-chrome MIXDOG_RECEIPT="$RECEIPTS/computer-compact-chrome.json" npm run test:slow --prefix apps/desktop -- src/renderer/compact-chrome-layout.slow.test.mjs
-          # Electron needs a display, which the Linux slow leg lacks: the live
-          # status line layout regression (#326) is asserted here.
-          MIXDOG_SLOT=computer-live-activity MIXDOG_RECEIPT="$RECEIPTS/computer-live-activity.json" npm run test:slow --prefix apps/desktop -- src/renderer/live-activity-layout.slow.test.mjs src/renderer/workspace-tab-motion.slow.test.mjs
-          MIXDOG_SLOT=windows-only MIXDOG_RECEIPT="$RECEIPTS/windows-only.json" npm test --prefix apps/desktop -- scripts/direct-e2e-isolation.test.mjs
-          MIXDOG_SLOT=windows-only-slow MIXDOG_RECEIPT="$RECEIPTS/windows-only-slow.json" npm run test:slow --prefix apps/desktop -- src/main/crash-handler-watch.slow.test.mjs src/main/browser/profile-import-saved-key.slow.test.mjs scripts/dev-fast-snapshot.slow.test.mjs scripts/dev-isolated-lifecycle.slow.test.mjs
-          MIXDOG_SLOT=windows-only-root MIXDOG_RECEIPT="$RECEIPTS/windows-only-root.json" node scripts/test.mjs src/runtime/shared/file-permissions.test.mjs
+          if [[ "$SHARD" == 1 ]]; then
+            MIXDOG_SLOT=computer-fast MIXDOG_RECEIPT="$RECEIPTS/computer-fast.json" npm test --prefix apps/desktop -- src/main/computer/
+            # Every *.electron.test.mjs (the default lane excludes them), not only the Computer Use ones: page zoom runs here
+            # too. The app boot is desktop-computer-boot's.
+            MIXDOG_SLOT=computer-electron MIXDOG_RECEIPT="$RECEIPTS/computer-electron.json" npm run test:electron --prefix apps/desktop -- --exclude-path src/main/app-start.electron.test.mjs
+          else
+            MIXDOG_SLOT=computer-slow MIXDOG_RECEIPT="$RECEIPTS/computer-slow.json" npm run test:slow --prefix apps/desktop -- src/main/computer/
+            # Headless Linux Chrome has no hover pointer, so the hover-gated reveal of compact-chrome-layout is only asserted
+            # here; Electron needs a display, which the Linux slow leg lacks: the live status line layout regression (#326)
+            # is asserted here too, beside the Windows-only slow suites.
+            MIXDOG_SLOT=windows-slow MIXDOG_RECEIPT="$RECEIPTS/windows-slow.json" npm run test:slow --prefix apps/desktop -- src/renderer/compact-chrome-layout.slow.test.mjs src/renderer/live-activity-layout.slow.test.mjs src/renderer/workspace-tab-motion.slow.test.mjs src/main/crash-handler-watch.slow.test.mjs src/main/browser/profile-import-saved-key.slow.test.mjs scripts/dev-fast-snapshot.slow.test.mjs scripts/dev-isolated-lifecycle.slow.test.mjs
+            MIXDOG_SLOT=windows-only MIXDOG_RECEIPT="$RECEIPTS/windows-only.json" npm test --prefix apps/desktop -- scripts/direct-e2e-isolation.test.mjs src/main/browser/profile-import-own-cookies.test.mjs
+            MIXDOG_SLOT=windows-only-root MIXDOG_RECEIPT="$RECEIPTS/windows-only-root.json" node scripts/test.mjs src/runtime/shared/file-permissions.test.mjs
+          fi
       # A skipped or todo test outside scripts/ci/coverage/exceptions.json fails the job, and so does a receipt that is missing,
       # incomplete or empty (check-skips.mjs).
       - name: Check that no test of the Windows Computer Use suites skipped outside the reviewed list
         shell: bash
         env:
+          SHARD: ${{ matrix.shard }}
           RECEIPTS: ${{ runner.temp }}/receipts
         run: |
-          node scripts/ci/check-skips.mjs receipts "$RECEIPTS/computer-fast.json" "$RECEIPTS/computer-slow.json" "$RECEIPTS/computer-electron.json" \
-            "$RECEIPTS/computer-compact-chrome.json" "$RECEIPTS/computer-live-activity.json" "$RECEIPTS/windows-only.json" \
-            "$RECEIPTS/windows-only-slow.json" "$RECEIPTS/windows-only-root.json"
+          if [[ "$SHARD" == 1 ]]; then
+            node scripts/ci/check-skips.mjs receipts "$RECEIPTS/computer-fast.json" "$RECEIPTS/computer-electron.json"
+          else
+            node scripts/ci/check-skips.mjs receipts "$RECEIPTS/computer-slow.json" "$RECEIPTS/windows-slow.json" \
+              "$RECEIPTS/windows-only.json" "$RECEIPTS/windows-only-root.json"
+          fi
       - name: Save the Electron download
-        if: github.event_name != 'pull_request' && steps.electron.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && steps.electron.outputs.cache-hit != 'true' && matrix.shard == 1
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/AppData/Local/electron/Cache
           key: ${{ steps.electron.outputs.cache-primary-key }}
+      - name: Save the built Computer Use helper
+        if: github.event_name != 'pull_request' && inputs.gate != 'release' && steps.computer-exe.outputs.cache-hit != 'true' && matrix.shard == 1
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: native/mixdog-computer/target/debug/mixdog-computer.exe
+          key: ${{ steps.computer-exe.outputs.cache-primary-key }}
       - name: Save the compiled Computer Use backend
-        if: github.event_name != 'pull_request' && inputs.gate != 'release' && steps.computer-cargo.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && inputs.gate != 'release' && steps.computer-exe.outputs.cache-hit != 'true' && steps.computer-cargo.outputs.cache-hit != 'true' && matrix.shard == 1
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -1468,7 +1577,7 @@ jobs:
             native/mixdog-computer/target
           key: ${{ steps.computer-cargo.outputs.cache-primary-key }}
       - name: Save the compiled main native module
-        if: github.event_name != 'pull_request' && inputs.gate != 'release' && steps.main-native.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && inputs.gate != 'release' && steps.main-native.outputs.cache-hit != 'true' && matrix.shard == 1
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -1479,9 +1588,61 @@ jobs:
       - name: Upload the evidence of this leg
         uses: ./.github/actions/upload-evidence
         with:
-          name: windows-desktop-computer-1of1
+          name: windows-desktop-computer-${{ matrix.shard }}of2
 
-  # The desktop's slow lane, in five shards. No *.slow.test.* file under apps/desktop reads MIXDOGD_BIN or
+  # The real offscreen boot (app-start.electron.test.mjs, in its electron lane): the built app of `desktop` against the Windows
+  # mixdogd of `mixdogd-windows`, neither built again here. Its own job, so that producer dependencies gate only this suite
+  # and never the computer shards or the independent Linux fast receipts above.
+  desktop-computer-boot:
+    needs: [changes, desktop, mixdogd-windows]
+    if: needs.changes.outputs.desktop_windows == 'true' || needs.changes.outputs.desktop_computer == 'true'
+    timeout-minutes: 15
+    runs-on: windows-latest
+    env:
+      MIXDOG_LEG: windows/desktop-computer-boot/1of1
+      MIXDOG_LEG_OS: windows
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: ./.github/actions/setup-node-ci
+        with:
+          cache-dependency-path: |
+            package-lock.json
+            apps/desktop/package-lock.json
+      - *computer-electron-key
+      - *computer-electron-restore
+      - *computer-install
+      - *computer-stage
+      - name: Download the Windows mixdogd of this run
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: mixdogd-dev-${{ env.GATE_KEY }}-windows
+          path: mixdogd-dev
+      - name: Download the built desktop app of this run
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: desktop-out-${{ env.GATE_KEY }}
+          path: apps/desktop/out
+      # --ignore-scripts skips the pretest build of the main native module (build-test-native.mjs): this job installs no Rust.
+      - name: Run the app boot on Windows
+        shell: bash
+        env:
+          MIXDOGD_BIN: ${{ github.workspace }}/mixdogd-dev/mixdogd.exe
+          MIXDOG_SLOT: app-start
+          MIXDOG_RECEIPT: ${{ runner.temp }}/receipts/app-start.json
+        run: npm run test:electron --prefix apps/desktop --ignore-scripts -- src/main/app-start.electron.test.mjs
+      - name: Check that the app boot skipped nothing outside the reviewed list
+        shell: bash
+        env:
+          MIXDOG_RECEIPT: ${{ runner.temp }}/receipts/app-start.json
+        run: node scripts/ci/check-skips.mjs receipts "$MIXDOG_RECEIPT"
+      - name: Upload the evidence of this leg
+        uses: ./.github/actions/upload-evidence
+        with:
+          name: windows-desktop-computer-boot-1of1
+
+  # The desktop's slow lane, in seven shards. No *.slow.test.* file under apps/desktop reads MIXDOGD_BIN or
   # MIXDOG_TEST_NATIVE_DIR (nor imports a module that does), so it takes no daemon and waits for no producer.
   desktop-slow:
     needs: changes
@@ -1491,12 +1652,12 @@ jobs:
     timeout-minutes: 20
     runs-on: ubuntu-22.04
     env:
-      MIXDOG_LEG: linux/desktop-slow/${{ matrix.shard }}of5
+      MIXDOG_LEG: linux/desktop-slow/${{ matrix.shard }}of7
       MIXDOG_LEG_OS: linux
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5]
+        shard: [1, 2, 3, 4, 5, 6, 7]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -1587,17 +1748,29 @@ jobs:
           wait "$desktop_pid" || status=1
           wait "$root_pid" || status=1
           exit "$status"
+      # Chrome reads fonts through its own bundled fontconfig, whose cache the image's fc-cache does not write: its first start
+      # on a runner rescans every font dir ("Unable to revert mtime" in its stderr), which ran past a pooled launch's 30 s.
+      # The browser pool's launch, once, before any test leases one.
+      - name: Build the font cache of the Chrome the browser pool launches
+        working-directory: apps/desktop
+        run: >-
+          node --input-type=module -e "import puppeteer from 'puppeteer-core';
+          const browser = await puppeteer.launch({ channel: 'chrome', headless: true, pipe: true,
+          args: ['--remote-debugging-pipe', '--remote-debugging-port=0'], timeout: 0 });
+          await browser.close();"
       # `npm ci` no longer stages the native tools (postinstall only prunes the
       # embedding runtime): stage the pinned graph, patch and spawn tools the
       # suites resolve in native-tools/.
       - name: Stage the native tools
         run: node scripts/stage-native-tools.mjs
-      - name: Run the desktop slow lane (shard ${{ matrix.shard }}/5)
+      - name: Run the desktop slow lane (shard ${{ matrix.shard }}/7)
         shell: bash
         env:
           MIXDOG_RECEIPT: ${{ runner.temp }}/receipts/desktop-slow.json
+          # Shard 1 alone installs the binary; on the others an import must not fetch it (see desktop-tests).
+          ELECTRON_OVERRIDE_DIST_PATH: ${{ matrix.shard != 1 && '/electron-not-installed' || '' }}
         # Cap worker processes on 4-vCPU runners so concurrent cold Chrome + esbuild launches do not contend with heavy bundling tests.
-        run: npm run test:slow --prefix apps/desktop -- --test-concurrency=2 --shard-weights ../../scripts/ci/desktop-shard-weights.json --test-shard=${{ matrix.shard }}/5 --exclude-path src/main/web-push-electron-runtime.slow.test.mjs
+        run: npm run test:slow --prefix apps/desktop -- --test-concurrency=2 --shard-weights ../../scripts/ci/desktop-shard-weights.json --test-shard=${{ matrix.shard }}/7 --exclude-path src/main/web-push-electron-runtime.slow.test.mjs
       # web-push-electron-runtime.slow.test.mjs runs apps/relay/lib/web-push.test.mjs under Electron, whose receipt is a child slot of
       # the plan's: a shard gets its files by their place in the lane's list, which any new slow file moves, so it runs here, in shard 1.
       - name: Run the Electron Web Push check by itself
@@ -1644,7 +1817,7 @@ jobs:
       - name: Upload the evidence of this leg
         uses: ./.github/actions/upload-evidence
         with:
-          name: linux-desktop-slow-${{ matrix.shard }}of5
+          name: linux-desktop-slow-${{ matrix.shard }}of7
 
 
   # Every *.test.mjs in the relay package runs here by existing
@@ -1719,8 +1892,9 @@ jobs:
       MIXDOG_LEG: linux/mobile/1of1
       MIXDOG_LEG_OS: linux
       # The release's call builds nothing here: release.yml `mixdogd-linux-x64` (mixdogd-build.yml) builds the shipping relay of this
-      # run for Linux x64, and the transport suite below runs against that build.
-      SHIPPED_BUILD: ${{ inputs.gate == 'release' }}
+      # run for Linux x64, and the transport suite below runs against that build. recover-relay.yml calls the gate after its own
+      # build of the same targets, so its call takes that build too.
+      SHIPPED_BUILD: ${{ inputs.gate == 'release' || inputs.gate == 'relay-recovery' }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -1936,7 +2110,7 @@ jobs:
   # typecheck uses the compiler of the client package that imports it.
   packages:
     needs: changes
-    if: needs.changes.outputs.packages == 'true' || needs.changes.outputs.relay == 'true' || needs.changes.outputs.desktop_tests == 'true'
+    if: needs.changes.outputs.packages == 'true' || needs.changes.outputs.relay == 'true' || needs.changes.outputs.desktop_sources == 'true'
     timeout-minutes: 20
     runs-on: ubuntu-22.04
     env:
@@ -2397,13 +2571,32 @@ jobs:
     if: needs.changes.outputs.core_build == 'true'
     timeout-minutes: 90
     runs-on: ${{ matrix.runner }}
+    outputs:
+      archive_id: ${{ steps.archive.outputs.artifact-id }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.build_matrix_linux) }}
     defaults:
       run:
         shell: bash
+    # The tests' identity and leg when this job also tests what it built (changes.outputs.core_linux_in_place, below).
+    env:
+      MIXDOG_LEG: linux/core-tests/1of1
+      MIXDOG_LEG_OS: linux
+      GIT_AUTHOR_NAME: mixdog-test
+      GIT_AUTHOR_EMAIL: mixdog-test@example.invalid
+      GIT_COMMITTER_NAME: mixdog-test
+      GIT_COMMITTER_EMAIL: mixdog-test@example.invalid
+      MIXDOG_SKIP_USER_DATA_BACKUP: "1"
     steps:
+      # The checkout keeps no ref, and git tells the server only what a ref names: every run on the PC fetched the whole tree again
+      # (95 MB, 14 to 28 s). With the kept commit named, git fetches what changed since it; what the checkout writes is the same. The
+      # Macs' fetch takes under a second without it.
+      - &name-kept-commit
+        name: Name the kept checkout's commit (the project's own PC)
+        if: runner.environment == 'self-hosted' && runner.os != 'macOS'
+        shell: bash
+        run: if git rev-parse --verify --quiet 'HEAD^{commit}'; then git update-ref refs/kept/checkout HEAD; fi
       # The project's own machine is not thrown away after the run: its checkout keeps the build folder (an ignored path,
       # which a clean would remove), so the build compiles what changed and not the 941 third-party packages again. The
       # check below still refuses a test target git does not track.
@@ -2450,6 +2643,8 @@ jobs:
             core-deps-${{ matrix.os }}-${{ runner.arch }}-${{ steps.rust-pin.outputs.version }}-
             mixdogd-deps-${{ matrix.os }}-${{ runner.arch }}-${{ steps.rust-pin.outputs.version }}-
       - uses: ./.github/actions/install-nextest
+        id: nextest
+        background: true
       # Empty the kept build folder only when the compiler changed: cargo already rebuilds whatever Cargo.lock changed.
       - name: Empty the kept build folder when the compiler changed (the project's own machine)
         if: runner.environment == 'self-hosted'
@@ -2474,8 +2669,10 @@ jobs:
       # concurrent jobs do not oversubscribe CPU/RAM and stall critical-path builds or trigger test timeouts.
       - name: Cap parallel compile jobs on self-hosted runners
         if: runner.environment == 'self-hosted'
-        run: printf 'CARGO_BUILD_JOBS=5\nMIXDOG_RUSTC_THREADS=4\n' >> "$GITHUB_ENV"
+        run: printf 'CARGO_BUILD_JOBS=7\nMIXDOG_RUSTC_THREADS=4\n' >> "$GITHUB_ENV"
       - uses: ./.github/actions/rustc-threads
+      - name: Wait for nextest
+        wait: nextest
       - name: Build the test binaries once (nextest archive)
         env:
           # The selection `changes` resolved against the whole build (core_build_args, core_build_features), which core-lint also
@@ -2490,8 +2687,10 @@ jobs:
           # --tests selects only targets with test = true (omitting examples while honoring test = false on wrapper libs and helper bins).
           cargo nextest archive --manifest-path Cargo.toml --locked --timings --tests $ARCHIVE_ARGS "${features[@]}" --zstd-long --archive-file "$RUNNER_TEMP/core-tests-${GATE_KEY}-linux.tar.zst"
       # When each unit compiled and how many ran at once (cargo --timings): the split of this build between the libraries, the
-      # test binaries and their links, which the log does not give.
+      # test binaries and their links, which the log does not give. Beside the archive's upload, which every leg waits for.
       - name: Upload the build timings
+        id: timings
+        background: true
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: core-timings-${{ env.GATE_KEY }}-${{ matrix.os }}
@@ -2499,13 +2698,13 @@ jobs:
           path: native/core/target/cargo-timings/cargo-timing.html
           retention-days: ${{ github.event.inputs.rehearsal == 'true' && 1 || 14 }}
           if-no-files-found: error
-      # The build writes a report per run beside the latest; none belongs in the dependency cache saved below.
-      - name: Remove the timing reports from the build folder
-        run: rm -rf native/core/target/cargo-timings
+      # Only a consumer on another runner reads the upload: core-entry, and the legs when this job does not test in place.
       - name: Upload the test archive
+        id: archive
+        if: needs.changes.outputs.core_linux_in_place != 'true' || needs.changes.outputs.core_entry == 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: &linux-archive core-tests-${{ env.GATE_KEY }}-linux.tar.zst
+          name: core-tests-${{ env.GATE_KEY }}-linux.tar.zst
           overwrite: true
           path: ${{ runner.temp }}/core-tests-${{ env.GATE_KEY }}-linux.tar.zst
           archive: false
@@ -2517,6 +2716,182 @@ jobs:
           rm -f core-tests.run
           mv "$RUNNER_TEMP/core-tests-${GATE_KEY}-linux.tar.zst" core-tests.tar.zst
           printf '%s' "$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT:$GATE_KEY" > core-tests.run
+      # cargo leaves the test programs of every earlier build in the kept folder: 104 GB, 8 of them this version's. The archive holds
+      # its build's listing, with the paths of this folder, ahead of the programs. Only a build of every crate: a push's selection
+      # does not name the programs of the other crates, and the script refuses it.
+      - name: Remove the test programs earlier builds left in the kept build folder (the project's own machine)
+        if: runner.environment == 'self-hosted' && needs.changes.outputs.core_scope == 'all'
+        run: |
+          # A listing that does not come out leaves an empty file, which the script refuses with a warning.
+          tar -x --zstd -O --occurrence=1 -f core-tests.tar.zst target/nextest/binaries-metadata.json > "$RUNNER_TEMP/core-binaries.json" || true
+          # The archive's time is the listing's: a program written after it is a later build's, and the listing is refused.
+          touch -r core-tests.tar.zst "$RUNNER_TEMP/core-binaries.json"
+          node scripts/ci/sweep-kept-tests.mjs --manifest-path native/core/Cargo.toml "$RUNNER_TEMP/core-binaries.json"
+      - name: Wait for the upload of the build timings
+        wait: timings
+      # The build writes a report per run beside the latest; none belongs in the dependency cache saved below.
+      - name: Remove the timing reports from the build folder
+        run: rm -rf native/core/target/cargo-timings
+      # A push's or a pull request's selection built on the project's own machine, whose single test leg is that machine too
+      # (changes.outputs.core_linux_in_place), is listed and tested here, from the archive just kept, the PostgreSQL profiles
+      # after the tests: the archive's upload (107 s) and the hosted core-pg leg's download (49 s) were on the critical path of a
+      # core-only push (run 50758600610), and a later job on this runner could find another run's archive in the kept checkout.
+      # core-tests-linux, core-list-linux and core-pg run only when this job does not.
+      - name: Set up Node for the tests built here
+        if: needs.changes.outputs.core_linux_in_place == 'true'
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "22"
+      - name: Install the packages the tests read (pptxgenjs, jszip and @napi-rs/canvas, without scripts)
+        if: needs.changes.outputs.core_linux_in_place == 'true'
+        run: &node-test-packages |
+          # A kept checkout holds the last run's copies.
+          rm -rf ci-node-subset node_modules
+          node scripts/ci/lock-subset.mjs ci-node-subset pptxgenjs jszip @napi-rs/canvas
+          for attempt in 1 2 3; do
+            npm ci --prefix ci-node-subset --ignore-scripts --prefer-offline --no-audit --no-fund && break
+            if [ "$attempt" -eq 3 ]; then exit 1; fi
+            echo "npm ci failed (attempt ${attempt}/3)" >&2
+            sleep $((attempt * 10))
+          done
+          cp -R ci-node-subset/node_modules node_modules
+          test -f node_modules/pptxgenjs/package.json
+          test -f node_modules/jszip/package.json
+          test -f node_modules/@napi-rs/canvas/package.json
+      - name: Remove the last run's listings from the kept checkout
+        if: needs.changes.outputs.core_linux_in_place == 'true'
+        run: rm -rf rust-lists core-extract
+      - name: List the archive (unfiltered, and per profile that runs ignored tests)
+        id: ignored-audit
+        if: needs.changes.outputs.core_linux_in_place == 'true'
+        env:
+          OS: ${{ matrix.os }}
+          RUSTC_WORKSPACE_WRAPPER: ""
+        run: &list-linux-archive |
+          # nextest canonicalizes the destination of --extract-to, so the folder exists first
+          mkdir -p rust-lists core-extract
+          # which invocation made the listing: this job, at this commit (cli.mjs reconcile checks it against the plan's list leg)
+          printf '{"leg":"%s","sha":"%s"}\n' "${OS}/core-list/1of1" "$(git rev-parse HEAD)" > rust-lists/binding.json
+          # The archive (1.6 GB) is unpacked by the first listing alone; the others read the unpacked tree it leaves.
+          cargo nextest list --archive-file core-tests.tar.zst --extract-to core-extract --workspace-remap native/core --config-file native/core/.config/nextest.toml --message-format json > rust-lists/all.json
+          reuse=(--binaries-metadata core-extract/target/nextest/binaries-metadata.json --cargo-metadata core-extract/target/nextest/cargo-metadata.json --target-dir-remap core-extract/target --workspace-remap native/core)
+          for profile in pg services-pg; do
+            cargo nextest list "${reuse[@]}" --config-file native/core/.config/nextest.toml \
+              --profile "$profile" --run-ignored only --message-format json > "rust-lists/$profile.json"
+          done
+          if [[ "$OS" == linux ]]; then
+            cargo nextest list "${reuse[@]}" --config-file native/core/.config/nextest.toml \
+              --run-ignored only -E 'package(mixdog-entry) & binary(node_free) & not test(/^exec_/)' --message-format json > rust-lists/entry.json
+          fi
+          cargo nextest list "${reuse[@]}" --config-file native/core/.config/nextest.toml \
+            --run-ignored only -E 'package(mixdog-entry) & (binary(handoff) | (binary(node_free) & test(/^exec_/)))' --message-format json > rust-lists/handoff.json
+      - name: Check that every lane filter selects a compiled test
+        if: needs.changes.outputs.core_linux_in_place == 'true'
+        env:
+          CORE_SCOPE: ${{ needs.changes.outputs.core_scope }}
+        run: &check-lane-filters |
+          flags=()
+          if [[ "$CORE_SCOPE" != all ]]; then flags+=(--allow-missing-packages); fi
+          node scripts/ci/check-lane-filters.mjs rust-lists/all.json "${flags[@]}"
+      - name: Upload the unfiltered nextest listings of this build variant
+        if: needs.changes.outputs.core_linux_in_place == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with: &linux-lists
+          name: rust-lists-${{ env.GATE_KEY }}-${{ matrix.os }}
+          overwrite: true
+          path: rust-lists
+          if-no-files-found: error
+          retention-days: ${{ github.event.inputs.rehearsal == 'true' && 1 || 14 }}
+      - *own-home
+      - name: Run the tests built here
+        id: ci
+        if: needs.changes.outputs.core_linux_in_place == 'true'
+        env:
+          FILTER: ${{ needs.changes.outputs.core_filter }}
+          PART: 1
+          OF: 1
+          MIXDOG_TEST_OTHER_VOLUME: ${{ runner.temp }}
+          MIXDOG_SLOT: ci
+          MIXDOG_RECEIPT: ${{ runner.temp }}/receipts/ci.json
+          # The parallel front end was the build's alone: a test that starts cargo starts the plain compiler.
+          RUSTC_WORKSPACE_WRAPPER: ""
+        run: &linux-partition |
+          node scripts/ci/run-nextest.mjs --junit native/core/target/nextest/ci/junit.xml -- \
+            --binaries-metadata core-extract/target/nextest/binaries-metadata.json --cargo-metadata core-extract/target/nextest/cargo-metadata.json \
+            --target-dir-remap core-extract/target --workspace-remap native/core \
+            --config-file native/core/.config/nextest.toml --profile ci -E "$FILTER" \
+            -- --partition "slice:${PART}/${OF}" --no-tests=fail
+      # The PostgreSQL profiles after the tests whatever they ended, one after the other, from the tree the listing unpacked: never
+      # beside the tests on this PC, whose other runners (mixdog-pc-linux2, the Windows ones) may be compiling at the same time.
+      # Their clusters are made under a temporary folder of this job's own (TMPDIR), which the step after them clears.
+      - name: Unpack the PostgreSQL runtime
+        id: pg_runtime
+        if: ${{ !cancelled() && needs.changes.outputs.core_linux_in_place == 'true' && needs.changes.outputs.core_pg == 'true' && steps.ignored-audit.outcome == 'success' }}
+        run: |
+          test "$(id -u)" != 0
+          rm -rf "$RUNNER_TEMP/pgt"
+          mkdir -p "$RUNNER_TEMP/pgt"
+          node scripts/ci/provision-pg-runtime.mjs "$RUNNER_TEMP/pg-runtime" | tee -a "$GITHUB_ENV"
+      - name: Run the services-pg profile (after the tests)
+        id: services_pg
+        if: ${{ !cancelled() && steps.pg_runtime.outcome == 'success' && contains(needs.changes.outputs.core_pg_matrix, '"profile":"services-pg"') }}
+        env:
+          MIXDOG_SLOT: services-pg
+          MIXDOG_RECEIPT: ${{ runner.temp }}/receipts/services-pg.json
+          RUSTC_WORKSPACE_WRAPPER: ""
+          TMPDIR: ${{ runner.temp }}/pgt
+        run: |
+          node scripts/ci/run-nextest.mjs --junit native/core/target/nextest/services-pg/junit.xml -- \
+            --binaries-metadata core-extract/target/nextest/binaries-metadata.json --cargo-metadata core-extract/target/nextest/cargo-metadata.json \
+            --target-dir-remap core-extract/target --workspace-remap native/core \
+            --config-file native/core/.config/nextest.toml --profile services-pg \
+            -- --run-ignored only \
+            --no-tests=fail --status-level slow --final-status-level slow --failure-output immediate-final --success-output never
+      - name: Run the pg profile (after the tests)
+        id: pg
+        if: ${{ !cancelled() && steps.pg_runtime.outcome == 'success' && contains(needs.changes.outputs.core_pg_matrix, '"profile":"pg"') }}
+        env:
+          MIXDOG_SLOT: pg
+          MIXDOG_RECEIPT: ${{ runner.temp }}/receipts/pg.json
+          RUSTC_WORKSPACE_WRAPPER: ""
+          TMPDIR: ${{ runner.temp }}/pgt
+        run: |
+          node scripts/ci/run-nextest.mjs --junit native/core/target/nextest/pg/junit.xml -- \
+            --binaries-metadata core-extract/target/nextest/binaries-metadata.json --cargo-metadata core-extract/target/nextest/cargo-metadata.json \
+            --target-dir-remap core-extract/target --workspace-remap native/core \
+            --config-file native/core/.config/nextest.toml --profile pg \
+            -- --run-ignored only \
+            --no-tests=fail --status-level slow --final-status-level slow --failure-output immediate-final --success-output never
+      # Whatever ended the profiles (a timeout, a cancelled run): a postgres that outlived its test leaves this kept machine with
+      # it. Stopped is only a postmaster proved to be the one of a cluster under this job's folder: its postmaster.pid names a
+      # live postgres whose working directory is that cluster's data directory. Then the folder goes.
+      - name: Stop the clusters the PostgreSQL profiles left
+        if: always() && steps.pg_runtime.outcome == 'success'
+        run: |
+          dir="$RUNNER_TEMP/pgt"
+          live() { [[ "$(ps -p "$1" -o comm= 2>/dev/null || true)" == postgres* && "$(readlink "/proc/$1/cwd" 2>/dev/null || true)" == "$2" ]]; }
+          left=""
+          while IFS= read -r -d '' file; do
+            data="$(cd "$(dirname "$file")" && pwd -P)"
+            pid="$(head -n 1 "$file" 2>/dev/null || true)"
+            [[ "$pid" =~ ^[0-9]+$ ]] && live "$pid" "$data" || continue
+            echo "::warning::stopping the postgres the profiles left in $data (pid $pid)"
+            # SIGQUIT is postgres' immediate shutdown; a postmaster that ignores it is killed, and its backends exit with it.
+            kill -QUIT "$pid" 2>/dev/null || true
+            for _ in $(seq 20); do live "$pid" "$data" || break; sleep 1; done
+            if live "$pid" "$data"; then kill -KILL "$pid" 2>/dev/null || true; sleep 1; fi
+            if live "$pid" "$data"; then left+=" $pid"; fi
+          done < <(find "$dir" -name postmaster.pid -print0 2>/dev/null)
+          if [[ -n "$left" ]]; then
+            echo "::error::postgres still running in $dir:$left"
+            exit 1
+          fi
+          rm -rf "$dir"
+      - name: Upload the evidence of the tests built here
+        if: ${{ needs.changes.outputs.core_linux_in_place == 'true' && !cancelled() && (steps.ci.outcome == 'success' || steps.ci.outcome == 'failure' || steps.services_pg.outcome == 'success' || steps.services_pg.outcome == 'failure' || steps.pg.outcome == 'success' || steps.pg.outcome == 'failure') }}
+        uses: ./.github/actions/upload-evidence
+        with:
+          name: linux-core-tests-1of1
       # Only a build of every crate writes the entry: a push's selection compiles the dependencies of its crates alone, and an
       # entry of those would be an exact hit that every later build compiles the rest after.
       - name: Keep only the third-party dependencies in the cache
@@ -2553,7 +2928,7 @@ jobs:
   # when the store has no entry for the key. A pull request reads the entries main writes and writes none.
   #
   # A job per system, so that a consumer waits for the daemon it runs and not for the other system's build: runtime-slow,
-  # core-entry and core-real-dev for the Linux one, desktop-computer for the Windows one (run 44959677392: the Linux daemon was
+  # core-entry and core-real-dev for the Linux one, desktop-computer-boot for the Windows one (run 44959677392: the Linux daemon was
   # ready at 7.5 minutes, and its consumers started at 14.3, when the Windows one was).
   mixdogd-linux:
     name: mixdogd (${{ matrix.os }})
@@ -2576,6 +2951,7 @@ jobs:
         with:
           path: mixdogd-store
           key: mixdogd-dev-${{ matrix.os }}-${{ runner.arch }}-dev-controls-${{ needs.changes.outputs.store_key_mixdogd_dev }}
+      - *name-kept-commit
       # The project's own machine keeps its build folder (an ignored path, which a clean would remove) across runs, shared with
       # core-build-linux; the check below still refuses any untracked Cargo test target.
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -2702,7 +3078,8 @@ jobs:
         shell: bash
     steps:
       # The key names the features the build enables: a program built with others is never taken for these (run 46145354382 stored
-      # a mixdogd built with none, whose provider requests went to the real API).
+      # a mixdogd built with none, whose provider requests went to the real API). The key hashes the build spec (core-select.mjs
+      # STORE_BUILDS), the PC's `codegen` included, though it changes no behaviour and a hosted build may take the PC's entry.
       - name: Detect cache archive compression
         id: store-compression
         run: |
@@ -2717,6 +3094,7 @@ jobs:
         with:
           path: mixdogd-store
           key: mixdogd-dev-${{ matrix.os }}-${{ runner.arch }}-${{ steps.store-compression.outputs.flavor }}-dev-controls-${{ needs.changes.outputs.store_key_mixdogd_dev }}
+      - *name-kept-commit
       # The project's own machine keeps its build folder (an ignored path, which a clean would remove) across runs, shared with
       # core-tests-windows; the check below still refuses any untracked Cargo test target.
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -2801,10 +3179,17 @@ jobs:
       # `--features dev-controls`, the feature of the selected mixdog-cli. Cargo reads `mixdog-cli/dev-controls` as the feature of a
       # dependency named mixdog-cli, here mixdog-cli's own dev-dependency on itself, which a build of the programs never uses: the
       # programs got it only while mixdog depended on mixdog-cli, and the mixdogd of run 46145354382 was built without it.
+      # On the PC, `codegen` too (type derives and the schema export, nothing the programs run): with it every library
+      # unit but mixdog-cli's own is the one core-tests (windows) compiles beside it, so the shared compile cache serves
+      # whichever build compiles a library second (without it, the protocol crates and all above them compiled twice).
       - name: Build the mixdogd the desktop replays drive, and the programs the npm package check starts
         if: steps.store.outputs.cache-hit != 'true'
+        env:
+          RUNNER_ENV: ${{ runner.environment }}
         run: |
-          cd native/core && cargo build --locked --manifest-path Cargo.toml -p mixdog-cli --bin mixdogd -p mixdog-entry --bin mixdog -p mixdog-askpass --bin mixdog-askpass --features dev-controls
+          features=dev-controls
+          if [[ "$RUNNER_ENV" == self-hosted ]]; then features+=,mixdog-protocol/codegen,mixdog-app-protocol/codegen; fi
+          cd native/core && cargo build --locked --manifest-path Cargo.toml -p mixdog-cli --bin mixdogd -p mixdog-entry --bin mixdog -p mixdog-askpass --bin mixdog-askpass --features "$features"
           target_dir="${CARGO_TARGET_DIR:-target}"
           rm -rf ../../mixdogd-store && mkdir -p ../../mixdogd-store
           cp "$target_dir/debug/mixdogd${{ matrix.exe }}" "$target_dir/debug/mixdog${{ matrix.exe }}" "$target_dir/debug/mixdog-askpass${{ matrix.exe }}" ../../mixdogd-store/
@@ -2820,7 +3205,7 @@ jobs:
         with:
           name: mixdogd-dev-${{ env.GATE_KEY }}-windows
           overwrite: true
-          # One folder of the three programs: desktop-computer boots mixdogd.exe from it.
+          # One folder of the three programs: desktop-computer-boot boots mixdogd.exe from it.
           path: |
             mixdogd-store/mixdogd${{ matrix.exe }}
             mixdogd-store/mixdog${{ matrix.exe }}
@@ -2854,9 +3239,12 @@ jobs:
   core-tests-linux:
     name: core-tests (${{ matrix.os }} ${{ matrix.part }}/${{ matrix.of }})
     needs: [changes, core-build-linux]
-    if: needs.changes.outputs.core == 'true'
+    if: needs.changes.outputs.core == 'true' && needs.changes.outputs.core_linux_in_place != 'true'
     timeout-minutes: 40
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      actions: read # the archive's download address (scripts/ci/fetch-artifact.mjs)
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.test_matrix_linux) }}
@@ -2889,10 +3277,37 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: "22"
+      # The machine that built this run's archive has it in its checkout: fetching it back took 13 minutes there (run
+      # 46437014727), longer than its tests.
+      - name: Find this run's archive in the kept checkout (the project's own machine)
+        id: built-here
+        if: runner.environment == 'self-hosted'
+        run: |
+          if [[ -f core-tests.tar.zst && "$(cat core-tests.run 2>/dev/null)" == "$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT:$GATE_KEY" ]]; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          fi
+      # In the background, beside the rest of the setup, and unpacked while it arrives (over eight connections:
+      # scripts/ci/fetch-artifact.mjs). One after the other, the download (12 to 105 s over actions/download-artifact's one
+      # connection), the unpacking (19 to 42 s) and the setup (17 to 41 s) were most of the slowest leg, which ends the Linux path.
+      - &unpack-linux-archive
+        name: Download and unpack the archive (beside the setup)
+        id: unpack
+        background: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCHIVE_ID: ${{ needs.core-build-linux.outputs.archive_id }}
+          KEPT: ${{ steps.built-here.outputs.found }}
+        run: |
+          rm -rf core-extract
+          mkdir core-extract
+          if [[ "$KEPT" == true ]]; then cat core-tests.tar.zst; else node scripts/ci/fetch-artifact.mjs "$ARCHIVE_ID"; fi |
+            tar -x --zstd -f - -C core-extract
       # The Office engine measures a deck's text in the system's own fonts, and a deck that names none is in Calibri: without
       # Calibri or its metric-compatible Carlito every text box is reported as unmeasurable (mixdog-exthost-worker
       # tests/skill_office_engine.rs, the qc-pages scenario). Windows has Calibri; the Linux and macOS images have neither.
       - name: Install Calibri's metric-compatible face (Linux)
+        id: font
+        background: true
         if: matrix.os == 'linux'
         shell: bash
         run: |
@@ -2914,27 +3329,6 @@ jobs:
         with:
           toolchain: ${{ steps.rust-pin.outputs.version }}
       - uses: ./.github/actions/install-nextest
-      # The machine that built this run's archive has it in its checkout: fetching it back took 13 minutes there (run
-      # 46437014727), longer than its tests.
-      - name: Find this run's archive in the kept checkout (the project's own machine)
-        id: built-here
-        if: runner.environment == 'self-hosted'
-        # Another run's archive is about to be replaced by the download below, which names no run: its mark goes first, or
-        # the run it names would later take the downloaded archive for its own.
-        run: |
-          if [[ -f core-tests.tar.zst && "$(cat core-tests.run 2>/dev/null)" == "$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT:$GATE_KEY" ]]; then
-            echo "found=true" >> "$GITHUB_OUTPUT"
-          else
-            rm -f core-tests.run
-          fi
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        if: steps.built-here.outputs.found != 'true'
-        with: &linux-archive-download
-          name: *linux-archive
-          skip-decompress: true
-          digest-mismatch: error
-      - if: steps.built-here.outputs.found != 'true'
-        run: &linux-archive-path mv "core-tests-${GATE_KEY}-linux.tar.zst" core-tests.tar.zst
       # Without the install scripts, as the full install was: the tests read no postinstall output (prune-embedding-runtime,
       # native-layout's js-runtime.json) and no addon build (sharp, onnxruntime-node, esbuild, fsevents, protobufjs); every
       # test that needs a js-runtime.json writes its own beside the binary it starts. apps/relay is not installed: its
@@ -2944,21 +3338,10 @@ jobs:
       # The check after the install is not a formality: pptx_script.rs returns early, as a pass, when node_modules/pptxgenjs
       # is missing, so a leg without the package would be green and test nothing.
       - name: Install the packages the tests read (pptxgenjs, jszip and @napi-rs/canvas, without scripts)
-        run: |
-          # A kept checkout holds the last run's copies.
-          rm -rf ci-node-subset node_modules
-          node scripts/ci/lock-subset.mjs ci-node-subset pptxgenjs jszip @napi-rs/canvas
-          for attempt in 1 2 3; do
-            npm ci --prefix ci-node-subset --ignore-scripts --prefer-offline --no-audit --no-fund && break
-            if [ "$attempt" -eq 3 ]; then exit 1; fi
-            echo "npm ci failed (attempt ${attempt}/3)" >&2
-            sleep $((attempt * 10))
-          done
-          cp -R ci-node-subset/node_modules node_modules
-          test -f node_modules/pptxgenjs/package.json
-          test -f node_modules/jszip/package.json
-          test -f node_modules/@napi-rs/canvas/package.json
+        run: *node-test-packages
       - *own-home
+      - name: Wait for the archive and the font
+        wait: [unpack, font]
       - name: Run partition ${{ matrix.part }} of ${{ matrix.of }}
         env:
           FILTER: ${{ needs.changes.outputs.core_filter }}
@@ -2971,11 +3354,7 @@ jobs:
           MIXDOG_RECEIPT: ${{ runner.temp }}/receipts/ci.json
         # Every partition records what its own run reported, from nextest's JUnit, the #[ignore]d tests it selected included (the `ci`
         # profile's junit.report-skipped = "ignored"): the only place a #[ignore] test that no profile runs is observed as skipped.
-        run: |
-          node scripts/ci/run-nextest.mjs --junit native/core/target/nextest/ci/junit.xml -- \
-            --archive-file core-tests.tar.zst --workspace-remap native/core \
-            --config-file native/core/.config/nextest.toml --profile ci -E "$FILTER" \
-            -- --partition "slice:${PART}/${OF}" --no-tests=fail
+        run: *linux-partition
       - name: Upload the evidence of this leg
         uses: ./.github/actions/upload-evidence
         with:
@@ -3093,8 +3472,8 @@ jobs:
           # --tests selects only targets with test = true (omitting examples while honoring test = false on wrapper libs and helper bins).
           cargo nextest list --manifest-path Cargo.toml --locked --timings --tests $ARCHIVE_ARGS "${features[@]}" --list-type binaries-only --message-format json > "$target_dir/nextest/binaries-metadata.json"
       - name: Remove the test programs earlier builds left in the kept build folder (the project's own machine)
-        if: runner.environment == 'self-hosted'
-        run: node scripts/ci/sweep-kept-tests.mjs "${CARGO_TARGET_DIR:-native/core/target}/nextest/binaries-metadata.json"
+        if: runner.environment == 'self-hosted' && needs.changes.outputs.core_scope == 'all'
+        run: node scripts/ci/sweep-kept-tests.mjs --manifest-path native/core/Cargo.toml "${CARGO_TARGET_DIR:-native/core/target}/nextest/binaries-metadata.json"
       - name: Upload the build timings
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -3149,6 +3528,64 @@ jobs:
           path: rust-lists
           if-no-files-found: error
           retention-days: ${{ github.event.inputs.rehearsal == 'true' && 1 || 14 }}
+      - name: Unpack the PostgreSQL runtime
+        id: pg_runtime
+        if: ${{ !cancelled() && steps.ignored-audit.outcome == 'success' }}
+        run: |
+          test "$(id -u)" != 0
+          node scripts/ci/provision-pg-runtime.mjs "$RUNNER_TEMP/pg-runtime" | tee -a "$GITHUB_ENV"
+      # The PostgreSQL profiles run beside the tests, one after the other as they ran as steps (each of their own clusters
+      # one at a time: nextest.toml `pg-cluster`). After the tests they added 146 s to the leg on the critical path of the
+      # full gate (run 50702927915: tests 392 s, then services-pg 59 s and pg 87 s, mostly waiting on their clusters). Each
+      # profile is its own slot of this leg, running whatever the tests end, never after a failed listing or PostgreSQL
+      # runtime setup; the steps after the tests report them, and the evidence upload follows any receipt-writing step that ran.
+      # The chain is a process group of its own (`set -m`), marked by MIXDOG_PG_CHAIN, with its clusters in its own temporary
+      # folder: "Stop what the PostgreSQL profiles left running" ends all of it, whatever ends the job. A report this kept
+      # checkout holds from an earlier job is removed first.
+      - name: Start the PostgreSQL profiles beside the tests
+        id: pg_start
+        if: ${{ !cancelled() && steps.pg_runtime.outcome == 'success' }}
+        env:
+          SERVICES_PG: ${{ contains(fromJSON(needs.changes.outputs.core_pg_macos_profiles), 'services-pg') }}
+          PG: ${{ contains(fromJSON(needs.changes.outputs.core_pg_macos_profiles), 'pg') }}
+          RUSTC_WORKSPACE_WRAPPER: ""
+        run: |
+          target_dir="${CARGO_TARGET_DIR:-native/core/target}"
+          RECEIPTS="$RUNNER_TEMP/receipts"
+          out="$RUNNER_TEMP/pg-profiles"
+          rm -rf "$out" "$RUNNER_TEMP/pgt" native/core/target/nextest/services-pg native/core/target/nextest/pg
+          mkdir -p "$out" "$RUNNER_TEMP/pgt"
+          printf '%s' "${GITHUB_RUN_ID:-run}-${GITHUB_RUN_ATTEMPT:-1}-$$-$RANDOM" > "$out/mark"
+          finish() { printf '%s' "$2" > "$out/$1.status.tmp" && mv "$out/$1.status.tmp" "$out/$1.status"; }
+          set -m
+          (
+            MIXDOG_PG_CHAIN="$(cat "$out/mark")"
+            TMPDIR="$RUNNER_TEMP/pgt"
+            export MIXDOG_PG_CHAIN TMPDIR
+            if [[ "$SERVICES_PG" == true ]]; then
+              status=0
+              MIXDOG_SLOT=services-pg MIXDOG_RECEIPT="$RECEIPTS/services-pg.json" node scripts/ci/run-nextest.mjs \
+                --junit native/core/target/nextest/services-pg/junit.xml -- \
+                --binaries-metadata "$target_dir/nextest/binaries-metadata.json" --cargo-metadata "$target_dir/nextest/cargo-metadata.json" \
+                --config-file native/core/.config/nextest.toml --profile services-pg \
+                -- --run-ignored only --test-threads 2 \
+                --no-tests=fail --status-level slow --final-status-level slow --failure-output immediate-final --success-output never \
+                > "$out/services-pg.log" 2>&1 || status=$?
+              finish services-pg "$status"
+            fi
+            if [[ "$PG" == true ]]; then
+              status=0
+              MIXDOG_SLOT=pg MIXDOG_RECEIPT="$RECEIPTS/pg.json" node scripts/ci/run-nextest.mjs \
+                --junit native/core/target/nextest/pg/junit.xml -- \
+                --binaries-metadata "$target_dir/nextest/binaries-metadata.json" --cargo-metadata "$target_dir/nextest/cargo-metadata.json" \
+                --config-file native/core/.config/nextest.toml --profile pg \
+                -- --run-ignored only \
+                --no-tests=fail --status-level slow --final-status-level slow --failure-output immediate-final --success-output never \
+                > "$out/pg.log" 2>&1 || status=$?
+              finish pg "$status"
+            fi
+          ) < /dev/null > "$out/chain.log" 2>&1 &
+          echo "$!" > "$out/pid"
       # Every test of the selection in one leg: the #[ignore]d tests it selects are recorded as skipped (the `ci` profile's
       # junit.report-skipped = "ignored").
       - name: Run the tests
@@ -3169,42 +3606,77 @@ jobs:
             --binaries-metadata "$target_dir/nextest/binaries-metadata.json" --cargo-metadata "$target_dir/nextest/cargo-metadata.json" \
             --config-file native/core/.config/nextest.toml --profile ci -E "$FILTER" \
             -- --no-tests=fail
-      - name: Unpack the PostgreSQL runtime
-        id: pg_runtime
-        if: ${{ !cancelled() && steps.ignored-audit.outcome == 'success' }}
-        run: |
-          test "$(id -u)" != 0
-          node scripts/ci/provision-pg-runtime.mjs "$RUNNER_TEMP/pg-runtime" | tee -a "$GITHUB_ENV"
-      # Each profile is its own slot of this leg, running even if earlier test steps failed, never after a failed listing or
-      # PostgreSQL runtime setup; the evidence upload follows any receipt-writing step that ran.
-      - name: Run the services-pg profile
+      # The output and the result of a profile started beside the tests, once it has ended.
+      - name: Run the services-pg profile (beside the tests)
         id: services_pg
-        if: ${{ !cancelled() && steps.pg_runtime.outcome == 'success' && contains(fromJSON(needs.changes.outputs.core_pg_macos_profiles), 'services-pg') }}
+        if: ${{ !cancelled() && steps.pg_start.outcome == 'success' && contains(fromJSON(needs.changes.outputs.core_pg_macos_profiles), 'services-pg') }}
         env:
-          MIXDOG_SLOT: services-pg
-          MIXDOG_RECEIPT: ${{ runner.temp }}/receipts/services-pg.json
-          RUSTC_WORKSPACE_WRAPPER: ""
-        run: |
-          target_dir="${CARGO_TARGET_DIR:-native/core/target}"
-          node scripts/ci/run-nextest.mjs --junit native/core/target/nextest/services-pg/junit.xml -- \
-            --binaries-metadata "$target_dir/nextest/binaries-metadata.json" --cargo-metadata "$target_dir/nextest/cargo-metadata.json" \
-            --config-file native/core/.config/nextest.toml --profile services-pg \
-            -- --run-ignored only \
-            --no-tests=fail --status-level slow --final-status-level slow --failure-output immediate-final --success-output never
-      - name: Run the pg profile
+          PROFILE: services-pg
+        run: &await-pg-profile |
+          out="$RUNNER_TEMP/pg-profiles"
+          while [[ ! -f "$out/$PROFILE.status" ]] && kill -0 "$(cat "$out/pid")" 2>/dev/null; do sleep 2; done
+          cat "$out/$PROFILE.log" 2>/dev/null || true
+          if [[ ! -f "$out/$PROFILE.status" ]]; then
+            echo "::error::the $PROFILE profile ended without a result"
+            cat "$out/chain.log" >&2
+            exit 1
+          fi
+          exit "$(cat "$out/$PROFILE.status")"
+      - name: Run the pg profile (beside the tests)
         id: pg
-        if: ${{ !cancelled() && steps.pg_runtime.outcome == 'success' && contains(fromJSON(needs.changes.outputs.core_pg_macos_profiles), 'pg') }}
+        if: ${{ !cancelled() && steps.pg_start.outcome == 'success' && contains(fromJSON(needs.changes.outputs.core_pg_macos_profiles), 'pg') }}
         env:
-          MIXDOG_SLOT: pg
-          MIXDOG_RECEIPT: ${{ runner.temp }}/receipts/pg.json
-          RUSTC_WORKSPACE_WRAPPER: ""
+          PROFILE: pg
+        run: *await-pg-profile
+      # Whatever ends the job (a failure, a cancelled run): nothing the PostgreSQL profiles started outlives it in this kept
+      # checkout. The chain's process group is ended first (nextest then ends the process group of each test it runs); then
+      # what left the group: the processes that carry the chain's mark, and the postmasters of the clusters in its temporary
+      # folder, by their `postmaster.pid` (pg_ctl starts a postmaster in a session of its own, and on macOS a postmaster
+      # overwrites its environment). A report of a stopped profile is removed: it is not a result.
+      - name: Stop what the PostgreSQL profiles left running
+        if: always() && steps.pg_start.outcome == 'success'
         run: |
-          target_dir="${CARGO_TARGET_DIR:-native/core/target}"
-          node scripts/ci/run-nextest.mjs --junit native/core/target/nextest/pg/junit.xml -- \
-            --binaries-metadata "$target_dir/nextest/binaries-metadata.json" --cargo-metadata "$target_dir/nextest/cargo-metadata.json" \
-            --config-file native/core/.config/nextest.toml --profile pg \
-            -- --run-ignored only \
-            --no-tests=fail --status-level slow --final-status-level slow --failure-output immediate-final --success-output never
+          out="$RUNNER_TEMP/pg-profiles"
+          chain="$(cat "$out/pid")"
+          mark="MIXDOG_PG_CHAIN=$(cat "$out/mark")"
+          grouped() { kill -0 -- "-$chain" 2>/dev/null; }
+          # The mark as a word of the environment ps shows: awk's own MARK=... is not one.
+          marked() { { ps -E -ww -axo pid=,command= 2>/dev/null || true; } | MARK="$mark" awk 'index($0 " ", " " ENVIRON["MARK"] " ") { print $1 }'; }
+          postmasters() {
+            find "$RUNNER_TEMP/pgt" -name postmaster.pid 2>/dev/null | while read -r file; do
+              pid="$(head -n 1 "$file" 2>/dev/null || true)"
+              if [[ "$pid" =~ ^[0-9]+$ && "$(ps -p "$pid" -o comm= 2>/dev/null || true)" == *postgres* ]]; then echo "$pid"; fi
+            done
+          }
+          stopped=false
+          if grouped; then
+            stopped=true
+            kill -TERM -- "-$chain" 2>/dev/null || true
+            for _ in $(seq 60); do grouped || break; sleep 1; done
+            kill -KILL -- "-$chain" 2>/dev/null || true
+          fi
+          for round in 1 2 3; do
+            masters="$(postmasters)"
+            others="$(marked)"
+            if [[ -z "$masters$others" ]]; then break; fi
+            stopped=true
+            if [[ "$round" == 1 ]]; then quit=QUIT term=TERM; else quit=KILL term=KILL; fi
+            # shellcheck disable=SC2086
+            if [[ -n "$masters" ]]; then kill -s "$quit" $masters 2>/dev/null || true; fi
+            # shellcheck disable=SC2086
+            if [[ -n "$others" ]]; then kill -s "$term" $others 2>/dev/null || true; fi
+            for _ in $(seq 20); do [[ -z "$(postmasters)$(marked)" ]] && break; sleep 1; done
+          done
+          left="$(postmasters) $(marked)"
+          if grouped || [[ -n "${left// /}" ]]; then
+            echo "::error::the PostgreSQL profiles left processes running: ${left}"
+            exit 1
+          fi
+          rm -rf "$RUNNER_TEMP/pgt"
+          if [[ "$stopped" == true ]]; then
+            echo "::warning::stopped the PostgreSQL profiles that were still running; their reports are removed"
+            rm -rf native/core/target/nextest/services-pg native/core/target/nextest/pg
+          fi
       # The hand-off of mixdog-entry (tests/handoff.rs, and the execs against the stand-in provider) against the mixdogd of this
       # build, which holds mixdog-cli: the macOS variant's `handoff` profile, after earlier tests whatever they ended, never
       # after a failed listing.
@@ -3221,8 +3693,10 @@ jobs:
             --binaries-metadata "$target_dir/nextest/binaries-metadata.json" --cargo-metadata "$target_dir/nextest/cargo-metadata.json" \
             --config-file native/core/.config/nextest.toml --profile ci-ignored \
             -E 'package(mixdog-entry) & (binary(handoff) | (binary(node_free) & test(/^exec_/)))' -- --run-ignored only --no-tests=fail
+      # The receipt writers: the PostgreSQL chain's step (its receipts are written by the chain, whatever its profiles end,
+      # and are complete once the reports and the stop above have run), the tests and the hand-off.
       - name: Upload the evidence of this leg
-        if: ${{ !cancelled() && (steps.ci.outcome == 'success' || steps.ci.outcome == 'failure' || steps.services_pg.outcome == 'success' || steps.services_pg.outcome == 'failure' || steps.pg.outcome == 'success' || steps.pg.outcome == 'failure' || steps.handoff.outcome == 'success' || steps.handoff.outcome == 'failure') }}
+        if: ${{ !cancelled() && (steps.pg_start.outcome == 'success' || steps.pg_start.outcome == 'failure' || steps.ci.outcome == 'success' || steps.ci.outcome == 'failure' || steps.handoff.outcome == 'success' || steps.handoff.outcome == 'failure') }}
         uses: ./.github/actions/upload-evidence
         with:
           name: macos-core-tests-1of1
@@ -3272,6 +3746,7 @@ jobs:
       GIT_COMMITTER_EMAIL: mixdog-test@example.invalid
       MIXDOG_SKIP_USER_DATA_BACKUP: "1"
     steps:
+      - *name-kept-commit
       # The PC keeps the build folder in its checkout (an ignored path, which a clean would remove).
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -3323,9 +3798,9 @@ jobs:
           if [[ "$RUNNER_ENV" == "self-hosted" && -n "${MIXDOG_BUILD_ROOT:-}" ]]; then
             tmp_base="$MIXDOG_BUILD_ROOT/mixdog-core-tests-build/tmp"
             mkdir -p "$tmp_base"
-            for old in "$tmp_base"/*; do
-              [[ -e "$old" ]] && rm -rf "$old" 2>/dev/null || true
-            done
+            old=("$tmp_base"/*)
+            # The last runs' folders go in the background: the build does not wait for them.
+            if [[ -e "${old[0]}" ]]; then (rm -rf "${old[@]}" >/dev/null 2>&1 &); fi
             tmp_dir="$(mktemp -d "$tmp_base/run-${GITHUB_RUN_ID:-0}-${GITHUB_RUN_ATTEMPT:-1}-XXXXXX")"
           else
             tmp_dir="$RUNNER_TEMP/tmp"
@@ -3383,19 +3858,21 @@ jobs:
           mkdir -p "$target_dir"
           printf '%s' "$stamp" > "$target_dir/.build-stamp"
       # Kept across versions, the folder holds one file per Windows program whatever build wrote it, and a build whose fingerprint
-      # survived takes the other build's file as its own (run 46204864593: mixdog 1.5.1 beside mixdogd 1.5.0).
+      # survived takes the other build's file as its own (run 46204864593: mixdog 1.5.1 beside mixdogd 1.5.0). A program whose own
+      # build is the one on record stays: linking all 14 again was the whole build of a push that changes nothing of them.
       - name: Remove the workspace's programs an earlier build left in the kept build folder (the project's own machine)
         if: runner.environment == 'self-hosted'
-        run: node scripts/ci/forget-kept-programs.mjs --manifest-path native/core/Cargo.toml
+        run: node scripts/ci/forget-kept-programs.mjs --keep-recorded --manifest-path native/core/Cargo.toml
       # Critical-path Windows job on DESKTOP-IBLP835 (20 cores shared with mixdog-pc2, mixdog-pc-linux, mixdog-pc-linux2):
-      # budget across the four concurrent PC lanes stays at 20 jobs total (8 + 5 + 4 + 3) while 8 front-end threads
+      # budget across the concurrent PC lanes stays at 20 jobs total (9 + 7 + 4) while 8 front-end threads
       # saturate the single-crate tail (mixdog-core-session -> mixdog-core -> test).
       - name: Cap parallel compile jobs on self-hosted runners
         if: runner.environment == 'self-hosted'
-        run: printf 'CARGO_BUILD_JOBS=8\nMIXDOG_RUSTC_THREADS=8\n' >> "$GITHUB_ENV"
+        run: printf 'CARGO_BUILD_JOBS=9\nMIXDOG_RUSTC_THREADS=8\n' >> "$GITHUB_ENV"
       - uses: ./.github/actions/rustc-threads
       # The one build of this job: every later nextest command is given the two files written here and compiles nothing.
       - name: Build the test binaries once
+        id: build
         env:
           # The selection `changes` resolved against the whole build (core_build_args, core_build_features), which core-lint also
           # compiles on plain stable.
@@ -3414,19 +3891,8 @@ jobs:
           cargo nextest list --manifest-path Cargo.toml --locked --timings --tests $ARCHIVE_ARGS "${features[@]}" --list-type binaries-only --message-format json > "$target_dir/nextest/binaries-metadata.json"
       # cargo leaves the test programs of every earlier build in the kept folder, 24 GB a set: two sets filled the PC's disk.
       - name: Remove the test programs earlier builds left in the kept build folder (the project's own machine)
-        if: runner.environment == 'self-hosted'
-        run: node scripts/ci/sweep-kept-tests.mjs "${CARGO_TARGET_DIR:-native/core/target}/nextest/binaries-metadata.json"
-      - name: Upload the build timings
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: core-timings-${{ env.GATE_KEY }}-${{ matrix.os }}
-          overwrite: true
-          path: ${{ env.CARGO_TARGET_DIR || 'native/core/target' }}/cargo-timings/cargo-timing.html
-          retention-days: ${{ github.event.inputs.rehearsal == 'true' && 1 || 14 }}
-          if-no-files-found: error
-      # The build writes a report per run beside the latest; none belongs in the dependency cache saved below.
-      - name: Remove the timing reports from the build folder
-        run: rm -rf "${CARGO_TARGET_DIR:-native/core/target}/cargo-timings"
+        if: runner.environment == 'self-hosted' && needs.changes.outputs.core_scope == 'all'
+        run: node scripts/ci/sweep-kept-tests.mjs --manifest-path native/core/Cargo.toml "${CARGO_TARGET_DIR:-native/core/target}/nextest/binaries-metadata.json"
       # Without the install scripts: the tests read no postinstall output and no addon build. The check after the install is
       # not a formality: pptx_script.rs returns early, as a pass, when node_modules/pptxgenjs is missing.
       - name: Install the packages the tests read (pptxgenjs, jszip and @napi-rs/canvas, without scripts)
@@ -3495,14 +3961,6 @@ jobs:
           cargo nextest list "${built[@]}" --config-file native/core/.config/nextest.toml --message-format json > rust-lists/all.json
           cargo nextest list "${built[@]}" --config-file native/core/.config/nextest.toml \
             --run-ignored only -E 'package(mixdog-entry) & (binary(handoff) | (binary(node_free) & test(/^exec_/)))' --message-format json > rust-lists/handoff.json
-      - name: Upload the unfiltered nextest listings of this build variant
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: rust-lists-${{ env.GATE_KEY }}-${{ matrix.os }}
-          overwrite: true
-          path: rust-lists
-          if-no-files-found: error
-          retention-days: ${{ github.event.inputs.rehearsal == 'true' && 1 || 14 }}
       # Every test of the selection in one leg: the #[ignore]d tests it selects are recorded as skipped (the `ci` profile's
       # junit.report-skipped = "ignored").
       - name: Run the tests
@@ -3521,7 +3979,7 @@ jobs:
           target_dir="${CARGO_TARGET_DIR:-native/core/target}"
           parallel=()
           if [[ "$RUNNER_ENV" == "self-hosted" ]]; then
-            if [[ "$FILTER" == "all()" ]]; then parallel=(--parallel-partitions 10); else parallel=(--parallel-partitions 9); fi
+            if [[ "$FILTER" == "all()" ]]; then parallel=(--parallel-partitions 4); else parallel=(--parallel-partitions 9); fi
           fi
           # Nextest writes JUnit under workspace_root/target/nextest/<profile>/junit.xml regardless of CARGO_TARGET_DIR.
           node scripts/ci/run-nextest.mjs --junit native/core/target/nextest/ci/junit.xml "${parallel[@]}" -- \
@@ -3551,6 +4009,39 @@ jobs:
         uses: ./.github/actions/upload-evidence
         with:
           name: windows-core-tests-1of1
+      # After the tests, whatever they ended: only `complete` reads the listings, and the timings are diagnostics.
+      - name: Upload the unfiltered nextest listings of this build variant
+        if: ${{ !cancelled() && steps.ignored-audit.outcome == 'success' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: rust-lists-${{ env.GATE_KEY }}-${{ matrix.os }}
+          overwrite: true
+          path: rust-lists
+          if-no-files-found: error
+          retention-days: ${{ github.event.inputs.rehearsal == 'true' && 1 || 14 }}
+      - name: Upload the build timings
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: core-timings-${{ env.GATE_KEY }}-${{ matrix.os }}
+          overwrite: true
+          path: ${{ env.CARGO_TARGET_DIR || 'native/core/target' }}/cargo-timings/cargo-timing.html
+          retention-days: ${{ github.event.inputs.rehearsal == 'true' && 1 || 14 }}
+          if-no-files-found: error
+      # The time of each test, which the listings and the receipts do not hold; the next run on this machine replaces the file.
+      - name: Upload the test times
+        if: ${{ !cancelled() && (steps.ci.outcome == 'success' || steps.ci.outcome == 'failure') }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: core-junit-${{ env.GATE_KEY }}-${{ matrix.os }}
+          overwrite: true
+          path: native/core/target/nextest/ci/junit.xml
+          retention-days: ${{ github.event.inputs.rehearsal == 'true' && 1 || 14 }}
+          if-no-files-found: ignore
+      # The build writes a report per run beside the latest; none belongs in the dependency cache saved below.
+      - name: Remove the timing reports from the build folder
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: rm -rf "${CARGO_TARGET_DIR:-native/core/target}/cargo-timings"
       # Only a build of every crate writes the entry, once the tests have run the programs the pruning removes.
       - name: Keep only the third-party dependencies in the cache
         if: runner.environment == 'github-hosted' && github.ref == 'refs/heads/main' && inputs.gate != 'release' && steps.deps.outputs.cache-hit != 'true' && needs.changes.outputs.core_scope == 'all'
@@ -3572,9 +4063,12 @@ jobs:
   core-list-linux:
     name: core-list (${{ matrix.os }})
     needs: [changes, core-build-linux]
-    if: needs.changes.outputs.core == 'true'
+    if: needs.changes.outputs.core == 'true' && needs.changes.outputs.core_linux_in_place != 'true'
     timeout-minutes: 30
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      actions: read # the archive's download address (scripts/ci/fetch-artifact.mjs)
     strategy:
       matrix:
         include:
@@ -3590,10 +4084,11 @@ jobs:
         with:
           node-version: "22"
       - uses: ./.github/actions/install-nextest
-      - &take-linux-archive
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with: *linux-archive-download
-      - run: *linux-archive-path
+      - name: Download the archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCHIVE_ID: ${{ needs.core-build-linux.outputs.archive_id }}
+        run: node scripts/ci/fetch-artifact.mjs "$ARCHIVE_ID" > core-tests.tar.zst
       # An ignored test proves nothing in this run, and a listing that matches a profile's filter proves nothing either: the reconciliation
       # (job `complete`, scripts/ci/coverage/reconcile.mjs) needs the profile run to have PASSED the test (core-pg, core-entry) or
       # an exact reviewed exception for it (scripts/ci/coverage/exceptions.json) with the ignore disposition this listing states. The
@@ -3615,24 +4110,7 @@ jobs:
           # Listing runs the archived binaries and builds nothing: the runner image's own toolchain is enough, and the pin in
           # rust-toolchain.toml is not installed here.
           RUSTUP_TOOLCHAIN: stable
-        run: |
-          # nextest canonicalizes the destination of --extract-to, so the folder exists first
-          mkdir -p rust-lists core-extract
-          # which invocation made the listing: this job, at this commit (cli.mjs reconcile checks it against the plan's list leg)
-          printf '{"leg":"%s","sha":"%s"}\n' "${OS}/core-list/1of1" "$(git rev-parse HEAD)" > rust-lists/binding.json
-          # The archive (1.6 GB) is unpacked by the first listing alone; the others read the unpacked tree it leaves.
-          cargo nextest list --archive-file core-tests.tar.zst --extract-to core-extract --workspace-remap native/core --config-file native/core/.config/nextest.toml --message-format json > rust-lists/all.json
-          reuse=(--binaries-metadata core-extract/target/nextest/binaries-metadata.json --cargo-metadata core-extract/target/nextest/cargo-metadata.json --target-dir-remap core-extract/target --workspace-remap native/core)
-          for profile in pg services-pg; do
-            cargo nextest list "${reuse[@]}" --config-file native/core/.config/nextest.toml \
-              --profile "$profile" --run-ignored only --message-format json > "rust-lists/$profile.json"
-          done
-          if [[ "$OS" == linux ]]; then
-            cargo nextest list "${reuse[@]}" --config-file native/core/.config/nextest.toml \
-              --run-ignored only -E 'package(mixdog-entry) & binary(node_free) & not test(/^exec_/)' --message-format json > rust-lists/entry.json
-          fi
-          cargo nextest list "${reuse[@]}" --config-file native/core/.config/nextest.toml \
-            --run-ignored only -E 'package(mixdog-entry) & (binary(handoff) | (binary(node_free) & test(/^exec_/)))' --message-format json > rust-lists/handoff.json
+        run: *list-linux-archive
       # The lanes of release.yml `rust-lanes` (scripts/rust-core/k1-lanes.mjs) run `cargo test -p <package> <filter>`, and
       # a filter that selects no test fails that job after the packagers have started. Here, on Linux, each lane's package
       # and filter are checked against the unfiltered list of the archive core-build compiled (module declarations, #[path],
@@ -3645,18 +4123,10 @@ jobs:
         if: matrix.os == 'linux'
         env:
           CORE_SCOPE: ${{ needs.changes.outputs.core_scope }}
-        run: |
-          flags=()
-          if [[ "$CORE_SCOPE" != all ]]; then flags+=(--allow-missing-packages); fi
-          node scripts/ci/check-lane-filters.mjs rust-lists/all.json "${flags[@]}"
+        run: *check-lane-filters
       - name: Upload the unfiltered nextest listings of this build variant
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: rust-lists-${{ env.GATE_KEY }}-${{ matrix.os }}
-          overwrite: true
-          path: rust-lists
-          if-no-files-found: error
-          retention-days: ${{ github.event.inputs.rehearsal == 'true' && 1 || 14 }}
+        with: *linux-lists
 
   # nextest does not run doctests: the rustdoc blocks of mixdog-core-api and mixdog-image-egress (scripts/ci/run-doctest.mjs, a slot
   # each), compiled by `cargo test --doc` on the dependencies core-build keeps. Its own job beside core-build, not a step of the first
@@ -3731,6 +4201,9 @@ jobs:
     if: needs.changes.outputs.core_entry == 'true'
     timeout-minutes: 30
     runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      actions: read # the archive's download address (scripts/ci/fetch-artifact.mjs)
     defaults:
       run:
         shell: bash
@@ -3749,6 +4222,7 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: "22"
+      - *unpack-linux-archive
       - name: Read the repository Rust toolchain
         id: rust-pin
         run: echo "version=$(sed -n 's/^channel = "\([^" ]*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
@@ -3756,13 +4230,13 @@ jobs:
         with:
           toolchain: ${{ steps.rust-pin.outputs.version }}
       - uses: ./.github/actions/install-nextest
-      - *take-linux-archive
-      - run: *linux-archive-path
       - name: Download the development mixdogd the interactive entry scenarios drive
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: mixdogd-dev-${{ env.GATE_KEY }}
           path: native-dev
+      - name: Wait for the archive
+        wait: unpack
       - name: Run the interactive entry scenarios (the terminal interface and --plain, without Node)
         id: entry
         env:
@@ -3770,10 +4244,10 @@ jobs:
           MIXDOG_RECEIPT: ${{ runner.temp }}/receipts/entry.json
         run: |
           chmod +x native-dev/mixdogd
-          mkdir -p core-extract
           MIXDOGD_BIN="$PWD/native-dev/mixdogd" \
             node scripts/ci/run-nextest.mjs --junit native/core/target/nextest/ci-ignored/junit.xml -- \
-            --archive-file core-tests.tar.zst --extract-to core-extract --workspace-remap native/core --config-file native/core/.config/nextest.toml --profile ci-ignored \
+            --binaries-metadata core-extract/target/nextest/binaries-metadata.json --cargo-metadata core-extract/target/nextest/cargo-metadata.json \
+            --target-dir-remap core-extract/target --workspace-remap native/core --config-file native/core/.config/nextest.toml --profile ci-ignored \
             -E 'package(mixdog-entry) & binary(node_free) & not test(/^exec_/)' -- --run-ignored only --no-tests=fail
       # After the entry scenarios whatever they ended, never after a failed setup.
       - name: Run the hand-off scenarios (against the development mixdogd)
@@ -3807,9 +4281,12 @@ jobs:
   core-pg:
     name: core-pg (${{ matrix.os }} ${{ matrix.profile }})
     needs: [changes, core-build-linux]
-    if: needs.changes.outputs.core_pg == 'true'
+    if: needs.changes.outputs.core_pg == 'true' && needs.changes.outputs.core_linux_in_place != 'true'
     timeout-minutes: 60
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      actions: read # the archive's download address (scripts/ci/fetch-artifact.mjs)
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.core_pg_matrix) }}
@@ -3833,6 +4310,7 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: "22"
+      - *unpack-linux-archive
       - name: Read the repository Rust toolchain
         id: rust-pin
         run: echo "version=$(sed -n 's/^channel = "\([^" ]*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
@@ -3840,12 +4318,12 @@ jobs:
         with:
           toolchain: ${{ steps.rust-pin.outputs.version }}
       - uses: ./.github/actions/install-nextest
-      - *take-linux-archive
-      - run: *linux-archive-path
       - name: Unpack the PostgreSQL runtime
         run: |
           test "$(id -u)" != 0
           node scripts/ci/provision-pg-runtime.mjs "$RUNNER_TEMP/pg-runtime" | tee -a "$GITHUB_ENV"
+      - name: Wait for the archive
+        wait: unpack
       # `--run-ignored only` with the profile's own filter: the ignored tests it names run and fail (not skip) without the
       # runtime; `--no-tests=fail` makes a filter that no longer matches a test fail the job.
       - name: Run the ${{ matrix.profile }} profile
@@ -3853,7 +4331,8 @@ jobs:
           MIXDOG_RECEIPT: ${{ runner.temp }}/receipts/profile.json
         run: |
           node scripts/ci/run-nextest.mjs --junit "native/core/target/nextest/${{ matrix.profile }}/junit.xml" -- \
-            --archive-file core-tests.tar.zst --workspace-remap native/core \
+            --binaries-metadata core-extract/target/nextest/binaries-metadata.json --cargo-metadata core-extract/target/nextest/cargo-metadata.json \
+            --target-dir-remap core-extract/target --workspace-remap native/core \
             --config-file native/core/.config/nextest.toml --profile "${{ matrix.profile }}" \
             -- --run-ignored only \
             --no-tests=fail --status-level slow --final-status-level slow --failure-output immediate-final --success-output never
@@ -3883,6 +4362,7 @@ jobs:
       run:
         shell: bash
     steps:
+      - *name-kept-commit
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ inputs.ref || github.sha }}
@@ -3914,12 +4394,42 @@ jobs:
           if [[ -d "$CARGO_TARGET_DIR" && "$(cat "$CARGO_TARGET_DIR/.build-stamp" 2>/dev/null)" != "$stamp" ]]; then rm -rf "$CARGO_TARGET_DIR"; fi
           mkdir -p "$CARGO_TARGET_DIR"
           printf '%s' "$stamp" > "$CARGO_TARGET_DIR/.build-stamp"
-      # A crate cargo finds fresh is not handed to the wrapper again, so a warning it had would not be reported. Keep fresh
-      # workspace crates only when the previous run passed with zero warnings under the exact same compiler, clippy,
-      # dispatch script, lint config and daemon graph (`.lint-passed` is removed before `cargo check` and restored only on a
-      # clean zero-warning exit); otherwise clean workspace crates while keeping third-party dependencies.
-      - name: Keep only the third-party dependencies in the kept build folder (the project's own machine)
+      - name: Cap parallel compile jobs on self-hosted runners
         if: runner.environment == 'self-hosted'
+        run: |
+          if [[ "${{ matrix.os }}" == macos ]]; then
+            echo "CARGO_BUILD_JOBS=2" >> "$GITHUB_ENV"
+          elif [[ "${{ matrix.os }}" == linux ]]; then
+            echo "CARGO_BUILD_JOBS=3" >> "$GITHUB_ENV"
+          else
+            echo "CARGO_BUILD_JOBS=4" >> "$GITHUB_ENV"
+          fi
+      # A hosted runner's entry only: the project's own machine keeps its build folder.
+      - name: Resolve the version-neutral Cargo cache key
+        id: cargo-key
+        if: runner.environment == 'github-hosted'
+        shell: bash
+        run: |
+          key=$(node scripts/cargo-cache-key.mjs native/core/Cargo.toml native/core/Cargo.lock native/core/.cargo/config.toml native/core/crates)
+          test -n "$key"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+      - name: Restore the checked dependencies
+        id: deps
+        if: runner.environment == 'github-hosted'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.os == 'Windows' && 'D:/.cargo' || '~/.cargo' }}/registry
+            ${{ runner.os == 'Windows' && 'D:/.cargo' || '~/.cargo' }}/git
+            native/core/target
+          key: core-clippy-${{ matrix.os }}-${{ runner.arch }}-${{ steps.rust-pin.outputs.version }}-${{ steps.cargo-key.outputs.key }}
+          restore-keys: |
+            core-clippy-${{ matrix.os }}-${{ runner.arch }}-${{ steps.rust-pin.outputs.version }}-
+      # A crate cargo finds fresh is not handed to the wrapper again, so a warning it had would not be reported. Fresh workspace
+      # crates are kept (the project's own machine's build folder, a hosted runner's entry below) only from a run that passed with
+      # zero warnings under the exact same compiler, clippy, dispatch script, lint config and daemon graph: this stamp.
+      - name: Resolve the lint stamp
+        id: lint-stamp
         env:
           CORE_DAEMON: ${{ needs.changes.outputs.core_daemon }}
         run: |
@@ -3967,19 +4477,35 @@ jobs:
               };
               walk("native/core");
               clippyConfigs.sort();
-              for (const f of [...clippyConfigs, "scripts/ci/clippy-dispatch.rs", "native/core/Cargo.toml"]) {
+              for (const f of [...clippyConfigs, "scripts/ci/clippy-dispatch.rs"]) {
                 h.update(f + ":");
                 h.update(existsSync(f) ? readFileSync(f) : "<missing>");
                 h.update("\n");
               }
+              // Of the workspace manifest only its lint tables: cargo rebuilds whatever else it changes on its own.
+              let lints = false;
+              const kept = [];
+              for (const line of readFileSync("native/core/Cargo.toml", "utf8").split(/\r?\n/)) {
+                if (/^\s*\[/.test(line)) lints = /^\s*\[workspace\.lints[.\]]/.test(line);
+                if (lints) kept.push(line);
+              }
+              h.update("native/core/Cargo.toml[workspace.lints]:" + kept.join("\n") + "\n");
               console.log(h.digest("hex"));
             '
           )
+          printf 'MIXDOG_LINT_STAMP=%s\n' "$lint_stamp" >> "$GITHUB_ENV"
+          printf 'stamp=%s\n' "$lint_stamp" >> "$GITHUB_OUTPUT"
+      # Keep fresh workspace crates only when the previous run passed under this stamp (`.lint-passed` is removed before
+      # `cargo check` and restored only on a clean zero-warning exit); otherwise clean workspace crates while keeping third-party
+      # dependencies.
+      - name: Keep only the third-party dependencies in the kept build folder (the project's own machine)
+        if: runner.environment == 'self-hosted'
+        run: |
+          set -euo pipefail
           prev_stamp="$(cat "$CARGO_TARGET_DIR/.lint-passed" 2>/dev/null || true)"
           rm -f "$CARGO_TARGET_DIR/.lint-passed"
-          printf 'MIXDOG_LINT_STAMP=%s\n' "$lint_stamp" >> "$GITHUB_ENV"
-          if [[ "$prev_stamp" == "$lint_stamp" ]]; then
-            echo "Lint stamp matches last clean pass ($lint_stamp); keeping fresh workspace crates for incremental check."
+          if [[ "$prev_stamp" == "$MIXDOG_LINT_STAMP" ]]; then
+            echo "Lint stamp matches last clean pass ($MIXDOG_LINT_STAMP); keeping fresh workspace crates for incremental check."
             exit 0
           fi
           echo "Lint stamp changed or previous run did not pass cleanly; cleaning workspace crates."
@@ -3988,37 +4514,22 @@ jobs:
             | node -e 'let text = ""; process.stdin.on("data", (part) => (text += part)).on("end", () => console.log(JSON.parse(text).packages.map((pkg) => `-p ${pkg.name}`).join(" ")))')
           # shellcheck disable=SC2086
           cargo clean --locked $packages
-      - name: Cap parallel compile jobs on self-hosted runners
-        if: runner.environment == 'self-hosted'
-        run: |
-          if [[ "${{ matrix.os }}" == macos ]]; then
-            echo "CARGO_BUILD_JOBS=2" >> "$GITHUB_ENV"
-          elif [[ "${{ matrix.os }}" == linux ]]; then
-            echo "CARGO_BUILD_JOBS=3" >> "$GITHUB_ENV"
-          else
-            echo "CARGO_BUILD_JOBS=4" >> "$GITHUB_ENV"
-          fi
-      # A hosted runner's entry only: the project's own machine keeps its build folder.
-      - name: Resolve the version-neutral Cargo cache key
-        id: cargo-key
-        if: runner.environment == 'github-hosted'
-        shell: bash
-        run: |
-          key=$(node scripts/cargo-cache-key.mjs native/core/Cargo.toml native/core/Cargo.lock native/core/.cargo/config.toml native/core/crates)
-          test -n "$key"
-          echo "key=$key" >> "$GITHUB_OUTPUT"
-      - name: Restore the checked dependencies
-        id: deps
+      # A hosted runner's counterpart of `.lint-passed`: the workspace crates the last passing main run checked under this stamp,
+      # with the times their sources had (scripts/ci/lint-check-cache.mjs). Every tracked file whose blob differs gets a later
+      # time, so cargo checks every crate a change reaches; the restore also runs without an entry, to give the files whole-second
+      # times the next record can put back exactly.
+      - name: Restore the checked workspace crates
+        id: units
         if: runner.environment == 'github-hosted'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ${{ runner.os == 'Windows' && 'D:/.cargo' || '~/.cargo' }}/registry
-            ${{ runner.os == 'Windows' && 'D:/.cargo' || '~/.cargo' }}/git
-            native/core/target
-          key: core-clippy-${{ matrix.os }}-${{ runner.arch }}-${{ steps.rust-pin.outputs.version }}-${{ steps.cargo-key.outputs.key }}
+          path: ${{ runner.temp }}/core-lint-units
+          key: core-lint-units-${{ matrix.os }}-${{ runner.arch }}-${{ steps.rust-pin.outputs.version }}-${{ steps.lint-stamp.outputs.stamp }}-${{ inputs.ref || github.sha }}
           restore-keys: |
-            core-clippy-${{ matrix.os }}-${{ runner.arch }}-${{ steps.rust-pin.outputs.version }}-
+            core-lint-units-${{ matrix.os }}-${{ runner.arch }}-${{ steps.rust-pin.outputs.version }}-${{ steps.lint-stamp.outputs.stamp }}-
+      - name: Put the checked workspace crates back and give unchanged sources their checked times
+        if: runner.environment == 'github-hosted'
+        run: node scripts/ci/lint-check-cache.mjs restore --target native/core/target --profile debug --stash "$RUNNER_TEMP/core-lint-units"
       # The drift check's script imports tomllib (Python 3.11+); the image's own python3 is 3.10.
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         if: matrix.os == 'linux'
@@ -4085,8 +4596,11 @@ jobs:
             rm -f "$MIXDOG_CLIPPY_WARNINGS_FILE"
           fi
           cd native/core
+          # The JSON messages name every unit of the check's graph, fresh or rebuilt (lint-check-cache.mjs stash); the
+          # diagnostics are still rendered to the log.
           # shellcheck disable=SC2086
-          cargo check --color never --manifest-path Cargo.toml --locked --all-targets $ARCHIVE_ARGS "${features[@]}"
+          cargo check --color never --manifest-path Cargo.toml --locked --all-targets $ARCHIVE_ARGS "${features[@]}" \
+            --message-format json-render-diagnostics > "$RUNNER_TEMP/core-lint-messages.jsonl"
           if [[ "$CORE_DAEMON" == true && -s "$MIXDOG_CLIPPY_WARNINGS_FILE" ]]; then
             echo "::error::clippy reported warnings in:"
             sort -u "$MIXDOG_CLIPPY_WARNINGS_FILE" >&2
@@ -4095,6 +4609,20 @@ jobs:
           if [[ -n "${CARGO_TARGET_DIR:-}" && -n "${MIXDOG_LINT_STAMP:-}" ]]; then
             printf '%s' "$MIXDOG_LINT_STAMP" > "$CARGO_TARGET_DIR/.lint-passed"
           fi
+      # After a pass with no clippy warning only (see "Resolve the lint stamp"), and before the dependencies' pruning below.
+      - name: Keep the checked workspace crates for the next run
+        id: units-stash
+        if: success() && runner.environment == 'github-hosted' && github.ref == 'refs/heads/main' && inputs.gate != 'release' && needs.changes.outputs.core_scope == 'all'
+        env:
+          # The check's own features (the step above passes no --target: it compiles for the host).
+          FEATURES: ${{ needs.changes.outputs.core_build_features }}
+        run: node scripts/ci/lint-check-cache.mjs stash --target native/core/target --profile debug --stash "$RUNNER_TEMP/core-lint-units" --messages "$RUNNER_TEMP/core-lint-messages.jsonl" --manifest-path native/core/Cargo.toml --features "$FEATURES"
+      - name: Save the checked workspace crates
+        if: success() && steps.units-stash.outputs.save == 'true' && steps.units.outputs.cache-hit != 'true' && runner.environment == 'github-hosted' && github.ref == 'refs/heads/main' && inputs.gate != 'release'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/core-lint-units
+          key: ${{ steps.units.outputs.cache-primary-key }}
       # Also after a finding: the compile that found it is what the entry saves, so a failing clippy does not leave every
       # later run to compile the dependencies again (cargo writes CACHEDIR.TAG when it creates the target folder).
       - name: Keep only the third-party dependencies in the cache
@@ -4116,8 +4644,8 @@ jobs:
   # The helper starts every cargo and mixdogd child of these scripts and ends its whole tree, whatever
   # exits first; it has a Windows implementation of its own (a job object), tested on Windows.
   # The lanes of k1-lanes.mjs that stood in for Node suites are tests of the core's crates now and run in core-tests.
-  # The shipping (release) mixdogd is built and booted on release/caller runs (`workflow_call`) and explicit `workflow_dispatch`
-  # runs with `full_gate: true`; regular pushes run a fast non-shipping dev `mixdogd` here so Boot + `core-session` stay verified
+  # The shipping (release) mixdogd is built and booted on release/caller runs (`workflow_call`) only; pushes and manual runs,
+  # `full_gate` included, run a fast non-shipping dev `mixdogd` here so Boot + `core-session` stay verified
   # without spending 25-37 minutes on LTO release builds. A pull request that changes scripts/rust-core (core_scripts) runs the
   # helper's builds and tests (the pure parts of k1-lanes.mjs are tested here, in the process-tree step; core-tests checks its filters),
   # and one that changes only the core does not run this job at all (mixdogd-build.yml builds the release at a release).
@@ -4141,14 +4669,14 @@ jobs:
     env:
       MIXDOG_LEG: ${{ matrix.os }}/core-real/1of1
       MIXDOG_LEG_OS: ${{ matrix.os }}
-      # A release/caller run (`workflow_call`: release, deploy's native assets, mirror) or an explicit shipping manual run
-      # (`workflow_dispatch` with `full_gate: true`) boots mixdogd in the shipping profile; regular pushes and ordinary manual
-      # runs build no shipping release mixdogd here and instead run non-shipping dev verification (while still emitting the
-      # `core-session` receipt required by full-gate reconciliation and gate-proof.mjs).
-      SHIPPING: ${{ inputs.ref != '' || (github.event_name == 'workflow_dispatch' && inputs.full_gate) }}
+      # A release/caller run (`workflow_call`: release, deploy's native assets, mirror) boots mixdogd in the shipping profile;
+      # pushes and manual runs, full_gate included, build no shipping release mixdogd here and instead run non-shipping dev
+      # verification (while still emitting the `core-session` receipt required by full-gate reconciliation and gate-proof.mjs):
+      # the manual full gate's shipping build cost the Mac 541-650 s beside core-tests (macos).
+      SHIPPING: ${{ inputs.ref != '' }}
       # The release's call builds nothing here: release.yml's Linux x64 and macOS arm64 jobs build the shipping mixdogd of this
-      # run for every target, and the smoke below runs on that build.
-      SHIPPED_BUILD: ${{ inputs.gate == 'release' }}
+      # run for every target, and the smoke below runs on that build. recover-relay.yml's call follows its build of Linux x64 alone.
+      SHIPPED_BUILD: ${{ inputs.gate == 'release' || (inputs.gate == 'relay-recovery' && matrix.os == 'linux') }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -4186,20 +4714,27 @@ jobs:
         run: >-
           node scripts/ci/forget-kept-programs.mjs
           --manifest-path native/core/Cargo.toml --manifest-path scripts/rust-core/tree-helper/Cargo.toml
+      # The macOS shipping build is the gate's last job to finish: with 4 jobs on the M4's 10 cores its timings averaged 8.5 ready
+      # crates waiting for a job slot through the first 11 of 13 minutes (run 50697300765), while the Mac's other gate jobs end minutes earlier.
       - name: Cap parallel compile jobs on self-hosted runners
         if: runner.environment == 'self-hosted'
         run: |
           if [[ "${{ matrix.os }}" == macos && "${{ env.SHIPPING }}" != true ]]; then
             echo "CARGO_BUILD_JOBS=2" >> "$GITHUB_ENV"
             echo "MIXDOG_RUSTC_THREADS=2" >> "$GITHUB_ENV"
+          elif [[ "${{ matrix.os }}" == macos ]]; then
+            echo "CARGO_BUILD_JOBS=8" >> "$GITHUB_ENV"
+          elif [[ "${{ env.SHIPPING }}" == true ]]; then
+            # With 4 jobs the Linux shipping build left ready crates waiting through 70% of its 799 s (run 50749649317).
+            echo "CARGO_BUILD_JOBS=8" >> "$GITHUB_ENV"
           else
             echo "CARGO_BUILD_JOBS=4" >> "$GITHUB_ENV"
-            if [[ "${{ env.SHIPPING }}" != true ]]; then echo "MIXDOG_RUSTC_THREADS=3" >> "$GITHUB_ENV"; fi
+            echo "MIXDOG_RUSTC_THREADS=3" >> "$GITHUB_ENV"
           fi
       # The release mixdogd of one set of inputs and one profile is the same program: kept in a store keyed by those inputs
       # (core-select.mjs store_key_mixdogd), built only when the store has no entry for the key.
-      # Only a shipping-profile run (`workflow_call` / explicit `full_gate` dispatch) builds and stores a release mixdogd here;
-      # regular pushes and ordinary manual runs use their own non-shipping dev store (`dev-store`) and compile with `rustc-threads`
+      # Only a shipping-profile run (`workflow_call`) builds and stores a release mixdogd here;
+      # pushes and manual runs use their own non-shipping dev store (`dev-store`) and compile with `rustc-threads`
       # on a miss, while `core-real-dev` separately smokes the `dev-controls` build from `mixdogd-linux`.
       - name: Take the release mixdogd of these inputs from the store
         id: store
@@ -4259,8 +4794,12 @@ jobs:
             cp "$target_dir/release/mixdogd" target/release/mixdogd
             cp "$target_dir/cargo-timings/cargo-timing.html" target/cargo-timings/cargo-timing.html
           fi
+      - name: Check the release mixdogd against the store key
+        id: ship-inputs
+        if: matrix.unix && github.event_name != 'pull_request' && env.SHIPPING == 'true' && env.SHIPPED_BUILD != 'true' && steps.store.outputs.cache-hit != 'true'
+        run: node scripts/ci/dev-store.mjs shipping >> "$GITHUB_OUTPUT"
       - name: Keep the release mixdogd in the store
-        if: matrix.unix && github.event_name != 'pull_request' && env.SHIPPING == 'true' && env.SHIPPED_BUILD != 'true' && steps.store.outputs.cache-hit != 'true' && !inputs.read_only_program_cache
+        if: matrix.unix && github.event_name != 'pull_request' && env.SHIPPING == 'true' && env.SHIPPED_BUILD != 'true' && steps.store.outputs.cache-hit != 'true' && steps.ship-inputs.outputs.cacheable == 'true' && !inputs.read_only_program_cache
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: mixdogd-store
@@ -4407,7 +4946,7 @@ jobs:
         run: node scripts/ci/node-runner.mjs --test-concurrency=1 scripts/rust-core/core-session.test.mjs scripts/rust-core/smoke-mixdogd.test.mjs
       # A skipped or todo test outside scripts/ci/coverage/exceptions.json fails the job, and so does a receipt of a step that ran no test
       # (check-skips.mjs). The receipts named are the steps this leg runs: non-PR Unix runs smoke either the shipping mixdogd
-      # (workflow_call / explicit full_gate dispatch) or the dev mixdogd (regular push) and leave core-session.json.
+      # (workflow_call) or the dev mixdogd (pushes and manual runs) and leave core-session.json.
       - name: Check that no test of core-real skipped outside the reviewed list
         env:
           RECEIPTS: ${{ runner.temp }}/receipts
@@ -4508,7 +5047,7 @@ jobs:
   # added to the graph without its line fails the gate's own test.
   complete:
     if: always()
-    needs: [changes, inventory, runtime, runtime-slow, runtime-macos, computer-backend, desktop, desktop-tests, desktop-computer, desktop-slow, relay, relay-rust, spawn, packages, patch, graph, browser-import, secure-desktop, window, mobile-scripts, core-build-linux, mixdogd-linux, mixdogd-windows, core-tests-linux, core-tests-macos, core-tests-windows, core-list-linux, core-doctests, core-entry, core-pg, core-lint, core-real, core-real-dev]
+    needs: [changes, inventory, runtime, runtime-slow, runtime-macos, computer-backend, desktop, desktop-tests, desktop-computer, desktop-computer-boot, desktop-slow, relay, relay-rust, spawn, packages, patch, graph, browser-import, secure-desktop, window, mobile-scripts, core-build-linux, mixdogd-linux, mixdogd-windows, core-tests-linux, core-tests-macos, core-tests-windows, core-list-linux, core-doctests, core-entry, core-pg, core-lint, core-real, core-real-dev]
     timeout-minutes: 5
     runs-on: ubuntu-22.04
     steps:
@@ -4525,6 +5064,7 @@ jobs:
           DESKTOP: ${{ needs.desktop.result }}
           DESKTOP_TESTS: ${{ needs.desktop-tests.result }}
           DESKTOP_COMPUTER: ${{ needs.desktop-computer.result }}
+          DESKTOP_COMPUTER_BOOT: ${{ needs.desktop-computer-boot.result }}
           DESKTOP_SLOW: ${{ needs.desktop-slow.result }}
           RELAY: ${{ needs.relay.result }}
           RELAY_RUST: ${{ needs.relay-rust.result }}
@@ -4555,12 +5095,13 @@ jobs:
           SEL_COMPUTER_BACKEND: ${{ needs.changes.outputs.computer == 'true' }}
           SEL_DESKTOP: ${{ needs.changes.outputs.desktop == 'true' || needs.changes.outputs.desktop_computer == 'true' }}
           SEL_DESKTOP_TESTS: ${{ needs.changes.outputs.desktop_tests == 'true' }}
-          SEL_DESKTOP_COMPUTER: ${{ needs.changes.outputs.desktop_tests == 'true' || needs.changes.outputs.desktop_computer == 'true' }}
+          SEL_DESKTOP_COMPUTER: ${{ needs.changes.outputs.desktop_windows == 'true' || needs.changes.outputs.desktop_computer == 'true' }}
+          SEL_DESKTOP_COMPUTER_BOOT: ${{ needs.changes.outputs.desktop_windows == 'true' || needs.changes.outputs.desktop_computer == 'true' }}
           SEL_DESKTOP_SLOW: ${{ needs.changes.outputs.desktop == 'true' && needs.changes.outputs.desktop_css_only != 'true' }}
           SEL_RELAY: ${{ needs.changes.outputs.relay == 'true' }}
           SEL_RELAY_RUST: ${{ needs.changes.outputs.relay == 'true' || needs.changes.outputs.shipped == 'true' }}
           SEL_SPAWN: ${{ needs.changes.outputs.spawn == 'true' }}
-          SEL_PACKAGES: ${{ needs.changes.outputs.packages == 'true' || needs.changes.outputs.relay == 'true' || needs.changes.outputs.desktop_tests == 'true' }}
+          SEL_PACKAGES: ${{ needs.changes.outputs.packages == 'true' || needs.changes.outputs.relay == 'true' || needs.changes.outputs.desktop_sources == 'true' }}
           SEL_PATCH: ${{ needs.changes.outputs.patch == 'true' }}
           SEL_GRAPH: ${{ needs.changes.outputs.graph == 'true' }}
           SEL_BROWSER_IMPORT: ${{ needs.changes.outputs.browser_import == 'true' }}
@@ -4570,13 +5111,13 @@ jobs:
           SEL_CORE_BUILD_LINUX: ${{ needs.changes.outputs.core_build == 'true' }}
           SEL_MIXDOGD_LINUX: ${{ needs.changes.outputs.mixdogd_linux == 'true' }}
           SEL_MIXDOGD_WINDOWS: ${{ needs.changes.outputs.mixdogd_windows == 'true' }}
-          SEL_CORE_TESTS_LINUX: ${{ needs.changes.outputs.core == 'true' }}
+          SEL_CORE_TESTS_LINUX: ${{ needs.changes.outputs.core == 'true' && needs.changes.outputs.core_linux_in_place != 'true' }}
           SEL_CORE_TESTS_MACOS: ${{ needs.changes.outputs.core == 'true' && needs.changes.outputs.core_macos == 'true' }}
           SEL_CORE_TESTS_WINDOWS: ${{ needs.changes.outputs.core == 'true' && needs.changes.outputs.core_windows == 'true' }}
-          SEL_CORE_LIST_LINUX: ${{ needs.changes.outputs.core == 'true' }}
+          SEL_CORE_LIST_LINUX: ${{ needs.changes.outputs.core == 'true' && needs.changes.outputs.core_linux_in_place != 'true' }}
           SEL_CORE_DOCTESTS: ${{ needs.changes.outputs.core_doctests != '[]' }}
           SEL_CORE_ENTRY: ${{ needs.changes.outputs.core_entry == 'true' }}
-          SEL_CORE_PG: ${{ needs.changes.outputs.core_pg == 'true' }}
+          SEL_CORE_PG: ${{ needs.changes.outputs.core_pg == 'true' && needs.changes.outputs.core_linux_in_place != 'true' }}
           SEL_CORE_LINT: ${{ needs.changes.outputs.core == 'true' }}
           SEL_CORE_REAL: ${{ (github.event_name != 'pull_request' && (needs.changes.outputs.core == 'true' || needs.changes.outputs.core_scripts == 'true')) || (github.event_name == 'pull_request' && needs.changes.outputs.core_scripts == 'true') || needs.changes.outputs.shipped == 'true' }}
           SEL_CORE_REAL_DEV: ${{ github.event_name != 'pull_request' && needs.changes.outputs.mixdogd_linux == 'true' && (needs.changes.outputs.core == 'true' || needs.changes.outputs.core_scripts == 'true') }}
@@ -4600,6 +5141,7 @@ jobs:
           gate desktop "$SEL_DESKTOP" "$DESKTOP"
           gate desktop-tests "$SEL_DESKTOP_TESTS" "$DESKTOP_TESTS"
           gate desktop-computer "$SEL_DESKTOP_COMPUTER" "$DESKTOP_COMPUTER"
+          gate desktop-computer-boot "$SEL_DESKTOP_COMPUTER_BOOT" "$DESKTOP_COMPUTER_BOOT"
           gate desktop-slow "$SEL_DESKTOP_SLOW" "$DESKTOP_SLOW"
           gate relay "$SEL_RELAY" "$RELAY"
           gate relay-rust "$SEL_RELAY_RUST" "$RELAY_RUST"

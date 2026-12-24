@@ -26,6 +26,7 @@ import {
 import { AgentImageAvatar } from './agent-avatar';
 import { RoomAvatar, RoomMemberFace, type RoomMemberLabel } from './agent-room-parts';
 import { useDocumentHidden, useReducedMotion } from './avatar-motion';
+import { declineIterationEvents } from './decorative-motion-sync';
 import { applyPetTheme, PetMenu, petArea, petMenuSide } from './desktop-pet-menu';
 import { initUiLanguage, t } from './i18n';
 import { CompanionPet, focusPet, setPetKeyboardUse, trackPetKeyboardUse } from './skin-companion-pet';
@@ -404,5 +405,7 @@ void initUiLanguage()
   .catch(() => undefined)
   .then(() => {
     const root = document.getElementById('root');
-    if (root) createRoot(root).render(<PetApp />);
+    if (!root) return;
+    declineIterationEvents();
+    createRoot(root).render(<PetApp />);
   });

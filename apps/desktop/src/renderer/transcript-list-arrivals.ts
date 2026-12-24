@@ -5,18 +5,25 @@ import { isThreadDivider } from './transcript-primitives';
 import type { TranscriptRowModel } from './transcript-rows';
 
 const NO_ARRIVALS: ReadonlySet<unknown> = new Set();
+
+/** The keys of the rows committed. Its own reading: the ones made of the rows listed (rows leaving aside) are carried on
+ *  from another list. */
 const rowKeysOf = carriedFirsts((row: TranscriptRowModel) => row.key);
 
 /** The keys eligible to ease in that `committed` did not have, drawn after the first of its rows that `rows` keeps: rows arriving
  *  live (history drawn in comes before it). None when the transcript shows another session, showed nothing, or keeps
- *  none of what it showed. */
+ *  none of what it showed. The rows both lists begin with are known, and are not read. */
 function liveArrivals(
   committed: { rows: readonly TranscriptRowModel[]; sessionKey: string },
   rows: readonly TranscriptRowModel[],
   sessionKey: string,
   indexOfKey: (key: unknown) => number
 ): ReadonlySet<unknown> {
-  if (committed.sessionKey !== sessionKey || committed.rows === rows) return NO_ARRIVALS;
+  if (committed.sessionKey !== sessionKey || committed.rows === rows) {
+    // Read as they open, so the first event after reads only what it changed.
+    rowKeysOf(rows);
+    return NO_ARRIVALS;
+  }
   let first = -1;
   for (const row of committed.rows) {
     first = indexOfKey(row.key);
@@ -73,10 +80,18 @@ export function useLiveArrivals(
     arrivalsRef.current = NO_ARRIVALS;
   });
   const previous = committedRowsRef.current.rows.at(-1);
-  const last = rows.at(-1);
-  const replacedBand =
-    previous?._tag === 'Thinking' && last && last._tag !== 'Thinking' && arrivalsRef.current.has(last.key)
-      ? previous.key
-      : undefined;
-  return { arrivalsRef, replacedBand };
+  const above = rows.at(-2);
+  // A reply that arrives whole takes the band's room itself, and the rest of it opens under the reply.
+  const whole =
+    rows.at(-1)?._tag === 'BandRest' &&
+    previous?._tag === 'Thinking' &&
+    above?._tag === 'AssistantPart' &&
+    arrivalsRef.current.has(above.key);
+  const taker = whole ? above : rows.at(-1);
+  const taken =
+    taker !== undefined &&
+    arrivalsRef.current.has(taker.key) &&
+    (previous?._tag === 'Thinking' || previous?._tag === 'BandRest');
+  /** The row that takes over the room of the band, or of the rest of it, the list ended in (`from`). */
+  return { arrivalsRef, bandTaker: taken ? { key: taker.key, from: previous.key } : undefined };
 }

@@ -170,6 +170,13 @@ Why:
 - **DPI.** Geometry uses the display's physical pixels, and capture is pinned
   to them. A monitor scaled to 150 % streams and maps at its true resolution.
 - **Cursor.** Chromium's desktop capturer draws the cursor into the frames.
+- **Still screen.** The core's own capture
+  (`native/core/crates/mixdog-tools/src/desktop/computer_screen/monitors.rs`)
+  looks at the display once per frame interval while a picture is asked for and
+  compares it with the last one it handed over. An equal one is dropped there:
+  a compare costs 1 to 1.6 ms at 1440p, the copy it saves about 4.5 ms and the
+  conversion and encode behind it 23 ms. The still picture is sharpened by the
+  encoder (`docs/remote-webrtc.md`, "Sender").
 
 Geometry is locked when the stream starts. A new generation is created only
 when the display is removed or its native size changes. It is announced through
@@ -489,7 +496,8 @@ prompt, joining a request already running; nothing is single-flighted here).
   `installOfferFor`: `not-installed` → `install`, `outdated` → `update`
   (also a helper enrolled with no key or another phone's, once the phone's
   own request checked relative to its key), anything else → `none`. Before
-  the check answers it is `none`.
+  the check answers it is `none`. The phone shows no button for `install`
+  while a first installation is not offered (see "PC access" below).
 - **Rebuilt after an install, only when it changed.** A client reads the
   install state (its secret) once, when it is built, so an `installed` or
   `updated` outcome builds a fresh client and adapter, as install-request.ts
@@ -602,7 +610,18 @@ helper injects only under a grant the paired phone signed:
 
 "PC access" (접근 권한) is the secure-desktop service as the user meets it.
 Installing it and enrolling a phone's controller key need admin rights, so each happens at a
-moment when someone can approve it:
+moment when someone can approve it.
+
+**A first installation is not offered.** `firstInstall` in
+`src/runtime/shared/pc-access.json` is `false`, and the desktop, the phone
+view and the PC side (the core's `pc_access_first_install`, the desktop's
+`shared/pc-access-offer.ts`) all read it. While it is `false`, a PC without
+the service has no Readiness row; the phone's PC screen view has no notice,
+button or sheet for it, and its blocked view says "Access is not available on
+this PC."; and a phone on an older build that still asks for an install, with
+a Windows password or without, is answered `unavailable` and nothing runs. An
+existing installation, an outdated one included, keeps every row, action and
+offer below:
 
 - **Key delivery at pairing** (`renderer/remote-shim-pairing.ts`,
   `shared/remote-controller-key.ts`). Once
@@ -624,7 +643,8 @@ moment when someone can approve it:
   never blocks Computer Use. Each of its actions is one ordinary UAC prompt
   (the person is at the PC), through the one shared
   `secureDesktopInstallerFor` installer:
-  - not installed (or outdated): **Approve** runs
+  - not installed: no row while a first installation is not offered;
+  - outdated: **Approve** runs
     `install(keys of every paired phone that delivered one, {revoke: pending})`.
     The install writes exactly those keys (possibly none) and records the
     app-delegation policy, so later phones need no prompt;
@@ -651,8 +671,9 @@ moment when someone can approve it:
   account. Every pending revoke is first applied through delegation; if one
   does not run, or the revocations are unknown, nothing is enrolled.
 - **From the phone with a Windows password** (the fallback when nobody is at
-  the PC; no UAC prompt). The blocked secure-screen view's button ("Approve PC
-  access", or "Approve access again" for an update) opens a bottom sheet with
+  the PC; no UAC prompt). The blocked secure-screen view's button ("Approve
+  access again", for an installed service that needs an update or lacks this
+  phone's key) opens a bottom sheet with
   one password field (design/mockups/remote-screen-helper-install). The
   account field appears only when the PC says its signed-in account is not an
   administrator: `helperInfo.accountIsAdmin` (optional on the wire; absent, an
@@ -669,7 +690,8 @@ moment when someone can approve it:
     per session; the install's extra `keys` are ignored), then
     `PcAccess.approveWithCredential` in the same serialized queue as Approve.
     It is `approve` with the credential in place of UAC and nothing else
-    changed: not installed (or outdated, or the revocations unknown) →
+    changed: not installed → `unavailable`, nothing runs, while a first
+    installation is not offered; outdated (or the revocations unknown) →
     `install(keys of the current pairings, {revoke: pending, credential})`;
     installed with phones missing → `enroll(missing, {revoke: pending,
     credential})`; nothing missing → `enrolled`. The owed revocations are
@@ -976,8 +998,17 @@ it; Windows only):
     window handles the service's requests in order, so the session is bound
     to `origin`'s access.
   - **Deny, at once.** A connection leaving the relay client registry by any
-    path (leg closed, replaced under the same id, cleared, parked: the
+    path (leg closed for good, replaced under the same id, cleared: the
     registry's `onRemoved`) is denied synchronously.
+  - **Parked.** A connection whose leg ended while its session is kept for the
+    phone's return stays in the registry and keeps its access: a direct view
+    does not need the relay and runs on through a short loss of it. Once its
+    peer connection has failed too, in either order, the phone is gone and that
+    screen ends as when its viewer leaves (`LiveHost::end_vanished_screens`),
+    as soon as the view handed back (at most the 1.5 s of `demote-ack`). Another
+    display it still sees runs on. The last signal it finds on its return is the
+    failed view's `close`, which welcomes another attempt, so it asks for the
+    screen again by itself.
   - **Unpair.** Unpairing does not remove anything on the desktop's E2EE
     side: a phone authenticates with this PC's pairing secret, and only the
     relay's per-device credential tells devices apart. So the unpair is kept
@@ -1040,8 +1071,9 @@ it; Windows only):
   session; another client's are refused while it lives. One session per
   display.
 - **Exits.** Viewer leave, a failed connection (the host stops the source when
-  no viewer wants it), demote (`release`), unpair, disconnect and quit all
-  reach the session's release points.
+  no viewer wants it), a phone that vanished (see "Parked"), demote
+  (`release`), unpair, disconnect and quit all reach the session's release
+  points.
 - **Close.** `stopForQuit` and `dispose` latch the set closed synchronously,
   before taking the snapshot of sessions to stop, and the latch is permanent.
   Every session still running or releasing is stopped under

@@ -27,6 +27,7 @@ import { t } from './i18n';
 import { ClearFinishedButton, IslandColumnSizer, IslandPanelFoot, IslandPanelHead } from './IslandPanelFoot';
 import { clearableAgents, clearFinishedAgents } from './session-jobs';
 import { MxIcon } from './MxIcon';
+import { useStableCallback } from './use-stable-callback';
 import { releasePointerFocus, useSessionRailFolds } from './session-rail-folds';
 import { agentsHeadMark, agentsInProgress, HeadFigures, jobsTabMark, widestClocks } from './island-marks';
 
@@ -114,7 +115,6 @@ export function AgentGroupList({
   sessionId,
   agents,
   usage,
-  clock,
   listRef,
   className,
   sizer,
@@ -126,7 +126,6 @@ export function AgentGroupList({
   /** A kind's fold before the user sets it: open on the island, folded in the session panel. */
   kindsOpen?: boolean;
   usage: Pick<IslandUsageSummary, 'agentRowTokens' | 'agentRowFloors'>;
-  clock?: number;
   listRef?: RefObject<HTMLDivElement | null>;
   className: string;
   sizer: ReactNode;
@@ -137,6 +136,9 @@ export function AgentGroupList({
   const handleToggleFold = useCallback(
     (foldKey: string, nextOpen: boolean) => folds.setGroups({ [foldKey]: nextOpen }),
     [folds.setGroups]
+  );
+  const openSession = useStableCallback((agentSessionId: string, title: string, ownerSessionId: string) =>
+    onOpenSession?.(agentSessionId, title, ownerSessionId)
   );
   return (
     <div ref={listRef} className={className} role="tree" aria-label={t('Agents')}>
@@ -157,16 +159,17 @@ export function AgentGroupList({
               rows.map(({ node, state, finished }, index) => (
                 <div key={poolRowKey(node.agent, index)} className="composer-island-agent-item" role="none">
                   <AgentIslandRow
-                    node={node}
+                    agent={node.agent}
+                    depth={node.depth}
+                    parentSessionId={node.parentSessionId}
                     state={state}
                     finished={finished}
-                    clock={clock}
                     tokens={usage.agentRowTokens.get(node.sessionId)}
                     tokensFloor={usage.agentRowFloors.has(node.sessionId)}
                     posInSet={index + 1}
                     setSize={rows.length}
                     ownerSessionId={sessionId}
-                    onOpenSession={onOpenSession}
+                    onOpenSession={openSession}
                   />
                 </div>
               ))}
@@ -214,7 +217,7 @@ export function AgentsSummary({ usage }: { usage: IslandUsageSummary }) {
   return <FittedReadout variants={variants} title={t('Agents usage')} className="composer-island-summary" />;
 }
 
-export function ClearAgentsButton({
+function ClearAgentsButton({
   sessionId,
   agents,
   shellKeys,

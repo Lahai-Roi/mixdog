@@ -1,5 +1,5 @@
 import { t } from './i18n';
-import { isLocalMarkdownLink, localMarkdownPath, projectRelativeFilePath } from './markdown-url';
+import { isLocalMarkdownLink, isNetworkPath, localMarkdownPath, projectRelativeFilePath } from './markdown-url';
 import { fileErrorCode, PROJECT_UNAVAILABLE } from '../shared/file-error-codes';
 import { localLinkKind } from '../shared/local-files';
 
@@ -70,7 +70,8 @@ async function resolveAbsolute(target: string, path: string, sessionId?: string)
   const resolvePaths = window.mixdogDesktop?.resolveLocalPaths;
   if (!resolvePaths) throw new Error(t('Local file links can only be opened in the desktop app.'));
   // The conversation lets a paired device's host find the reply that links it.
-  const [entry] = await resolvePaths([target], sessionId, { chatLink: true }).catch((error: unknown) => {
+  const options = target.startsWith('//') ? { chatLink: true, allowNetwork: true } : { chatLink: true };
+  const [entry] = await resolvePaths([target], sessionId, options).catch((error: unknown) => {
     if (missingFile(error)) return [];
     throw error;
   });
@@ -180,21 +181,34 @@ const VERIFICATION_CACHE_LIMIT = 256;
 interface Verification {
   result: Promise<ResolvedLocalLink>;
   expiresAt: number;
+  failed?: boolean;
 }
 
 const verifications = new WeakMap<object, Map<string, Verification>>();
+
+/** Lets go of the lookups that found nothing: what kept them from it is gone, so the next one asks the host. */
+export function forgetFailedLocalLinks(): void {
+  const api = window.mixdogDesktop;
+  const cache = api && verifications.get(api);
+  if (!cache) return;
+  for (const [key, entry] of cache) if (entry.failed) cache.delete(key);
+}
 
 /** Confirm that an automatic mention names an existing file or folder: the
  *  conversation's Project first, then the other registered Projects (or the
  *  exact absolute path). Remote searches run in their own call lane, so this
  *  never queues other calls behind a Project index walk. Resolution results
- *  may be stale, so the resolved file is statted as well. */
+ *  may be stale, so the resolved file is statted as well. A path on a server
+ *  is refused unasked: no reply makes the PC contact a host it names. */
 export function verifyLocalLink(project: string, path: string, sessionId?: string): Promise<ResolvedLocalLink> {
   const api = window.mixdogDesktop;
   const statProjectFile = api?.statProjectFile;
   // Never trust the resolver's no-stat compatibility fallback.
   if (!api || !statProjectFile) {
     return Promise.reject(new Error(t('Local file links can only be opened in the desktop app.')));
+  }
+  if (isNetworkPath(path)) {
+    return Promise.reject(new Error(t("The file is outside the conversation's Project.")));
   }
   let cache = verifications.get(api);
   if (!cache) {
@@ -225,6 +239,7 @@ export function verifyLocalLink(project: string, path: string, sessionId?: strin
       entry.expiresAt = Date.now() + VERIFIED_TTL_MS;
     },
     () => {
+      entry.failed = true;
       entry.expiresAt = Date.now() + MISSING_TTL_MS;
     }
   );

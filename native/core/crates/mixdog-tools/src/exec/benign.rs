@@ -14,6 +14,12 @@ fn starts_escape(quote: Option<char>, next: Option<char>) -> bool {
     }
 }
 
+/// Whether `chars[i]` escapes the character after it: a POSIX backslash ([`starts_escape`]), or for PowerShell a backtick
+/// outside single quotes, where a backslash is literal.
+pub(super) fn escape_at(chars: &[char], i: usize, quote: Option<char>, powershell: bool) -> bool {
+    if powershell { chars[i] == '`' && quote != Some('\'') } else { chars[i] == '\\' && starts_escape(quote, chars.get(i + 1).copied()) }
+}
+
 fn push_trimmed(parts: &mut Vec<String>, current: &mut String) {
     let trimmed = js_trim(current);
     if !trimmed.is_empty() {
@@ -23,8 +29,8 @@ fn push_trimmed(parts: &mut Vec<String>, current: &mut String) {
 }
 
 /// `text` split where `separator` (the width of a separator starting at `chars[i]`, if one does) finds one outside quotes
-/// and escapes; each part trimmed, empty parts dropped.
-fn split_unquoted(text: &str, separator: impl Fn(&[char], usize) -> Option<usize>) -> Vec<String> {
+/// and escapes ([`escape_at`]); each part trimmed, empty parts dropped.
+fn split_unquoted(text: &str, powershell: bool, separator: impl Fn(&[char], usize) -> Option<usize>) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     let (mut parts, mut current) = (Vec::new(), String::new());
     let (mut quote, mut escaped) = (None, false);
@@ -34,7 +40,7 @@ fn split_unquoted(text: &str, separator: impl Fn(&[char], usize) -> Option<usize
         if escaped {
             current.push(ch);
             escaped = false;
-        } else if ch == '\\' && starts_escape(quote, chars.get(i + 1).copied()) {
+        } else if escape_at(&chars, i, quote, powershell) {
             current.push(ch);
             escaped = true;
         } else if let Some(q) = quote {
@@ -59,7 +65,12 @@ fn split_unquoted(text: &str, separator: impl Fn(&[char], usize) -> Option<usize
 
 /// `shellSplitSegments`: on newlines, `;`, `&&` and `||`.
 pub fn split_segments(command: &str) -> Vec<String> {
-    split_unquoted(command, |chars, i| match chars[i] {
+    split_segments_as(command, false)
+}
+
+/// [`split_segments`], reading PowerShell's escapes when `powershell`.
+pub(super) fn split_segments_as(command: &str, powershell: bool) -> Vec<String> {
+    split_unquoted(command, powershell, |chars, i| match chars[i] {
         '\n' | ';' => Some(1),
         ch @ ('&' | '|') if chars.get(i + 1) == Some(&ch) => Some(2),
         _ => None,
@@ -68,13 +79,38 @@ pub fn split_segments(command: &str) -> Vec<String> {
 
 /// `shellSplitPipelineSegments`: on `|` and `|&`.
 pub fn split_pipeline_segments(segment: &str) -> Vec<String> {
-    split_unquoted(segment, |chars, i| (chars[i] == '|').then(|| if chars.get(i + 1) == Some(&'&') { 2 } else { 1 }))
+    split_pipeline_segments_as(segment, false)
+}
+
+/// [`split_pipeline_segments`], reading PowerShell's escapes when `powershell`.
+pub(super) fn split_pipeline_segments_as(segment: &str, powershell: bool) -> Vec<String> {
+    split_unquoted(segment, powershell, |chars, i| (chars[i] == '|').then(|| if chars.get(i + 1) == Some(&'&') { 2 } else { 1 }))
 }
 
 static ESCAPABLE: LazyLock<JsRegex> = LazyLock::new(|| cs(r#"^[\s"'$`;&|<>()*?]$"#));
 
+/// How [`tokenize_with`] reads a backslash outside quotes and a backtick.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Escapes {
+    /// A backslash escapes only a shell metacharacter, so a Windows path keeps its backslashes.
+    Lenient,
+    /// A backslash escapes any character, as a POSIX shell reads it.
+    Posix,
+    /// A backtick outside single quotes escapes the character after it and a backslash is literal.
+    PowerShell,
+}
+
 /// `shellTokenize`; `None` for unbalanced quotes.
 pub fn tokenize(segment: &str) -> Option<Vec<String>> {
+    tokenize_with(segment, Escapes::Lenient)
+}
+
+/// [`tokenize`] as the shell that runs `segment` reads it: PowerShell when `powershell`, a POSIX shell otherwise.
+pub(super) fn tokenize_as(segment: &str, powershell: bool) -> Option<Vec<String>> {
+    tokenize_with(segment, if powershell { Escapes::PowerShell } else { Escapes::Posix })
+}
+
+fn tokenize_with(segment: &str, escapes: Escapes) -> Option<Vec<String>> {
     let chars: Vec<char> = segment.chars().collect();
     let (mut tokens, mut current) = (Vec::new(), String::new());
     let mut quote: Option<char> = None;
@@ -86,10 +122,18 @@ pub fn tokenize(segment: &str) -> Option<Vec<String>> {
     let mut i = 0;
     while i < chars.len() {
         let ch = chars[i];
-        if ch == '\\' && quote != Some('\'') {
+        if escapes == Escapes::PowerShell && escape_at(&chars, i, quote, true) {
+            if let Some(&n) = chars.get(i + 1) {
+                current.push(n);
+                i += 1;
+            }
+        } else if escapes != Escapes::PowerShell && ch == '\\' && quote != Some('\'') {
             let next = chars.get(i + 1).copied();
-            let escapes = if quote == Some('"') { next == Some('"') } else { next.is_some_and(|n| ESCAPABLE.is_match(&n.to_string())) };
-            if !escapes {
+            let escaping = match quote {
+                Some(_) => matches!(next, Some('"' | '\\')),
+                None => escapes == Escapes::Posix || next.is_some_and(|n| ESCAPABLE.is_match(&n.to_string())),
+            };
+            if !escaping {
                 current.push(ch);
             } else if let Some(n) = next {
                 current.push(n);

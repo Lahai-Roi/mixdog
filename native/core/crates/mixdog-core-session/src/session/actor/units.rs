@@ -33,6 +33,7 @@ use super::super::read_trace::ReadTrace;
 use super::super::reads;
 use super::super::reads::StoredUnit;
 use super::super::seams::PageAt;
+use super::super::transcript::transcript_rows::texts_unshown;
 use super::super::window;
 use super::*;
 
@@ -132,10 +133,6 @@ async fn read_held(deps: &SessionDeps, id: &ThreadId, spans: Vec<(Arc<str>, u64)
     Ok((rev, units))
 }
 
-fn sized(ordinal: u64, position: String, items: Vec<Arc<ThreadItem>>) -> StoredUnit {
-    StoredUnit::new(ordinal, position, items)
-}
-
 impl SessionActor {
     /// Maximum stored units retained in `self.tail`, bounded by the loaded window size so positioned resumes honor
     /// `lastItems` above `window::TAIL_RECORDS` without an extra disk round-trip.
@@ -154,10 +151,7 @@ impl SessionActor {
         if view.state.agents.is_none() {
             view.state.agents = self.cell.view.load().state.agents.clone();
         }
-        let view = Arc::new(view);
-        self.cell.view.store(view.clone());
-        self.deferred_frames = 0;
-        self.view_built_ms = self.deps.clock.now_ms();
+        let view = self.set_view(view);
         let _ = self.feed.publish(&[], Some(view));
     }
     /// A record is stored at `ordinal`. An occurrence it adds to the transcript (`unit`: the rows its commit projected,
@@ -208,7 +202,8 @@ impl SessionActor {
                     self.unit_job(if by_compaction {
                         UnitJob::Record(row.iid.as_str().to_owned())
                     } else {
-                        UnitJob::Unit(Box::new(sized(ordinal, reads::record_position(row.iid.as_str()), unit)))
+                        let texts = texts_unshown(row, unit.iter().map(Arc::as_ref));
+                        UnitJob::Unit(Box::new(StoredUnit::new(ordinal, reads::record_position(row.iid.as_str()), unit).taking(texts)))
                     });
                 }
             }
@@ -256,7 +251,7 @@ impl SessionActor {
                 if compacted.silent != Some(true) {
                     let divider = super::super::transcript::divider_item(compacted.cid.as_str(), compacted.at);
                     let position = reads::record_position(divider.id().as_str());
-                    self.unit_job(UnitJob::Unit(Box::new(sized(ordinal, position, vec![Arc::new(divider)]))));
+                    self.unit_job(UnitJob::Unit(Box::new(StoredUnit::new(ordinal, position, vec![Arc::new(divider)]))));
                     // Nothing released after the compaction's record goes out before its divider.
                     self.closing_pending += 1;
                     self.unit_job(UnitJob::Closing);
@@ -610,11 +605,28 @@ impl SessionActor {
     }
 
     /// The view as it stands now, the cell's too: what the feed's next snapshot is encoded from.
-    fn swap_view(&mut self) -> Arc<SessionView> {
-        let view = Arc::new(self.view());
+    pub(super) fn swap_view(&mut self) -> Arc<SessionView> {
+        let view = self.view();
+        self.set_view(view)
+    }
+
+    fn set_view(&mut self, view: SessionView) -> Arc<SessionView> {
+        let view = Arc::new(view);
         self.cell.view.store(view.clone());
+        self.cell.view_behind.store(false, SeqCst);
         self.deferred_frames = 0;
         self.view_built_ms = self.deps.clock.now_ms();
+        view
+    }
+
+    /// The view with everything published so far, for a reader that follows no feed.
+    pub(super) fn current_view(&mut self) -> Arc<SessionView> {
+        if !self.cell.view_behind.load(SeqCst) {
+            return self.cell.view.load_full();
+        }
+        let view = self.swap_view();
+        // The actor is the feed's only producer.
+        let _ = self.feed.publish(&[], Some(view.clone()));
         view
     }
 

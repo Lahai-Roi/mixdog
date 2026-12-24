@@ -27,6 +27,7 @@ import {
 } from '../pane-layout';
 import { PaneSideDock } from '../pane-side-dock';
 import { setSessionPanelShown } from '../side-panel-preferences';
+import { installShellViewport } from '../shell-viewport';
 import { navigationKey } from '../text-format';
 import { DESKTOP_TRANSCRIPT_TAIL_ITEMS } from '../../shared/desktop-transcript-limits';
 import { desktopSessionState, sessionReducer, windowWant } from '../../../../../packages/protocol-client/src/index.ts';
@@ -35,7 +36,11 @@ import { windowDrawsFrom, windowOwes } from '../../../../../packages/protocol-cl
 import { installChatTextSize, setChatTextSize } from '../chat-text-size-preference';
 import { requestTranscriptJump } from '../transcript-jump';
 import { readerPlaceCount } from '../transcript-list-reader-place';
-import { forgetTranscriptVirtualSnapshot, transcriptVirtualCacheStats } from '../transcript-virtual-cache';
+import {
+  forgetTranscriptVirtualSnapshot,
+  readTranscriptVirtualSnapshot,
+  transcriptVirtualCacheStats,
+} from '../transcript-virtual-cache';
 
 const pos = (id) => `h1:0:${id}`;
 const cont = (position) => ({ kind: 'continuation', position });
@@ -97,16 +102,66 @@ function publish(t) {
   });
 }
 
+/** The core's announcement that a change is whole: the state it leaves is published (state-publisher.ts `due`). */
+const FRAME = ['thread/frame', {}];
+/** The notes the core tells only once every stored record before them has reached the subscription (release.rs
+ *  `publish_then_read_line`, units.rs `Closing`). */
+const AFTER_RECORDS = new Set([
+  'turn/started',
+  'turn/completed',
+  'thread/queue/changed',
+  'thread/window/changed',
+  'thread/historyReset',
+]);
+const tellsRecord = ([method]) => method === 'thread/transcript/changed';
+
+/** The next notification a lagging thread's page receives, folded; the state is published where the desktop publishes it.
+ *  `recordsLate`: a stored record's rows, read back by the core, come after what it told meanwhile. */
+function landNext(t, recordsLate) {
+  let at = 0;
+  if (recordsLate) while (at < t.lag.length && tellsRecord(t.lag[at])) at += 1;
+  if (at === t.lag.length || AFTER_RECORDS.has(t.lag[at][0])) at = 0;
+  const [[method, params]] = t.lag.splice(at, 1);
+  if (!t.sub) return;
+  t.sub.fold = sessionReducer.apply(t.sub.fold, { method, params: { threadId: t.id, ...params } });
+  if ((t.sub.fold.frames ?? 0) !== (t.sub.published?.fold.frames ?? 0)) publish(t);
+  windowLanded(t);
+}
+
+/** A lagging thread's move is over once the page holds another window than the one it was asked of, by its own change or
+ *  by any other (protocol-client `windowMoved`). */
+function windowLanded(t) {
+  if (!t.sub?.landing || t.sub.fold.held?.version === t.sub.landing.base) return;
+  const { over } = t.sub.landing;
+  t.sub.landing = null;
+  over();
+}
+
 /** Folds notifications of a followed thread and publishes the state they leave, as one frame does. */
 function tell(t, ...notifications) {
   if (!t.sub) return;
+  if (t.lag) {
+    t.lag.push(...notifications, FRAME);
+    return;
+  }
   for (const [method, params] of notifications) {
     t.sub.fold = sessionReducer.apply(t.sub.fold, { method, params: { threadId: t.id, ...params } });
   }
   publish(t);
 }
 
-const unitOf = (record) => ({ position: pos(record.id), items: record.items, ordinal: record.ordinal });
+const unitOf = (record) => ({
+  position: pos(record.id),
+  items: record.items,
+  ordinal: record.ordinal,
+  ...(record.texts?.length ? { texts: record.texts } : {}),
+});
+/** The texts a response has streamed that the record of `items` takes and shows no row of (transcript_rows.rs
+ *  `texts_unshown`): a settled one, the live one. */
+const unshownTexts = (t, items) =>
+  [...t.loose.filter((held) => held.type === 'agentMessage'), ...(t.live ? [t.live] : [])]
+    .map((said) => said.id)
+    .filter((said) => !items.some((item) => item.id === said));
 /** A record stored: it takes the next ordinal of its thread's log, with room left as the records that show no row leave. */
 function store(t, record) {
   t.ordinal = (t.ordinal ?? 0) + 1 + (t.records.length % 3);
@@ -123,9 +178,12 @@ function tailOf(t, lastItems) {
 /** `thread/resume` with a `lastItems` window: the newest records, the rows no record holds, the reply being streamed. */
 function resume(t) {
   t.resumes += 1;
+  // What was told before the snapshot is in it. Its reader's moves go on, on the window it brings.
+  if (t.lag) t.lag.length = 0;
+  const { readers, queue, moving, landing } = (t.lag && t.sub) || {};
   const from = tailOf(t, DESKTOP_TRANSCRIPT_TAIL_ITEMS);
   const tail = t.records.slice(from);
-  const loose = [...t.loose];
+  const loose = t.loose.filter((item) => item.type !== 'agentMessage' || item.meta.status === 'inProgress');
   if (t.live) loose.push({ type: 'agentMessage', id: t.live.id, text: t.live.text, meta: { status: 'inProgress' } });
   const fold = sessionReducer.initial({
     thread: { id: t.id },
@@ -133,7 +191,7 @@ function resume(t) {
     items: loose,
     hasOlder: from > 0,
     window: {
-      windowVersion: 1,
+      windowVersion: (t.sub?.fold.held?.version ?? 0) + 1,
       lineage: 1,
       ranges: [{ id: 'tail', older: from > 0 && tail.length ? cont(pos(tail[0].id)) : END, newer: END }],
       added: [{ range: 'tail', units: tail.map(unitOf) }],
@@ -147,8 +205,10 @@ function resume(t) {
     fresh: rangeRows(fold.held, 'tail'),
     pages: 0,
     published: null,
+    ...(moving ? { readers, queue, moving, landing } : {}),
   };
   publish(t);
+  windowLanded(t);
 }
 
 /** `thread/read` of a thread, published as the replay it is: its newest rows, no window (session-lane.ts `readOnce`). */
@@ -250,7 +310,7 @@ function windowChange(t, to) {
  *  the window changes when it lands. */
 function move(id, to) {
   const t = thread(id);
-  const sub = t.sub;
+  let sub = t.sub;
   const held = sub?.fold.held;
   // Served: the window the move left draws a row at or after the record asked for (`at`), as the client's driver answers.
   const served = () => {
@@ -264,21 +324,29 @@ function move(id, to) {
   else sub.readers.set(to.reader ?? '', to);
   return new Promise((resolve, reject) => {
     const run = () => {
+      if (t.lag && t.sub) sub = t.sub;
       const now = t.sub?.fold.held;
       if (t.sub !== sub || !now) return resolve(false);
       const change = windowChange(t, to);
-      if (!change) return resolve(change === null && served());
+      if (!change) {
+        resolve(change === null && served());
+        return void (t.lag && sub.queue?.shift()?.());
+      }
       sub.moving = true;
       const work = () => {
         outstanding.delete(out);
-        sub.moving = false;
-        if (t.sub === sub && sub.fold.held === now) {
-          sub.ranges = change.kept;
-          tell(t, ['thread/window/changed', change.params]);
-          if (change.anew && sub.fold.held) sub.fresh = rangeRows(sub.fold.held, 'tail');
-        }
-        resolve(served());
-        sub.queue?.shift()?.();
+        const over = () => {
+          if (t.lag && t.sub) sub = t.sub;
+          sub.moving = false;
+          resolve(served());
+          sub.queue?.shift()?.();
+        };
+        if (t.sub !== sub || sub.fold.held !== now) return over();
+        sub.ranges = change.kept;
+        if (t.lag) sub.landing = { base: now.version, over };
+        tell(t, ['thread/window/changed', change.params]);
+        if (change.anew && sub.fold.held) sub.fresh = rangeRows(sub.fold.held, 'tail');
+        if (!t.lag) over();
       };
       const out = {
         reject,
@@ -298,7 +366,7 @@ function move(id, to) {
     };
     if (!sub.moving) return run();
     // A record asked for while a move is out is read after it; any other move is served by the one that is out.
-    if (to.kind !== 'at') return resolve(true);
+    if (to.kind !== 'at' && !t.lag) return resolve(true);
     sub.queue ??= [];
     sub.queue.push(run);
   });
@@ -431,7 +499,7 @@ const core = {
     const t = thread(id);
     const at = t.records.findIndex((candidate) => candidate.id === record);
     const items = t.records[at].items.map((item) => (item.type === 'agentMessage' ? { ...item, text: body } : item));
-    t.records[at] = { id: record, items, ordinal: t.records[at].ordinal };
+    t.records[at] = { ...t.records[at], items };
     if (t.sub?.fold.held?.units.has(pos(record))) {
       tell(t, ['thread/transcript/changed', { lineage: 1, change: { op: 'replace', unit: unitOf(t.records[at]) } }]);
     }
@@ -443,13 +511,18 @@ const core = {
     const state = desktopSessionState(fold, []);
     return (state.items?.length ?? 0) + (state.transcriptViewItems?.length ?? 0);
   },
-  /** A prompt is stored as it is sent, and its turn runs. */
-  prompt(id) {
+  /** A prompt is stored as it is sent, and its turn runs. `sent`: the message the composer sent (`rig.onSubmit`). */
+  prompt(id, sent) {
     const t = thread(id);
     const n = ++t.turn;
     const record = `${id}-u${n}`;
     const item = stored(
-      { type: 'userMessage', id: record, content: [{ type: 'text', text: `Prompt ${n}: ${text(n, 2)}` }] },
+      {
+        type: 'userMessage',
+        id: record,
+        ...(sent ? { clientSubmissionId: sent.id, meta: { at: sent.at } } : {}),
+        content: [{ type: 'text', text: sent?.text ?? `Prompt ${n}: ${text(n, 2)}` }],
+      },
       record
     );
     store(t, { id: record, items: [item] });
@@ -477,19 +550,23 @@ const core = {
     tell(t, ['thread/transcript/changed', { lineage: 1, change: { op: 'insert', unit: unitOf(t.records.at(-1)) } }]);
   },
   /** A call the model has started and not committed, as the core shows it: the live card `call:<callId>` (observer.rs
-   *  `provisional_tool_item`) the session stamps `provisional` (actor.rs), told again as its arguments stream.
-   *  `core.commit` stores it, `core.withdraw` takes it back. */
+   *  `provisional_tool_item`) the session stamps `provisional` (actor.rs), told again as its arguments stream; after a cut
+   *  response, the first card it left (actor.rs `shown_card`). `core.commit` stores it, `core.withdraw` takes it back. */
   started(id, callId, { name = 'read', input = {} } = {}) {
     const t = thread(id);
+    t.taken ??= {};
+    t.taken[callId] ??= t.cut?.shift() ?? `call:${callId}`;
     const item = {
       type: 'toolCall',
-      id: `call:${callId}`,
+      id: t.taken[callId],
       name,
       input,
       run: { callId, live: true, count: 1, completedCount: 0 },
       meta: { status: 'inProgress', ext: { provisional: true } },
     };
-    t.loose = [...t.loose.filter((held) => held.id !== item.id), item];
+    t.loose = t.loose.some((held) => held.id === item.id)
+      ? t.loose.map((held) => (held.id === item.id ? item : held))
+      : [...t.loose, item];
     tell(t, ['item/started', { turnId: `turn${t.turn}`, item }]);
   },
   /** The provider names started call `cardCallId` late: its card keeps its id and takes `callId` as its call
@@ -511,11 +588,15 @@ const core = {
   /** The model's message carrying the started calls `callIds` is stored before any of them runs: one record whose calls
    *  are unanswered, as the core's window holds them (window.rs `open_call`: the provider id on `run.callId`, no `live`,
    *  no result), each with the id of the card it started as (`apply_provisional_tool_identities`), else `call:<callId>`.
-   *  `input(callId)`: each call's completed arguments. */
+   *  Text the message streamed before its calls is the record's first item. `input(callId)`: each call's completed
+   *  arguments. */
   commit(id, callIds, input = () => ({})) {
     const t = thread(id);
-    const record = `${id}-m${t.turn}`;
-    const items = callIds.map((callId) => {
+    const stem = `${id}-m${t.turn}`;
+    const earlier = t.records.filter((held) => held.id === stem || held.id.startsWith(`${stem}.`)).length;
+    const record = earlier ? `${stem}.${earlier}` : stem;
+    const said = t.live ? [stored({ type: 'agentMessage', id: t.live.id, text: t.live.text }, record)] : [];
+    const calls = callIds.map((callId) => {
       const live = t.loose.find((held) => held.run?.callId === callId);
       const call = {
         type: 'toolCall',
@@ -525,16 +606,37 @@ const core = {
       };
       return stored({ ...call, run: { callId, count: 1, completedCount: 0 }, meta: {} }, record);
     });
-    t.loose = t.loose.filter((held) => !items.some((item) => item.id === held.id));
-    store(t, { id: record, items });
+    const items = [...said, ...calls];
+    const texts = unshownTexts(t, items);
+    t.live = null;
+    t.loose = t.loose.filter((held) => !texts.includes(held.id) && !items.some((item) => item.id === held.id));
+    store(t, { id: record, items, texts });
     tell(t, ['thread/transcript/changed', { lineage: 1, change: { op: 'insert', unit: unitOf(t.records.at(-1)) } }]);
   },
-  /** The reply starts streaming (a row no record holds). */
-  stream(id, delta = '', revisions) {
+  /** Committed call `callId` is answered: its record is told again with the result. */
+  answered(id, callId, { output = 'ok', error = false } = {}) {
+    const t = thread(id);
+    const at = t.records.findIndex((held) => held.items.some((item) => item.run?.callId === callId));
+    const items = t.records[at].items.map((item) =>
+      item.run?.callId === callId
+        ? {
+            ...item,
+            output,
+            run: { ...item.run, completedCount: 1 },
+            meta: { ...item.meta, status: error ? 'failed' : 'completed' },
+          }
+        : item
+    );
+    t.records[at] = { ...t.records[at], items };
+    tell(t, ['thread/transcript/changed', { lineage: 1, change: { op: 'replace', unit: unitOf(t.records[at]) } }]);
+  },
+  /** The reply starts streaming (a row no record holds). `liveId`: the id it starts under, when the turn has said something
+   *  before it. */
+  stream(id, delta = '', revisions, liveId) {
     const t = thread(id);
     if (revisions) t.revisions = { ...t.revisions, ...revisions };
     if (!t.live) {
-      t.live = { id: `${id}-r${t.turn}`, text: '' };
+      t.live = { id: liveId ?? `${id}-r${t.turn}`, text: '' };
       tell(t, [
         'item/started',
         {
@@ -544,6 +646,13 @@ const core = {
       ]);
     }
     if (delta) {
+      // The retry of a cut response says something first: the cards that one left go, and the text begins where they stood
+      // (producer.rs).
+      if (t.cut?.length && delta.trim()) {
+        for (const card of t.cut.splice(0)) core.withdraw(id, card.slice('call:'.length));
+        const item = { type: 'agentMessage', id: t.live.id, text: t.live.text, meta: { status: 'inProgress' } };
+        tell(t, ['item/started', { turnId: `turn${t.turn}`, item }]);
+      }
       t.live.text += delta;
       tell(t, ['item/agentMessage/delta', { itemId: t.live.id, delta }]);
     }
@@ -554,18 +663,174 @@ const core = {
     const live = t.live;
     const record = storedId ?? live?.id ?? `${id}-r${t.turn}`;
     const body = live?.text || given || `Reply ${t.turn}: ${text(t.turn + 3, 5)}`;
+    const items = [stored({ type: 'agentMessage', id: record, text: body }, record)];
+    const texts = unshownTexts(t, items);
     t.live = null;
-    const item = stored({ type: 'agentMessage', id: record, text: body }, record);
-    store(t, { id: record, items: [item] });
+    t.loose = t.loose.filter((held) => !texts.includes(held.id));
+    store(t, { id: record, items, texts });
     tell(t, ['thread/transcript/changed', { lineage: 1, change: { op: 'insert', unit: unitOf(t.records.at(-1)) } }]);
+  },
+  /** Agent `tag`'s answer reaches the session, as the core shows it (transcript_response.rs): a card at the end of the
+   *  transcript, or, right after another agent's, one more response on that card. */
+  agentReply(id, tag) {
+    const t = thread(id);
+    const last = t.records.at(-1);
+    const held = last?.items.at(-1);
+    const joins = held?.input?.surface === 'agent' && !t.live && t.loose.length === 0;
+    const count = joins ? held.run.count + 1 : 1;
+    const record = joins ? last.id : `${id}-w${tag}`;
+    const item = stored(
+      {
+        type: 'toolCall',
+        id: record,
+        name: 'agent',
+        input: { type: 'result', status: 'completed', task_id: `${id}-${tag}`, surface: 'agent' },
+        meta: { at: Date.now(), status: 'completed', ext: { agentDirection: 'inbound', agentResponseHasBody: true } },
+        run: { result: `${tag} is done`, rawResult: `${tag} is done`, count, completedCount: count },
+      },
+      record
+    );
+    if (joins) t.records[t.records.length - 1] = { ...last, items: [item] };
+    else store(t, { id: record, items: [item] });
+    tell(t, [
+      'thread/transcript/changed',
+      { lineage: 1, change: { op: joins ? 'replace' : 'insert', unit: unitOf(t.records.at(-1)) } },
+    ]);
+  },
+  /** From now on what the core tells of the thread waits for `land`: the page receives it when a case says so. */
+  lag(id) {
+    thread(id).lag ??= [];
+  },
+  /** The page receives the next `count` notifications of a lagging thread, each on its own; how many still wait. */
+  land(id, count = Infinity, recordsLate = false) {
+    const t = thread(id);
+    for (let n = 0; n < count && t.lag.length > 0; n += 1) landNext(t, recordsLate);
+    return t.lag.length;
+  },
+  /** The connection comes back, or the core gives up on a reader too far behind its feed: a snapshot of what it holds now.
+   *  `missed`: what the thread did meanwhile, of which the reader heard nothing. */
+  resync(id, missed) {
+    const t = thread(id);
+    const { sub } = t;
+    t.sub = null;
+    missed?.(core);
+    t.sub = sub;
+    resume(t);
+  },
+  /** The text streamed so far is a finished segment (a call or another text begins after it; observer.rs `settle_text`):
+   *  final before the message that holds it is stored. A positioned subscription is told that the feed moved, and no row
+   *  (release.rs, `Change::Settled`); its snapshot lists none either (view.rs `in_progress_items`). */
+  settleText(id) {
+    const t = thread(id);
+    if (!t.live) return;
+    const item = { type: 'agentMessage', id: t.live.id, text: t.live.text, meta: { status: 'completed' } };
+    t.live = null;
+    t.loose.push(item);
+    tell(t, ['thread/transcript/changed', { lineage: 1, turnId: `turn${t.turn}` }]);
+  },
+  /** A started call's result is there before the message that makes the call is stored (actor.rs `early_result`). */
+  early(id, callId, output = 'ok') {
+    const t = thread(id);
+    const card = t.loose.find((held) => held.run?.callId === callId);
+    const item = {
+      ...card,
+      run: { ...card.run, result: output, rawResult: output, completedCount: 1 },
+      meta: { ...card.meta, status: 'completed' },
+    };
+    t.loose = t.loose.map((held) => (held === card ? item : held));
+    tell(t, ['item/started', { turnId: `turn${t.turn}`, item }]);
+  },
+  /** The model's message is stored whole: the texts and calls of `order` (text ids and call ids) as they stood, then each
+   *  started call it does not hold is withdrawn (actor.rs `withdraw_live_tool_calls`). */
+  step(id, order, input = () => ({})) {
+    const t = thread(id);
+    core.settleText(id);
+    t.steps = (t.steps ?? 0) + 1;
+    const record = `${id}-s${t.steps}`;
+    const items = order.map((name) => {
+      const held = t.loose.find((item) => item.id === name || item.run?.callId === name);
+      const meta = { turnId: `turn${t.turn}` };
+      if (held.type === 'agentMessage') return stored({ type: held.type, id: held.id, text: held.text, meta }, record);
+      const done = held.run.result !== undefined;
+      return stored(
+        {
+          type: 'toolCall',
+          id: held.id,
+          name: held.name,
+          input: input(name),
+          ...(done ? { output: held.run.result } : {}),
+          run: { callId: name, count: 1, completedCount: done ? 1 : 0 },
+          meta: done ? { ...meta, status: 'completed' } : meta,
+        },
+        record
+      );
+    });
+    const withdrawn = t.loose.filter((held) => held.type === 'toolCall' && !items.some((item) => item.id === held.id));
+    const texts = unshownTexts(t, items);
+    t.loose = [];
+    t.cut = [];
+    store(t, { id: record, items, texts });
+    tell(t, ['thread/transcript/changed', { lineage: 1, change: { op: 'insert', unit: unitOf(t.records.at(-1)) } }]);
+    for (const item of withdrawn) {
+      const gone = { ...item, meta: { status: 'interrupted', ext: { withdrawn: true } } };
+      tell(t, ['item/completed', { turnId: `turn${t.turn}`, item: gone }]);
+    }
+  },
+  /** The provider's response failed and is asked again: the texts it showed are stored as they stood, the cards above the
+   *  last of them go, and those below it wait for the calls of the retry (actor.rs `hold_cut_cards`). */
+  failedAttempt(id) {
+    const t = thread(id);
+    core.settleText(id);
+    const last = t.loose.findLastIndex((held) => held.type === 'agentMessage');
+    const above = t.loose.slice(0, last + 1).filter((held) => held.type === 'toolCall');
+    for (const card of above) core.withdraw(id, card.id.slice('call:'.length));
+    for (const said of t.loose.filter((held) => held.type === 'agentMessage')) {
+      t.loose = t.loose.filter((held) => held !== said);
+      const item = stored({ type: 'agentMessage', id: said.id, text: said.text }, said.id);
+      store(t, { id: said.id, items: [item] });
+      tell(t, ['thread/transcript/changed', { lineage: 1, change: { op: 'insert', unit: unitOf(t.records.at(-1)) } }]);
+    }
+    t.cut = t.loose.filter((held) => held.type === 'toolCall').map((card) => card.id);
+  },
+  /** The running turn takes the messages waiting behind it: one user row each, and the queue is empty. */
+  steered(id) {
+    const t = thread(id);
+    const taken = t.queued ?? [];
+    t.queued = [];
+    const notes = [['thread/queue/changed', { queued: [] }]];
+    for (const { id: record, text: said } of taken) {
+      const item = {
+        type: 'userMessage',
+        id: record,
+        content: [{ type: 'text', text: said }],
+        meta: { source: 'steering' },
+      };
+      store(t, { id: record, items: [stored(item, record)] });
+      notes.push([
+        'thread/transcript/changed',
+        { lineage: 1, change: { op: 'insert', unit: unitOf(t.records.at(-1)) } },
+      ]);
+    }
+    tell(t, ...notes);
+  },
+  /** A background task's result starts a turn of its own: its message is hidden, its card is in the transcript. */
+  wake(id) {
+    const t = thread(id);
+    const n = ++t.turn;
+    t.runtime = { ...t.runtime, busy: true };
+    tell(t, ['turn/started', { turnId: `turn${n}` }], ['thread/runtime/updated', { value: t.runtime }]);
+    return n;
   },
   /** The turn ends: its end is stored with the reply's record and the session goes idle.
    *  `changes: true` carries the sealed `TurnEndChanges` derived from `core.changes(checkpointId, ...)` in core shape;
-   *  an object passes explicit `TurnEndChanges` verbatim. */
-  end(id, { changes } = {}) {
+   *  an object passes explicit `TurnEndChanges` verbatim. `status`: how it ended (`cancelled`, `failed`). `idle`: what
+   *  the session's runtime holds from then on. `at`: when it ended, which its record then names with its turn. */
+  end(id, { changes, status = 'done', idle = {}, at } = {}) {
     const t = thread(id);
     const record = t.records.at(-1);
-    const reply = record.items.find((item) => item.type === 'agentMessage');
+    // A message that makes calls is no answer.
+    const calls = record.items.some((item) => item.type === 'toolCall');
+    const reply = calls ? undefined : record.items.find((item) => item.type === 'agentMessage');
     const endId = `${id}-e${t.turn}`;
     const checkpointId = `${id}-u${t.turn}`;
     const resolvedChanges =
@@ -578,15 +843,16 @@ const core = {
       {
         type: 'turnEnd',
         id: endId,
-        status: 'done',
+        status,
         elapsedMs: 1200,
         ...(reply ? { finalAssistantId: reply.id } : {}),
         ...(resolvedChanges ? { changes: resolvedChanges } : {}),
+        ...(at ? { meta: { at, turnId: `turn${t.turn}` } } : {}),
       },
       record.id
     );
-    t.records[t.records.length - 1] = { id: record.id, items: [...record.items, item], ordinal: record.ordinal };
-    t.runtime = { ...t.runtime, busy: false };
+    t.records[t.records.length - 1] = { ...record, items: [...record.items, item] };
+    t.runtime = { ...t.runtime, ...idle, busy: false };
     tell(
       t,
       ['thread/transcript/changed', { lineage: 1, change: { op: 'replace', unit: unitOf(t.records.at(-1)) } }],
@@ -641,6 +907,21 @@ const core = {
       .join('');
     sessionChanges.set(id, { files, patch });
   },
+  /** What the core publishes of the running turn beside its rows: its spinner, its reasoning (`thinking`). */
+  runtime(id, patch) {
+    const t = thread(id);
+    t.runtime = { ...t.runtime, ...patch };
+    tell(t, ['thread/runtime/updated', { value: t.runtime }]);
+  },
+  /** The messages waiting behind the running turn, in order: their texts, or what the composer sent (`rig.onSubmit`). */
+  queue(id, waiting) {
+    const t = thread(id);
+    t.queued = waiting.map((entry, at) => {
+      const sent = typeof entry === 'string' ? { id: `${id}-q${at}`, text: entry } : entry;
+      return { ...sent, submittedAt: sent.at, displayText: sent.text, mode: 'prompt', priority: 'next' };
+    });
+    tell(t, ['thread/queue/changed', { queued: t.queued }]);
+  },
   /** The session's step list: `done` of `total` steps completed, the next in progress. */
   todo(id, total, done) {
     const tasks = Array.from({ length: total }, (_, at) => ({
@@ -672,10 +953,73 @@ const core = {
     ];
     publish(t);
   },
-  answer(id) {
+  /** The request is off the session. `result`: a question's end as its call's record will say it, shown on the call until
+   *  that record lands (session-state.ts `HeldQuestion`). */
+  answer(id, result) {
     const t = thread(id);
+    const callId = t.requests.at(-1)?.params.card.toolCallId;
     t.requests = [];
+    if (result !== undefined && t.sub) t.sub.fold = { ...t.sub.fold, heldQuestions: [{ callId, result }] };
     publish(t);
+  },
+  /** The conversation is cleared: none of its records is left. */
+  clear(id) {
+    const t = thread(id);
+    t.records = [];
+    t.loose = [];
+    t.live = null;
+    tell(t, ['thread/historyReset', { reason: 'clear', hasOlder: false }]);
+  },
+  /** A compaction a running turn makes: its divider is stored after the rows so far, and every record the subscription
+   *  holds is read again, archived, and told on its own (units.rs `UnitJob::Held`). */
+  compactedMidTurn(id) {
+    const t = thread(id);
+    for (const record of t.records)
+      record.items = record.items.map((item) => ({
+        ...item,
+        meta: { ...item.meta, ext: { ...item.meta?.ext, archived: true } },
+      }));
+    const archived = [...t.records];
+    const divider = `divider:${id}-k${++stamp}`;
+    store(t, { id: divider, items: [stored({ type: 'contextCompaction', id: divider }, divider)] });
+    tell(t, ['thread/transcript/changed', { lineage: 1, change: { op: 'insert', unit: unitOf(t.records.at(-1)) } }]);
+    for (const record of archived) {
+      if (!t.sub?.fold.held?.units.has(pos(record.id)) && !t.lag?.length) continue;
+      tell(t, ['thread/transcript/changed', { lineage: 1, change: { op: 'replace', unit: unitOf(record) } }]);
+    }
+  },
+  /** Record `record` of protocol `items` is stored (or, stored already, told again), and `told` with it: notifications of
+   *  the same frame. For what the calls above do not draw: a room's speech, a hand-off, a task's report. */
+  record(id, record, items, ...told) {
+    const t = thread(id);
+    const held = { id: record, items: items.map((item) => stored(item, record)) };
+    const at = t.records.findIndex((candidate) => candidate.id === record);
+    if (at < 0) store(t, held);
+    else t.records[at] = { ...held, ordinal: t.records[at].ordinal };
+    if (items.some((item) => item.id === t.live?.id)) t.live = null;
+    t.loose = t.loose.filter((shown) => !items.some((item) => item.id === shown.id));
+    const unit = unitOf(t.records.at(at));
+    const change = { op: at < 0 ? 'insert' : 'replace', unit };
+    tell(t, ['thread/transcript/changed', { lineage: 1, change }], ...told);
+  },
+  /** Notifications `[method, params]` of the thread, folded and published as one frame. */
+  tell(id, ...told) {
+    tell(thread(id), ...told);
+  },
+  /** A compaction is stored: its divider after the rows so far, which are read again, archived. */
+  compacted(id) {
+    const t = thread(id);
+    t.records = t.records.map((held) => ({
+      ...held,
+      items: held.items.map((item) => ({
+        ...item,
+        meta: { ...item.meta, ext: { ...item.meta?.ext, archived: true } },
+      })),
+    }));
+    const divider = `divider:${id}-k${++stamp}`;
+    store(t, { id: divider, items: [stored({ type: 'contextCompaction', id: divider }, divider)] });
+    tell(t, ['thread/transcript/changed', { lineage: 1, change: { op: 'insert', unit: unitOf(t.records.at(-1)) } }]);
+    core.reread(id);
   },
 };
 
@@ -930,6 +1274,8 @@ function sideDock(leaf, focused, presentedLeaf) {
   );
 }
 
+/** What a message sent from a pane's composer does (`rig.onSubmit`); accepted until a case says otherwise. */
+let submitted = async () => true;
 function conversationProps(selection, focused, visible, leafId) {
   const sessionId = selection.kind === 'session' ? selection.id : '';
   const draftKey = selection.kind === 'new' ? selection.draftId || 'default' : '';
@@ -942,7 +1288,7 @@ function conversationProps(selection, focused, visible, leafId) {
     reconcileOnMount: true,
     invokeResult: async (action) => action(),
     errors: [],
-    submit: async () => true,
+    submit: (content, options) => submitted(content, options),
     applySnapshot: noop,
     transitioning: false,
     composerFocusRequest: 0,
@@ -1413,6 +1759,11 @@ let panelHost = null;
 createRoot(document.getElementById('root')).render(<Workspace />);
 window.rig = {
   advance,
+  onSubmit(send) {
+    submitted = send;
+  },
+  /** The phone app's viewport variables, written as its boot writes them. */
+  phoneViewport: installShellViewport,
   /** The renderer's idle reclaim: every parsed reply and cached read it may drop is dropped. */
   reclaim: _runIdleReclaimForTest,
   /** No reply of a turn's changes is held: each card reads again. */
@@ -1449,6 +1800,9 @@ window.rig = {
   },
   /** The row sizes the renderer learned of session `id` are let go: shown again, its rows stand at their estimates. */
   forgetSizes: forgetTranscriptVirtualSnapshot,
+  /** The size remembered of each row of session `id`, by key, since its list last left the page. */
+  rememberedSizes: (id) =>
+    Object.fromEntries((readTranscriptVirtualSnapshot(id)?.measurements ?? []).map(({ key, size }) => [key, size])),
   /** Every view reads the text of the row `key` from now on (`watched`). */
   watch(key) {
     watched = key;

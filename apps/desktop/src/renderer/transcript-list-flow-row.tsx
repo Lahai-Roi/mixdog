@@ -1,10 +1,26 @@
-import type { ReactNode } from 'react';
+import { memo, type ReactNode } from 'react';
 import { MarkdownParseOffscreenContext, type MarkdownParseOffscreenMode } from './markdown-parse-offscreen';
 import { HeightSeat } from './transcript-height-motion';
 import { transcriptRowVariant } from './transcript-list-estimates';
+import { drawsSame } from './transcript-list-row-equality';
 import { paintsNothing, type TranscriptRowNodes } from './transcript-list-row-nodes';
 import { BandDividerContext, isCompactionDivider, isThreadDivider } from './transcript-primitives';
 import type { TranscriptRowModel } from './transcript-rows';
+
+/** What the stylesheet keys a row's gaps and bands off, on the row's content (`FlowRow`): each moves the row's
+ *  height. */
+export const ROW_STEP_ATTRIBUTES = [
+  'data-tag',
+  'data-turn-end',
+  'data-band-seat',
+  'data-band-lead',
+  'data-step-before',
+  'data-after-changes',
+  'data-divider-step',
+  'data-divider-gap',
+  'data-blank',
+  'data-band-idle',
+] as const;
 
 /** How a row sits against its neighbours: whether it paints, and the gaps and
  *  bands the stylesheet keys off (12-transcript.css). */
@@ -56,13 +72,15 @@ export function rowSteps(
     row._tag === 'Thinking' && before?._tag === 'AssistantPart' && isCompactionDivider(before.item)
       ? String(before.item.id ?? before.key)
       : '';
-  const stepBefore = !dividerStep && !bandLead && row._tag !== 'TurnGap' && part(previous);
+  const rest = row._tag === 'BandRest';
+  const stepBefore = !dividerStep && !bandLead && !rest && row._tag !== 'TurnGap' && part(previous);
   // A message sent while the turn runs stands under the turn's rows so far, and the turn's answer lands above it: the
   // row it stands under has not ended its turn.
   const opened = next?._tag === 'TurnGap' ? rows[rowNodes.paintedBelow(nextIndex)] : undefined;
   const sentMeanwhile = opened?._tag === 'UserMessage' && Boolean(opened.item.steer);
   const turnEnd =
     !blank &&
+    !rest &&
     !part(row._tag) &&
     !(row._tag === 'UserMessage' && row.item.pending === true) &&
     (!next || (next._tag === 'TurnGap' && !sentMeanwhile));
@@ -83,31 +101,94 @@ export function rowSteps(
   };
 }
 
-export function renderFlowRow(
-  index: number,
-  rows: readonly TranscriptRowModel[],
-  bindRowElement: (key: unknown) => (node: HTMLDivElement | null) => void,
-  rowNodes: TranscriptRowNodes,
-  offscreen: boolean,
-  parseMode: MarkdownParseOffscreenMode,
-  pinnedOutside: boolean,
-  waiting: ReadonlySet<string>,
-  initialHeight?: number,
+type BindRow = (node: HTMLDivElement | null) => void;
+
+type FlowRowProps = ReturnType<typeof rowSteps> & {
+  rowKey: unknown;
+  index: number;
+  tag: TranscriptRowModel['_tag'];
+  bandIdle: boolean;
+  variant: string;
+  leads: boolean;
+  /** What of the row's standing eases as it changes (`HeightSeat` `motionKey`). */
+  shape: unknown;
+  offscreen: boolean;
+  parseMode: MarkdownParseOffscreenMode;
+  pinnedOutside: boolean;
+  bind: BindRow;
+  initialHeight: number | undefined;
+  /** `HeightSeat` `yields`. */
+  yields: boolean;
   /** The row has left the rows: it eases shut, then this lets it go. */
-  onLeft?: () => void
-) {
-  const row = rows[index];
-  if (!row) return null;
-  const node = rowNodes.nodeAt(index);
-  const { blank, bandSeat, bandLead, stepBefore, turnEnd, afterChanges, dividerAbove, dividerStep, dividerGap } =
-    rowSteps(row, index, rows, node, rowNodes);
-  const variant = transcriptRowVariant(rows, index, waiting);
+  onLeft: (() => void) | undefined;
+  node: ReactNode;
+};
+
+/** How each input of a row is compared with the one it was drawn with. One added to `FlowRowProps` does not compile until
+ *  it is named here. */
+const SAME_INPUT: Readonly<Record<keyof FlowRowProps, (a: unknown, b: unknown) => boolean>> = {
+  rowKey: Object.is,
+  index: Object.is,
+  tag: Object.is,
+  blank: Object.is,
+  bandSeat: Object.is,
+  bandLead: Object.is,
+  bandIdle: Object.is,
+  stepBefore: Object.is,
+  turnEnd: Object.is,
+  afterChanges: Object.is,
+  dividerAbove: Object.is,
+  dividerStep: Object.is,
+  dividerGap: Object.is,
+  yields: Object.is,
+  variant: Object.is,
+  leads: Object.is,
+  shape: Object.is,
+  offscreen: Object.is,
+  parseMode: Object.is,
+  pinnedOutside: Object.is,
+  bind: Object.is,
+  initialHeight: Object.is,
+  onLeft: Object.is,
+  node: drawsSame,
+};
+const INPUTS = Object.keys(SAME_INPUT) as (keyof FlowRowProps)[];
+const sameInputs = (a: FlowRowProps, b: FlowRowProps): boolean =>
+  INPUTS.every((input) => SAME_INPUT[input](a[input], b[input]));
+
+/** One mounted row. It draws again when its content, its place or how it stands changed, not with every list of rows. */
+const FlowRow = memo(function FlowRow({
+  rowKey,
+  index,
+  tag,
+  blank,
+  bandSeat,
+  bandLead,
+  bandIdle,
+  stepBefore,
+  turnEnd,
+  afterChanges,
+  dividerAbove,
+  dividerStep,
+  dividerGap,
+  variant,
+  leads,
+  shape,
+  offscreen,
+  parseMode,
+  pinnedOutside,
+  bind,
+  initialHeight,
+  yields,
+  onLeft,
+  node,
+}: FlowRowProps) {
   const content = (
     <div
       className="transcript-virtual-row-content"
       data-slot="session-turn-message-container"
       data-index={index}
-      data-tag={row._tag}
+      data-tag={tag}
       data-turn-end={turnEnd ? 'true' : undefined}
       data-band-seat={bandSeat ? 'true' : undefined}
       data-band-lead={bandLead ? 'true' : undefined}
@@ -116,10 +197,11 @@ export function renderFlowRow(
       data-divider-step={dividerStep ? 'true' : undefined}
       data-divider-gap={dividerGap ? 'true' : undefined}
       data-blank={blank ? 'true' : undefined}
+      data-band-idle={bandIdle ? 'true' : undefined}
       data-variant={variant || undefined}
     >
       <MarkdownParseOffscreenContext.Provider value={parseMode}>
-        {row._tag === 'Thinking' ? (
+        {tag === 'Thinking' ? (
           <BandDividerContext.Provider value={dividerAbove}>{node}</BandDividerContext.Provider>
         ) : (
           node
@@ -127,35 +209,83 @@ export function renderFlowRow(
       </MarkdownParseOffscreenContext.Provider>
     </div>
   );
+  return (
+    <div
+      className="transcript-virtual-row"
+      data-height-seat=""
+      data-index={index}
+      data-timeline-key={String(rowKey)}
+      data-offscreen={offscreen ? 'true' : undefined}
+      data-pinned-outside={pinnedOutside ? 'true' : undefined}
+      ref={bind}
+    >
+      <HeightSeat
+        motionKey={shape}
+        step={stepBefore}
+        initialHeight={initialHeight}
+        leads={leads}
+        collapsed={Boolean(onLeft)}
+        yields={yields}
+        onLanded={onLeft}
+        rowContent={content}
+      />
+    </div>
+  );
+}, sameInputs);
+
+export function renderFlowRow(
+  index: number,
+  rows: readonly TranscriptRowModel[],
+  bindRowElement: (key: unknown) => BindRow,
+  rowNodes: TranscriptRowNodes,
+  offscreen: boolean,
+  parseMode: MarkdownParseOffscreenMode,
+  pinnedOutside: boolean,
+  waiting: ReadonlySet<string>,
+  initialHeight?: number,
+  /** The row takes the place of the band or of its rest. */
+  takesBand = false,
+  onLeft?: () => void
+) {
+  const row = rows[index];
+  if (!row) return null;
+  const node = rowNodes.nodeAt(index);
+  const steps = rowSteps(row, index, rows, node, rowNodes);
+  const { blank, bandLead, stepBefore, afterChanges, dividerStep, dividerGap } = steps;
+  const place = rowNodes.among(index);
+  const variant = transcriptRowVariant(place.rows, place.index, waiting);
   // A prompt sent, the gap above it and the working line under it land whole in the frame the send lands.
   const leads =
     row._tag === 'UserMessage' ||
     (row._tag === 'TurnGap' && rows[index + 1]?._tag === 'UserMessage') ||
     (row._tag === 'Thinking' && rows[index - 1]?._tag === 'UserMessage');
   const room = row._tag === 'AssistantPart' ? row.item.room?.kind : '';
+  // A turn's gap that comes over a row stands in the place of the row's own step, whole at once: the row does not ease.
+  const stepped = stepBefore || (rows[index - 1]?._tag === 'TurnGap' && row._tag !== 'Thinking');
   const shape =
     row._tag === 'TurnGap'
       ? dividerGap
-      : `${blank}:${dividerStep}:${bandLead}:${afterChanges}:${stepBefore}:${variant}:${room ?? ''}`;
+      : `${blank}:${dividerStep}:${bandLead}:${afterChanges}:${stepped}:${variant}:${room ?? ''}`;
   return (
-    <div
-      className="transcript-virtual-row"
+    <FlowRow
       key={row.key}
-      data-height-seat=""
-      data-index={index}
-      data-timeline-key={String(row.key)}
-      data-offscreen={offscreen ? 'true' : undefined}
-      data-pinned-outside={pinnedOutside ? 'true' : undefined}
-      ref={bindRowElement(row.key)}
-    >
-      <HeightSeat
-        motionKey={shape}
-        initialHeight={initialHeight}
-        leads={leads}
-        collapsed={Boolean(onLeft)}
-        onLanded={onLeft}
-        rowContent={content}
-      />
-    </div>
+      {...steps}
+      rowKey={row.key}
+      index={index}
+      tag={row._tag}
+      // The line of a band that goes goes at once: its room alone eases shut.
+      bandIdle={row._tag === 'Thinking' && (!row.active || Boolean(onLeft))}
+      variant={variant}
+      leads={leads}
+      shape={shape}
+      offscreen={offscreen}
+      parseMode={parseMode}
+      pinnedOutside={pinnedOutside}
+      bind={bindRowElement(row.key)}
+      initialHeight={initialHeight}
+      yields={row._tag === 'Thinking' || row._tag === 'BandRest' || takesBand}
+      onLeft={onLeft}
+      node={node}
+    />
   );
 }

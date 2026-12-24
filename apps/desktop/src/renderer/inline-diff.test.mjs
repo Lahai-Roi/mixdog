@@ -3,6 +3,7 @@ import test from 'node:test';
 import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { installTestDom } from './test-support/test-dom.mjs';
+import { waitFor } from './test-support/wait-for.mjs';
 import { FileDiffBody, buildDiffItems, parseHunk } from './inline-diff.tsx';
 import { SessionDiffPane } from './SessionDiffPane.tsx';
 import { defaultSessionLaneStore } from './session-lane-store.ts';
@@ -79,6 +80,28 @@ test('long unchanged runs fold into an "N unmodified lines" item', () => {
   // A gap before the hunk is named, not expandable.
   const gap = buildDiffItems(['@@ -5,1 +5,1 @@\n-x\n+y']).find((item) => item.type === 'gap');
   assert.equal(gap.count, 4);
+});
+
+test('a diff that is read again keeps the colours of the lines it still has while the new text is parsed', async (t) => {
+  const { document, root } = installTestDom(t, { rootId: 'root', expose: ['navigator', 'HTMLElement', 'Node'] });
+  const patch = (...added) =>
+    ['--- a/x.js', '+++ b/x.js', `@@ -1 +1,${added.length} @@`, '-var gone;', ...added.map((line) => `+${line}`)].join(
+      '\n'
+    );
+  const body = (text) => h(FileDiffBody, { patch: text, mode: 'unified', language: 'javascript' });
+  const code = (text) =>
+    [...document.querySelectorAll('.inline-diff-code')].find((node) => node.textContent === text)?.innerHTML;
+  const parsed = async (text) => {
+    await waitFor(() => code(text)?.includes('<span'));
+    return code(text);
+  };
+  await act(async () => root.render(body(patch('const kept = 1;'))));
+  const coloured = await parsed('const kept = 1;');
+  assert.match(coloured, /<span class="hljs-keyword">const<\/span>/);
+  act(() => root.render(body(patch('const added = 2;', 'const kept = 1;'))));
+  assert.equal(code('const added = 2;'), 'const added = 2;', 'the new line is not parsed yet');
+  assert.equal(code('const kept = 1;'), coloured);
+  assert.match(await parsed('const added = 2;'), /<span class="hljs-keyword">const<\/span>/);
 });
 
 test('the pane stacks every changed file with its diff in one scroll: no list level, no back button', async () => {

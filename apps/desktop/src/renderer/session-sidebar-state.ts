@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { DesktopSessionSummary } from '../shared/contract';
+import { persistStartupRows } from './app-session-catalog';
 import { beginBootSurface, reportBootSurfaceReady, reportBootSurfaceStage } from './boot-metrics';
 import { setSharedSidebarOrder, SIDEBAR_FAVORITE_PREFIX } from './bot-order-store';
 import { commitForkGroupOrder, visibleForkRootIds } from './session-fork-groups';
@@ -13,6 +14,7 @@ import {
 } from './session-order';
 import { RECENT_SESSION_PAGE_ROWS } from './session-sidebar-scroll';
 import { NO_PROJECT_GROUP_KEY, PROJECT_SESSION_PAGE_ROWS, type ProjectSessionGroup } from './session-sidebar-sections';
+import { readShowAgents, writeShowAgents } from './session-sidebar-show-agents';
 import {
   FORK_OPEN_KEY,
   PROJECT_OPEN_KEY,
@@ -29,24 +31,12 @@ import {
 } from './sidebar-open-state';
 import { usePersistedListOrder } from './use-persisted-list-order';
 
-/** Whether the session lists include agent sessions (persisted; Lead
- *  sessions only by default). */
 export function useSidebarSessionFilter() {
-  const key = 'mixdog:session-sidebar-show-agents';
-  const [showAgents, setShowAgents] = useState(() => {
-    try {
-      return window.localStorage.getItem(key) === 'true';
-    } catch {
-      return false;
-    }
-  });
+  const [showAgents, setShowAgents] = useState(readShowAgents);
   const updateShowAgents = useCallback((value: boolean) => {
     setShowAgents(value);
-    try {
-      window.localStorage.setItem(key, String(value));
-    } catch {
-      /* The current view still changes when persistence is unavailable. */
-    }
+    writeShowAgents(value);
+    persistStartupRows();
   }, []);
   return { showAgents, updateShowAgents };
 }

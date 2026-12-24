@@ -1922,5 +1922,7 @@ impl DomainService for InstructionsService {
 
 mod bundle;
 mod presets;
+pub mod setup_actions;
+
 #[cfg(test)]
 mod tests;

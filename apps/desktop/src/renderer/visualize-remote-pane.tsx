@@ -5,11 +5,11 @@ import { withVisualizeFeedbackScript } from '../shared/visualize-feedback';
 import { withVisualizeOverlay } from '../shared/visualize-annotations';
 import { errorMessageText, errorSummary } from './ErrorNotice';
 import { t } from './i18n';
-import { loadSandboxedPage } from './sandboxed-page-preview';
-import { servePageFetches, withPageFetchBridge } from './page-fetch-bridge';
+import { loadSandboxedPage, warmPreviewFrame } from './sandboxed-page-preview';
+import { isLateReference, resourceFailureReason, servePageFetches, withPageFetchBridge } from './page-fetch-bridge';
 import { serveFrameZoom, withFrameZoomBridge } from './visualize-frame-zoom';
-import { getMediaSessionEpoch, isPreviewCancelled, useMediaSessionEpoch } from './remote-file-preview';
-import { releaseRemoteFileResume } from './remote-file-range';
+import { getMediaSessionEpoch, useMediaSessionEpoch } from './remote-file-preview';
+import { isPreviewCancelled, releaseRemoteFileResume } from './remote-file-range';
 import {
   currentRemoteConnectionState,
   isRemoteConnectionInterruptedError,
@@ -27,6 +27,7 @@ import { InlinePaneContent } from './VisualizeInline';
 import { remoteInlinePageSource } from './visualize-inline-remote';
 import { reportVisualizeBlockedNetwork } from './visualize-store';
 import { emptyStateHost } from './empty-state-host';
+import { rememberVisualizePage, visualizePageKey, visualizePageRecord } from './visualize-page-memory';
 import { type FrameBufferSpec, PaneContent, revokesNetwork, useFrameBuffer } from './visualize-frame-buffer';
 
 const DOCUMENT_PAGE_BATCH = 4;
@@ -60,11 +61,16 @@ function RemoteDocumentPages({
   label,
   read,
   onFail,
+  memory,
 }: {
   label: string;
   read(pages: number[], maxWidth: number): Promise<DesktopDocumentPreviewPages>;
   onFail(): void;
+  /** Where the reader's place in the document is remembered (visualize-page-memory.ts). */
+  memory: string;
 }) {
+  // Pages are read down to the place the reader left, then shown there.
+  const returnTo = useRef(visualizePageRecord(memory)?.y ?? 0);
   const [state, setState] = useState<{ pages: DocumentPages; count: number | null; error: string }>({
     pages: [],
     count: null,
@@ -81,6 +87,13 @@ function RemoteDocumentPages({
     };
   }, []);
   const box = useRef<HTMLDivElement>(null);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a new batch is the trigger
+  useLayoutEffect(() => {
+    const node = box.current;
+    if (!node || !returnTo.current) return;
+    node.scrollTop = returnTo.current;
+    if (node.scrollTop >= returnTo.current - 1) returnTo.current = 0;
+  }, [state.pages.length]);
   const [sentinel, setSentinel] = useState<HTMLDivElement | null>(null);
   const load = useCallback(() => {
     const current = live.current;
@@ -90,25 +103,39 @@ function RemoteDocumentPages({
     const pages = Array.from({ length: end - start + 1 }, (_, offset) => start + offset);
     const width = Math.round((box.current?.clientWidth || 800) * (window.devicePixelRatio || 1));
     busy.current = true;
-    read(pages, width).then(
-      (result) => {
-        busy.current = false;
-        if (!alive.current) return;
-        const added = result.pages.filter((page) => page.page >= start);
-        setState({
-          pages: [...current.pages, ...added].sort((left, right) => left.page - right.page),
-          // No new page means nothing more will come: stop asking.
-          count: added.length ? result.pageCount : current.pages.length,
-          error: '',
-        });
-      },
-      (reason: unknown) => {
-        busy.current = false;
-        if (!alive.current) return;
-        if (!current.pages.length) onFail();
-        else setState({ ...current, error: reason instanceof Error ? reason.message : String(reason) });
-      }
-    );
+    // Each page asked for on its own and shown as it comes, in order: the first of them waits for no other.
+    const shown = [...current.pages];
+    const early: DocumentPages = [];
+    let left = pages.length;
+    let count = current.count;
+    // The first page that failed: the rest of the batch may answer before that is rendered.
+    let error = '';
+    const settled = (reason = ''): void => {
+      error ||= reason;
+      if (!alive.current) return;
+      early.sort((one, other) => one.page - other.page);
+      while (early[0]?.page === shown.length + 1) shown.push(early.shift() as DocumentPages[number]);
+      // No new page means nothing more will come: stop asking.
+      if (!left && !error && shown.length === current.pages.length) count = shown.length;
+      if (error && !shown.length) onFail();
+      else setState({ pages: [...shown], count, error });
+    };
+    for (const number of pages) {
+      read([number], width).then(
+        (result) => {
+          left -= 1;
+          busy.current = left > 0;
+          count = result.pageCount;
+          early.push(...result.pages.filter((page) => page.page === number));
+          settled();
+        },
+        (reason: unknown) => {
+          left -= 1;
+          busy.current = left > 0;
+          settled(reason instanceof Error ? reason.message : String(reason));
+        }
+      );
+    }
   }, [read, onFail]);
   // No IntersectionObserver: while one exists, Chromium runs a main-thread frame on every vsync as long as any animation runs in the window.
   // biome-ignore lint/correctness/useExhaustiveDependencies: a new batch is the trigger
@@ -116,7 +143,7 @@ function RemoteDocumentPages({
     if (!sentinel) return undefined;
     const scroller = scrollParent(sentinel);
     const check = () => {
-      if (shownInView(sentinel, scroller)) load();
+      if (returnTo.current || shownInView(sentinel, scroller)) load();
     };
     check();
     document.addEventListener('scroll', check, { capture: true, passive: true });
@@ -132,7 +159,15 @@ function RemoteDocumentPages({
   }, [sentinel, load, state.pages.length]);
   const finished = state.count !== null && state.pages.length >= state.count;
   return (
-    <div ref={box} className="visualize-document-pages" role="document" aria-label={label}>
+    <div
+      ref={box}
+      className="visualize-document-pages"
+      role="document"
+      aria-label={label}
+      onScroll={(event) => {
+        if (!returnTo.current) rememberVisualizePage(memory, { y: event.currentTarget.scrollTop });
+      }}
+    >
       {state.pages.map((page) => (
         <img
           key={page.page}
@@ -156,6 +191,28 @@ function RemoteDocumentPages({
   );
 }
 
+const holders = new WeakMap<VisualizePaneSource, number>();
+
+/** Holds `source` for a pane or a frame that shows it: the last one to let it go closes it. Returns that release. */
+function holdSource(source: VisualizePaneSource): () => void {
+  holders.set(source, (holders.get(source) ?? 0) + 1);
+  return () => {
+    holders.set(source, (holders.get(source) ?? 1) - 1);
+    // An effect React runs again takes it back within the turn.
+    queueMicrotask(() => {
+      if (holders.get(source) !== 0) return;
+      holders.delete(source);
+      source.close?.();
+    });
+  };
+}
+
+/** Lets go of a loaded source nothing ever showed. */
+function discardSource(source: VisualizePaneSource | null): void {
+  if (source?.url?.startsWith('blob:')) URL.revokeObjectURL(source.url);
+  source?.close?.();
+}
+
 /** Runs a remote page in its opaque-origin frame with the bridges it needs
  *  (feedback script, annotation overlay, file fetches when `pagePath` is set,
  *  zoom, network policy). Returns the teardown. */
@@ -165,7 +222,8 @@ function mountRemotePage({
   marks,
   pagePath,
   servesFetches,
-  fetchRef,
+  sourceRef,
+  loadsLate,
   networkAllowed,
   report,
   onResourceFailure,
@@ -176,26 +234,55 @@ function mountRemotePage({
   marks: Array<{ selector: string; label: string }>;
   pagePath: string | undefined;
   servesFetches: boolean;
-  fetchRef: RefObject<VisualizePaneSource['fetch']>;
+  /** The newest load of this page. */
+  sourceRef: RefObject<VisualizePaneSource | null>;
+  /** The page's pictures and sounds come through its fetches once it is shown. */
+  loadsLate: boolean;
   networkAllowed: boolean;
   report(url: string, resource: string): void;
   onResourceFailure?(failure: VisualizeResourceFailure): void;
   /** The page has painted (or will not): see loadSandboxedPage. */
   onShown(): void;
 }): () => void {
-  let page = withVisualizeOverlay(withVisualizeFeedbackScript(srcdoc), marks);
-  if (servesFetches && pagePath !== undefined) page = withPageFetchBridge(page, pagePath);
-  page = withFrameZoomBridge(page);
+  const bridged = (html: string): string => {
+    let page = withVisualizeOverlay(withVisualizeFeedbackScript(html), marks);
+    if (servesFetches && pagePath !== undefined) page = withPageFetchBridge(page, pagePath);
+    page = withFrameZoomBridge(page);
+    return networkAllowed ? withBlockedNetworkReporter(page) : withBlockedNetwork(page);
+  };
+  // What the page loads late belongs to the load it was built by, whatever is loaded behind it since.
+  const own = sourceRef.current;
+  const release = own && holdSource(own);
+  const rest = own?.srcdoc === srcdoc ? own.rest : undefined;
   const unload = loadSandboxedPage(
     frame,
-    networkAllowed ? withBlockedNetworkReporter(page) : withBlockedNetwork(page),
-    onShown
+    bridged(srcdoc),
+    onShown,
+    loadsLate ? async () => bridged((await own?.whole?.()) ?? srcdoc) : undefined,
+    rest &&
+      (async () => {
+        try {
+          return bridged(await rest(onResourceFailure));
+        } catch (error) {
+          if (!isPreviewCancelled(error))
+            onResourceFailure?.({ reference: pagePath ?? '', reason: resourceFailureReason(error) });
+          throw error;
+        }
+      })
   );
   const unserve = servesFetches
     ? servePageFetches(
         frame,
-        (reference) => fetchRef.current?.(reference) ?? Promise.reject(new Error('The page is not loaded.')),
-        onResourceFailure
+        (reference) =>
+          (isLateReference(reference) ? own : sourceRef.current)?.fetch?.(reference) ??
+          Promise.reject(new Error('The page is not loaded.')),
+        (failure) =>
+          onResourceFailure?.({ ...failure, reference: own?.lateName?.(failure.reference) ?? failure.reference }),
+        {
+          build: (reference, as, signal) =>
+            sourceRef.current?.build?.(reference, as, signal) ?? Promise.reject(new Error('The page is not loaded.')),
+          onFrameFailure: onResourceFailure,
+        }
       )
     : undefined;
   const unzoom = serveFrameZoom(frame);
@@ -206,6 +293,7 @@ function mountRemotePage({
     unserve?.();
     unzoom();
     unblocked();
+    release?.();
   };
 }
 
@@ -214,13 +302,23 @@ interface RemotePageSpec extends FrameBufferSpec {
   pageId: string | undefined;
   pagePath: string | undefined;
   servesFetches: boolean;
+  loadsLate: boolean;
   marks: Array<{ selector: string; label: string }>;
   marksKey: string;
   networkAllowed: boolean;
+  /** The page as a frame of this load shows it by now (VisualizePaneSource). */
+  drawn: VisualizePaneSource['drawn'];
 }
 
+/** Whether both show the same page by now: one still only its start is that load's alone. */
+const sameDrawn = (left: RemotePageSpec, right: RemotePageSpec): boolean => {
+  if (left.drawn === right.drawn) return left.srcdoc === right.srcdoc;
+  const page = left.drawn ? left.drawn() : left.srcdoc;
+  return page !== null && page === (right.drawn ? right.drawn() : right.srcdoc);
+};
+
 const sameRemotePage = (left: RemotePageSpec, right: RemotePageSpec): boolean =>
-  left.srcdoc === right.srcdoc &&
+  sameDrawn(left, right) &&
   left.pageId === right.pageId &&
   left.pagePath === right.pagePath &&
   left.servesFetches === right.servesFetches &&
@@ -233,7 +331,7 @@ function RemotePageFrame({
   title,
   pending,
   frameRef,
-  fetchRef,
+  sourceRef,
   report,
   onResourceFailure,
   onShown,
@@ -242,7 +340,7 @@ function RemotePageFrame({
   title: string;
   pending: boolean;
   frameRef: RefObject<HTMLIFrameElement | null>;
-  fetchRef: RefObject<VisualizePaneSource['fetch']>;
+  sourceRef: RefObject<VisualizePaneSource | null>;
   report(url: string, resource: string): void;
   onResourceFailure?(failure: VisualizeResourceFailure): void;
   onShown?(): void;
@@ -265,7 +363,8 @@ function RemotePageFrame({
       marks: spec.marks,
       pagePath: spec.pagePath,
       servesFetches: spec.servesFetches,
-      fetchRef,
+      sourceRef,
+      loadsLate: spec.loadsLate,
       networkAllowed: spec.networkAllowed,
       report: (url, resource) => latest.current.report(url, resource),
       onResourceFailure: (failure) => latest.current.onResourceFailure?.(failure),
@@ -290,29 +389,58 @@ function RemotePageFrame({
  *  loads behind the shown page and replaces it once painted, at its scroll. */
 function RemoteBufferedPage({
   title,
-  fetchRef,
+  sourceRef,
   report,
   onResourceFailure,
+  memory,
   ...content
 }: Omit<RemotePageSpec, 'marksKey'> & {
   title: string;
-  fetchRef: RefObject<VisualizePaneSource['fetch']>;
+  sourceRef: RefObject<VisualizePaneSource | null>;
   report(url: string, resource: string): void;
   onResourceFailure?(failure: VisualizeResourceFailure): void;
+  /** See `useFrameBuffer`. */
+  memory: { pane: string; onPlaced?(): void };
 }) {
-  const { doc, srcdoc, pageId, pagePath, servesFetches, networkAllowed } = content;
+  const { doc, revision, srcdoc, pageId, pagePath, servesFetches, loadsLate, networkAllowed, drawn } = content;
   // Marks change with the tab state; the page reloads to show the new set.
   const marksKey = JSON.stringify(content.marks);
   // biome-ignore lint/correctness/useExhaustiveDependencies: marksKey stands for marks
   const spec = useMemo(
-    () => ({ doc, srcdoc, pageId, pagePath, servesFetches, marks: content.marks, marksKey, networkAllowed }),
-    [doc, srcdoc, pageId, pagePath, servesFetches, marksKey, networkAllowed]
+    () => ({
+      doc,
+      revision,
+      srcdoc,
+      pageId,
+      pagePath,
+      servesFetches,
+      loadsLate,
+      marks: content.marks,
+      marksKey,
+      networkAllowed,
+      drawn,
+    }),
+    [doc, revision, srcdoc, pageId, pagePath, servesFetches, loadsLate, marksKey, networkAllowed, drawn]
   );
-  const { front, back, frontFrame, backFrame, backLoaded } = useFrameBuffer(spec, sameRemotePage, true, revokesNetwork);
-  const frameProps = { title, fetchRef, report, onResourceFailure };
+  const { front, back, frontFrame, backFrame, frontLoaded, backLoaded } = useFrameBuffer(
+    spec,
+    sameRemotePage,
+    true,
+    revokesNetwork,
+    false,
+    memory
+  );
+  const frameProps = { title, sourceRef, report, onResourceFailure };
   return (
     <div className="visualize-frame-stack">
-      <RemotePageFrame key={front.id} spec={front} pending={false} frameRef={frontFrame} {...frameProps} />
+      <RemotePageFrame
+        key={front.id}
+        spec={front}
+        pending={false}
+        frameRef={frontFrame}
+        onShown={() => frontLoaded(front.id)}
+        {...frameProps}
+      />
       {back ? (
         <RemotePageFrame key={back.id} spec={back} pending frameRef={backFrame} onShown={backLoaded} {...frameProps} />
       ) : null}
@@ -331,6 +459,7 @@ export function RemotePaneContent({
   revision = 0,
   asPages,
   onPagesUnavailable,
+  onPlaced,
 }: {
   pane: VisualizePaneView;
   sessionId: string;
@@ -347,6 +476,8 @@ export function RemotePaneContent({
   /** Whether this PDF / Office pane renders as rasterized page images rather than Chromium's viewer frame. */
   asPages: boolean;
   onPagesUnavailable(): void;
+  /** The pane shows its page at its place, or why it cannot. */
+  onPlaced?(): void;
 }) {
   const [source, setSource] = useState<VisualizePaneSource | null>(null);
   // The failed load's message ('' when it carried none); null while no load failed.
@@ -409,14 +540,15 @@ export function RemotePaneContent({
     const url = source?.url ?? '';
     return url.startsWith('blob:') ? () => URL.revokeObjectURL(url) : undefined;
   }, [source]);
-  // A loaded blob: URL not yet committed as the source; the pane leaving before that commit revokes it.
-  const unshown = useRef<string | null>(null);
+  useEffect(() => (source ? holdSource(source) : undefined), [source]);
+  // A load not yet committed as the source; the pane leaving before that commit lets it go.
+  const unshown = useRef<VisualizePaneSource | null>(null);
   useLayoutEffect(() => {
-    if (source?.url === unshown.current) unshown.current = null;
+    if (source === unshown.current) unshown.current = null;
   }, [source]);
   useEffect(
     () => () => {
-      if (unshown.current) URL.revokeObjectURL(unshown.current);
+      discardSource(unshown.current);
       unshown.current = null;
     },
     []
@@ -463,7 +595,7 @@ export function RemotePaneContent({
     (inline.current ? remoteInlinePageSource(inline.current) : load(sessionId, tabId, index, progress)).then(
       (next) => {
         if (!alive) {
-          if (next.url?.startsWith('blob:')) URL.revokeObjectURL(next.url);
+          discardSource(next);
           return;
         }
         if (next.url && !next.url.startsWith('blob:') && getMediaSessionEpoch() !== session) {
@@ -471,8 +603,8 @@ export function RemotePaneContent({
           return;
         }
         // One resolved before it was ever shown is replaced by this one.
-        if (unshown.current) URL.revokeObjectURL(unshown.current);
-        unshown.current = next.url?.startsWith('blob:') ? next.url : null;
+        discardSource(unshown.current);
+        unshown.current = next;
         setDownload(null);
         setError(null);
         setSource(next);
@@ -498,6 +630,14 @@ export function RemotePaneContent({
       controller.abort();
     };
   }, [load, sessionId, tabId, index, asPages, attempt, revision]);
+  const pageComing = !source && error === null && !asPages && (pane.kind === 'html' || !!pane.inline);
+  useEffect(() => (pageComing ? warmPreviewFrame() : undefined), [pageComing]);
+  const failed = error !== null;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the failure is the trigger
+  useEffect(() => {
+    if (failed) onPlaced?.();
+  }, [failed]);
+  const memoryPane = `${sessionId}\0${tabId}\0${index}`;
   const mediaIdentity = `${sessionId}\0${tabId}\0${index}\0${pane.target}`;
   const retry = (
     <button
@@ -516,10 +656,19 @@ export function RemotePaneContent({
   );
   // A revision's load is a new source object; the frame reloads only for a
   // different page (content identity, document, path), while the page's
-  // fetch handler follows the latest load.
-  const fetchRef = useRef(source?.fetch);
-  fetchRef.current = source?.fetch;
-  if (asPages) return <RemoteDocumentPages label={pane.label} read={pages} onFail={onPagesUnavailable} />;
+  // fetches go to the latest load.
+  const sourceRef = useRef(source);
+  sourceRef.current = source;
+  if (asPages) {
+    return (
+      <RemoteDocumentPages
+        label={pane.label}
+        read={pages}
+        onFail={onPagesUnavailable}
+        memory={visualizePageKey(sessionId, tabId, index, pane)}
+      />
+    );
+  }
   // A failed reload (a relay reconnect mid-read) keeps the page it had.
   if (error !== null && !source && pane.inline) {
     // The interactive page could not be built here: the static render stands in.
@@ -591,15 +740,19 @@ export function RemotePaneContent({
         <RemoteBufferedPage
           title={pane.label}
           doc={`${pane.target}\0${pane.version ?? ''}`}
+          revision={revision}
           srcdoc={source.srcdoc}
           pageId={source.contentId}
           pagePath={source.page}
           servesFetches={!!source.fetch}
+          loadsLate={!!source.whole}
+          drawn={source.drawn}
           marks={marks}
           networkAllowed={networkAllowed}
-          fetchRef={fetchRef}
+          sourceRef={sourceRef}
           report={(url, resource) => reportVisualizeBlockedNetwork(sessionId, tabId, index, url, resource)}
           onResourceFailure={onResourceFailure}
+          memory={{ pane: memoryPane, onPlaced }}
         />
       </div>
     );

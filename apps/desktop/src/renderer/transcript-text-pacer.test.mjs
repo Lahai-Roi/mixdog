@@ -176,6 +176,41 @@ test('deliveries a round trip apart (a relayed stream) each reveal over the gap 
   }
 });
 
+test('a reply sent to a phone in batches of 90 ms reveals as evenly as one delivered every 30 ms', async (t) => {
+  /** The frames of a steady reply of `rate` words every 30 ms, delivered every `period` ms, once its pace settled. */
+  const pace = async (rate, period) => {
+    const view = await mount(t);
+    let text = 'Hi ';
+    await view.render({ text });
+    const grew = [];
+    let before = view.shown();
+    for (let at = 1; at <= 2_880; at += 1) {
+      await view.advance(1);
+      if (at % period === 0) {
+        text += words((rate * period) / 30, text.length / 5);
+        await view.render({ text });
+      }
+      if (at % FRAME_MS === 0) {
+        grew.push(view.shown() - before);
+        before = view.shown();
+      }
+    }
+    const settled = grew.slice(60);
+    const still = Math.max(
+      ...settled.map((chars, at) => (chars > 0 ? 0 : settled.slice(at).findIndex((next) => next > 0)))
+    );
+    return { most: Math.max(...settled), still, settled, waiting: text.length - view.shown() };
+  };
+  for (const rate of [1, 2, 6]) {
+    const steady = await pace(rate, 30);
+    const batched = await pace(rate, 90);
+    const frames = `${rate}: ${batched.settled} against ${steady.settled}`;
+    assert.ok(batched.still <= steady.still, `no longer pause between two frames that reveal: ${frames}`);
+    assert.ok(batched.most <= steady.most + 5, `no frame takes more than a word over the steady pace: ${frames}`);
+    assert.ok(batched.waiting <= steady.waiting + rate * 3 * 5, `no more than a batch further behind: ${frames}`);
+  }
+});
+
 test('deliveries speeding up after a slow stretch: the lag shrinks gradually, no frame catches up in one jump', async (t) => {
   const view = await mount(t);
   let text = 'Hi ';
@@ -256,6 +291,120 @@ test('a row in a pane out of view reveals every 100 ms, not every frame; back in
     back.every((chars) => chars > 0),
     `in view, every frame: ${back}`
   );
+});
+
+/** `count` animation frames of the test's clock: what each revealed in `host`. */
+async function revealedBy(t, host, count) {
+  const grew = [];
+  for (let frame = 0; frame < count; frame += 1) {
+    const before = host.textContent.length;
+    await advanceClock(t, FRAME_MS);
+    grew.push(host.textContent.length - before);
+  }
+  return grew;
+}
+
+test('a row on a surface kept behind another reveals every 100 ms; a row of the same part in view keeps every frame', async (t) => {
+  const { SurfaceActiveContext } = await import('./surface-activity.ts');
+  clock(t);
+  const id = `pacer-kept-${probes++}`;
+  const [shown, kept] = [0, 1].map(() => {
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    return { host, root };
+  });
+  t.after(() => act(async () => kept.root.unmount()));
+  const render = (text) =>
+    act(async () => {
+      for (const { root } of [shown, kept])
+        root.render(
+          React.createElement(
+            SurfaceActiveContext.Provider,
+            { value: root === shown.root },
+            React.createElement(Probe, { id, text })
+          )
+        );
+    });
+  await render('Hi ');
+  await advanceClock(t, 40);
+  await render(`Hi ${words(100)}`);
+  const together = await revealedBy(t, shown.host, 6);
+  assert.ok(
+    together.every((chars) => chars > 0),
+    `one of its rows in view, every frame: ${together}`
+  );
+  await act(async () => shown.root.unmount());
+  const alone = await revealedBy(t, kept.host, 8);
+  assert.ok(kept.host.textContent.length < 503, 'text still waits');
+  assert.ok(alone.filter((chars) => chars > 0).length <= 2, `only the kept row left, a reveal every 100 ms: ${alone}`);
+});
+
+test('a kept row shown again goes on from where a row in view all along is', async (t) => {
+  const { SurfaceActiveContext } = await import('./surface-activity.ts');
+  clock(t);
+  const id = `pacer-back-${probes++}`;
+  const rows = ['seen', 'kept'].map((name) => {
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    t.after(() => act(async () => root.unmount()));
+    const render = (text, active = true) =>
+      act(async () =>
+        root.render(
+          React.createElement(
+            SurfaceActiveContext.Provider,
+            { value: active },
+            React.createElement(Probe, { id: `${id}-${name}`, text })
+          )
+        )
+      );
+    return { render, shown: () => host.textContent.length };
+  });
+  const [seen, kept] = rows;
+  const text = `Hi ${words(100)}`;
+  for (const row of rows) await row.render('Hi ', row === seen);
+  await advanceClock(t, 40);
+  for (const row of rows) await row.render(text, row === seen);
+  // Its next reveal would be 100 ms after its last frame.
+  await advanceClock(t, 7 * FRAME_MS);
+  await kept.render(text);
+  await advanceClock(t, FRAME_MS);
+  const before = seen.shown();
+  await advanceClock(t, FRAME_MS);
+  const back = kept.shown();
+  await advanceClock(t, FRAME_MS);
+  assert.ok(before <= back && back <= seen.shown(), `within a frame: ${back} between ${before} and ${seen.shown()}`);
+  assert.ok(back < text.length, 'text still waits');
+});
+
+test('a settled row is not rendered again as its conversation enters, is kept behind another or hands over', async () => {
+  const { SurfaceActiveContext } = await import('./surface-activity.ts');
+  const { PaneHandOverContext } = await import('./session-rail-layout.ts');
+  const { EntryOnScreenContext } = await import('./use-session-entry-trace.ts');
+  const { TranscriptEnteringContext } = await import('./use-transcript-text-reveal.ts');
+  const rendered = { settled: 0, live: 0 };
+  const Row = ({ state }) => {
+    rendered[state] += 1;
+    const streaming = state === 'live';
+    return useTranscriptTextReveal({ key: `pacer-context-${state}`, text: 'Hi', streaming, paced: true }).text;
+  };
+  const rows = Object.keys(rendered).map((state) => React.createElement(Row, { key: state, state }));
+  for (const [context, first, then] of [
+    [TranscriptEnteringContext, true, false],
+    [SurfaceActiveContext, true, false],
+    [EntryOnScreenContext, true, false],
+    [PaneHandOverContext, null, 'outgoing'],
+  ]) {
+    const root = createRoot(document.createElement('div'));
+    const render = (value) => act(async () => root.render(React.createElement(context.Provider, { value }, rows)));
+    await render(first);
+    const before = { ...rendered };
+    await render(then);
+    assert.equal(rendered.settled, before.settled, 'the settled row');
+    assert.ok(rendered.live > before.live, 'a streaming row follows it');
+    await act(async () => root.unmount());
+  }
 });
 
 test('a held line that reveals whole is paid back from the frames after it', async (t) => {

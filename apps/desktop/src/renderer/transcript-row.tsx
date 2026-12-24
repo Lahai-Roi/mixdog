@@ -1,7 +1,6 @@
 import { ChevronDown, GitCommitHorizontal, GitPullRequest, SlidersHorizontal, Undo2, Upload } from 'lucide-react';
 import { parseIslandGitRequestText } from './island-git-request';
 import {
-  createContext,
   memo,
   type ReactNode,
   type RefObject,
@@ -17,9 +16,8 @@ import {
 import { useAttachmentContextMenu } from './attachment-context-menu';
 import { MarkdownOpenFileContext, MarkdownSessionContext, MarkdownTranscriptItemContext } from './MarkdownLink';
 import type { TranscriptItem } from './desktop-types';
-import { isOtherDevice } from '../shared/session-devices';
 import { t } from './i18n';
-import { MessageTime, TranscriptDayDivider } from './transcript-message-time';
+import { ChatSentAtContext, MessageTime, TranscriptDayDivider } from './transcript-message-time';
 import { useRoomContacts } from './agent-room-parts';
 import { stripAgentMessageEnvelope } from '../shared/core-src/runtime/shared/agent-message-envelope.mjs';
 import { NoticeDetailDisclosure } from './ErrorNotice';
@@ -45,8 +43,8 @@ import {
 } from './markdown-worker-client';
 import { CopyControl } from './transcript-primitives';
 import { useTranscriptTextReveal } from './use-transcript-text-reveal';
-import { type BackgroundWorkCounts, CompletionStatus, ModelSwitchDivider } from './transcript-status';
-import { loopWaitingOf, replyEndedAt, useTurnLoopEnd } from './turn-loop';
+import { CompletionStatus, ModelSwitchDivider, useTurnEndWaiting } from './transcript-status';
+import { replyEndedAt, useTurnLoopEnd } from './turn-loop';
 import { ToolCard } from './transcript-tool-ui';
 import { SteerStatus } from './transcript-steer-status';
 import { AppliedSkills, SkillMentionText, appliedSkillsOf } from './composer-skill-mentions';
@@ -59,6 +57,7 @@ import { routineNoticeText } from './routine-notice';
 import { RoomAddressChip, RoomTranscriptRow } from './agent-room-transcript';
 import { HeldRequestCard } from './ApprovalCard';
 import { HeightSeat } from './transcript-height-motion';
+import { fitBandRestUnder, leadsIn } from './transcript-list-geometry';
 import { useKeepReadingPoint } from './transcript-reading-point';
 import { AgentTaskLine } from './agent-task-line';
 import { MessageReactions, messageReactionsOf } from './message-reactions';
@@ -160,7 +159,9 @@ function useStreamFade(
     (listener: () => void) => (followed ? watchStreamFadeTimeline(key, followed, listener) : () => {}),
     [key, followed]
   );
-  const version = useCallback(() => followed?.version ?? 0, [followed]);
+  // A streaming row is live whatever its timeline shows: only an ended one reads it to know when to let go.
+  const read = streaming ? null : followed;
+  const version = useCallback(() => read?.version ?? 0, [read]);
   useSyncExternalStore(subscribe, version, version);
   const pass = timeline ? timeline.read(text, now, revision, !streaming) : null;
   const [fadeTick, fadeEnded] = useState(0);
@@ -284,14 +285,6 @@ function BotSourceLabel({ agentId }: { agentId: string }) {
   return <small className="message-source">{label(agentId).name}</small>;
 }
 
-/** Whether the conversation was used from more than one device. Only then does
- *  a prompt row say which device sent it. */
-export const TranscriptDevicesContext = createContext(false);
-
-/** The name of the device viewing the transcript (null while unknown). A prompt
- *  sent from this device is never labelled "from <this device>". */
-export const TranscriptViewerDeviceContext = createContext<string | null>('');
-
 const streamingRowCounts = new Map<string, number>();
 const streamingRowListeners = new Map<string, Set<() => void>>();
 
@@ -331,21 +324,22 @@ export function TranscriptResponseFooter({
   item,
   completion,
   completionActivityKey,
-  backgroundWork,
   trailing = false,
   revealKey = '',
   trailingAction,
   copyText,
   showTime = true,
+  toolless = false,
 }: {
   item: TranscriptItem;
   completion: TranscriptItem;
   /** Shows when the turn ended (a chat times its bubbles itself). */
   showTime?: boolean;
+  /** The turn did no tool work: its end reads no "Worked for". */
+  toolless?: boolean;
   /** What Copy response writes: the whole turn's replies (default: this item's text). */
   copyText?: string;
   completionActivityKey?: string;
-  backgroundWork?: BackgroundWorkCounts;
   /** Rendered after the turn's cards rather than inside the message. */
   trailing?: boolean;
   /** Row reveal key of the closing assistant part so a trailing footer waits
@@ -364,23 +358,34 @@ export function TranscriptResponseFooter({
   );
   const rowStreaming = useSyncExternalStore(subscribe, getStreaming, () => false);
   const loop = useTurnLoopEnd(completion);
+  const waitingOn = useTurnEndWaiting(completion, loop);
+  const footer = useRef<HTMLElement>(null);
+  const line = rowStreaming ? '' : waitingOn ? 'waiting' : toolless ? 'time' : 'worked';
+  // A status phrase takes more of the live band's room than the time alone. As it gives way, that room goes to the list's
+  // end in the same commit, or stays under the line where another row (a divider) ends the list: no row above drops by it.
+  const led = useRef(false);
+  useLayoutEffect(() => {
+    const row = line && footer.current?.closest('.transcript-virtual-row');
+    if (!row) return;
+    const wasLed = led.current;
+    led.current = leadsIn(row);
+    const taken = fitBandRestUnder(row);
+    footer.current?.toggleAttribute('data-keeps-room', wasLed && !led.current && !taken);
+  }, [line]);
   if (rowStreaming) return null;
   const text = copyText ?? String(item.text || '');
   // A loop still waiting has not ended.
-  const loopWaiting = Boolean(loop && loopWaitingOf(loop, backgroundWork));
+  const loopWaiting = Boolean(loop && waitingOn);
   const endedAt = showTime && !loopWaiting ? replyEndedAt(item, completion, loop) : 0;
   return (
     // biome-ignore lint/a11y/useSemanticElements: the footer names a group of response details; a <fieldset> would restyle it.
     <footer
+      ref={footer}
       className={trailing ? 'response-footer response-footer-trailing' : 'response-footer'}
       role="group"
       aria-label={t('Response details')}
     >
-      <CompletionStatus
-        item={completion}
-        completionActivityKey={completionActivityKey}
-        backgroundWork={backgroundWork}
-      />
+      <CompletionStatus item={completion} completionActivityKey={completionActivityKey} toolless={toolless} />
       {trailingAction}
       {endedAt ? <MessageTime at={endedAt} className="response-time" /> : null}
       {text && <CopyControl value={text} label="Copy response" className="message-actions response-copy" />}
@@ -608,7 +613,6 @@ export const TranscriptRow = memo(
     item,
     completion,
     completionActivityKey = '',
-    backgroundWork,
     attachedUser = false,
     disclosureScope = '',
     revealKey = '',
@@ -618,19 +622,20 @@ export const TranscriptRow = memo(
     responseCopyText,
     dayDividerAt,
     showTime = false,
+    toolless = false,
   }: {
     /** The message opens a local day: its date shown above it (transcriptDayDividerAt). */
     dayDividerAt?: number;
     /** A prompt shows when it was sent in its foot line, a reply when its turn ended in its footer (the coding
-     *  transcript; a chat times its bubbles itself). */
+     *  transcript; a chat gives its bubbles their times itself, a user's by ChatSentAtContext). */
     showTime?: boolean;
+    /** The turn did no tool work (TranscriptResponseFooter `toolless`). */
+    toolless?: boolean;
     /** What the response footer copies: the turn's replies (TranscriptResponseFooter `copyText`). */
     responseCopyText?: string;
     /** The turn's cards follow this row: its response footer is rendered by the
      *  caller after them (TranscriptResponseFooter), not inside the message. */
     footerAfterCards?: boolean;
-    /** Background work still running; passed only to the latest completion. */
-    backgroundWork?: BackgroundWorkCounts;
     /** Row key of an assistant part: its reveal and fade identity. */
     revealKey?: string;
     /** The coding transcript: a live part reveals in paced steps and its new
@@ -644,8 +649,7 @@ export const TranscriptRow = memo(
     attachedUser?: boolean;
     disclosureScope?: string;
   }) {
-    const multiDevice = useContext(TranscriptDevicesContext);
-    const viewerDevice = useContext(TranscriptViewerDeviceContext);
+    const chatSentAt = useContext(ChatSentAtContext);
     const sessionScope = useContext(MarkdownSessionContext);
     const { texts: pastedTexts, records: pastedTokenRecords } = useSentPastedTexts(item, sessionScope);
     const rowRef = useRef<HTMLElement>(null);
@@ -659,7 +663,7 @@ export const TranscriptRow = memo(
     const { menuProps, menuElement } = useAttachmentContextMenu(useContext(MarkdownOpenFileContext));
     if (item.kind === 'tool') return <ToolCard item={item} disclosureScope={disclosureScope} />;
     if (item.kind === 'statusdone' || item.kind === 'turndone') {
-      return <CompletionStatus item={item} backgroundWork={backgroundWork} />;
+      return <CompletionStatus item={item} />;
     }
     if (item.kind === 'notice') return <NoticeRow item={item} sessionId={sessionScope} />;
     if (item.kind !== 'user' && item.kind !== 'assistant') return null;
@@ -675,7 +679,8 @@ export const TranscriptRow = memo(
     if (!isVisibleTranscriptItem(item)) return null;
     const gitRequest = user ? parseIslandGitRequestText(text) : null;
     // A message still waiting to be sent, or not sent, is not in the conversation yet: it has no time.
-    const sentAt = user && showTime && !item.steer ? stampedAt(item.at) : 0;
+    const ownSentAt = user && showTime && !item.steer ? stampedAt(item.at) : 0;
+    const sentAt = chatSentAt ?? ownSentAt;
     const sentTime = sentAt ? <MessageTime at={sentAt} className="message-time" /> : null;
     if (gitRequest) {
       const RequestIcon = gitRequestIcon(gitRequest.action);
@@ -780,9 +785,6 @@ export const TranscriptRow = memo(
           )}
           {reactions.length > 0 && <MessageReactions reactions={reactions} />}
           {user && <AppliedSkills names={appliedSkills} />}
-          {user && multiDevice && isOtherDevice(item.device, viewerDevice) && (
-            <small className="message-device">{t('from {{device}}', { device: item.device })}</small>
-          )}
           {user && originalMissingNote ? (
             <small className="message-original-missing" role="status">
               {originalMissingNote}
@@ -791,8 +793,9 @@ export const TranscriptRow = memo(
           {user && (
             <div className="message-user-foot">
               <UserMessageActions item={item} copyText={userCopyText(sent, tweaksFold.lines, pastedTexts)} />
-              {sentTime}
+              {chatSentAt === null ? sentTime : null}
               <SteerStatus item={item} />
+              {chatSentAt === null ? null : sentTime}
             </div>
           )}
           {showFooter && completion && !footerAfterCards && (
@@ -800,9 +803,9 @@ export const TranscriptRow = memo(
               item={item}
               completion={completion}
               completionActivityKey={completionActivityKey}
-              backgroundWork={backgroundWork}
               copyText={responseCopyText}
               showTime={showTime}
+              toolless={toolless}
             />
           )}
         </article>
@@ -818,13 +821,12 @@ export const TranscriptRow = memo(
     transcriptItemsEqual(previous.item, next.item) &&
     transcriptItemsEqual(previous.completion, next.completion) &&
     previous.completionActivityKey === next.completionActivityKey &&
-    previous.backgroundWork?.shell === next.backgroundWork?.shell &&
-    previous.backgroundWork?.agent === next.backgroundWork?.agent &&
     previous.attachedUser === next.attachedUser &&
     previous.footerAfterCards === next.footerAfterCards &&
     previous.responseCopyText === next.responseCopyText &&
     previous.dayDividerAt === next.dayDividerAt &&
     previous.showTime === next.showTime &&
+    previous.toolless === next.toolless &&
     previous.revealKey === next.revealKey &&
     previous.paced === next.paced &&
     previous.followed === next.followed &&

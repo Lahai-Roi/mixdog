@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { LinkWindow } from '../../../../packages/protocol-client/src/index.ts';
 import { readRemoteFile } from './remote-file-range.ts';
 import { adapter as attachments } from './remote-protocol-attachments.ts';
 import { createRemoteCallQueue, runQueued } from './remote-protocol-queue.ts';
@@ -492,15 +493,112 @@ test('file reads run beside each other and beside a slow search, and a write wai
   const stat = queue.run('statProjectFile', async () => void seen.push('stat'));
   const write = queue.run('writeProjectFile', async () => void seen.push('write'));
   await stat;
-  assert.deepEqual(seen, ['read-start', 'stat', 'search-start']);
+  assert.deepEqual([...seen].sort(), ['read-start', 'search-start', 'stat']);
   read.resolve();
   await Promise.all([reading, write]);
-  assert.deepEqual(seen, ['read-start', 'stat', 'search-start', 'read-end', 'write']);
+  assert.deepEqual(seen.slice(3), ['read-end', 'write']);
   search.resolve();
   await searching;
   queue.close();
 });
 
+test('a file opening, a picture uploading or a message on its way holds no answer to a waiting turn', async () => {
+  const connection = {};
+  const held = deferred();
+  const seen = [];
+  const run = (method, params = []) => runQueued(connection, method, params, async () => void seen.push(method));
+  const busy = [
+    runQueued(connection, 'readProjectFile', [], () => held.promise),
+    runQueued(connection, 'readAttachmentThumbnail', [], () => held.promise),
+    runQueued(
+      connection,
+      'invokeCapability',
+      [{ capability: 'stageAttachmentOriginal', args: [] }],
+      () => held.promise
+    ),
+    runQueued(connection, 'fileDownloadBegin', [], () => held.promise),
+    runQueued(connection, 'submitToSession', [], () => held.promise),
+  ];
+  await run('resolveToolApprovalForSession');
+  await run('provideSecretInput');
+  assert.deepEqual(seen, ['resolveToolApprovalForSession', 'provideSecretInput']);
+  // A stop keeps its place behind the message it may stop.
+  const stop = run('abortSession');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(seen.length, 2);
+  held.resolve();
+  await Promise.all([...busy, stop]);
+});
+
+test('a message goes out while a file opens and a picture uploads; a file write still waits for the open', async () => {
+  const connection = {};
+  const held = deferred();
+  const seen = [];
+  const run = (method, params = []) => runQueued(connection, method, params, async () => void seen.push(method));
+  const busy = [
+    runQueued(connection, 'readProjectFile', [], () => held.promise),
+    runQueued(
+      connection,
+      'invokeCapability',
+      [{ capability: 'stageAttachmentOriginal', args: [] }],
+      () => held.promise
+    ),
+  ];
+  await run('submitToSession');
+  await run('prefetchSession');
+  await run('abortSession');
+  const write = run('writeProjectFile');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(seen, ['submitToSession', 'prefetchSession', 'abortSession']);
+  held.resolve();
+  await Promise.all([...busy, write]);
+  assert.equal(seen.at(-1), 'writeProjectFile');
+});
+
+test('the whole session list on its way holds no other call, and is asked for after the changes before it', async () => {
+  const connection = {};
+  const [rename, list] = [deferred(), deferred()];
+  const seen = [];
+  const run = (method, held) =>
+    runQueued(connection, method, [], async () => {
+      seen.push(method);
+      await held?.promise;
+    });
+  const renaming = run('renameSession', rename);
+  const listing = run('listSessions', list);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(seen, ['renameSession'], 'the list is read with the change before it');
+  rename.resolve();
+  await renaming;
+  await run('getNotificationPreferences');
+  await run('markSessionRead');
+  await run('readSettings');
+  list.resolve();
+  await listing;
+  assert.deepEqual([...seen].sort(), [
+    'getNotificationPreferences',
+    'listSessions',
+    'markSessionRead',
+    'readSettings',
+    'renameSession',
+  ]);
+});
+
+test("a conversation the page already holds is shown beside a launch's reads and the settings behind them", async () => {
+  const connection = {};
+  const held = deferred();
+  const seen = [];
+  const run = (method, params = []) => runQueued(connection, method, params, async () => void seen.push(method));
+  const reads = ['readSettings', 'listProjects'].map((method) => runQueued(connection, method, [], () => held.promise));
+  const settings = run('getNotificationPreferences');
+  const write = run('markSessionRead');
+  await run('refreshSessionState', ['s1']);
+  await settings;
+  assert.deepEqual([...seen].sort(), ['getNotificationPreferences', 'refreshSessionState']);
+  held.resolve();
+  await Promise.all([...reads, write]);
+  assert.equal(seen.at(-1), 'markSessionRead', 'a call that changes something keeps its place behind the reads');
+});
 test('a project-list change is ordered with the file calls around it', async () => {
   const queue = createRemoteCallQueue();
   const seen = [];
@@ -527,7 +625,7 @@ for (const method of ['previewProjectFile', 'localPageUrl', 'readAttachmentThumb
       await preview.promise;
     });
     await queue.run('readSettings', async () => void seen.push('settings'));
-    assert.deepEqual(seen, ['snapshot-start', 'preview-start', 'settings']);
+    assert.deepEqual([...seen].sort(), ['preview-start', 'settings', 'snapshot-start']);
     const write = queue.run('writeProjectFile', async () => void seen.push('write'));
     preview.resolve();
     await previewing;
@@ -539,13 +637,14 @@ for (const method of ['previewProjectFile', 'localPageUrl', 'readAttachmentThumb
   });
 }
 
-test('preview ranges, pane ranges and local file reads filling their lanes never hold an interactive call', async () => {
+test('preview ranges, pages, pane ranges and local file reads filling their lanes never hold an interactive call', async () => {
   const queue = createRemoteCallQueue();
   const held = deferred();
   // Three ranges read ahead plus another file's first range, a pane's ranges, and two attachments read whole.
   const bulk = [
     ...Array.from({ length: 4 }, () => queue.run('previewProjectFileRange', () => held.promise)),
     ...Array.from({ length: 2 }, () => queue.run('visualizePaneRange', () => held.promise)),
+    ...Array.from({ length: 6 }, () => queue.run('previewProjectPageFiles', () => held.promise)),
     ...Array.from({ length: 3 }, () => queue.run('readLocalFile', () => held.promise)),
   ];
   const seen = [];
@@ -560,7 +659,7 @@ test('preview ranges, pane ranges and local file reads filling their lanes never
   queue.close();
 });
 
-test('preview ranges and local file reads still run after the mutations queued before them', async () => {
+test('preview ranges, project pages and local file reads still run after the mutations queued before them', async () => {
   const queue = createRemoteCallQueue();
   const writing = deferred();
   const seen = [];
@@ -568,15 +667,43 @@ test('preview ranges and local file reads still run after the mutations queued b
     await writing.promise;
     seen.push('write');
   });
-  const reads = ['previewProjectFileRange', 'visualizePaneRange', 'readLocalFile'].map((method) =>
-    queue.run(method, async () => void seen.push(method))
-  );
+  const methods = ['previewProjectFileRange', 'previewProjectPage', 'previewProjectPageFiles', 'readLocalFile'];
+  const reads = methods.map((method) => queue.run(method, async () => void seen.push(method)));
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(seen, []);
   writing.resolve();
   await Promise.all([write, ...reads]);
-  assert.deepEqual(seen, ['write', 'previewProjectFileRange', 'visualizePaneRange', 'readLocalFile']);
+  assert.deepEqual([seen[0], seen.slice(1).sort()], ['write', methods]);
   queue.close();
+});
+
+test('a visualize pane opens beside the slow reads and writes a phone has out, and its panel commands hold no read', async () => {
+  const connection = {};
+  const held = deferred();
+  const busy = [
+    runQueued(connection, 'gitReview', [], () => held.promise),
+    runQueued(connection, 'gitReview', [], () => held.promise),
+    runQueued(connection, 'getSnapshot', [], () => held.promise),
+    runQueued(connection, 'writeProjectFile', [], () => held.promise),
+  ];
+  const seen = [];
+  const pane = (method, params = []) => runQueued(connection, method, params, async () => void seen.push(method));
+  await Promise.all([
+    pane('visualizeCommand', [{ action: 'activate', sessionId: 's1', tabId: 't1' }]),
+    pane('visualizePaneFile'),
+    pane('visualizePaneAssets'),
+    pane('visualizePaneRange'),
+    pane('visualizePaneInline'),
+    pane('visualizePanePages'),
+  ]);
+  assert.equal(seen.length, 6);
+  // A command that writes a file keeps its place behind the write before it.
+  const restore = pane('visualizeCommand', [{ action: 'restore', sessionId: 's1', tabId: 't1', version: 1 }]);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(seen.length, 6);
+  held.resolve();
+  await Promise.all([...busy, restore]);
+  assert.equal(seen.length, 7);
 });
 
 test('an attachment read while a large preview reads ahead: neither waits on the other forever', {
@@ -603,6 +730,7 @@ test('an attachment read while a large preview reads ahead: neither waits on the
   await asked;
   const localSize = 3 * MiB + 1;
   const client = {
+    bulkReads: new LinkWindow(4 * MiB),
     call: async (method, params) => {
       if (method === 'projectFs/readLocal') {
         // Answered after the preview's ranges read ahead took the byte budget.

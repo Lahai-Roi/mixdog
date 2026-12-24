@@ -1,5 +1,11 @@
 import { type MutableRefObject, type RefObject, useCallback, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
-import { handoffPlaces, handoffVariantAt, roomPassIsQuiet, routineReplyIsQuiet } from './agent-chat-place';
+import {
+  handoffPlaces,
+  handoffsMovedSince,
+  handoffVariantAt,
+  roomPassIsQuiet,
+  routineReplyIsQuiet,
+} from './agent-chat-place';
 import { holdsAskUser } from './ask-user-record';
 import { browserOpenedPage, savedSignInSites } from './browser-peek-line';
 import { connectorCardIds } from './connectors-model';
@@ -11,7 +17,7 @@ import {
   transcriptRowHeightStore,
   transcriptRowInitialPrior,
 } from './transcript-row-estimates';
-import { useSessionAttentionIndex } from './session-attention-index';
+import { useSessionsNeedingUser } from './session-attention-index';
 import type { TranscriptRowModel } from './transcript-rows';
 import { TRANSCRIPT_RELEARN_ATTRIBUTE, TRANSCRIPT_ROW_ESTIMATE } from './transcript-virtual-cache';
 
@@ -43,15 +49,21 @@ export function transcriptVariantsChangedBefore(
   const before = handoffPlaces(prior);
   const after = handoffPlaces(rows);
   if (before === after) return kept;
+  const moved = handoffsMovedSince(after, before) ?? [
+    ...after.lines.keys(),
+    ...before.lines.keys(),
+    ...after.supersededWaits.keys(),
+    ...before.supersededWaits.keys(),
+  ];
   let first = kept;
-  for (const [at, lines] of after.lines) {
-    if (at < first && (before.lines.get(at)?.length ?? 0) !== lines.length) first = at;
+  for (const at of moved) {
+    if (at >= first) continue;
+    if (
+      (before.lines.get(at)?.length ?? 0) !== (after.lines.get(at)?.length ?? 0) ||
+      before.supersededWaits.has(at) !== after.supersededWaits.has(at)
+    )
+      first = at;
   }
-  for (const [at, lines] of before.lines) {
-    if (at < first && (after.lines.get(at)?.length ?? 0) !== lines.length) first = at;
-  }
-  for (const at of after.hiddenReports) if (at < first && !before.hiddenReports.has(at)) first = at;
-  for (const at of before.hiddenReports) if (at < first && !after.hiddenReports.has(at)) first = at;
   return first;
 }
 
@@ -89,7 +101,7 @@ export function useTranscriptRowEstimates({
   const onRelearnRef = useRef(onRelearn);
   onRelearnRef.current = onRelearn;
   const waitingRef = useRef<ReadonlySet<string>>(new Set());
-  waitingRef.current = useSessionAttentionIndex().needsUser;
+  waitingRef.current = useSessionsNeedingUser();
   const timelineWidth = useRef(0);
   const heldEstimates = useRef(new Map<unknown, number>());
   // The variant each held estimate was taken under: a round whose lines
@@ -205,6 +217,7 @@ export function useTranscriptRowEstimates({
         row &&
         timelineWidth.current > 0 &&
         row._tag !== 'Thinking' &&
+        row._tag !== 'BandRest' &&
         !('live' in row && row.live) &&
         !('active' in row && row.active) &&
         !element.querySelector('[data-transcript-pending]') &&

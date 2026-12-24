@@ -116,7 +116,7 @@ const DESKTOP_HOSTED: [&str; 2] = ["browser", "computer"];
 /// A request no window takes keeps the runtime-only install.
 const DESKTOP_PREPARED: [&str; 2] = ["git", "office"];
 
-const READ_ONLY: [&str; 11] = [
+const READ_ONLY: [&str; 13] = [
     "status",
     "open",
     "list_models",
@@ -128,6 +128,8 @@ const READ_ONLY: [&str; 11] = [
     "local_model_details",
     "read_agent_settings",
     "read_project_connectors",
+    "list_harness_texts",
+    "read_harness_text",
 ];
 /// Actions that start or steer work rather than saving a setting.
 const BACKGROUND: [&str; 9] = [
@@ -143,6 +145,8 @@ const BACKGROUND: [&str; 9] = [
 ];
 /// `AGENT_DEFINITION_ACTIONS`.
 const AGENT_DEFINITION: [&str; 4] = ["create_definition", "save_definition", "delete_definition", "restore_definition"];
+/// The harness instruction texts every conversation is prompted with: changed only from Mixy or the human's own session.
+const HARNESS_TEXT_WRITE: &str = "save_harness_text";
 /// `OWN_AGENT_ACTIONS`: actions on one agent's own settings.
 const OWN_AGENT: [&str; 4] = ["set_agent_route", "set_agent_permission", "set_agent_connector", "set_agent_connector_tool"];
 /// What an unattended run may still change.
@@ -151,6 +155,10 @@ const UNATTENDED_OWN: [&str; 5] = ["save_automation", "set_automation_enabled", 
 /// SETUP_DESKTOP_ACTIONS: the desktop window runs these; the executor only forwards the request.
 const DESKTOP_ROUTED: [&str; 6] =
     ["set_desktop_settings", "set_appearance", "save_project", "remove_project", "revoke_linked_device", "set_activity_rail_pins"];
+
+/// `set_desktop_settings` keys that let the agent use or keep the user's logins, with their English names in Settings
+/// (`approval-card-model.ts` translates the card by these names).
+const SAVED_LOGIN_SWITCHES: [(&str, &str); 2] = [("browserAutoSignIn", "Auto login"), ("saveChatLogins", "Save logins entered in chat")];
 
 /// `SETUP_OPEN_TARGETS` with `OPEN_TARGET_HINTS` :
 /// the surfaces `open` can take the user to, and what it tells the model when no UI is attached.
@@ -267,6 +275,7 @@ fn applies_to(action: &str) -> &'static str {
             "extensions now; running conversations see tool changes from their next turn"
         }
         "create_definition" | "save_definition" | "delete_definition" => "that definition now; running conversations see changes from their next turn",
+        "save_harness_text" => "every conversation the text is part of, this one included, from its next turn",
         "set_desktop_settings" => "the Desktop app now",
         "set_appearance" => "the Desktop UI now",
         "save_project" | "remove_project" => "the Projects list now",
@@ -513,20 +522,26 @@ impl SetupService {
         self
     }
 
-    /// `assertAgentEditorAccess`: agent definitions change only from Mixy, the human's own session or one
-    /// acting as her.
+    /// `assertAgentEditorAccess`: agent definitions and the harness texts change only from Mixy, the human's own session
+    /// or one acting as her.
     async fn check_agent_editor(&self, scope: &CallerScope, acting: &str, action: &str, args: &Value) -> Result<(), PortError> {
-        if AGENT_DEFINITION.contains(&action)
-            && args.get("definitionKind").and_then(Value::as_str) == Some("agent")
+        let agent_definition = AGENT_DEFINITION.contains(&action) && args.get("definitionKind").and_then(Value::as_str) == Some("agent");
+        if (agent_definition || action == HARNESS_TEXT_WRITE)
             && !matches!(scope, CallerScope::RoomMember | CallerScope::Headless)
             && !matches!(scope, CallerScope::Agent { unattended: true, .. })
         {
             let acting = mixdog_js::js_trim(acting);
             if !(*scope == CallerScope::Human && (acting.is_empty() || acting == MIXY_AGENT_ID)) {
                 let name = self.callers.mixy_name().await;
-                return Err(PortError::Denied(format!(
-                    "Only {name} (the representative agent) can create, edit or delete agents (setup {action}); ask the user to do it with {name} or in the Agents settings"
-                )));
+                return Err(PortError::Denied(if agent_definition {
+                    format!(
+                        "Only {name} (the representative agent) can create, edit or delete agents (setup {action}); ask the user to do it with {name} or in the Agents settings"
+                    )
+                } else {
+                    format!(
+                        "Only {name} (the representative agent) or the user's own session can change harness instruction texts (setup {action}); ask the user to do it with {name} or in Settings → Harness configuration"
+                    )
+                }));
             }
         }
         Ok(())
@@ -642,6 +657,10 @@ impl SetupService {
             }
             "status" => self.read_status(call).await,
             "open" => self.open_target(call).await,
+            "set_desktop_settings" => {
+                self.confirm_saved_logins_on(args).await?;
+                self.hosted(call.thread, args).await
+            }
             action if DESKTOP_ROUTED.contains(&action) => self.hosted(call.thread, args).await,
             other => Err(PortError::Unavailable { capability: format!("setup.{other}"), message: format!("setup {other} is not served by the config actor") }),
         }
@@ -701,6 +720,26 @@ impl SetupService {
         self.settings
             .as_ref()
             .ok_or_else(|| PortError::Unavailable { capability: "config.settings".into(), message: "the scalar settings are not wired".into() })
+    }
+
+    /// The saved-login switches the user turned off come back on only by the user's own answer.
+    async fn confirm_saved_logins_on(&self, args: &Value) -> Result<(), PortError> {
+        let turning_on: Vec<&str> = SAVED_LOGIN_SWITCHES
+            .into_iter()
+            .filter(|(key, _)| args["desktop"][*key] == Value::Bool(true) && self.config.get(&format!("desktop.{key}")) == Some(Value::Bool(false)))
+            .map(|(_, name)| name)
+            .collect();
+        if turning_on.is_empty() {
+            return Ok(());
+        }
+        let names = turning_on.join(", ");
+        let why = match GateWidenCards::confirm(args, format!("The agent wants to turn on: {names}")).await {
+            CardOutcome::Settled(Some(answer)) if answer.approved => return Ok(()),
+            CardOutcome::Settled(Some(answer)) if answer.timed_out => "the approval card timed out",
+            CardOutcome::Settled(_) => "the user did not approve it",
+            CardOutcome::NoHook => "nobody is here to approve it",
+        };
+        Err(PortError::Denied(format!("{names} stays off and nothing was changed: {why}. The user can turn it on in Settings → Authentication.")))
     }
 
     /// Browser, computer and the desktop domains run in the desktop window; nobody claiming is an error.

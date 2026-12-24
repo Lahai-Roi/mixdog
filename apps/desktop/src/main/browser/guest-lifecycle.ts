@@ -7,6 +7,7 @@ import { createBrowserBackgroundPages } from './guest-background-pages';
 import { createBrowserGuestInitializer } from './guest-initialize';
 import { createBrowserSessionRestore } from './guest-session-restore';
 import type { BrowserGuestStateStore } from './host-state';
+import { navigationRequested } from './imported-sign-in';
 import { createBrowserSurfaceRequests } from './guest-surface-requests';
 import { type BrowserSessionRegistry, DEFAULT_BROWSER_SESSION_ID } from './session-registry';
 import { createBrowserPageOwner } from './page-owner';
@@ -82,6 +83,8 @@ export function offscreenWindowOptions(nativeView = false): Electron.BrowserWind
       sandbox: true,
       contextIsolation: true,
       nodeIntegration: false,
+      // Runs the partition's preload (preload/browser-site.ts) in frames too; the sandbox keeps Node out of them.
+      nodeIntegrationInSubFrames: true,
       // These page owners are never shown. Offscreen rendering gives Chromium
       // a live compositor without activating a native window.
       offscreen,
@@ -101,7 +104,7 @@ export function offscreenWindowOptions(nativeView = false): Electron.BrowserWind
 
 /** Popup windows stay hidden and non-focusable, but use their native view:
  *  inherited offscreen popup views can remain at zero size. */
-function popupWindowOptions(nativeView = false): Electron.BrowserWindowConstructorOptions {
+export function popupWindowOptions(nativeView = false): Electron.BrowserWindowConstructorOptions {
   const options = offscreenWindowOptions(nativeView);
   return { ...options, webPreferences: { ...options.webPreferences, offscreen: false } };
 }
@@ -137,7 +140,10 @@ export function createBrowserGuestLifecycle(host: BrowserGuestLifecycleHost) {
     popupWindowOptions,
     createPage: createBrowserPageWindow,
     adoptWindow: adoptBrowserPageWindow,
-    adoptPopup: (opener, popup, select) => backgroundPages.adoptPopup(opener, popup, select),
+    adoptPopup: (opener, popup, select, url) => {
+      navigationRequested(state.for(popup.guest), url);
+      backgroundPages.adoptPopup(opener, popup, select);
+    },
   };
   const guests = createBrowserGuestInitializer(host, popupOpening);
   const surface = createBrowserSurfaceRequests(host);
@@ -233,6 +239,36 @@ export function createBrowserGuestLifecycle(host: BrowserGuestLifecycleHost) {
     return true;
   }
 
+  /** A page for a tab the user still needs after it closed: one of the
+   *  session's restored pages under `wantedId`, else a new page that takes that
+   *  id (unless another session's page has it), on its blank first document. */
+  async function reopenPage(sessionId: string, wantedId?: string): Promise<WebContents> {
+    await restoreSession(sessionId);
+    const holder = [
+      ...sessions.visibleGuests(),
+      ...sessions.allBackgroundEntries().map(([, , page]) => page.guest),
+    ].find((guest) => !guest.isDestroyed() && state.pageId(guest) === wantedId);
+    if (holder && sessions.sessionIdForGuest(holder) === sessionId) return holder;
+    const pageId = holder ? undefined : wantedId;
+    await host.ensurePartitionReady?.();
+    await primaryPages.settled(sessionId);
+    let guest: WebContents;
+    if (sessions.visibleGuests(sessionId).length === 0) {
+      guest = await primaryPages.ensure(sessionId, pageId);
+    } else {
+      backgroundPages.admit(sessionId);
+      let name = '';
+      for (let next = 1; !name || sessions.backgroundPages(sessionId).has(name); next += 1) name = `sign-in-${next}`;
+      const entry = backgroundPages.restorePage(sessionId, name, 'user', pageId);
+      entry.keepAlive = true;
+      guest = entry.guest;
+      await guest.loadURL('about:blank');
+    }
+    primaryPages.claim(sessionId, guest);
+    primaryPages.discardUntouchedBlank(sessionId, guest);
+    return guest;
+  }
+
   /** Recover a crashed page on the next command instead of failing it. The
    *  reloaded document carries none of the dead page's refs, so callers get a
    *  live surface and a fresh snapshot rather than an unusable one. */
@@ -266,6 +302,7 @@ export function createBrowserGuestLifecycle(host: BrowserGuestLifecycleHost) {
     reportOpenFailure: surface.reportOpenFailure,
     onSurfaceChanged: surface.onSurfaceChanged,
     discardCreatedPage,
+    reopenPage,
     ensureGuest,
     panelShown: panelFold.panelShown,
     replacementPage: (sessionId: string) => primaryPages.replacement(sessionId),

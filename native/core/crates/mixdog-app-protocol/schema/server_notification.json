@@ -1221,6 +1221,13 @@
           ],
           "description": "A group room log's view as it stands once this row has landed: the row and the room's activity are one revision, so a client folds both before it tells anyone (the view is never sent separately from the row it landed with).\n\nAbsent: the view is unchanged. `null`: the room shows no activity now (the clear travels with its row)."
         },
+        "texts": {
+          "description": "On the first `item/completed` of a stored record: the streamed texts the record took that it tells no row of ([`TranscriptUnit::texts`]).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "threadId": {
           "type": "string"
         },
@@ -4037,6 +4044,74 @@
         }
       ]
     },
+    "SectionPatch": {
+      "description": "The change of a section whose value is a list of objects, told as its rows. It applies to the value of revision `base` alone: a client that holds another one takes nothing of it and attaches the feed again for the whole value.",
+      "properties": {
+        "base": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "order": {
+          "description": "The new list, each row as its index in the base list, `null` for a new one. Absent: the base list's rows in their order.",
+          "items": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "rows": {
+          "description": "The rows that changed, and every new one.",
+          "items": {
+            "$ref": "#/definitions/SectionRowPatch"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "base",
+        "rows"
+      ],
+      "type": "object"
+    },
+    "SectionRowPatch": {
+      "description": "One row of a [`SectionPatch`].",
+      "properties": {
+        "at": {
+          "description": "Its index in the new list.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "set": {
+          "additionalProperties": true,
+          "description": "The members that changed, each whole; a new row's every member.",
+          "type": "object"
+        },
+        "unset": {
+          "description": "The members the row no longer has.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "at",
+        "set"
+      ],
+      "type": "object"
+    },
     "SectionStub": {
       "description": "Value above `INLINE_MAX` is replaced by a stub; the client pages the detail with the section's list method.",
       "properties": {
@@ -4057,13 +4132,24 @@
       "type": "object"
     },
     "SectionUpdate": {
-      "description": "Params of every section notification: `{\"section\", \"key\", \"revision\", \"value\"}` or `{…, \"removed\": true}` or `{…, \"stub\": {count, stub:true}}`. Exactly one of `value`, `removed`, `stub`. The client keeps `(section,key)` iff `revision` is greater than the stored one.",
+      "description": "Params of every section notification: `{\"section\", \"key\", \"revision\", \"value\"}` or `{…, \"removed\": true}` or `{…, \"stub\": {count, stub:true}}` or `{…, \"patch\": {base, …}}`. Exactly one of `value`, `removed`, `stub`, `patch`. The client keeps `(section,key)` iff `revision` is greater than the stored one.",
       "properties": {
         "key": {
           "type": [
             "string",
             "null"
           ]
+        },
+        "patch": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SectionPatch"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Only to a connection that announced `sectionPatches` at initialize, and never in a snapshot."
         },
         "removed": {
           "type": [
@@ -7088,6 +7174,13 @@
         "position": {
           "description": "The occurrence: opaque, of one lineage of this thread, the one position its record has, and a `thread/items/list` cursor in either direction.",
           "type": "string"
+        },
+        "texts": {
+          "description": "The streamed texts the record took that `items` shows no row of, by the item ids they streamed under (`item/started`, `item/agentMessage/delta`): a blank one, or any of a message whose stored text its streamed parts no longer cut (a redacted one is a single row, under the first part's id). With the ids of `items` these are every text the record took: a client lets go of those and of no other. Absent when there is none.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         }
       },
       "required": [

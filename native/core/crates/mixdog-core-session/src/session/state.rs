@@ -26,6 +26,7 @@ use mixdog_protocol::ToolApprovalResult;
 use mixdog_store::schema::blob::Slot;
 use mixdog_store::schema::record::ApprovalPhase;
 use mixdog_store::schema::record::Header;
+use mixdog_store::schema::record::HeaderChange;
 use mixdog_store::schema::record::ItemRecord;
 use mixdog_store::schema::record::MetaRecord;
 use mixdog_store::schema::record::ModelSwitchRecord;
@@ -40,6 +41,7 @@ use super::prompt_history;
 use super::seams::Shown;
 use super::seams::merge_update;
 use super::seams::updates;
+use super::transcript::transcript_rows::texts_unshown;
 
 /// One display item already wrapped for shared retention across states and positioned units.
 #[derive(Clone, Debug, PartialEq)]
@@ -106,6 +108,7 @@ impl Display {
     }
 }
 
+#[derive(Clone)]
 pub(crate) enum DisplayShownIter<'a> {
     Owned(std::slice::Iter<'a, Shown>),
     Shared(std::slice::Iter<'a, SharedShown>),
@@ -142,6 +145,8 @@ pub(crate) enum Change {
     ItemStarted {
         turn: TurnId,
         item: ThreadItem,
+        /// [`LiveItem::name`].
+        name: Option<ItemId>,
     },
     /// An `item/agentMessage/delta` (not persisted).
     Delta {
@@ -150,6 +155,9 @@ pub(crate) enum Change {
     },
     /// An in-progress item that ends with no row (a cut attempt's blank text): it leaves the live items.
     LiveEnded(ItemId),
+    /// The attempt that streamed the calls of these live cards was cut: the cards stand, and are no call's. The client field
+    /// `ext.callId` names the call each was told with.
+    CallsCut(Vec<ItemId>),
     /// The session part of the prompt history, recomputed over the remaining lineage after a
     /// history mutation. `publish: false` (rewind) keeps the published list: today's rewind
     /// only drops the restored prompt from it (`replaceItems(.., {preserveSpill})`), and the
@@ -205,6 +213,9 @@ pub(crate) struct WindowItem {
 pub(crate) struct LiveItem {
     pub turn: TurnId,
     pub item: ThreadItem,
+    /// The id the run gives a call's card: not the item's own where the call took a card a cut attempt left. None once the attempt
+    /// that streamed the call is cut, and for an item that is no call.
+    pub name: Option<ItemId>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -249,6 +260,8 @@ pub(crate) struct SessionState {
     /// The newest acked user row that shows no row (a kickoff): its iid and ordinal, so its turn's own rewind finds it.
     pub hidden_prompt: Option<(String, u64)>,
     pub live: Vec<LiveItem>,
+    /// The streamed texts of the running turns that a stored record took and shows no row of ([`texts_unshown`]).
+    pub taken_texts: Vec<ItemId>,
     pub sections: ThreadState,
     pub view_items: usize,
     /// Prompt history (`prompt_history`): session part, persisted part, published list.
@@ -333,6 +346,18 @@ fn completion_receipt_of(record: &Record) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// Whether folding `change` can move the header ([`SessionState::apply`]).
+pub(super) fn moves_header(change: &Change) -> bool {
+    let Change::Record { record, .. } = change else { return false };
+    matches!(**record, Record::Session(_) | Record::Meta(_) | Record::WorkStop(_)) || completion_receipt_of(record).is_some()
+}
+
+fn holds_change(header: &Header, change: &HeaderChange) -> bool {
+    change.patch.is_empty()
+        && change.set.iter().all(|(key, value)| header.get(key) == Some(value))
+        && !change.unset.iter().any(|key| header.contains_key(key) && !change.set.contains_key(key))
 }
 /// Today's `toolApprovalResult` for a resolution.
 pub(crate) fn approval_result(aid: &str, resolution: &ApprovalResolution) -> ToolApprovalResult {
@@ -665,9 +690,13 @@ impl SessionState {
                 }
             }
             Change::Section(section) => self.apply_section(section.clone()),
-            Change::ItemStarted { turn, item } => {
-                self.live.retain(|live| live.item.id() != item.id());
-                self.live.push(LiveItem { turn: turn.clone(), item: item.clone() });
+            Change::ItemStarted { turn, item, name } => {
+                // An item told again stays where it stands, as every client keeps it.
+                let told = LiveItem { turn: turn.clone(), item: item.clone(), name: name.clone() };
+                match self.live.iter_mut().find(|live| live.item.id() == item.id()) {
+                    Some(live) => *live = told,
+                    None => self.live.push(told),
+                }
             }
             Change::Delta { item, text } => match self.live.iter_mut().find(|live| live.item.id() == item).map(|live| &mut live.item) {
                 Some(ThreadItem::AgentMessage { text: MaybeBlob::Inline(body), .. }) => body.push_str(text),
@@ -679,6 +708,16 @@ impl SessionState {
                 _ => {}
             },
             Change::LiveEnded(item) => self.live.retain(|live| live.item.id() != item),
+            Change::CallsCut(cards) => {
+                for live in self.live.iter_mut().filter(|live| cards.contains(live.item.id())) {
+                    live.name = None;
+                    if let ThreadItem::ToolCall { run, meta, .. } = &mut live.item
+                        && let Some(call) = run.call_id.take()
+                    {
+                        meta.ext.insert("callId".into(), Value::String(call));
+                    }
+                }
+            }
             Change::PromptSession { session, publish } => {
                 self.prompt_session = session.clone();
                 self.remerge_prompts(*publish);
@@ -704,7 +743,7 @@ impl SessionState {
                 self.trim_window();
             }
             Change::Settled { item, .. } => {
-                if !self.window.iter().any(|row| row.item.id() == item.id()) {
+                if !self.holds_text(item.id()) {
                     self.apply(&Change::Shown { item: item.clone(), before: None }, ordinal);
                 }
             }
@@ -714,6 +753,11 @@ impl SessionState {
                 }
             }
         }
+    }
+
+    /// The streamed text `id` has its row in view, or is a record's that shows none of it.
+    pub fn holds_text(&self, id: &ItemId) -> bool {
+        self.taken_texts.contains(id) || self.window.iter().any(|row| row.item.id() == id)
     }
 
     /// Applies an update to the item in view with its id (`merge_update`).
@@ -761,7 +805,7 @@ impl SessionState {
                 self.sections.title = title_of(&self.header);
                 self.sections.pending_undo = super::undo::public_pending_undo(&self.header);
             }
-            Record::Meta(meta) => self.apply_meta(meta),
+            Record::Meta(meta) => self.apply_meta(meta, None),
             Record::Item(item) => self.apply_item(item, display, ordinal),
             Record::Amend(_) => {
                 for shown in display.iter_shown() {
@@ -820,7 +864,20 @@ impl SessionState {
         }
     }
 
-    fn apply_meta(&mut self, meta: &MetaRecord) {
+    /// [`Self::apply`] of a `meta` record of which `folded`, when there is one, is the header it leaves: that one is held
+    /// in place of a copy of this state's own.
+    pub(super) fn apply_folded(&mut self, change: &Change, ordinal: Option<u64>, folded: Option<Arc<Header>>) {
+        if folded.is_some()
+            && let Change::Record { record, .. } = change
+            && let Record::Meta(meta) = &**record
+        {
+            self.apply_meta(meta, folded);
+        } else {
+            self.apply(change, ordinal);
+        }
+    }
+
+    fn apply_meta(&mut self, meta: &MetaRecord, folded: Option<Arc<Header>>) {
         let Slot::Inline(change) = &meta.change else { return };
         let hop = change.set.contains_key("routeFallbackIndex") && change.set.contains_key("routeFallbackFailures");
         let pick_held =
@@ -880,14 +937,21 @@ impl SessionState {
                 context.auto_compact_token_limit = None;
             }
         }
-        let header = Arc::make_mut(&mut self.header);
-        for key in &change.unset {
-            header.shift_remove(key);
+        match folded {
+            Some(header) => self.header = header,
+            // A change the header holds already copies nothing of it.
+            None if holds_change(&self.header, change) => {}
+            None => {
+                let header = Arc::make_mut(&mut self.header);
+                for key in &change.unset {
+                    header.shift_remove(key);
+                }
+                for (key, value) in &change.set {
+                    header.insert(key.clone(), value.clone());
+                }
+                mixdog_store::header_patch::apply_patches(header, &change.patch);
+            }
         }
-        for (key, value) in &change.set {
-            header.insert(key.clone(), value.clone());
-        }
-        mixdog_store::header_patch::apply_patches(header, &change.patch);
         self.sections.title = title_of(&self.header);
         if change.set.contains_key(super::undo::PENDING_UNDO_KEY) || change.unset.iter().any(|k| k == super::undo::PENDING_UNDO_KEY) {
             self.sections.pending_undo = super::undo::public_pending_undo(&self.header);
@@ -951,6 +1015,13 @@ impl SessionState {
                 ShownRef::Update(update) => self.merge(update),
             }
         }
+        for text in texts_unshown(item, display.iter_shown().filter_map(ShownRef::into_item)) {
+            self.live.retain(|live| *live.item.id() != text);
+            self.window.retain(|row| row.ordinal.is_some() || *row.item.id() != text);
+            if item.turn.as_ref().is_some_and(|turn| self.runs.contains_key(turn.as_str())) {
+                self.taken_texts.push(text);
+            }
+        }
     }
 
     fn apply_run(&mut self, run: &RunRecord) {
@@ -974,6 +1045,7 @@ impl SessionState {
             RunPhase::Completed | RunPhase::Failed | RunPhase::Interrupted => {
                 self.runs.remove(run.rid.as_str());
                 self.turn_ends.remove(run.rid.as_str());
+                self.taken_texts.clear();
                 self.live.retain(|live| live.turn.as_str() != run.rid.as_str());
                 self.sections.runtime = self.sections.runtime.take().map(|held| ThreadRuntime {
                     toasts: held.toasts,

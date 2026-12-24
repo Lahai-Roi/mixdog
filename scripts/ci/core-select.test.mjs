@@ -3,12 +3,24 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, realpathSy
 import { tmpdir } from 'node:os';
 import { join, dirname, relative } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 import { parse } from 'yaml';
 
-import { gateRunners, SYSTEMS, selectCore, TESTS_PER_LEG, WINDOWS_DEV_STORE } from './core-select.mjs';
+import {
+  devTestSources,
+  gateRunners,
+  readWorkspace,
+  SYSTEMS,
+  STORE_BUILDS,
+  selectCore,
+  TESTS_PER_LEG,
+  WINDOWS_DEV_STORE,
+} from './core-select.mjs';
+import { INPUT_READERS, TEST_PROGRAMS } from './core-inputs.mjs';
 import { devStoreProblem } from './dev-store.mjs';
 
+const REPOSITORY = fileURLToPath(new URL('../..', import.meta.url));
 const root = realpathSync(mkdtempSync(join(tmpdir(), 'core-select-')));
 test.after(() => {
   assert.equal(realpathSync(dirname(root)), realpathSync(tmpdir()));
@@ -68,8 +80,8 @@ test('a changed leaf crate selects only itself', () => {
   assert.deepEqual(packages(select(['native/core/crates/gamma/src/lib.rs'])), ['gamma']);
 });
 
-test('test changes propagate because a tests path is not exclusive ownership proof', () => {
-  assert.deepEqual(packages(select(['native/core/crates/alpha/tests/it.rs'])), ['alpha', 'beta', 'gamma']);
+test("a change to a crate's own test target tests that crate alone: no dependent compiles it", () => {
+  assert.deepEqual(packages(select(['native/core/crates/alpha/tests/it.rs'])), ['alpha']);
   assert.deepEqual(packages(select(['native/core/crates/delta/src/fixtures_tests.rs'])), ['delta']);
 });
 
@@ -86,7 +98,7 @@ test('shared fixtures and product inputs select all even when a literal reader i
     assert.equal(select([path]).core_scope, 'all');
 });
 
-test('a fixture or product file no crate names selects the whole workspace, never nothing', () => {
+test('a core input selects the whole workspace, never nothing, while a listed reader of it is no crate of the workspace', () => {
   for (const path of [
     `native/core/${'fixtures'}/orphan/x.json`,
     'src/unread/file.mjs',
@@ -101,6 +113,32 @@ test('a fixture or product file no crate names selects the whole workspace, neve
     assert.equal(result.core_filter, 'all()');
     assert.equal(result.core_packages, '');
   }
+});
+
+test('an input with listed readers selects those crates, and the dependents of a crate whose build reads it', () => {
+  const listed = [...new Set(INPUT_READERS.flatMap((entry) => [...(entry.product ?? []), ...(entry.tests ?? [])]))];
+  const graph = {
+    packages: [
+      ...listed.map((name) => crate(name)),
+      crate('above-services', ['mixdog-services']),
+      crate('above-relay', ['mixdog-relay']),
+    ],
+  };
+  for (const name of [...listed, 'above-services', 'above-relay']) file(`native/core/crates/${name}/src/lib.rs`, '');
+  const pick = (changed) => select(changed, { metadata: graph });
+  assert.deepEqual(packages(pick(['apps/relay/deploy/coturn/turnserver.conf'])), ['mixdog-relay']);
+  assert.deepEqual(packages(pick(['packages/protocol/src/index.ts'])), [
+    'mixdog-app-protocol',
+    'mixdog-cli',
+    'mixdog-entry',
+    'mixdog-office',
+    'mixdog-tui',
+  ]);
+  const manifest = packages(pick(['src/runtime/memory/data/runtime-manifest.json']));
+  assert.ok(manifest.includes('mixdog-services') && manifest.includes('above-services'), manifest.join(' '));
+  assert.ok(!packages(pick(['src/runtime/shared/config.mjs'])).includes('mixdog-services'));
+  // an input no entry names, beside one that is listed, still selects every crate
+  assert.equal(pick(['packages/protocol/src/index.ts', 'package-lock.json']).core_scope, 'all');
 });
 
 test("the build's own inputs and the gate itself reach every crate", () => {
@@ -201,9 +239,10 @@ test("a stored program's key moves with the inputs its build compiles, and with 
     });
     const meta = {
       packages: [
-        member('mixdog-cli', [['alpha'], ['codegen', 'build'], ['probe', 'dev']]),
+        member('mixdog-cli', [['alpha'], ['mixdog-mcp'], ['codegen', 'build'], ['probe', 'dev']]),
         member('mixdog-relay'),
         member('alpha'),
+        member('mixdog-mcp'),
         member('codegen'),
         member('probe'),
         member('named'),
@@ -234,6 +273,22 @@ test("a stored program's key moves with the inputs its build compiles, and with 
     write('native/mixdog-tool/src/lib.rs', 'mod inner;\n');
     write('native/mixdog-tool/src/inner.rs', '');
     write('native/core/crates/alpha/src/exec/tests.rs', '#[test] fn local() {}');
+    // a support module its crate's tests alone compile (#[cfg(test)]), and one the product compiles
+    write('native/core/crates/alpha/src/lib.rs', 'mod voice;\n');
+    write(
+      'native/core/crates/alpha/src/voice/mod.rs',
+      '#[cfg(test)]\nmod whisper_test_support;\nmod plain_test_support;\n'
+    );
+    write('native/core/crates/alpha/src/voice/whisper_test_support.rs', '');
+    write('native/core/crates/alpha/src/voice/plain_test_support.rs', '');
+    // an OUT_DIR include resolves to the crate root, so included() matches every file of mixdog-mcp
+    write(
+      'native/core/crates/mixdog-mcp/src/lib.rs',
+      'include!(concat!(env!("OUT_DIR"), "/google_client.rs"));\n#[cfg(test)]\nmod client_test_support;\n'
+    );
+    write('native/core/crates/mixdog-mcp/src/client_test_support.rs', '');
+    write('native/core/crates/mixdog-mcp/tests/it/main.rs', 'mod flow;\n');
+    write('native/core/crates/mixdog-mcp/tests/it/flow.rs', '#[test] fn flow() {}');
     const files = [
       'native/core/Cargo.toml',
       'native/core/crates/mixdog-cli/Cargo.toml',
@@ -244,6 +299,12 @@ test("a stored program's key moves with the inputs its build compiles, and with 
       ...meta.packages.map((crate) => `native/core/crates/${crate.name}/src/lib.rs`),
       'native/core/crates/alpha/tests/it.rs',
       'native/core/crates/alpha/src/exec/tests.rs',
+      'native/core/crates/alpha/src/voice/mod.rs',
+      'native/core/crates/alpha/src/voice/whisper_test_support.rs',
+      'native/core/crates/alpha/src/voice/plain_test_support.rs',
+      'native/core/crates/mixdog-mcp/src/client_test_support.rs',
+      'native/core/crates/mixdog-mcp/tests/it/main.rs',
+      'native/core/crates/mixdog-mcp/tests/it/flow.rs',
       'native/core/Cargo.lock',
       'src/runtime/manifest.json',
       'src/runtime/unread.json',
@@ -255,12 +316,37 @@ test("a stored program's key moves with the inputs its build compiles, and with 
     const keys = (changed) => selectCore({ root: where, changed: [], metadata: meta, stage: stage(changed) });
     const base = keys();
     assert.notEqual(base.store_key_mixdogd, base.store_key_mixdogd_dev);
-    for (const path of ['native/core/crates/alpha/tests/it.rs', 'native/core/crates/alpha/src/exec/tests.rs']) {
+    for (const path of [
+      'native/core/crates/alpha/tests/it.rs',
+      'native/core/crates/alpha/src/exec/tests.rs',
+      'native/core/crates/alpha/src/voice/whisper_test_support.rs',
+      'native/core/crates/mixdog-mcp/tests/it/main.rs',
+      'native/core/crates/mixdog-mcp/tests/it/flow.rs',
+    ]) {
       const edited = keys(path);
       assert.equal(edited.store_key_mixdogd_dev, base.store_key_mixdogd_dev, `dev controls rebuild for ${path}`);
       assert.equal(edited.store_key_mixdogd_nonshipping, base.store_key_mixdogd_nonshipping);
-      assert.notEqual(edited.store_key_mixdogd, base.store_key_mixdogd, 'the shipping key still covers every file');
+      assert.equal(edited.store_key_mixdogd, base.store_key_mixdogd, 'the shipping key leaves test sources out too');
     }
+    const plain = keys('native/core/crates/alpha/src/voice/plain_test_support.rs');
+    assert.notEqual(
+      plain.store_key_mixdogd,
+      base.store_key_mixdogd,
+      'a test-named module outside #[cfg(test)] is product'
+    );
+    assert.notEqual(plain.store_key_mixdogd_dev, base.store_key_mixdogd_dev);
+    // a #[cfg(test)] module of a crate whose include!() may read any of its files is not proved test-only
+    const reached = keys('native/core/crates/mixdog-mcp/src/client_test_support.rs');
+    assert.notEqual(reached.store_key_mixdogd_dev, base.store_key_mixdogd_dev);
+    // and a build that compiles the left-out module is not kept under the key
+    const depInfo = (file) => () =>
+      `mixdogd: ${['mixdog-cli/src/main.rs', file].map((path) => join(where, 'native/core/crates', path)).join(' ')}`;
+    const left = devTestSources({ root: where, metadata: meta });
+    assert.match(
+      devStoreProblem(where, ['mixdogd'], depInfo('alpha/src/voice/whisper_test_support.rs'), left),
+      /reads native\/core\/crates\/alpha\/src\/voice\/whisper_test_support\.rs/
+    );
+    assert.equal(devStoreProblem(where, ['mixdogd'], depInfo('alpha/src/voice/plain_test_support.rs'), left), null);
     const production = keys('native/core/crates/alpha/src/lib.rs');
     assert.notEqual(production.store_key_mixdogd_dev, base.store_key_mixdogd_dev);
     assert.notEqual(production.store_key_mixdogd_nonshipping, base.store_key_mixdogd_nonshipping);
@@ -292,6 +378,27 @@ test("a stored program's key moves with the inputs its build compiles, and with 
     );
     assert.equal(keys('native/core/crates/alpha/src/lib.rs').store_key_relay, base.store_key_relay);
     assert.equal(select([]).store_key_mixdogd, undefined, 'no key without the tracked files');
+    // the build spec is in the key: a build given another profile or features is another program
+    for (const [field, value] of [
+      ['profile', 'release-lto'],
+      ['features', ['extra']],
+      ['wrapper', 'sccache'],
+    ]) {
+      const kept = STORE_BUILDS.mixdogd[field];
+      STORE_BUILDS.mixdogd[field] = value;
+      try {
+        const changed = keys();
+        assert.notEqual(changed.store_key_mixdogd, base.store_key_mixdogd, field);
+        assert.equal(changed.store_key_relay, base.store_key_relay, field);
+      } finally {
+        STORE_BUILDS.mixdogd[field] = kept;
+      }
+    }
+    assert.notEqual(
+      base.store_key_mixdogd_nonshipping,
+      base.store_key_mixdogd,
+      'the dev profile is not the release one'
+    );
   } finally {
     rmSync(where, { recursive: true, force: true });
   }
@@ -300,13 +407,26 @@ test("a stored program's key moves with the inputs its build compiles, and with 
 test('a dev key may omit test edits only when every cached program excludes those sources', () => {
   const rule = (...files) =>
     `program: ${files.map((file) => join(root, 'native/core/crates', file).replaceAll(' ', '\\ ')).join(' ')}`;
+  const devTestSource = devTestSources({ root, metadata });
   const check = (extra) =>
-    devStoreProblem(root, ['mixdogd', 'mixdog'], (name) =>
-      name === 'mixdogd' ? rule('mixdog-cli/src/main.rs') : rule('mixdog-entry/src/main.rs', extra)
+    devStoreProblem(
+      root,
+      ['mixdogd', 'mixdog'],
+      (name) => (name === 'mixdogd' ? rule('mixdog-cli/src/main.rs') : rule('mixdog-entry/src/main.rs', extra)),
+      devTestSource
     );
   assert.equal(check('mixdog-core-session/src/session/tests.rs'), null);
+  // session::tests' submodules are linked too (run 50692425438 refused to save over approvals.rs): their contents stay keyed
+  const linked = 'mixdog-core-session/src/session/tests/approvals.rs';
+  assert.equal(check(linked), null);
+  assert.equal(devTestSource(`native/core/crates/${linked}`), false);
+  assert.equal(devTestSource('native/core/crates/alpha/tests/it.rs'), true);
+  assert.equal(devTestSource('native/core/crates/unowned/tests/it.rs'), false, 'a file no crate owns stays keyed');
   assert.match(check('alpha/src/exec/tests.rs'), /mixdog reads native\/core\/crates\/alpha\/src\/exec\/tests\.rs/);
-  assert.match(devStoreProblem(root, ['mixdogd'], () => ''), /missing main source/);
+  assert.match(
+    devStoreProblem(root, ['mixdogd'], () => '', devTestSource),
+    /missing main source/
+  );
 });
 
 test('a push does not queue on busy Mac build runners; a release keeps the warm machines', () => {
@@ -355,10 +475,11 @@ test('the full gate (a call, a manual full run) selects every crate on the three
   ]);
   assert.deepEqual(buildRunners(['mixdog-pc2']), ['ubuntu-22.04', 'macos-15', 'windows-2022']);
   assert.deepEqual(buildRunners(['mixdog-pc-linux']), ['mixdog-pc-linux', 'macos-15', 'windows-2022']);
-  // macOS gate jobs split across mixdog-m4-build (core-tests), mixdog-m4-build2 (lint, side),
-  // and mixdog-m4-gate (core-real on non-release runs, kept free on release calls for signing/packaging)
-  const macRunners = (ownMachines) => {
-    const run = select([], { all: true, ownMachines });
+  // macOS gate jobs split across mixdog-m4-build (core-tests), mixdog-m4-build2 (side and lint),
+  // and mixdog-m4-gate (core-real on non-release runs, kept free on release calls for signing/packaging);
+  // lint never takes mixdog-m4-gate while core-real (macos) of the run is there
+  const macRunners = (ownMachines, extra = {}) => {
+    const run = select([], { all: true, ownMachines, ...extra });
     const of = (matrix) => JSON.parse(run[matrix]).include.find((entry) => entry.os === 'macos').runner;
     return [run.macos_build, run.macos_side, of('lint_matrix'), of('core_real_matrix')];
   };
@@ -416,7 +537,7 @@ test('the full gate (a call, a manual full run) selects every crate on the three
     JSON.parse(result.core_real_matrix).include.map((entry) => `${entry.os}:${entry.target}`),
     ['linux:x86_64-unknown-linux-gnu', 'macos:aarch64-apple-darwin', 'windows:x86_64-pc-windows-msvc']
   );
-  // A manual shipping build has a persistent Linux target separate from the test archive.
+  // core-real (linux) stays hosted; Linux lint takes mixdog-pc-linux2 unless a release call or core-tests (windows) needs that PC.
   const realAndLint = (ownMachines, opts = {}) => {
     const run = select([], { all: true, ownMachines, ...opts });
     const of = (matrix, os) => JSON.parse(run[matrix]).include.find((entry) => entry.os === os).runner;
@@ -425,10 +546,13 @@ test('the full gate (a call, a manual full run) selects every crate on the three
   assert.deepEqual(realAndLint([]), ['ubuntu-22.04', 'ubuntu-22.04', 'windows-2022']);
   assert.deepEqual(realAndLint(['mixdog-pc-linux']), ['ubuntu-22.04', 'ubuntu-22.04', 'windows-2022']);
   assert.deepEqual(realAndLint(['mixdog-pc-linux2', 'mixdog-pc2']), ['ubuntu-22.04', 'mixdog-pc-linux2', 'mixdog-pc2']);
-  const manual = { shippingDispatch: true };
-  assert.deepEqual(realAndLint(['mixdog-pc-linux'], manual), ['ubuntu-22.04', 'ubuntu-22.04', 'windows-2022']);
-  assert.deepEqual(realAndLint(['mixdog-pc-linux2', 'mixdog-pc2'], manual), ['mixdog-pc-linux2', 'ubuntu-22.04', 'mixdog-pc2']);
-  assert.deepEqual(realAndLint(['mixdog-pc-linux2'], { ...manual, release: true, gate: 'release' }), [
+  // while core-tests (windows) builds on mixdog-pc, the PC that hosts mixdog-pc-linux2, Linux lint runs hosted
+  assert.deepEqual(realAndLint(['mixdog-pc', 'mixdog-pc-linux2', 'mixdog-pc2']), [
+    'ubuntu-22.04',
+    'ubuntu-22.04',
+    'mixdog-pc2',
+  ]);
+  assert.deepEqual(realAndLint(['mixdog-pc-linux2'], { release: true, gate: 'release' }), [
     'ubuntu-22.04',
     'ubuntu-22.04',
     'windows-2022',
@@ -440,11 +564,15 @@ test('the full gate (a call, a manual full run) selects every crate on the three
   ]);
   // A push/PR Linux-only change also routes core-lint (linux) to mixdog-pc-linux2 when online
   assert.deepEqual(
-    JSON.parse(select(['native/core/crates/delta/src/lib.rs'], { ownMachines: ['mixdog-pc-linux', 'mixdog-pc-linux2'] }).lint_matrix).include,
+    JSON.parse(
+      select(['native/core/crates/delta/src/lib.rs'], { ownMachines: ['mixdog-pc-linux', 'mixdog-pc-linux2'] })
+        .lint_matrix
+    ).include,
     [{ os: 'linux', runner: 'mixdog-pc-linux2' }]
   );
   assert.deepEqual(
-    JSON.parse(select(['native/core/crates/delta/src/lib.rs'], { ownMachines: ['mixdog-pc-linux'] }).lint_matrix).include,
+    JSON.parse(select(['native/core/crates/delta/src/lib.rs'], { ownMachines: ['mixdog-pc-linux'] }).lint_matrix)
+      .include,
     [{ os: 'linux', runner: 'ubuntu-22.04' }]
   );
   const releaseLinuxOwn = select([], {
@@ -453,7 +581,15 @@ test('the full gate (a call, a manual full run) selects every crate on the three
     gate: 'release',
     mixdogdDev: true,
     mixdogdWindows: true,
-    ownMachines: ['mixdog-pc', 'mixdog-pc2', 'mixdog-pc-linux', 'mixdog-pc-linux2', 'mixdog-m4-build', 'mixdog-m4-build2', 'mixdog-m4-gate'],
+    ownMachines: [
+      'mixdog-pc',
+      'mixdog-pc2',
+      'mixdog-pc-linux',
+      'mixdog-pc-linux2',
+      'mixdog-m4-build',
+      'mixdog-m4-build2',
+      'mixdog-m4-gate',
+    ],
   });
   assert.deepEqual(JSON.parse(releaseLinuxOwn.build_matrix_linux).include, [
     { os: 'linux', runner: 'mixdog-pc-linux' },
@@ -532,7 +668,7 @@ test('the full gate (a call, a manual full run) selects every crate on the three
     assert.equal(nonReleaseCall.macos_side, 'mixdog-m4-build2', gateName);
     assert.equal(
       JSON.parse(nonReleaseCall.lint_matrix).include.find((entry) => entry.os === 'linux').runner,
-      'mixdog-pc-linux2',
+      'ubuntu-22.04',
       gateName
     );
     assert.equal(
@@ -647,7 +783,10 @@ test('a package-only archive gets the selected crate’s own test features on th
   const result = select(['native/core/crates/delta/tests/it.rs'], { metadata });
   assert.equal(result.core_archive_args, '-p delta');
   assert.equal(result.core_features, 'delta/probe,delta/test-support');
-  assert.equal(select(['native/core/crates/mixdog-relay/src/lib.rs'], { metadata }).core_features, 'mixdog-relay/test-support');
+  assert.equal(
+    select(['native/core/crates/mixdog-relay/src/lib.rs'], { metadata }).core_features,
+    'mixdog-relay/test-support'
+  );
 });
 
 // macOS and Windows have no legs: one job builds and tests on each.
@@ -767,13 +906,56 @@ test('an archive with the entry tests selects core-entry and the Linux dev daemo
 
 test('a crate that includes another crate test module is selected without a Cargo dependency', () => {
   file('native/core/crates/delta/src/shared.rs', '#[path = "../../alpha/tests/it.rs"] mod shared;');
-  assert.deepEqual(packages(select(['native/core/crates/alpha/tests/it.rs'])), ['alpha', 'beta', 'delta', 'gamma']);
-  assert.deepEqual(packages(select(['native/core/crates/alpha/tests/deleted.rs'])), [
-    'alpha',
-    'beta',
-    'delta',
-    'gamma',
+  assert.deepEqual(packages(select(['native/core/crates/alpha/tests/it.rs'])), ['alpha', 'delta']);
+  assert.deepEqual(packages(select(['native/core/crates/alpha/tests/deleted.rs'])), ['alpha', 'delta']);
+});
+
+test("a test module's change tests its crate and its readers; a product change still reaches every dependent", () => {
+  // kern <- kuser (normal); kread names kern's test file only in its #[cfg(test)] module; kprod names it in product code,
+  // and kabove depends on kprod; kern's product #[path]-includes one file of its tests folder.
+  const graph = { packages: [crate('kern'), crate('kuser', ['kern']), crate('kread'), crate('kreadtop', ['kread'])] };
+  const withProduct = { packages: [...graph.packages, crate('kprod'), crate('kabove', ['kprod'])] };
+  file(
+    'native/core/crates/kern/src/lib.rs',
+    'pub fn f() {}\nmod run;\n#[path = "run/tests/linked.rs"]\nmod linked;\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { let s = "}"; }\n}\n'
+  );
+  // run.rs declares its tests folder under #[cfg(test)], the folder its case: proved test-only; its feature module is not
+  file(
+    'native/core/crates/kern/src/run.rs',
+    '#[cfg(test)]\nmod tests;\n#[cfg(any(test, feature = "x"))]\nmod feature_tests;\n// mod commented_tests;\n'
+  );
+  file('native/core/crates/kern/src/run/tests.rs', 'mod case;\n');
+  file('native/core/crates/kern/src/run/tests/case.rs', tests(1));
+  file('native/core/crates/kern/src/run/tests/linked.rs', '');
+  file('native/core/crates/kern/src/run/feature_tests.rs', tests(1));
+  file('native/core/crates/kern/src/run/commented_tests.rs', tests(1));
+  file('native/core/crates/kern/src/run/undeclared_tests.rs', tests(1));
+  for (const name of ['kuser', 'kreadtop', 'kabove']) file(`native/core/crates/${name}/src/lib.rs`, '');
+  file(
+    'native/core/crates/kread/src/lib.rs',
+    'pub fn r() {}\n#[cfg(test)]\nmod tests {\n    const DIR: &str = "native/core/crates/kern/src/run/tests/case.rs";\n}\n'
+  );
+  file(
+    'native/core/crates/kprod/src/lib.rs',
+    'pub const P: &str = "native/core/crates/kern/src/run/tests/other.rs";\n'
+  );
+  const pick = (path) => select([path], { metadata: graph });
+  assert.deepEqual(packages(pick('native/core/crates/kern/src/run/tests/case.rs')), ['kern', 'kread']);
+  // a product reader of the test file still carries it to its dependents
+  assert.deepEqual(packages(select(['native/core/crates/kern/src/run/tests/case.rs'], { metadata: withProduct })), [
+    'kabove',
+    'kern',
+    'kprod',
+    'kread',
   ]);
+  // a test-named module not proved test-only (feature-gated, declared only in a comment, not declared) is product
+  for (const name of ['feature_tests', 'commented_tests', 'undeclared_tests'])
+    assert.deepEqual(packages(pick(`native/core/crates/kern/src/run/${name}.rs`)), ['kern', 'kread', 'kuser'], name);
+  // a test file the crate's product includes is product
+  const linked = pick('native/core/crates/kern/src/run/tests/linked.rs');
+  assert.deepEqual(packages(linked), ['kern', 'kread', 'kuser']);
+  // the reader in kread's #[cfg(test)] module is no product reader: kreadtop is never selected
+  assert.deepEqual(packages(pick('native/core/crates/kern/src/lib.rs')), ['kern', 'kread', 'kuser']);
 });
 
 test('a dev dependency, a test-only reader and a prose mention do not carry a change to further crates', () => {
@@ -803,6 +985,22 @@ test('a dev dependency, a test-only reader and a prose mention do not carry a ch
     'user',
     'walker',
   ]);
+});
+
+test('a selection whose tests start a program of another package takes that package too, whatever selected them', () => {
+  const real = readWorkspace({ root: REPOSITORY });
+  const chosen = (path) => packages(selectCore({ root: REPOSITORY, changed: [path] }));
+  for (const [source, { packages: needed }] of Object.entries(TEST_PROGRAMS)) {
+    const owner = real.find((entry) => source.startsWith(`${entry.dir}/`));
+    const selected = chosen(source);
+    assert.ok(selected.includes(owner.name), source);
+    for (const name of needed) assert.ok(selected.includes(name), `${source}: ${name} in ${selected.join(' ')}`);
+  }
+  // an input that selects the terminal UI's tests alone, no crate mixdogd is built from
+  for (const input of ['packages/protocol/src/index.ts', 'packages/protocol-client/src/rows.ts', 'bin/mixdog.mjs']) {
+    const selected = chosen(input);
+    assert.ok(selected.includes('mixdog-tui') && selected.includes('mixdog-cli'), `${input}: ${selected.join(' ')}`);
+  }
 });
 
 test('gated target features and the real worker binary travel with the archive', () => {

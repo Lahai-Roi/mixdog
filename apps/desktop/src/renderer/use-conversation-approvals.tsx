@@ -1,9 +1,11 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { isAgentHomeSessionId } from '../shared/core-src/runtime/agent/orchestrator/session/agent-home.mjs';
+import { BROWSER_SECRET_SELF_DECISION } from '../shared/contract-browser';
 import { isOtherDevice } from '../shared/session-devices';
 import type { ToolApprovalDecision } from '../shared/contract';
 import {
   ApprovalCard,
+  approvalCardModel,
   approvalRecordLabel,
   publishHeldSettlements,
   releaseApprovalCardState,
@@ -13,14 +15,15 @@ import { BrowserApprovalCard, useBrowserApprovals } from './BrowserApprovalHost'
 import { QuestionCard } from './QuestionCard';
 import { AskUserRecord, formatLocalAskUserResult } from './ask-user-record';
 import { useAgentChatSession } from './agent-chat-mode';
-import { approvalQuestions, buildAnswers, type QuestionDraft } from './question-card-logic';
+import { approvalQuestions, buildAnswers, type QuestionDraft, questionDraftAnswered } from './question-card-logic';
 import type { ComposerIslandFlash } from './ComposerIsland';
-import type { Snapshot, TranscriptItem } from './desktop-types';
-import { CarriedFacts, carriedFold } from './list-carry';
+import type { ConversationView } from './desktop-snapshot-store';
+import type { TranscriptItem } from './desktop-types';
 import { t } from './i18n';
 import { approvalInstanceKey } from './renderer-logic.mjs';
 import { RETIRED_APPROVAL_MS, type RetiredApproval, useRetiredApproval } from './use-retired-approval';
 import { useRelayedQuestion } from './use-relayed-question';
+import { useUnsentInput } from './use-unsent-input';
 import { useViewerDevice } from './use-viewer-device';
 
 /** A refusal the core did not confirm as a decision: the card clears its resolving state and can be answered again. */
@@ -29,31 +32,16 @@ export const UNCONFIRMED = 'unconfirmed';
 type AnsweredElsewhere = { id: string; device: string };
 
 const NO_ITEMS: readonly TranscriptItem[] = [];
-/** Whether a transcript's prompts name more than one device: each device's first prompt is noted with its place, so a
- *  list carried on is read from the rows it did not keep. */
-export const usesMultipleDevices = carriedFold<TranscriptItem, CarriedFacts<string, number>, boolean>({
-  make: () => new CarriedFacts(),
-  rewind: (devices, from) => devices.rewind(from),
-  read(devices, items, from) {
-    for (let index = from; index < items.length; index += 1) {
-      const item = items[index];
-      if (item?.kind !== 'user' || typeof item.device !== 'string' || !item.device) continue;
-      if (!devices.has(item.device)) devices.set(index, item.device, index);
-    }
-  },
-  result: (devices) => devices.size > 1,
-});
 
-/** Tool approvals for the session this pane renders: the pending card, the
- *  approvals this device answered itself, and whether the conversation was
- *  used from several devices (only then is a device named). */
+/** Tool approvals for the session this pane renders: the pending card and the
+ *  approvals this device answered itself. */
 type LocalDecidedApproval = RetiredApproval & { sessionId: string; resultBefore: string };
 
 /** The approval this device answered, kept once it left the dock (device ''
  *  names this PC) so the island can say what was decided. It belongs to the
  *  session it was answered in: another chat never shows it. `resultBefore` is
  *  the server's resolved approval at the time of the answer. */
-function useLocalDecidedApproval(snapshot: Snapshot, decidedSessionId: string) {
+function useLocalDecidedApproval(snapshot: ConversationView, decidedSessionId: string) {
   const [localDecided, setLocalDecided] = useState<LocalDecidedApproval | null>(null);
   const resolved = snapshot.toolApprovalResult;
   const resolvedId = String(resolved?.id ?? '');
@@ -80,7 +68,7 @@ function useLocalDecidedApproval(snapshot: Snapshot, decidedSessionId: string) {
 }
 
 export function useConversationApprovals(
-  snapshot: Snapshot,
+  snapshot: ConversationView,
   routeSessionIdRef: RefObject<string>,
   /** `docked`: this view renders the composer dock (a read-only view does
    *  not, so it claims no browser approval and those only mark the session). */
@@ -91,8 +79,12 @@ export function useConversationApprovals(
   const pendingApprovalId = String(snapshot.toolApproval?.id ?? '');
   const resolvedApprovalId = String(snapshot.toolApprovalResult?.id ?? '');
   const shownResultId = String(snapshot.shownApprovalResult?.id ?? '');
+  // The tool call whose sign-in secret was answered here by opening its page: the takeover that call goes on as opens it
+  // once. A turn stopped before that sends none, and a later sign-in is another call's.
+  const pageAskedFor = useRef('');
   if (decidedLocally.current.sessionId !== decidedSessionId) {
     decidedLocally.current = { sessionId: decidedSessionId, ids: new Set() };
+    pageAskedFor.current = '';
   } else if (decidedLocally.current.ids.size > 0) {
     const relevant = new Set([pendingApprovalId, resolvedApprovalId, shownResultId]);
     for (const id of decidedLocally.current.ids) if (!relevant.has(id)) decidedLocally.current.ids.delete(id);
@@ -116,7 +108,6 @@ export function useConversationApprovals(
     }
   }, [refusedElsewhere, decidedSessionId, pendingApprovalId]);
   const answeredElsewhere = refusedElsewhere?.sessionId === decidedSessionId ? refusedElsewhere : null;
-  const multiDevice = useMemo(() => usesMultipleDevices(snapshot.items ?? NO_ITEMS), [snapshot.items]);
   const viewerDevice = useViewerDevice();
   // Agent mode (agent-chat-mode.ts) narrows both cards to the bubble column together.
   const agentMode = useAgentChatSession(decidedSessionId);
@@ -139,8 +130,9 @@ export function useConversationApprovals(
   // Sending a message while a question waits closes the question first.
   let dismissQuestion: (() => Promise<unknown>) | null = null;
   let answerQuestion: ((reply: string) => Promise<unknown>) | null = null;
-  // The pending question card's current drafts, kept by the card.
+  // The pending question card's current drafts, kept by the card and outliving it while its row is out of the list.
   const questionDrafts = useRef<QuestionDraft[]>([]);
+  useUnsentInput(() => questionDrafts.current.some(questionDraftAnswered));
   // A question that ended is no card of this hook's: the session projection shows its call answered (protocol-client
   // `QuestionBook`) from its end until its record lands.
   const pendingApproval = snapshot.toolApproval;
@@ -157,13 +149,29 @@ export function useConversationApprovals(
   const [answeredHere, setAnsweredHere] = useState<{ id: string; decision: ToolApprovalDecision } | null>(null);
   const held = answeredHere?.id === pendingApprovalId ? answeredHere : null;
   if (answeredHere && !held) setAnsweredHere(null);
+  const askingSession = String(pendingApproval?.sessionId || decidedSessionId);
+  const askingCall = pendingApproval?.toolCallId ? `${askingSession}\n${pendingApproval.toolCallId}` : '';
+  if (pendingApproval && pageAskedFor.current !== askingCall) pageAskedFor.current = '';
+  const claimPageOpen = useCallback(() => {
+    if (!askingCall || pageAskedFor.current !== askingCall) return false;
+    pageAskedFor.current = '';
+    return true;
+  }, [askingCall]);
   if (pendingApproval && pendingApprovalId !== answeredElsewhere?.id) {
     const resolveDecision = async (decision: ToolApprovalDecision) => {
       const host = window.mixdogDesktop;
       const sessionId = routeSessionIdRef.current;
       const approvalId = pendingApprovalId;
       if (!sessionId) return false;
-      const accepted = await host.resolveToolApprovalForSession(sessionId, approvalId, decision);
+      const handsOver = pendingApproval.kind === 'secret' && decision.reason === BROWSER_SECRET_SELF_DECISION.reason;
+      // Before the answer travels: the takeover can arrive ahead of its reply.
+      if (handsOver) pageAskedFor.current = askingCall;
+      let accepted: boolean | undefined;
+      try {
+        accepted = await host.resolveToolApprovalForSession(sessionId, approvalId, decision);
+      } finally {
+        if (handsOver && accepted !== true) pageAskedFor.current = '';
+      }
       // Only while this pane still shows the session it was answered in.
       const sameSession = decidedLocally.current.sessionId === decidedSessionId;
       if (accepted === true && sameSession) decidedLocally.current.ids.add(approvalId);
@@ -171,7 +179,8 @@ export function useConversationApprovals(
         releaseApprovalCardState(approvalId);
         // An acceptance that lands after the pane moved on to another approval holds nothing: it would replace that one's hold.
         if (draftsApprovalId.current === approvalId) setAnsweredHere({ id: approvalId, decision });
-        if (sameSession && pendingApproval.kind !== 'question') {
+        // A sign-in taken over goes on as the next card: nothing was denied.
+        if (sameSession && pendingApproval.kind !== 'question' && !handsOver) {
           setLocalDecided({
             sessionId: decidedSessionId,
             approval: pendingApproval,
@@ -258,6 +267,7 @@ export function useConversationApprovals(
           agentMode={agentMode}
           queue={waiting > 1 || forOther ? `1/${waiting}` : undefined}
           hostSessionId={decidedSessionId}
+          claimPageOpen={claimPageOpen}
         />
       );
     }
@@ -288,7 +298,6 @@ export function useConversationApprovals(
     wrapSubmit,
     retiredApproval,
     answeredElsewhere,
-    multiDevice,
     viewerDevice,
   };
 }
@@ -296,6 +305,22 @@ export function useConversationApprovals(
 function retiredOutcomeIcon(outcome: { expired?: boolean; approved?: boolean }) {
   if (outcome.expired) return 'clock';
   return outcome.approved ? 'check' : 'close-small';
+}
+
+/** What the island says an approval came to; '' when it says nothing. */
+function retiredOutcomeText({ approval, outcome }: RetiredApproval): string {
+  if (outcome.expired) return t('Expired');
+  const { device } = outcome;
+  if (approvalCardModel(approval).signIn) {
+    // A sign-in's secret refused on another device may go on there as a takeover of its page.
+    if (device && approval.kind === 'secret' && !outcome.approved) return '';
+    if (device)
+      return outcome.approved ? t('Done on {{device}}', { device }) : t('Cancelled on {{device}}', { device });
+    return outcome.approved ? t('Done') : t('Cancelled');
+  }
+  if (device)
+    return outcome.approved ? t('Allowed from {{device}}', { device }) : t('Denied from {{device}}', { device });
+  return outcome.approved ? t('Allowed') : t('Denied');
 }
 
 /** The island's one-shot notice: an approval settled on another device wins
@@ -311,17 +336,8 @@ export function conversationIslandFlash(
     (!retiredApproval.outcome.device || isOtherDevice(retiredApproval.outcome.device, viewerDevice))
   ) {
     const { approval, outcome } = retiredApproval;
-    const named = Boolean(outcome.device);
-    let result: string;
-    if (outcome.expired) {
-      result = t('Expired');
-    } else if (named) {
-      result = outcome.approved
-        ? t('Allowed from {{device}}', { device: outcome.device })
-        : t('Denied from {{device}}', { device: outcome.device });
-    } else {
-      result = outcome.approved ? t('Allowed') : t('Denied');
-    }
+    const result = retiredOutcomeText(retiredApproval);
+    if (!result) return null;
     return {
       key: `retired:${approvalInstanceKey(approval.id)}`,
       text: `${approvalRecordLabel(approval)} · ${result}`,

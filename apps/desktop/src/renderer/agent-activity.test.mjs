@@ -19,7 +19,7 @@ import { goalCompletedTimeLabel, goalElapsedLabel, goalTimeLabel, SessionGoalIsl
 import { CompletionStatus, ContextUsageIndicator } from './transcript-status.tsx';
 import { PaneContextIndicator } from './app-snapshot-views.tsx';
 import { defaultSessionLaneStore } from './session-lane-store.ts';
-import { desktopHeaderSnapshotsEqual } from './desktop-snapshot-store.ts';
+import { contextSlice, goalSlice } from './desktop-snapshot-store.ts';
 import { shellJobsStatusEqual } from '../shared/shell-jobs-status.ts';
 import { AGENT_GROUP_EXPANSION_EVENT, AgentGroupsMenu } from './agent-group-visibility.tsx';
 import i18n from './i18n.ts';
@@ -76,7 +76,7 @@ test('a running row whose start stamp is ahead of the clock reads 0s and never w
   assert.equal(agentElapsedText('idle', { turnStartedAt: clock + 500, startedAt: 0 }, clock), 'Idle');
 });
 
-test('a running row formats its initial sub-second clock in the active UI locale and keeps its spawn origin across same-task updates', async () => {
+test('a running row formats its initial sub-second clock in the active UI locale and keeps its spawn origin across same-task updates', async (t) => {
   const { default: i18next } = await import('./i18n.ts');
   const { uiTimeUnit } = await import('./ui-format.ts');
   const clock = Date.UTC(2026, 9, 18, 12, 0, 0);
@@ -95,6 +95,7 @@ test('a running row formats its initial sub-second clock in the active UI locale
     await i18next.changeLanguage(previous);
   }
 
+  t.mock.timers.enable({ apis: ['Date'], now: clock });
   const dom = installDom();
   let push;
   const spawnAt = Date.now() - 3_200;
@@ -262,7 +263,8 @@ test('the Agents row switches to data-state=waiting on a pool push and back to r
   }
 });
 
-test('a Lead row never shows an old origin through running → waiting → woken running and a reconnect resync', async () => {
+test('a Lead row never shows an old origin through running → waiting → woken running and a reconnect resync', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const dom = installDom();
   let push;
   const created = Date.now() - 154_000_000;
@@ -497,7 +499,7 @@ test('the live context indicator retains its authoritative reading across incomp
   }
 });
 
-test('header snapshot equality ignores unrelated stats but tracks visible context values', () => {
+test('the context gauge ignores unrelated stats but tracks visible context values', () => {
   const base = {
     sessionId: 'header-session',
     stats: {
@@ -508,33 +510,29 @@ test('header snapshot equality ignores unrelated stats but tracks visible contex
     },
   };
   assert.equal(
-    desktopHeaderSnapshotsEqual(base, {
+    contextSlice.equal(base, {
       ...base,
       stats: { ...base.stats, inputTokens: 200 },
     }),
     true
   );
   assert.equal(
-    desktopHeaderSnapshotsEqual(base, {
+    contextSlice.equal(base, {
       ...base,
       stats: { ...base.stats, currentEstimatedContextTokens: 61 },
     }),
     false
   );
   assert.equal(
-    desktopHeaderSnapshotsEqual(base, {
+    contextSlice.equal(base, {
       ...base,
       stats: { ...base.stats, costUsd: 0.5 },
     }),
     false
   );
-  assert.equal(
-    desktopHeaderSnapshotsEqual(base, {
-      ...base,
-      goal: { id: 'goal-1', status: 'active', objective: 'Finish it' },
-    }),
-    false
-  );
+  const withGoal = { ...base, goal: { id: 'goal-1', status: 'active', objective: 'Finish it' } };
+  assert.equal(contextSlice.equal(base, withGoal), true);
+  assert.equal(goalSlice.equal(base, withGoal), false);
 });
 
 const todoFrom = (tasks) => {

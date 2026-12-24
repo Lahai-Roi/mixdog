@@ -1,66 +1,44 @@
-import { type ReactNode, type RefObject, useCallback, useLayoutEffect, useMemo, useRef } from 'react';
+import { type CSSProperties, type ReactNode, type RefObject, useCallback, useLayoutEffect, useRef } from 'react';
 import { useReducedMotion } from './avatar-motion';
 import { SLOT_HEIGHT, SLOT_MOTION } from './composer-island-layout';
 import { useSurfaceActive } from './surface-activity';
 
-export interface EasedHeightControl {
-  /** Releases the held height across typing / IME composition until a non-typed edit, snap, or blur re-holds. */
-  follow: () => void;
-  /** Releases for a single immediate change (e.g. sent-draft clear) and re-holds once observed or after two frames. */
-  snap: () => void;
-  /** Re-locks the box at the body's measured height; `sync: true` reads the live border-box before locking. */
-  hold: (options?: { sync?: boolean }) => void;
-}
+/** A box let go to its own height, rounded as the hold rounds it. An engine without calc-size() drops it: auto. */
+const OWN_HEIGHT = 'calc-size(auto, round(size, 1px))';
+/** What an eased box mounts with (useEasedHeight's `body`'s parent). */
+export const EASED_BOX_STYLE: CSSProperties = { height: OWN_HEIGHT };
 
 /** Eases the height of `body`'s parent to `body`'s own border-box height on the island slot's motion, so the dock it
  *  sits in changes height continuously and the transcript's tail rides it. `scope` (session switch) and `snapKey`
  *  (submit/promotion) take the body's height at once; reduced motion or an inactive surface leaves the box to its
- *  content. `follow` releases the held height across keystrokes/IME steps without toggling inline styles per keystroke;
- *  `snap` releases once for an immediate clear and re-holds; `hold` re-locks before non-typed edits or blur. */
+ *  content. The returned `follow` lets the next change land with the body's own layout (a keystroke: the caret's line
+ *  never waits on a motion); `laidOut`: the change is already the body's, and one that keeps its height is left alone. */
 export function useEasedHeight(
   body: RefObject<HTMLElement | null>,
   scope: string,
   snapKey?: string | number
-): EasedHeightControl {
+): (laidOut?: boolean) => void {
   const active = useSurfaceActive();
   const reduced = useReducedMotion();
-  const control = useRef<EasedHeightControl>({ follow: () => {}, snap: () => {}, hold: () => {} });
+  const follow = useRef<(laidOut?: boolean) => void>(() => {});
   // biome-ignore lint/correctness/useExhaustiveDependencies: scope (session switch) and snapKey (submit/promotion) discard the previous measured height without remounting the body
   useLayoutEffect(() => {
+    if (!active) return;
     const content = body.current;
     const box = content?.parentElement;
-    if (
-      !active ||
-      reduced ||
-      !content ||
-      !box ||
-      typeof ResizeObserver !== 'function' ||
-      typeof box.animate !== 'function'
-    )
+    if (!content || !box) return;
+    const drop = () => {
+      box.style.removeProperty(SLOT_HEIGHT);
+      box.style.removeProperty('height');
+    };
+    if (reduced || typeof ResizeObserver !== 'function' || typeof box.animate !== 'function') {
+      drop();
       return;
+    }
     let { width, height } = content.getBoundingClientRect();
     let motion: Animation | undefined;
-    let released = false;
-    let snapping = false;
-    let snapFrame = 0;
-    let syncFrame = 0;
-    const clearSnap = () => {
-      if (snapFrame) window.cancelAnimationFrame(snapFrame);
-      snapFrame = 0;
-      snapping = false;
-    };
-    const clearSync = () => {
-      if (syncFrame) window.cancelAnimationFrame(syncFrame);
-      syncFrame = 0;
-    };
-    const syncRect = () => {
-      const rect = content.getBoundingClientRect();
-      if (!rect.width && !rect.height) return false;
-      const changed = rect.width !== width || rect.height !== height;
-      width = rect.width;
-      height = rect.height;
-      return changed;
-    };
+    let following = 0;
+    let live = true;
     const stop = () => {
       if (motion) {
         motion.onfinish = null;
@@ -69,126 +47,84 @@ export function useEasedHeight(
       motion = undefined;
       box.removeAttribute('data-motion');
     };
-    // Hold the exact measured resting height so scaled fractional line-heights never jump when released/re-held;
-    // intermediate WAAPI animation frames still round to whole pixels while `motion` runs.
+    // The inset observer must never see the new natural height before the first frame of the transition. Whole pixels,
+    // at rest and in motion alike, so the dock top lands on one and the end-pinned tail stays on its 24px.
     const hold = () => {
-      clearSnap();
-      released = false;
-      if (!width && !height) return;
-      box.style.setProperty(SLOT_HEIGHT, `${height}px`);
-      box.style.height = `var(${SLOT_HEIGHT})`;
+      if (following) window.cancelAnimationFrame(following);
+      following = 0;
+      box.style.height = `round(var(${SLOT_HEIGHT}), 1px)`;
     };
-    const reconcile = (nextWidth: number, nextHeight: number) => {
-      if (nextHeight === height && nextWidth === width) return;
+    const release = () => {
+      box.style.removeProperty('height');
+      box.style.height = OWN_HEIGHT;
+    };
+    // Mounted hidden (under a docked card), it holds nothing: the observer holds it once it shows.
+    if (width || height) {
+      box.style.setProperty(SLOT_HEIGHT, `${height}px`);
+      // Let go, it already stands at the height the hold gives it. The hold waits for the commit to end: written here,
+      // the next box of the dock would lay the page out again to read its own.
+      if (box.style.height) {
+        queueMicrotask(() => {
+          if (live && !following) hold();
+        });
+      } else hold();
+    } else drop();
+    // Released before the change is laid out, so the dock and the transcript's inset take it in that same layout; held
+    // again once it has been (by the observer, or two frames on when the height did not change), so a keystroke that
+    // keeps the line count moves nothing (#679).
+    follow.current = (laidOut) => {
+      // Read before anything else dirties the page: this layout is the frame's own, not one more.
+      if (laidOut && !motion && Math.abs(content.getBoundingClientRect().height - height) < 0.5) return;
+      stop();
+      if (following) window.cancelAnimationFrame(following);
+      release();
+      following = window.requestAnimationFrame(() => {
+        following = window.requestAnimationFrame(hold);
+      });
+    };
+    const observer = new ResizeObserver(([entry]) => {
+      const border = entry.borderBoxSize?.[0];
+      const next = border ? { width: border.inlineSize, height: border.blockSize } : entry.contentRect;
+      if (next.height === height && next.width === width) return;
       const from = motion ? box.getBoundingClientRect().height : height;
-      const resize = nextWidth !== width;
-      const snapped = snapping;
-      width = nextWidth;
-      height = nextHeight;
-      if (motion) stop();
+      const resize = next.width !== width;
+      const followed = following !== 0;
+      width = next.width;
+      height = next.height;
+      stop();
       // Hidden (a docked card takes the composer's place): no height is held for it, so it shows again at its own in
       // the layout that shows it, where the island and the dock measure it.
       if (!width && !height) {
-        clearSnap();
-        clearSync();
-        released = false;
+        if (following) window.cancelAnimationFrame(following);
+        following = 0;
         box.style.removeProperty('height');
         return;
       }
       box.style.setProperty(SLOT_HEIGHT, `${height}px`);
-      if (released) return;
-      if (snapped) {
-        hold();
-        return;
-      }
-      box.style.height = `var(${SLOT_HEIGHT})`;
+      if (followed || !box.style.height) hold();
       if (
+        followed ||
         resize ||
         Math.abs(from - height) < 1 ||
         box.closest('[data-transcript-entering="true"], [data-preparing]')
       ) {
         return;
       }
-      box.style.height = `round(var(${SLOT_HEIGHT}), 1px)`;
       box.setAttribute('data-motion', '');
       motion = box.animate([{ [SLOT_HEIGHT]: `${from}px` }, { [SLOT_HEIGHT]: `${height}px` }], SLOT_MOTION);
-      motion.onfinish = () => {
-        stop();
-        if (!released && !snapping && (width || height)) box.style.height = `var(${SLOT_HEIGHT})`;
-      };
-    };
-    // Mounted hidden (under a docked card), it holds nothing: the observer holds it once it shows.
-    if (width || height) hold();
-    // Released once for typing / IME and kept released until a non-typed edit, snap, or blur re-holds,
-    // avoiding per-keystroke height removal + 2-frame re-lock style churn.
-    const follow = () => {
-      if (motion) stop();
-      clearSnap();
-      clearSync();
-      if (released) return;
-      released = true;
-      box.style.removeProperty('height');
-    };
-    // One-shot release for programmatic clears (e.g. mouse-click or deferred send after blur): lands immediately
-    // without easing, then re-holds once the observer delivers the new height (or after two frames if unchanged).
-    const snap = () => {
-      if (motion) stop();
-      clearSnap();
-      clearSync();
-      released = false;
-      snapping = true;
-      box.style.removeProperty('height');
-      snapFrame = window.requestAnimationFrame(() => {
-        snapFrame = window.requestAnimationFrame(() => {
-          snapFrame = 0;
-          if (!snapping) return;
-          syncRect();
-          hold();
-        });
-      });
-    };
-    control.current = {
-      follow,
-      snap,
-      hold: (options) => {
-        if (!released && !snapping) return;
-        clearSync();
-        const syncedDifferent = options?.sync ? syncRect() : false;
-        hold();
-        // If a synchronous live read diverged from the last ResizeObserver size and a same-frame edit
-        // (e.g. undo) reverts back to that observed size, ResizeObserver will not fire; verify once on the next frame.
-        if (syncedDifferent) {
-          syncFrame = window.requestAnimationFrame(() => {
-            syncFrame = 0;
-            if (released || snapping) return;
-            const rect = content.getBoundingClientRect();
-            if (!rect.width && !rect.height) return;
-            reconcile(rect.width, rect.height);
-          });
-        }
-      },
-    };
-    const observer = new ResizeObserver(([entry]) => {
-      clearSync();
-      const border = entry.borderBoxSize?.[0];
-      const next = border ? { width: border.inlineSize, height: border.blockSize } : entry.contentRect;
-      reconcile(next.width, next.height);
+      motion.onfinish = stop;
     });
     observer.observe(content, { box: 'border-box' });
     return () => {
-      control.current = { follow: () => {}, snap: () => {}, hold: () => {} };
-      clearSnap();
-      clearSync();
+      live = false;
+      follow.current = () => {};
+      if (following) window.cancelAnimationFrame(following);
       observer.disconnect();
       stop();
-      box.style.removeProperty(SLOT_HEIGHT);
-      box.style.removeProperty('height');
+      release();
     };
   }, [body, scope, snapKey, active, reduced]);
-  const follow = useCallback(() => control.current.follow(), []);
-  const snap = useCallback(() => control.current.snap(), []);
-  const hold = useCallback((options?: { sync?: boolean }) => control.current.hold(options), []);
-  return useMemo(() => ({ follow, snap, hold }), [follow, snap, hold]);
+  return useCallback((laidOut?: boolean) => follow.current(laidOut), []);
 }
 
 export function ComposerTray({
@@ -204,7 +140,7 @@ export function ComposerTray({
   const body = useRef<HTMLDivElement>(null);
   useEasedHeight(body, scope, snapKey);
   return (
-    <div className="composer-tray">
+    <div className="composer-tray" style={EASED_BOX_STYLE}>
       <div ref={body} className="composer-tray-body">
         {children}
       </div>
