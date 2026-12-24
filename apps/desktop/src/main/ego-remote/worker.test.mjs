@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process';
 import http from 'node:http';
 import { test } from 'node:test';
 
+import { FOCUS_COMMANDS } from '../browser/remote-field.ts';
 import { egoBrowserBinaryPath } from './binary.ts';
 import { startEgoWorkerBridge } from './worker-bridge.ts';
 import { buildEgoWorkerScript, EGO_WORKER_CDP_METHODS } from './worker-script.ts';
@@ -100,6 +101,16 @@ test('the worker refuses a request with an Origin, a foreign Host or no token, a
     assert.deepEqual((await cdp('T1', 'Page.reload')).body, { result: { echoed: 'Page.reload', session: 'S1' } });
     assert.equal((await cdp('T1', 'Runtime.evaluate')).status, 403);
     assert.equal((await cdp('Tother', 'Page.reload')).status, 404);
+    // The focused field's read: its own scripts run, word for word, and no other.
+    for (const [method, runs] of Object.entries(FOCUS_COMMANDS)) {
+      const read = (params, targetId = 'T1') => rpc(auth, { op: 'cdp', targetId, method, params });
+      assert.equal((await read(runs ? { [runs.param]: runs.script } : {})).status, 200, method);
+      assert.equal((await read(runs ? { [runs.param]: runs.script } : {}, 'Tother')).status, 404, method);
+      if (!runs) continue;
+      for (const params of [{}, null, { [runs.param]: 'document.cookie' }, { [runs.param]: `${runs.script};1` }]) {
+        assert.equal((await read(params)).status, 403, method);
+      }
+    }
     for (const method of EGO_WORKER_CDP_METHODS) assert.ok(!/^(Runtime|Network|Storage|Browser)\./u.test(method));
 
     // A tab that has left the space after it was attached loses its session: no command reaches it any more.

@@ -195,15 +195,18 @@ export function createDesktopHost(options: DesktopHostOptions) {
     : () => {};
   // A display added, removed or rescaled is told to the core (host/screen/displaysChanged).
   // Electron's `screen` exists only once the app is ready, and the host role is built before that.
-  let stopDisplayReports = () => {};
-  let displayReportsOff = false;
-  void import('electron')
-    .then((electron) => electron.app?.whenReady?.())
-    .then(() => {
-      if (!displayReportsOff && typeof screen?.on === 'function')
-        stopDisplayReports = reportScreenDisplayChanges(connection, screen);
-    })
-    .catch(() => {});
+  let stopDisplayReports: (() => void) | null = null;
+  let displayReportsOn = false;
+  const startDisplayReports = (): void => {
+    displayReportsOn = true;
+    void import('electron')
+      .then((electron) => electron.app?.whenReady?.())
+      .then(() => {
+        if (displayReportsOn && !stopDisplayReports && typeof screen?.on === 'function')
+          stopDisplayReports = reportScreenDisplayChanges(connection, screen);
+      })
+      .catch(() => {});
+  };
   const humanOnly = registerHumanOnlyHolds(connection);
   const closeNotifications = registerNotificationHost(connection, options.notifications);
   // host/state/set is a request, host/window/closed a notification.
@@ -219,9 +222,10 @@ export function createDesktopHost(options: DesktopHostOptions) {
   const reports = createHostReports(connection, options.updater, options.onUpdaterInstallFailed);
   let claimed = false;
   connection.onClose(() => {
-    displayReportsOff = true;
+    displayReportsOn = false;
     closeScreenIndicators();
-    stopDisplayReports();
+    stopDisplayReports?.();
+    stopDisplayReports = null;
     void ego?.stop().catch(() => undefined);
     if (!claimed) return;
     claimed = false;
@@ -253,6 +257,7 @@ export function createDesktopHost(options: DesktopHostOptions) {
       claimed = true;
       commands.start();
       tabs.start();
+      startDisplayReports();
       reports.resend();
       // Every live stream's `host/browser/page` is sent again on each claim (a stream alive across a core restart).
       pageReport.resend();

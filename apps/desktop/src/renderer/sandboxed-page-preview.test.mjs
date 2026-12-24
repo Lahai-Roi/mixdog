@@ -265,6 +265,47 @@ test('a page whose rest is on its way is continued with it, or written again whe
   assert.equal(closed.parts().length, 1);
 });
 
+test('a page written again whose frame does not answer ends in the scriptless page, never hidden', async () => {
+  const start = '<html><body><p>one</p><p>';
+  const moved = '<html><body>moved<p>one</p></body></html>';
+  for (const [whole, shows] of [
+    [undefined, /moved/],
+    [async () => '<p>whole</p>', /whole/],
+  ]) {
+    const { frame, fromFrame } = talkingFrame();
+    let shown = 0;
+    let fellBack = 0;
+    let asked = 0;
+    const rest = async () => {
+      asked += 1;
+      return moved;
+    };
+    const unload = loadSandboxedPage(
+      frame,
+      start,
+      () => (shown += 1),
+      whole,
+      rest,
+      () => (fellBack += 1)
+    );
+    mock.timers.enable({ apis: ['setTimeout'] });
+    say(frame.contentWindow, 'mixdog-preview-ready');
+    say(frame.contentWindow, 'mixdog-preview-started');
+    for (let i = 0; i < 5; i += 1) await Promise.resolve();
+    assert.equal(frame.style.visibility, 'hidden');
+    assert.equal(frame.replaced.length, 1);
+    frame.fireLoad(); // the error page in place of /preview-frame
+    mock.timers.tick(3100);
+    mock.timers.reset();
+    await turn();
+    assert.match(frame.srcdoc, shows);
+    frame.fireLoad();
+    assert.deepEqual([frame.style.visibility, shown, fellBack, asked], ['', 1, 1, 1]);
+    await fromFrame('mixdog-preview-ready');
+    unload();
+  }
+});
+
 test('closing the full-window viewer lets its page go, whose stopped rest is no failure to tell', async () => {
   let closed = 0;
   let stop;

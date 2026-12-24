@@ -14,6 +14,8 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use super::directory::SessionDirectory;
 use mixdog_app_protocol::boundary::validate::normalize;
@@ -30,6 +32,8 @@ use mixdog_rt::DurabilityIo;
 use mixdog_rt::TaskClass;
 use mixdog_statefile::new_task_receipt::Phase;
 use mixdog_statefile::new_task_receipt::Receipt;
+use mixdog_store::schema::record::Header;
+use mixdog_store::schema::record::HeaderChange;
 use serde_json::Value;
 use sha2::Digest;
 use sha2::Sha256;
@@ -240,10 +244,33 @@ fn refused_by_shutdown(step: Step, enters: bool) -> bool {
     }
 }
 
-fn stored_by_node(step: Step, enters: bool) -> bool {
+/// Whether the user renamed the session itself: a name its draft gave is dated at the session's creation.
+pub(super) fn renamed_by_user(header: &Header) -> bool {
+    let named_at = header.get("titleUpdatedAt");
+    header.get("titleSource").and_then(Value::as_str) == Some("user") && (named_at.is_none() || named_at != header.get("createdAt"))
+}
+
+/// The change that gives a session the name `title` its draft was resent under: none once the user renamed the session itself, or
+/// where that name stands.
+fn draft_name_change(header: &Header, title: String) -> HeaderChange {
+    let mut change = HeaderChange::default();
+    let named = header.get("titleSource").and_then(Value::as_str) == Some("user") && header.get("title").and_then(Value::as_str) == Some(title.as_str());
+    if let Some(created) = header.get("createdAt").and_then(Value::as_i64)
+        && header.get("closed") != Some(&Value::Bool(true))
+        && !named
+        && !renamed_by_user(header)
+    {
+        super::actor::user_titled_keys(&mut change.set, title, created);
+    }
+    change
+}
+
+/// Whether the attempt's empty session stays. One that failed entering its worktree stays only for a retry its receipt still
+/// leads to; a `reset` receipt names another address, and the session would be left in the list, one per retry.
+fn keeps_session(step: Step, enters: bool, reset: bool) -> bool {
     match step {
         Step::Sending => true,
-        Step::Entering => enters,
+        Step::Entering => enters && !reset,
         Step::Creating | Step::Configuring | Step::Committing => false,
     }
 }
@@ -272,7 +299,8 @@ pub fn starts_new_task(params: &Value) -> bool {
 
 /// The id of a new-task request and the content it is signed over (`submitNewTask`): `id` is the client's submission id, else a
 /// random one; the input is `{ prompt, options: { ...options, id, submittedAt: undefined }, draft }` with a worktree choice signed as
-/// `{}` (acknowledging a large repository resends the same submission). `params` is the request as it arrived, `started` the
+/// `{}` (acknowledging a large repository resends the same submission) and the draft's name not signed (a renamed draft resends it
+/// too; [`SessionDirectory::take_draft_name`]). `params` is the request as it arrived, `started` the
 /// same request after [`normalised`]: the host signed the prompt and the draft that `requiredPromptContent` and
 /// `requiredNewTaskDraft` returned (trimmed, cut, cleaned), and the options as the client sent them.
 pub fn signed_request(params: &Value, started: &ThreadStartParams) -> (String, Value) {
@@ -288,10 +316,11 @@ pub fn signed_request(params: &Value, started: &ThreadStartParams) -> (String, V
     options.insert("id".into(), Value::String(id.clone()));
     options.shift_remove("submittedAt");
     let mut draft = started.draft.as_ref().and_then(|draft| serde_json::to_value(draft).ok()).unwrap_or_else(|| Value::Object(Default::default()));
-    if let Some(draft) = draft.as_object_mut()
-        && draft.get("worktree").is_some_and(super::live_end::truthy)
-    {
-        draft.insert("worktree".into(), Value::Object(Default::default()));
+    if let Some(draft) = draft.as_object_mut() {
+        draft.shift_remove("title");
+        if draft.get("worktree").is_some_and(super::live_end::truthy) {
+            draft.insert("worktree".into(), Value::Object(Default::default()));
+        }
     }
     let prompt = started.initial_input.as_ref().and_then(|input| serde_json::to_value(&input.prompt).ok()).unwrap_or(Value::Null);
     (id, serde_json::json!({ "prompt": prompt, "options": options, "draft": draft }))
@@ -344,6 +373,13 @@ mod normalised_request_tests {
         assert_eq!(signed["draft"], json!({ "projectPath": "/p", "workflowId": "w" }));
         assert_eq!(signed["prompt"], json!([{ "type": "file", "mimeType": "application/pdf", "data": "AAAA", "filename": "n".repeat(160) }]));
         assert_eq!(signed["options"], json!({ "id": "sub-1" }));
+    }
+
+    #[test]
+    fn the_draft_name_is_not_signed() {
+        let (raw, params) = start(json!({ "title": "Release plan", "workflowId": "w" }), json!("hi"));
+        let (_, signed) = signed_request(&raw, &normalised(params));
+        assert_eq!(signed["draft"], json!({ "workflowId": "w" }));
     }
 
     #[test]
@@ -659,6 +695,7 @@ impl SessionDirectory {
         let params = normalised(params);
         let (submission, input) = signed_request(&req.params, &params);
         let ctx = req.ctx.clone();
+        let name = params.draft.as_ref().and_then(|draft| draft.title.clone());
         // The attempt runs without its caller (Node's promise does): a connection that ends while it runs, which loses the reply,
         // must not cancel it, or a retry that joins it would get the cancellation instead of the task.
         let mut req = req;
@@ -668,11 +705,36 @@ impl SessionDirectory {
             receipts.run(&submission.clone(), &input, move |request| async move { directory.new_task(&request, &req, params, &submission).await }).await?;
         // Every caller of the request, the first or one that joined, takes its own subscription on the thread.
         let handle = self.open_handle(&started.thread, &ctx).await?;
-        let mut result = serde_json::json!({ "thread": started.summary });
+        let summary = if self.take_draft_name(&handle, name.as_deref()).await {
+            serde_json::to_value(&*handle.cell.view.load_full().summary).unwrap_or(Value::Null)
+        } else {
+            started.summary
+        };
+        let mut result = serde_json::json!({ "thread": summary });
         if let Some(turn) = started.turn {
             result["turn"] = turn;
         }
         Ok(Reply::Subscribe(self.subscribed(&handle, result)))
+    }
+
+    /// The name a resent draft was given since the attempt that made its session, applied as a rename ([`draft_name_change`]);
+    /// whether it was.
+    async fn take_draft_name(&self, handle: &super::handle::SessionHandle, name: Option<&str>) -> bool {
+        let Some(title) = name.and_then(|raw| super::actor::user_title(raw).ok()) else { return false };
+        let applied = Arc::new(AtomicBool::new(false));
+        let applies = applied.clone();
+        let update = Box::new(move |header: &Header| {
+            let change = draft_name_change(header, title);
+            applies.store(!change.set.is_empty(), Ordering::SeqCst);
+            change
+        });
+        match self.update_header(&handle.id, update).await {
+            Ok(()) => applied.load(Ordering::SeqCst),
+            Err(error) => {
+                tracing::warn!("session {}: the draft's new name was not stored: {error}", handle.id.as_str());
+                false
+            }
+        }
     }
 
     /// `createNewTask`: the phases of one attempt. `unsent` holds until the first prompt may have been sent: an attempt that fails
@@ -703,25 +765,21 @@ impl SessionDirectory {
         };
         let step = step.get();
         let Some(started) = started else {
-            if first && refused_by_shutdown(step, enters) {
-                let _ = request.reset().await;
-            }
-            self.discard_unstored(&id, step, enters).await;
+            let reset = first && refused_by_shutdown(step, enters) && request.reset().await.is_ok();
+            self.discard_unkept(&id, step, enters, reset).await;
             return Err(failed("session", "The new task request ended with the shutdown."));
         };
         if let Err(error) = &started {
-            if first && !matches!(step, Step::Sending) {
-                let _ = request.reset().await;
-            }
-            self.discard_unstored(&id, step, enters).await;
+            let reset = first && !matches!(step, Step::Sending) && request.reset().await.is_ok();
+            self.discard_unkept(&id, step, enters, reset).await;
             return Err(error.clone());
         }
         started
     }
 
-    async fn discard_unstored(&self, id: &ThreadId, step: Step, enters: bool) {
-        if !stored_by_node(step, enters) && !self.holds_user_conversation(id).await.unwrap_or(true) {
-            self.discard(id).await;
+    async fn discard_unkept(&self, id: &ThreadId, step: Step, enters: bool, reset: bool) {
+        if !keeps_session(step, enters, reset) {
+            self.discard_unused(id).await;
         }
     }
 

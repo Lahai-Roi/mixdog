@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { NavigationSelection } from '../navigation';
+import { isMobileRemoteSurface } from '../mobile-surface';
 import { usePaneTypingFocus } from '../use-composer-focus';
 import { useDraftPanePreferences } from '../use-draft-pane-preferences';
 import { useDraftStandbySync } from '../use-draft-standby';
@@ -12,6 +13,26 @@ import { useAppFrameBootEffects } from './app-frame-boot-effects';
 import { useSidebarFocusRestore } from './use-sidebar-focus-restore';
 import { useAppInvocation } from './use-app-invocation';
 import type { AppWorkspaceShell } from './use-app-workspace-shell';
+
+/** A navigation closes the drawer it was picked in and the pane's dock sheet; a docked sidebar stays. */
+export function useCloseSidebarForNavigation(
+  applySidebarOpen: AppWorkspaceShell['shellPanels']['applySidebarOpen'],
+  paneSideDocks: Pick<AppWorkspaceShell['sideDocks']['paneSideDocks'], 'setOpen'>,
+  focusedLeafIdRef: AppWorkspaceShell['focusedLeafIdRef']
+) {
+  // biome-ignore lint/correctness/useExhaustiveDependencies: focusedLeafIdRef is a ref, read for the pane focused when the callback runs
+  return useCallback(
+    (motion: 'animated' | 'instant' = 'animated') => {
+      if (isMobileRemoteSurface() || window.innerWidth <= 760) {
+        if (!document.documentElement.hasAttribute('data-sidebar-docked')) {
+          applySidebarOpen(false, motion);
+        }
+        paneSideDocks.setOpen(focusedLeafIdRef.current, false);
+      }
+    },
+    [applySidebarOpen, paneSideDocks]
+  );
+}
 
 /** Selection/navigation state, draft-pane preferences, boot flags, invocation and the session catalog. */
 export function useAppNavigationShell(shell: AppWorkspaceShell) {
@@ -110,18 +131,7 @@ export function useAppNavigationShell(shell: AppWorkspaceShell) {
 
   const { invokeResult, invoke, errors } = useAppInvocation({ error, connected, setError });
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: focusedLeafIdRef is a ref, read for the pane focused when the callback runs
-  const closeSidebarForNavigation = useCallback(
-    (motion: 'animated' | 'instant' = 'animated') => {
-      if (window.innerWidth <= 760) {
-        if (!document.documentElement.hasAttribute('data-sidebar-docked')) {
-          applySidebarOpen(false, motion);
-        }
-        paneSideDocks.setOpen(focusedLeafIdRef.current, false);
-      }
-    },
-    [applySidebarOpen, paneSideDocks]
-  );
+  const closeSidebarForNavigation = useCloseSidebarForNavigation(applySidebarOpen, paneSideDocks, focusedLeafIdRef);
 
   const sessionCatalog = useUnreadSessionCatalog(unreadViewedSessionRef);
   useAppFrameEntryIntake({

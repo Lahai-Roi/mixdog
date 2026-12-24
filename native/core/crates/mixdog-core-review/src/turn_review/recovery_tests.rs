@@ -1369,23 +1369,61 @@ fn removal_reconciliation_requires_a_missing_parent_not_a_failed_walk() {
     assert!(!removed());
 }
 
-#[tokio::test]
-async fn a_cancelled_first_read_still_gates_mutations_until_startup_intents_settle() {
+/// A restarted review over a data folder where a card undo of `s1` left its intent journal behind.
+fn review_with_startup_intent(dir: &Path) -> (TurnReview, PathBuf) {
     use super::recovery::{RecoveryIntentRecord, recovery_intent_path};
 
-    let dir = tempfile::tempdir().unwrap();
-    let data = dir.path().join("data");
+    let data = dir.join("data");
     let intent_path = recovery_intent_path(&data.join("turn-snapshots"), "s1", "cp1");
     std::fs::create_dir_all(intent_path.parent().unwrap()).unwrap();
     let intent = RecoveryIntentRecord {
         session_id: "s1".into(),
         checkpoint_id: "cp1".into(),
         direction: "undo".into(),
-        root_identity: super::recovery_fs::capture_root(&plain(&dir.path().canonicalize().unwrap()), "tracked").unwrap(),
+        root_identity: super::recovery_fs::capture_root(&plain(&dir.canonicalize().unwrap()), "tracked").unwrap(),
         paths: Vec::new(),
     };
     std::fs::write(&intent_path, serde_json::to_vec(&intent).unwrap()).unwrap();
-    let review = review_at(&data);
+    (review_at(&data), intent_path)
+}
+
+#[tokio::test]
+async fn undo_to_point_waits_for_startup_recovery_of_its_own_session() {
+    for step in ["preview", "prepare", "install", "rollback", "classify", "reclaim"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (review, intent_path) = review_with_startup_intent(dir.path());
+        let checkpoints = vec![UndoToPointCheckpoint { checkpoint_id: "cp1".into(), owner_session_id: None }];
+        let undo = async {
+            match step {
+                "preview" => {
+                    let _ = review.preview_undo_to_point(UndoToPointPreviewRequest { session_id: "s1".into(), worktree_root: None, checkpoints }).await;
+                }
+                "prepare" => {
+                    let request = UndoToPointPrepareRequest {
+                        operation_id: "op".into(),
+                        session_id: "s1".into(),
+                        checkpoints,
+                        worktree_root: None,
+                        force_all_modified: false,
+                        force_paths: Vec::new(),
+                    };
+                    let _ = review.prepare_undo_to_point(request).await;
+                }
+                "install" => drop(review.install_undo_to_point("s1", "op").await),
+                "rollback" => drop(review.rollback_undo_to_point("s1", "op").await),
+                "classify" => drop(review.classify_undo_to_point("s1", "op").await),
+                _ => drop(review.reclaim_undo_to_point("s1", "op", UndoReclaimTarget::Restored).await),
+            }
+        };
+        mixdog_rt::time::timeout(Duration::from_secs(60), undo).await.unwrap_or_else(|_| panic!("{step} never got past startup recovery"));
+        assert!(!intent_path.exists(), "{step} went ahead of startup recovery");
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_first_read_still_gates_mutations_until_startup_intents_settle() {
+    let dir = tempfile::tempdir().unwrap();
+    let (review, intent_path) = review_with_startup_intent(dir.path());
     let held = review.inner.mutations.acquire("s1").await;
     {
         let mut first = review.turn_changes("s1", ChangesRead { checkpoint_id: "cp1".into(), patch: false, file: None });

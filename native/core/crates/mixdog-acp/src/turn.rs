@@ -191,6 +191,14 @@ impl CancelWait {
         self.deadline.get_or_insert_with(|| tokio::time::Instant::now() + self.grace);
         session.tell("session/cancel", json!({ "sessionId": session.session_id }));
     }
+
+    /// Gives up `prompt`: the agent is told of it once.
+    fn give_up(&self, session: &AgentSession, prompt: Option<u64>) {
+        match self.deadline {
+            Some(_) => session.cancel_told(prompt),
+            None => session.cancel(prompt),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -280,7 +288,8 @@ struct Reply<'a> {
     mid_turn_compact: Option<MidTurnCompact>,
     /// Whether this segment has already observed a live `usage_update` with `used > 0`.
     saw_live_usage: bool,
-    /// Set when a fresh post-rollover session's first live `usage_update` is already at or over the trigger.
+    /// No rollover starts any more: a fresh post-rollover session's first live `usage_update` is already at or over the
+    /// trigger, or a send-now cancels the prompt.
     mid_turn_disabled: bool,
     /// Completed Mixdog tool results committed locally and withheld with a compaction refusal.
     withheld_tool_results: Vec<WithheldToolResult>,

@@ -605,6 +605,181 @@ async fn an_auto_clear_that_outlasts_its_wait_is_aborted_so_no_two_compactions_r
     assert!(!both[1].is_aborted());
 }
 
+/// The compaction the session tool schedules in a turn whose idle clear was given up runs once: not beside the aborted one still
+/// ending when the turn settles, but as soon as that one has ended, and not again after the next turn.
+#[tokio::test(start_paused = true)]
+async fn a_scheduled_compaction_waits_for_a_given_up_clear_to_end_and_runs_once() {
+    use super::super::testing::lock;
+    let rig = Rig::new();
+    let gate = held(&rig);
+    let directory = SessionDirectory::new(rig.deps());
+    let handle = start_thread(&directory).await;
+    let settled = || super::super::tests::settled_idle(&handle).then_some(());
+    turn(&handle, "first", "op-0").await;
+    gate.notify_one();
+    eventually_on!(&[&handle.cell.stepped], settled).await;
+    *lock(&rig.compaction.route) = mixdog_app_protocol::v2::thread::ThreadRoute {
+        auto_clear: Some(json!({ "enabled": true, "idleMs": 0, "minContextPercent": 0 })),
+        ..Default::default()
+    };
+    let hold = Arc::new(tokio::sync::Notify::new());
+    *lock(&rig.compaction.hold) = Some(hold.clone());
+    turn(&handle, "work", "op-1").await;
+    eventually_on!(&[&handle.cell.stepped], || (!idle(&handle)).then_some(())).await;
+    assert!(lock(&rig.compaction.cancels)[0].is_aborted(), "the clear was given up");
+    *lock(&rig.compaction.route) = Default::default();
+    call(&handle, "thread/compact/schedule", json!({}), "s-1").await.expect("scheduled");
+    gate.notify_one();
+    eventually_on!(&[&handle.cell.stepped], settled).await;
+    super::super::tests::caught_up(&handle).await;
+    assert_eq!(*lock(&rig.compaction.calls), ["compact auto_clear true"], "none starts beside the one still ending");
+
+    *lock(&rig.compaction.hold) = None;
+    hold.notify_one();
+    let scheduled = || lock(&rig.compaction.calls).iter().filter(|call| *call == "compact manual false").count();
+    let ended = || !handle.cell.compacting.load(std::sync::atomic::Ordering::SeqCst);
+    eventually_on!(&[&handle.cell.stepped], || (scheduled() == 1 && ended()).then_some(())).await;
+    turn(&handle, "next", "op-2").await;
+    gate.notify_one();
+    let completed = || rig.feeds.frames(handle.id.as_str()).iter().filter(|(_, method, _)| method == "turn/completed").count();
+    eventually_on!(&[&handle.cell.stepped], || (completed() == 3).then_some(())).await;
+    eventually_on!(&[&handle.cell.stepped], settled).await;
+    super::super::tests::caught_up(&handle).await;
+    assert_eq!(scheduled(), 1);
+}
+
+/// Commits a one-row summary of `thread`'s conversation as the host's compaction does.
+async fn commit_summary(directory: &SessionDirectory, thread: &mixdog_core_api::ids::ThreadId) {
+    let snapshot = directory.model_context(thread).read().await.expect("context").into_iter().map(|(iid, _)| iid).collect();
+    let summary = (mixdog_core_api::ids::ItemId::from("sum1".to_owned()), json!({ "role": "user", "content": "summary" }));
+    let compaction = super::super::run::Compaction { replacement: vec![summary], at: 5, dropped_count: 1, dropped: None };
+    let committed = directory.commit_compaction(thread, snapshot, compaction, None).await.expect("answered");
+    assert_eq!(committed, super::super::turn_ops::CompactionCommit::Applied);
+}
+
+/// An idle clear that committed and tells it only after its wait was given up did what stood when it committed: the compaction a
+/// tool of the turn running by then scheduled is still made, once.
+#[tokio::test(start_paused = true)]
+async fn a_clear_that_reports_late_leaves_the_schedule_made_since_its_commit() {
+    use super::super::testing::lock;
+    let rig = Rig::new();
+    let gate = held(&rig);
+    let directory = Arc::new(SessionDirectory::new(rig.deps()));
+    let handle = start_thread(&directory).await;
+    let settled = || super::super::tests::settled_idle(&handle).then_some(());
+    turn(&handle, "first", "op-0").await;
+    gate.notify_one();
+    eventually_on!(&[&handle.cell.stepped], settled).await;
+    *lock(&rig.compaction.route) = mixdog_app_protocol::v2::thread::ThreadRoute {
+        auto_clear: Some(json!({ "enabled": true, "idleMs": 0, "minContextPercent": 0 })),
+        ..Default::default()
+    };
+    let (dir, late) = (directory.clone(), Arc::new(tokio::sync::Notify::new()));
+    let (committed, report) = (Arc::new(std::sync::atomic::AtomicBool::new(false)), late.clone());
+    let done = committed.clone();
+    *lock(&rig.compaction.commits) = Some(Arc::new(move |thread| {
+        let (directory, done, report) = (dir.clone(), done.clone(), report.clone());
+        Box::pin(async move {
+            if done.load(std::sync::atomic::Ordering::SeqCst) {
+                return Ok(Some(json!({ "changed": false })));
+            }
+            commit_summary(&directory, &thread).await;
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+            report.notified().await;
+            Ok(Some(json!({ "changed": true })))
+        })
+    }));
+    turn(&handle, "work", "op-1").await;
+    eventually_on!(&[&handle.cell.stepped], || (!idle(&handle)).then_some(())).await;
+    assert!(committed.load(std::sync::atomic::Ordering::SeqCst) && lock(&rig.compaction.cancels)[0].is_aborted(), "committed, then given up");
+    *lock(&rig.compaction.route) = Default::default();
+    call(&handle, "thread/compact/schedule", json!({}), "s-1").await.expect("scheduled");
+    late.notify_one();
+    let ended = || !handle.cell.compacting.load(std::sync::atomic::Ordering::SeqCst);
+    eventually_on!(&[&handle.cell.stepped], || ended().then_some(())).await;
+    gate.notify_one();
+    let calls = || lock(&rig.compaction.calls).iter().filter(|call| call.starts_with("compact ")).cloned().collect::<Vec<_>>();
+    eventually_on!(&[&handle.cell.stepped], || (calls().len() == 2 && ended()).then_some(())).await;
+    eventually_on!(&[&handle.cell.stepped], settled).await;
+    super::super::tests::caught_up(&handle).await;
+    assert_eq!(calls(), ["compact auto_clear true", "compact manual false"]);
+}
+
+/// A closed thread a window keeps loaded starts no compaction it still owed: not as the one that ran ends, not as its turn does,
+/// whether the session tool or the user asked for it.
+#[tokio::test(start_paused = true)]
+async fn a_closed_thread_starts_no_compaction_it_owed() {
+    use super::super::testing::lock;
+    for (beside, asked) in [("a compaction", "thread/compact/schedule"), ("a turn", "thread/compact/schedule"), ("a turn", "thread/compact/start")] {
+        let rig = Rig::new();
+        let gate = held(&rig);
+        let directory = SessionDirectory::new(rig.deps());
+        let handle = start_thread(&directory).await;
+        assert!(handle.cell.subscribing(), "a window is open on it");
+        let hold = Arc::new(tokio::sync::Notify::new());
+        let compacts = beside == "a compaction";
+        let running = if compacts {
+            *lock(&rig.compaction.hold) = Some(hold.clone());
+            let handle = handle.clone();
+            let mut manual = tokio::spawn(async move { call(&handle, "thread/compact/start", json!({}), "m-1").await });
+            eventually_on_until!(&[&rig.compaction.called], || (!lock(&rig.compaction.calls).is_empty()).then_some(()), &mut manual).await;
+            Some(manual)
+        } else {
+            turn(&handle, "work", "op-1").await;
+            eventually_on!(&[&handle.cell.stepped], || (!idle(&handle)).then_some(())).await;
+            None
+        };
+        call(&handle, asked, json!({}), "s-1").await.expect("asked");
+        let (taken, took) = tokio::sync::oneshot::channel();
+        handle.cell.deliver(super::super::control::Ctl::Closed(taken));
+        super::super::tests::caught_up(&handle).await;
+        *lock(&rig.compaction.hold) = None;
+        hold.notify_one();
+        gate.notify_one();
+        if let Some(manual) = running {
+            let _ = manual.await.expect("joined");
+        }
+        super::super::testing::awaiting(|| format!("the close beside {beside}"), took).await.expect("closed");
+        let ended = || idle(&handle) && !handle.cell.compacting.load(std::sync::atomic::Ordering::SeqCst);
+        eventually_on!(&[&handle.cell.stepped], || ended().then_some(())).await;
+        super::super::tests::caught_up(&handle).await;
+        let started = lock(&rig.compaction.calls).iter().filter(|call| call.starts_with("compact ")).count();
+        assert_eq!(started, usize::from(compacts), "{asked} beside {beside}");
+    }
+}
+
+/// A compaction a user runs meanwhile does what the session tool's schedule asked for: the conversation is not compacted twice.
+#[tokio::test(start_paused = true)]
+async fn a_scheduled_compaction_is_done_by_one_that_changed_the_conversation_meanwhile() {
+    use super::super::testing::lock;
+    let rig = Rig::new();
+    let directory = Arc::new(SessionDirectory::new(rig.deps()));
+    let handle = start_thread(&directory).await;
+    let hold = Arc::new(tokio::sync::Notify::new());
+    *lock(&rig.compaction.hold) = Some(hold.clone());
+    let dir = directory.clone();
+    *lock(&rig.compaction.commits) = Some(Arc::new(move |thread| {
+        let directory = dir.clone();
+        Box::pin(async move {
+            commit_summary(&directory, &thread).await;
+            Ok(Some(json!({ "changed": true })))
+        })
+    }));
+    let mut manual = {
+        let handle = handle.clone();
+        tokio::spawn(async move { call(&handle, "thread/compact/start", json!({}), "m-1").await })
+    };
+    eventually_on_until!(&[&rig.compaction.called], || (!lock(&rig.compaction.calls).is_empty()).then_some(()), &mut manual).await;
+    call(&handle, "thread/compact/schedule", json!({}), "s-1").await.expect("scheduled");
+    *lock(&rig.compaction.hold) = None;
+    hold.notify_one();
+    manual.await.expect("joined").expect("compacted");
+    turn(&handle, "work", "op-1").await;
+    eventually_on!(&[&handle.cell.stepped], || super::super::tests::settled_idle(&handle).then_some(())).await;
+    super::super::tests::caught_up(&handle).await;
+    assert_eq!(lock(&rig.compaction.calls).iter().filter(|call| call.starts_with("compact ")).count(), 1);
+}
+
 /// An idle clear given up for the turn does not commit a summary that finishes only after the turn took over, even once that
 /// turn ended: the takeover aborted it, and the commit is refused where the session decides it.
 #[tokio::test(start_paused = true)]
@@ -631,7 +806,7 @@ async fn an_auto_clear_given_up_for_the_turn_does_not_commit_a_summary_that_fini
             let summary = (mixdog_core_api::ids::ItemId::from("msum".to_owned()), json!({ "role": "user", "content": "[summary] late" }));
             let compaction = super::super::run::Compaction { replacement: vec![summary], at: 9_000, dropped_count: 1, dropped: None };
             let cancel = lock(&engine.cancels)[0].clone();
-            *lock(&seen) = Some(directory.commit_compaction_unless_aborted(&thread, snapshot, compaction, None, Some(cancel)).await?);
+            *lock(&seen) = Some(directory.commit_compaction_unless_aborted(&thread, snapshot, Some(compaction), None, Some(cancel), None).await?);
             Ok(Some(json!({ "changed": false })))
         })
     }));
@@ -828,6 +1003,105 @@ async fn a_manual_compactions_result_is_committed_only_to_the_context_it_was_pla
     assert_eq!(after.first().map(|(iid, _)| iid.as_str()), Some("sum1"));
     assert!(after.len() >= 2, "the second turn's rows follow the summary: {after:?}");
     assert!(after.iter().skip(1).all(|(iid, _)| iid.as_str() != "sum1"));
+}
+
+/// A pass that found nothing to compact writes its record over the header the thread has when it ends, and only while the
+/// conversation is the one it read: aborted, behind a turn that ran meanwhile or beside one that runs, it writes nothing.
+#[tokio::test(start_paused = true)]
+async fn a_compaction_that_changed_nothing_writes_its_record_only_over_the_conversation_it_read() {
+    use super::super::turn_ops::{CompactionCommit, CompactionHeader};
+    use mixdog_agent::cancel::Cancel;
+    use mixdog_core_api::ids::ItemId;
+    use mixdog_store::schema::record::HeaderChange;
+
+    let rig = Rig::new();
+    let directory = SessionDirectory::new(rig.deps());
+    let handle = start_thread(&directory).await;
+    turn(&handle, "first", "op-1").await;
+    eventually_on!(&[&handle.cell.stepped], || super::super::tests::settled_idle(&handle).then_some(())).await;
+    let ids = async || -> Vec<ItemId> { directory.model_context(&handle.id).read().await.expect("context").into_iter().map(|(iid, _)| iid).collect() };
+    let patch = async |tokens: u64| {
+        let request = mixdog_core_api::call::CoreRequest {
+            method: mixdog_core_api::ids::Method("thread/header/patch"),
+            params: json!({ "threadId": handle.id, "set": { "totalInputTokens": tokens } }),
+            op: None,
+            ctx: mixdog_core_api::call::CallContext::internal("test"),
+        };
+        handle.request(request).await.expect("patched");
+    };
+    let record = || -> Option<CompactionHeader> {
+        Some(Box::new(|header, appended| {
+            assert!(appended.is_empty());
+            let total = header.get("totalInputTokens").and_then(Value::as_u64).unwrap_or(0);
+            let set = json!({ "totalInputTokens": total + 5, "lastContextTokens": 0, "compaction": { "lastChanged": false } });
+            HeaderChange { set: set.as_object().cloned().expect("object"), ..Default::default() }
+        }))
+    };
+    let recorded = || handle.live_header().header().contains_key("compaction");
+    let read = ids().await;
+
+    let aborted = Cancel::default();
+    aborted.abort("stopped");
+    let commit = directory.commit_compaction_unless_aborted(&handle.id, read.clone(), None, record(), Some(aborted), None);
+    assert_eq!(commit.await.expect("answered"), CompactionCommit::Moved);
+    let gate = held(&rig);
+    turn(&handle, "second", "op-2").await;
+    eventually_on!(&[&handle.cell.stepped], || (!idle(&handle)).then_some(())).await;
+    let commit = directory.commit_compaction_unless_aborted(&handle.id, read.clone(), None, record(), None, None);
+    assert_eq!(commit.await.expect("answered"), CompactionCommit::Moved, "beside a turn");
+    gate.notify_one();
+    eventually_on!(&[&handle.cell.stepped], || super::super::tests::settled_idle(&handle).then_some(())).await;
+    let commit = directory.commit_compaction_unless_aborted(&handle.id, read, None, record(), None, None);
+    assert_eq!(commit.await.expect("answered"), CompactionCommit::Moved, "behind a turn");
+    assert!(!recorded());
+
+    let read = ids().await;
+    patch(1_000).await;
+    let commit = directory.commit_compaction_unless_aborted(&handle.id, read.clone(), None, record(), Some(Cancel::default()), None);
+    assert_eq!(commit.await.expect("answered"), CompactionCommit::Applied);
+    let header = handle.live_header().header();
+    assert_eq!((&header["totalInputTokens"], &header["lastContextTokens"]), (&json!(1_005), &json!(0)), "added to what stands");
+    assert!(recorded());
+    assert_eq!(ids().await, read, "the conversation is as it was");
+}
+
+/// A route changed in place takes no turn and moves no row: a result is committed only on the route it was planned on, whichever
+/// the thread was on when the compaction started.
+#[tokio::test(start_paused = true)]
+async fn a_compaction_is_committed_only_on_the_route_it_was_planned_on() {
+    use super::super::run::Compaction;
+    use super::super::turn_ops::{CompactionCommit, route_of};
+    use mixdog_core_api::ids::ItemId;
+
+    let rig = Rig::new();
+    let directory = SessionDirectory::new(rig.deps());
+    let handle = start_routed_thread(&directory).await;
+    turn(&handle, "first", "op-1").await;
+    eventually_on!(&[&handle.cell.stepped], || super::super::tests::settled_idle(&handle).then_some(())).await;
+    let snapshot: Vec<ItemId> = directory.model_context(&handle.id).read().await.expect("context").into_iter().map(|(iid, _)| iid).collect();
+    let commit = async |planned: &(String, String)| {
+        let summary = (ItemId::from("sum1".to_owned()), json!({ "role": "user", "content": "summary" }));
+        let compaction = Compaction { replacement: vec![summary], at: 5, dropped_count: 1, dropped: None };
+        let commit = directory.commit_compaction_unless_aborted(&handle.id, snapshot.clone(), Some(compaction), None, None, Some(planned.clone()));
+        commit.await.expect("answered")
+    };
+    let on = async |model: String| {
+        let update: super::super::actor::AwaitingHeaderUpdate = Box::new(move |_| {
+            Box::pin(async move {
+                let set = json!({ "model": model }).as_object().cloned().expect("object");
+                mixdog_store::schema::record::HeaderChange { set, ..Default::default() }
+            })
+        });
+        directory.update_header_awaiting(&handle.id, update).await.expect("moved");
+        route_of(&handle.live_header().header())
+    };
+    let here = route_of(&handle.live_header().header());
+    let there = on("another-model".into()).await;
+    assert_ne!(there, here);
+    assert_eq!(commit(&here).await, CompactionCommit::Moved, "the thread left the route");
+    assert_eq!(on(here.1.clone()).await, here);
+    assert_eq!(commit(&there).await, CompactionCommit::Moved, "the thread came back from the route");
+    assert_eq!(commit(&here).await, CompactionCommit::Applied);
 }
 
 /// A commit that carries the header writes it with the compaction, in the record that counts it:

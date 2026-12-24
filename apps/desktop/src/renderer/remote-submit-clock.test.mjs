@@ -14,7 +14,7 @@ import { installTestDom } from './test-support/test-dom.mjs';
 installTestDom(null, {
   html: '<html><body></body></html>',
   jsdom: { url: 'https://mixdog.test/' },
-  expose: ['localStorage', 'location', 'sessionStorage', 'navigator'],
+  expose: ['localStorage', 'location', 'sessionStorage', 'navigator', 'Element'],
 });
 // The page's timers are the global ones, which each test's mock clock drives.
 Object.assign(window, {
@@ -299,7 +299,6 @@ async function mountComposer(t, { scope, sessionId, draft, attachments = [], sub
         transitioningRef: useRef(false),
         composingRef: useRef(false),
         submittingRef: useRef(false),
-        submissionRetryRef: useRef(null),
         mountedRef: useRef(true),
         historyNavigation: useRef({ index: -1, seed: '' }),
         setDraft,
@@ -313,8 +312,6 @@ async function mountComposer(t, { scope, sessionId, draft, attachments = [], sub
         removeAttachments: (ids) => {
           attachmentsRef.current = attachmentsRef.current.filter((attachment) => !ids.has(attachment.id));
         },
-        mergeRestoredAttachments: (_attachments, restored) => restored,
-        restoredAttachments: (_value, restored) => ({ attachments: [], text: restored }),
         executeSlash: async () => false,
         rememberPrompt() {},
         submit,
@@ -770,10 +767,13 @@ test('a Stop of a steer whose lost reply was settled on return puts the prompt b
   const [steer] = phone.core.of('turn/start');
   await act(async () => composer.stop(false, steer.params.input.options.clientSubmissionId));
   assert.equal(phone.core.of('turn/interrupt').length, 1, 'the Stop reached the core');
-  assert.equal(composer.draft, 'stop me', 'the hand-back put the prompt back once');
   assert.deepEqual(composer.errors, [], 'no failed send');
   assert.deepEqual(composer.notices, []);
-  assert.deepEqual(takeRejectedComposerSubmissionRecoveries('steer-stopped'), [], 'no failed-send copy');
+  assert.deepEqual(
+    takeRejectedComposerSubmissionRecoveries('steer-stopped').map((recovery) => recovery.text),
+    ['stop me'],
+    'the hand-back returns the prompt once, with no failed-send copy'
+  );
   assert.equal(phone.core.of('turn/start').length, 1);
 });
 

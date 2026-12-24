@@ -870,3 +870,90 @@ test('a place the rows under it cannot reach yet stays owed while they parse: th
   assert.ok(Math.abs(after - scrolled) < 0.5, `the row stays where the scroll left it (${scrolled} → ${after})`);
   assert.deepEqual(errors, []);
 });
+
+test("a place handed to a reader over the room an answered approval left: they are put there against the rows' own end, and one past it stays owed until the rows reach it", async (t) => {
+  const { page, errors } = await openDockPage(t);
+  await page.setViewport({ width: 1280, height: 800 });
+  await page.evaluate(() => window.mountFixture('roomy', 'pane-1'));
+  await settle(page);
+  // A body still to parse: a place out of reach is owed while one is.
+  await page.evaluate(() => window.fixture.suspend('message-39'));
+  await settle(page);
+  const card = async (approval) => {
+    await page.evaluate((next) => {
+      window.armPainted();
+      window.fixture.change({ approval: next });
+    }, approval);
+    await page.evaluate(() => window.paintedUntilSettled());
+  };
+  await card(true);
+  await page.evaluate(() => {
+    const view = document.querySelector('.transcript');
+    view.dispatchEvent(new WheelEvent('wheel', { deltaY: -40, bubbles: true }));
+    view.scrollTop -= 40;
+  });
+  await settle(page);
+  await card(false);
+  const over = await geometry(page);
+  const room = over.gap - 24;
+  assert.ok(!over.following && room > 100, `${room}px of room are under the rows`);
+  // A place halfway into that room, told from where the rows begin.
+  const asked = over.rowTop + room / 2;
+  const rowsBegin = await page.evaluate(() => {
+    const view = document.querySelector('.transcript');
+    return (
+      view.getBoundingClientRect().top + Number.parseFloat(getComputedStyle(view.querySelector('.thread')).paddingTop)
+    );
+  });
+  const position = `p-${over.key.split('-')[1]}`;
+  await page.evaluate((place) => window.openPlace('roomy', place), {
+    position,
+    key: over.key,
+    top: asked - rowsBegin,
+  });
+  await settle(page);
+  await settle(page);
+  const placed = await geometry(page, over.key);
+  assert.ok(Math.abs(placed.gap - 24) <= 1, `the rows end at the dock (${placed.gap}px off it)`);
+  assert.equal(await page.evaluate(() => window.owedPlace('roomy')), true, 'the place is not reached');
+  await page.evaluate(async () => {
+    window.fixture.grow('message-39', 600);
+    window.fixture.resolve('message-39');
+    while (document.querySelector('[data-transcript-pending]')) await new Promise((resolve) => setTimeout(resolve, 20));
+  });
+  await settle(page);
+  await settle(page);
+  const reached = await geometry(page, over.key);
+  assert.ok(Math.abs(reached.rowTop - asked) <= 1, `the row is put where asked (${reached.rowTop}, not ${asked})`);
+  assert.equal(reached.following, false);
+  assert.deepEqual(errors, []);
+});
+
+test('a view whose reader is being taken to a place not held yet is moved by nothing kept from before: a row above it growing writes no scroll', async (t) => {
+  const { page, errors } = await openDockPage(t);
+  await page.setViewport({ width: 1280, height: 800 });
+  await page.evaluate(() => window.mountFixture('underway', 'pane-1'));
+  await settle(page);
+  await page.evaluate(() => window.fixture.read());
+  await settle(page);
+  /** A row above the view takes 100px more, as a picture that loads does: the list hears of it by its size alone. */
+  const grows = async () => {
+    const before = await page.evaluate(() => {
+      const view = document.querySelector('.transcript');
+      const above = [...view.querySelectorAll('.transcript-virtual-row')].findLast(
+        (row) => row.getBoundingClientRect().bottom < view.getBoundingClientRect().top
+      );
+      const body = above.querySelector('article');
+      body.style.height = `${body.offsetHeight + 100}px`;
+      return view.scrollTop;
+    });
+    await settle(page);
+    await settle(page);
+    return (await page.evaluate(() => document.querySelector('.transcript').scrollTop)) - before;
+  };
+  assert.equal(await grows(), 100, 'a reader is kept on their rows');
+  await page.evaluate(() => window.openPlace('underway', { position: 'p-later', top: 0 }));
+  await settle(page);
+  assert.equal(await grows(), 0);
+  assert.deepEqual(errors, []);
+});

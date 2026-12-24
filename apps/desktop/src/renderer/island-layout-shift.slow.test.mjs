@@ -434,20 +434,25 @@ for (const surface of SURFACES) {
     assert.deepEqual(presence, [true, false], 'the push takes the Git segment away once');
   });
 
-  test(`agents panel (${surface.name}): rows arriving or leaving resize immediately without glide animations while a failing row stays in place`, async (t) => {
+  test(`agents panel (${surface.name}): rows arriving or leaving resize immediately without glide animations, and a failing row moves below the running one`, async (t) => {
     const page = await islandPage(t, surface);
-    await page.evaluate(() => window.__pool([window.__agent('first')]));
+    await page.evaluate(() => {
+      // A running row above the ones that change, and one of a later kind below them.
+      window.__around = (...rows) =>
+        window.__pool([window.__agent('above'), ...rows, window.__agent('below', { agent: 'reviewer' })]);
+      window.__around(window.__agent('first'));
+    });
     await page.click('.composer-island-seg-agents');
     // The panel's height change once settled: one row's height, either way.
     const cases = [
-      ['a row arrives', () => window.__pool([window.__agent('first'), window.__agent('second')]), 1, true],
+      ['a row arrives', () => window.__around(window.__agent('first'), window.__agent('second')), 1, true],
       [
-        'a running row fails and stays in place',
-        () => window.__pool([window.__agent('first', { status: 'failed', stage: 'failed' }), window.__agent('second')]),
+        'a running row fails',
+        () => window.__around(window.__agent('first', { status: 'failed', stage: 'failed' }), window.__agent('second')),
         0,
         false,
       ],
-      ['a row leaves', () => window.__pool([window.__agent('second')]), -1, true],
+      ['a row leaves', () => window.__around(window.__agent('second')), -1, true],
     ];
     for (const [label, apply, rowsAdded, changes] of cases) {
       const { before, start, end, glides } = await page.evaluate(
@@ -462,9 +467,23 @@ for (const surface of SURFACES) {
         Math.abs(end.island[1] + end.island[3] - (before.island[1] + before.island[3])) <= 0.5,
         `${label}: the panel stays anchored above the composer`
       );
+      const boxes = Object.keys(end)
+        .filter((key) => key.startsWith('row:'))
+        .map((key) => end[key])
+        .sort((a, b) => a[1] - b[1]);
+      for (const [index, row] of boxes.slice(1).entries()) {
+        assert.ok(row[1] >= boxes[index][1] + boxes[index][3] - 0.5, `${label}: no row overlaps another`);
+      }
       if (!changes) {
-        const rows = Object.keys(before).filter((key) => /^(island|head|row:)/.test(key) && key in end);
-        assert.deepEqual(moved(before, end, rows), [], `${label}: keeps every row in place`);
+        assert.ok(before['row:first'][1] < before['row:second'][1], `${label}: it stood above the running one`);
+        const swapped = { ...before, 'row:first': before['row:second'], 'row:second': before['row:first'] };
+        const rows = Object.keys(before).filter((key) => /^(island|head|row:)/.test(key));
+        assert.deepEqual(
+          rows.filter((key) => !(key in end)),
+          [],
+          `${label}: every row is still there`
+        );
+        assert.deepEqual(moved(swapped, end, rows), [], `${label}: it changes places with the running row, alone`);
       } else {
         for (const key of kept.filter((entry) => entry.startsWith('row:'))) {
           assert.ok(

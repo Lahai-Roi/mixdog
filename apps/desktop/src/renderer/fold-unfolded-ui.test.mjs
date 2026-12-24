@@ -145,10 +145,19 @@ function installFoldDisplay(dom) {
     moveTo(width, height, display = { width, height }) {
       view = { width, height };
       screen = display;
+      dom.window.dispatchEvent(new dom.window.Event('resize'));
+      this.runQueries();
+    },
+    /** The two halves of `moveTo` as a browser delivers them: resize first, media queries after. */
+    resizeTo(width, height, display = { width, height }) {
+      view = { width, height };
+      screen = display;
+      dom.window.dispatchEvent(new dom.window.Event('resize'));
+    },
+    runQueries() {
       for (const [query, listeners] of queries) {
         for (const listener of listeners) listener({ matches: matches(query), media: query });
       }
-      dom.window.dispatchEvent(new dom.window.Event('resize'));
     },
     runFrames() {
       for (const frame of frames.splice(0)) frame(0);
@@ -221,8 +230,8 @@ test('a cover-screen launch switches to the fold layout on unfold, keeps it for 
   expectLayout('phone', 'a large bar phone at reduced scaling, sideways');
 });
 
-/** The shell panels on a Fold 7 launched on its cover screen, with the real phone marker. */
-async function launchShellOnCover(t, savedSidebar) {
+/** The shell panels on a Fold 7 with the real phone marker, launched on its cover screen unless `at` names another size. */
+async function launchShell(t, savedSidebar, at = [412, 915]) {
   const React = (await import('react')).default;
   const { act } = React;
   const { installTestDom } = await import('./test-support/test-dom.mjs');
@@ -232,8 +241,10 @@ async function launchShellOnCover(t, savedSidebar) {
     expose: ['navigator', 'HTMLElement', 'Node', 'Event', 'CustomEvent', 'MutationObserver'],
   });
   const display = installFoldDisplay(dom);
+  display.moveTo(...at);
   const { createRoot } = await import('react-dom/client');
   const { useAppShellPanels } = await import('./use-app-shell-panels.ts');
+  const { useAppMobileInitialClose } = await import('./app-shell-mobile-back.ts');
   const { installMobileSurfaceMarker } = await import('./mobile-surface.ts');
   const { SIDEBAR_OPEN_KEY } = await import('./side-panel-preferences.ts');
   window.localStorage.setItem(SIDEBAR_OPEN_KEY, savedSidebar);
@@ -241,7 +252,8 @@ async function launchShellOnCover(t, savedSidebar) {
   const shell = {
     panels: null,
     moveTo: async (...size) => {
-      await act(async () => display.moveTo(...size));
+      await act(async () => display.resizeTo(...size));
+      await act(async () => display.runQueries());
       await act(async () => display.runFrames());
     },
     toggleSidebar: (timeStamp) => act(async () => shell.panels.toggleSidebar({ timeStamp })),
@@ -251,8 +263,16 @@ async function launchShellOnCover(t, savedSidebar) {
       return window.localStorage.getItem(SIDEBAR_OPEN_KEY);
     },
   };
+  const noop = () => {};
+  const focusedLeafIdRef = { current: 'L1' };
   function Harness() {
     shell.panels = useAppShellPanels('L1');
+    useAppMobileInitialClose({
+      applySidebarOpen: shell.panels.applySidebarOpen,
+      closeFocusedPaneDock: noop,
+      setBottomPanelOpen: noop,
+      focusedLeafIdRef,
+    });
     return null;
   }
   const root = createRoot(document.getElementById('root'));
@@ -262,10 +282,87 @@ async function launchShellOnCover(t, savedSidebar) {
     restore();
   });
   await act(async () => root.render(React.createElement(Harness)));
+  return shell;
+}
+
+async function launchShellOnCover(t, savedSidebar) {
+  const shell = await launchShell(t, savedSidebar);
   assert.equal(shell.panels.wideTouchRemote, false);
   assert.equal(shell.panels.sidebarOpen, false, 'the cover-screen drawer starts closed');
   return shell;
 }
+
+test('folding straight onto a sideways cover, or starting on one, is no choice about the saved sidebar', async (t) => {
+  for (const at of [
+    [728, 656],
+    [832, 750],
+    [915, 412],
+  ]) {
+    await t.test(`launched at ${at.join('x')}`, async (t) => {
+      const shell = await launchShell(t, 'true', at);
+      await shell.moveTo(960, 412);
+      assert.equal(shell.panels.sidebarOpen, false, 'the drawer is closed on the cover');
+      assert.equal(shell.savedSidebar(), 'true');
+      await shell.toggleSidebar(1000);
+      assert.equal(shell.panels.sidebarOpen, true);
+      await shell.moveTo(412, 960);
+      await shell.moveTo(960, 412);
+      assert.equal(shell.savedSidebar(), 'true');
+      await shell.toggleSidebar(2000);
+      assert.equal(shell.savedSidebar(), 'true', 'closing the drawer is not saved either');
+      await shell.moveTo(832, 750);
+      assert.equal(shell.panels.sidebarOpen, true, 'unfolded: docked as saved');
+    });
+  }
+});
+
+test('picking a session on a phone held sideways closes the drawer; a docked sidebar stays', async (t) => {
+  const { useCloseSidebarForNavigation } = await import('./app-root/use-app-navigation-shell.ts');
+  const shell = await launchShell(t, 'true', [960, 412]);
+  await shell.toggleSidebar(1000);
+  const React = (await import('react')).default;
+  const { createRoot } = await import('react-dom/client');
+  const docks = [];
+  const paneSideDocks = { setOpen: (leafId, open) => docks.push([leafId, open]) };
+  const focusedLeafIdRef = { current: 'L1' };
+  let navigate;
+  function Navigation() {
+    navigate = useCloseSidebarForNavigation(shell.panels.applySidebarOpen, paneSideDocks, focusedLeafIdRef);
+    return null;
+  }
+  const root = createRoot(document.createElement('div'));
+  await React.act(async () => root.render(React.createElement(Navigation)));
+  await React.act(async () => navigate());
+  assert.equal(shell.panels.sidebarOpen, false);
+  assert.deepEqual(docks, [['L1', false]]);
+
+  await shell.moveTo(728, 656);
+  document.documentElement.setAttribute('data-sidebar-docked', '');
+  await React.act(async () => navigate());
+  assert.equal(shell.panels.sidebarOpen, true);
+  await React.act(async () => root.unmount());
+});
+
+test('Settings follows the shell: side panels are fixed on a phone at any width and free on an unfolded screen', async (t) => {
+  const shell = await launchShell(t, 'true', [960, 412]);
+  const React = (await import('react')).default;
+  const { createRoot } = await import('react-dom/client');
+  const { DisplayPanel } = await import('./settings/general-panel.tsx');
+  const { t: translate } = await import('./i18n.ts');
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  await React.act(async () =>
+    root.render(React.createElement(DisplayPanel, { data: {}, pending: '', run: async () => {}, api: {} }))
+  );
+  const fixed = () => host.querySelector(`button[aria-label="${translate('Side panels')}"]`).disabled;
+  assert.equal(fixed(), true, 'a sideways cover');
+  await shell.moveTo(750, 832);
+  assert.equal(fixed(), false, 'unfolded, 750px wide');
+  await shell.moveTo(412, 960);
+  assert.equal(fixed(), true, 'folded again');
+  await React.act(async () => root.unmount());
+});
 
 test('launched on the cover screen, unfolding docks the saved sidebar in both orientations', async (t) => {
   for (const [width, height] of [

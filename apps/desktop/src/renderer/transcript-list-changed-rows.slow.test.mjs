@@ -200,20 +200,26 @@ test('every row is measured on each screen of another pixel ratio the window goe
 });
 
 // Rows are parsed above the view after it is shown, and take their own heights for the ones they were counted at.
-test('a row that takes another height above the view leaves the room a closed strip left under the rows', async (t) => {
+test('a row that takes another height above the view leaves the room a smaller message box left under a reader', async (t) => {
   const browser = await launchSwitchBrowser({ virtualTime: true });
   t.after(() => browser.close());
   const p = await openSwitchPage(browser, { virtualTime: true });
   await p.act(({ rig } = window) => {
     rig.core.seed('A', 20, { tools: 2 });
     rig.ws.open(rig.ws.session('A'));
-    rig.core.todo('A', 5, 5);
   });
   const room = (view) => view.dock - view.last.bottom;
   const after = async (act) => paneFrames(await p.frames(act, { count: 90 })).at(-1);
-  const open = await after(() => {});
-  const closed = await after((rig) => rig.core.todo('A', 0, 0));
-  assert.ok(room(closed) - room(open) > 40, 'the strip closed and left its room');
+  const rest = await after(() => {});
+  await p.page.focus('form.composer textarea');
+  await p.page.keyboard.down('Shift');
+  for (let line = 0; line < 5; line += 1) await p.page.keyboard.press('Enter');
+  await p.page.keyboard.up('Shift');
+  const up = await after((rig) => rig.wheel('pane-1', -40));
+  for (let line = 0; line < 5; line += 1) await p.page.keyboard.press('Backspace');
+  const small = await after(() => {});
+  assert.deepEqual([small.dock, small.offsets['A:A-r20']], [rest.dock, up.offsets['A:A-r20']], 'the box alone changed');
+  assert.ok(room(small) - room(rest) > 40, `its room is left under the rows (${room(small) - room(rest)}px)`);
   const read = await after(() => {
     const view = document.querySelector('.persistent-pane-surface:not([data-retained]) .transcript');
     const above = [...view.querySelectorAll('.transcript-virtual-row')].findLast(
@@ -221,8 +227,8 @@ test('a row that takes another height above the view leaves the room a closed st
     );
     above.firstElementChild.style.paddingBottom = '24px';
   });
-  assert.equal(read.height - closed.height, 24, 'the row above took its height');
-  assert.deepEqual([read.offsets, room(read)], [closed.offsets, room(closed)], 'no row in view moved');
+  assert.equal(read.height - small.height, 24, 'the row above took its height');
+  assert.deepEqual([read.offsets, room(read)], [small.offsets, room(small)], 'no row in view moved');
   assert.deepEqual(p.errors, []);
   await p.close();
 });

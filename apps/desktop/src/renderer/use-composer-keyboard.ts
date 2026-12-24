@@ -60,6 +60,8 @@ interface ComposerKeyboardOptions {
     ref: RefObject<string>;
     textarea: RefObject<HTMLTextAreaElement | null>;
     setCaretOffset(offset: number): void;
+    /** The next change of the field's height lands with the text, as a keystroke's does. */
+    followTyping?(): void;
   };
   slash: {
     open: boolean;
@@ -170,39 +172,49 @@ export function useComposerKeyboard({
   if (slashNavigation.current.draft !== draft.value || slashNavigation.current.rows !== slashRowsKey) {
     slashNavigation.current = { draft: draft.value, rows: slashRowsKey, selected: false };
   }
+  // A send or a tab switch before the commit reads the field, or the ref while the field is not focused.
+  const writeDraft = useCallback(
+    (next: string, caret: number) => {
+      draft.ref.current = next;
+      if (draft.textarea.current) {
+        draft.textarea.current.value = next;
+        draft.textarea.current.setSelectionRange(caret, caret);
+      }
+      draft.set(next);
+      draft.setCaretOffset(caret);
+      leavePromptHistory(history.navigation, history.attachmentsRef.current);
+    },
+    [draft, history.navigation, history.attachmentsRef]
+  );
   const insertNewline = useCallback(
     (element: HTMLTextAreaElement) => {
       const start = element.selectionStart;
       const end = element.selectionEnd;
       const atEnd = end === element.value.length;
-      draft.set((current) => `${current.slice(0, start)}\n${current.slice(end)}`);
+      const current = draft.ref.current;
+      draft.followTyping?.();
+      writeDraft(`${current.slice(0, start)}\n${current.slice(end)}`, start + 1);
       window.setTimeout(() => {
         if (draft.textarea.current !== element) return;
         element.focus();
-        element.setSelectionRange(start + 1, start + 1);
         // Programmatic selection does not scroll like a native newline. Wait
         // for the controlled value and CSS autosize, then reveal an appended line.
         if (atEnd) element.scrollTop = element.scrollHeight;
       }, 0);
     },
-    [draft]
+    [draft, writeDraft]
   );
 
   const selectMention = useCallback(
     (path: string | undefined) => {
       if (!path || !mention.match) return;
       const { next, caret } = placeMention(draft.value, mention.match, `@${path}`);
-      draft.set(next);
-      draft.setCaretOffset(caret);
+      writeDraft(next, caret);
       mention.setDismissed('');
       mention.setResults([]);
-      leavePromptHistory(history.navigation, history.attachmentsRef.current);
-      window.setTimeout(() => {
-        draft.textarea.current?.focus();
-        draft.textarea.current?.setSelectionRange(caret, caret);
-      }, 0);
+      window.setTimeout(() => draft.textarea.current?.focus(), 0);
     },
-    [draft, history.navigation, history.attachmentsRef, mention]
+    [draft, mention, writeDraft]
   );
 
   // Replaces the typed `$fragment` with `$name ` and parks the caret after it.
@@ -210,20 +222,11 @@ export function useComposerKeyboard({
     (name: string | undefined) => {
       if (!name || !skillMention.match) return;
       const { next, caret } = placeMention(draft.value, skillMention.match, `$${name}`);
-      draft.ref.current = next;
-      draft.set(next);
-      draft.setCaretOffset(caret);
+      writeDraft(next, caret);
       skillMention.setDismissed('');
-      leavePromptHistory(history.navigation, history.attachmentsRef.current);
-      window.setTimeout(() => {
-        draft.textarea.current?.focus();
-        draft.textarea.current?.setSelectionRange(caret, caret);
-        // A selection event from the value swap can report the old caret
-        // first; settle the tracked caret on the placed one.
-        draft.setCaretOffset(caret);
-      }, 0);
+      window.setTimeout(() => draft.textarea.current?.focus(), 0);
     },
-    [draft, history.navigation, history.attachmentsRef, skillMention]
+    [draft, skillMention, writeDraft]
   );
 
   // A custom skill picked from the `/` list: the draft (only `/fragment`)
@@ -231,17 +234,10 @@ export function useComposerKeyboard({
   const selectSlashSkill = useCallback(
     (name: string) => {
       const value = `$${name} `;
-      draft.ref.current = value;
-      draft.set(value);
-      draft.setCaretOffset(value.length);
-      leavePromptHistory(history.navigation, history.attachmentsRef.current);
-      window.setTimeout(() => {
-        draft.textarea.current?.focus();
-        draft.textarea.current?.setSelectionRange(value.length, value.length);
-        draft.setCaretOffset(value.length);
-      }, 0);
+      writeDraft(value, value.length);
+      window.setTimeout(() => draft.textarea.current?.focus(), 0);
     },
-    [draft, history.navigation, history.attachmentsRef]
+    [draft, writeDraft]
   );
 
   const navigateSkillMentionPalette = useCallback(
@@ -298,11 +294,7 @@ export function useComposerKeyboard({
       if (event.key === 'Tab' && row.kind === 'command') {
         event.preventDefault();
         const value = `${row.command.usage} `;
-        draft.ref.current = value;
-        draft.set(value);
-        draft.setCaretOffset(value.length);
-        leavePromptHistory(history.navigation, history.attachmentsRef.current);
-        window.setTimeout(() => draft.textarea.current?.setSelectionRange(value.length, value.length), 0);
+        writeDraft(value, value.length);
         return true;
       }
       if ((event.key === 'ArrowUp' || event.key === 'ArrowDown') && paletteOwnsPromptVerticalArrow(slashRows.length)) {
@@ -314,16 +306,7 @@ export function useComposerKeyboard({
       }
       return false;
     },
-    [
-      actions,
-      draft,
-      history.navigation,
-      history.attachmentsRef,
-      runtime.escapeClearAt,
-      selectSlashSkill,
-      slash,
-      slashRows,
-    ]
+    [actions, draft, runtime.escapeClearAt, selectSlashSkill, slash, slashRows, writeDraft]
   );
 
   const navigateMentionPalette = useCallback(
@@ -557,8 +540,7 @@ export function useComposerKeyboard({
         const selectionEnd = element.selectionEnd;
         const lineStart = draft.value.lastIndexOf('\n', Math.max(0, selectionStart - 1)) + 1;
         const removeStart = selectionStart === selectionEnd ? lineStart : selectionStart;
-        draft.set((current) => `${current.slice(0, removeStart)}${current.slice(selectionEnd)}`);
-        window.setTimeout(() => draft.textarea.current?.setSelectionRange(removeStart, removeStart), 0);
+        writeDraft(`${element.value.slice(0, removeStart)}${element.value.slice(selectionEnd)}`, removeStart);
         return;
       }
       if (event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'j') {
@@ -606,6 +588,7 @@ export function useComposerKeyboard({
       navigateSkillMentionPalette,
       navigateSlashPalette,
       runtime,
+      writeDraft,
     ]
   );
 

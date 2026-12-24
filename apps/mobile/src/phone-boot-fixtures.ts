@@ -63,8 +63,8 @@ const page = globalThis as unknown as Record<string, unknown>;
 page.window = {
   addEventListener: (type: string, fn: Listener) => addListener(windowListeners, type, fn),
   removeEventListener: (type: string, fn: Listener) => removeListener(windowListeners, type, fn),
-  dispatchEvent: (event: { type: string }) => {
-    emit(windowListeners, event.type);
+  dispatchEvent: (event: Event) => {
+    for (const fn of [...(windowListeners.get(event.type) ?? [])]) fn(event);
     return true;
   },
   setTimeout: (...args: Parameters<typeof setTimeout>) => setTimeout(...args),

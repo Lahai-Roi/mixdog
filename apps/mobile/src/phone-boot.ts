@@ -311,15 +311,20 @@ export function bootPhone(ctx: RemoteShimContext, env: PhoneEnv): PhoneBoot {
   };
   const nowMs = env.now ?? Date.now;
   let lastIdleReclaimAt = Number.NEGATIVE_INFINITY;
-  const triggerIdleReclaim = (): boolean => {
-    if (!isMobileIdleReclaimSurface()) return false;
-    const now = nowMs();
-    if (now - lastIdleReclaimAt < MEMORY_TRIM_THROTTLE_MS) return false;
-    lastIdleReclaimAt = now;
-    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
-      window.dispatchEvent(new Event(IDLE_RECLAIM_EVENT));
-    }
-    return true;
+  /** Whether the caches were dropped since the page last left the foreground. */
+  let droppedThisStay = false;
+  const away = (): boolean => background || gate.hidden() || ctx.backgroundSuspended;
+  const dropCaches = (visible: boolean): void => {
+    lastIdleReclaimAt = nowMs();
+    if (!visible) droppedThisStay = true;
+    window.dispatchEvent(new CustomEvent(IDLE_RECLAIM_EVENT, { detail: { visible } }));
+  };
+  const dropForStay = (): void => {
+    if (isMobileIdleReclaimSurface() && !droppedThisStay) dropCaches(false);
+  };
+  const dropForPressure = (): void => {
+    if (!isMobileIdleReclaimSurface() || nowMs() - lastIdleReclaimAt < MEMORY_TRIM_THROTTLE_MS) return;
+    dropCaches(!away());
   };
   let graceTimer: ReturnType<typeof setTimeout> | undefined;
   let hiddenReclaimTimer: ReturnType<typeof setTimeout> | undefined;
@@ -680,7 +685,7 @@ export function bootPhone(ctx: RemoteShimContext, env: PhoneEnv): PhoneBoot {
     note((t) => t.released());
     currentLink()?.suspend();
     sendLinkChanged();
-    triggerIdleReclaim();
+    dropForStay();
   };
   const armBackgroundGrace = (): void => {
     if (graceTimer !== undefined) return;
@@ -693,7 +698,7 @@ export function bootPhone(ctx: RemoteShimContext, env: PhoneEnv): PhoneBoot {
     if (hiddenReclaimTimer !== undefined || !isMobileIdleReclaimSurface()) return;
     const timer = setTimeout(() => {
       hiddenReclaimTimer = undefined;
-      if (gate.hidden() && pendingSends.size === 0) triggerIdleReclaim();
+      if (gate.hidden() && pendingSends.size === 0) dropForStay();
     }, HIDDEN_IDLE_RECLAIM_MS);
     (timer as unknown as { unref?: () => void }).unref?.();
     hiddenReclaimTimer = timer;
@@ -711,7 +716,7 @@ export function bootPhone(ctx: RemoteShimContext, env: PhoneEnv): PhoneBoot {
     currentLink()?.hidden();
     note((t) => t.away('background'));
     // The renderer's recomputable caches drop once per stay in the background: a phone's as it suspends or, never suspended, once it
-    // stayed hidden (`triggerIdleReclaim`).
+    // stayed hidden (`dropForStay`).
     if (leaving && !isMobileIdleReclaimSurface()) runIdleReclaim();
     if (!env.suspendApplies() || ctx.backgroundSuspended) {
       if (!env.suspendApplies() && !immediate && gate.hidden() && pendingSends.size === 0) armHiddenReclaim();
@@ -738,14 +743,13 @@ export function bootPhone(ctx: RemoteShimContext, env: PhoneEnv): PhoneBoot {
     const detail = (event as { detail?: { level?: unknown; severe?: unknown } } | undefined)?.detail;
     const severe = detail?.severe === true;
     const level = typeof detail?.level === 'number' ? detail.level : undefined;
-    const inBackground = background || gate.hidden() || ctx.backgroundSuspended;
-    if (!severe && !inBackground && (level === undefined || level < 20)) return;
+    if (!severe && !away() && (level === undefined || level < 20)) return;
     if (pendingSends.size > 0) {
       reclaimWhenIdle = true;
       return;
     }
     reclaimWhenIdle = false;
-    triggerIdleReclaim();
+    dropForPressure();
   };
   const probe = (): void => {
     if (versionRefused || !inFront()) return;
@@ -788,6 +792,7 @@ export function bootPhone(ctx: RemoteShimContext, env: PhoneEnv): PhoneBoot {
     const recycle = ctx.backgroundSuspended || (wasFrozen && pendingSends.size === 0) ? 'wake recycle' : undefined;
     wasFrozen = false;
     wasHidden = false;
+    droppedThisStay = false;
     if (background) {
       background = false;
       phone?.screen?.refresh();
@@ -855,7 +860,7 @@ export function bootPhone(ctx: RemoteShimContext, env: PhoneEnv): PhoneBoot {
             if (suspendWhenIdle && pendingSends.size === 0) suspend();
             else if (reclaimWhenIdle && pendingSends.size === 0) {
               reclaimWhenIdle = false;
-              triggerIdleReclaim();
+              dropForPressure();
             } else if (!env.suspendApplies() && gate.hidden() && pendingSends.size === 0) armHiddenReclaim();
           },
           { once: true }

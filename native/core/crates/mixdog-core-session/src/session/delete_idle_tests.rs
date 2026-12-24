@@ -552,7 +552,7 @@ async fn a_guarded_close_meeting_a_wake_at_its_start_or_run_is_refused_as_busy()
         let (closed, refused) = tokio::sync::oneshot::channel();
         let (_mark, mark) = tokio::sync::oneshot::channel();
         let (marked, _) = tokio::sync::oneshot::channel();
-        let guard = DeleteGuard { activity, cancel: mixdog_rt::CancellationToken::new(), peers: Vec::new(), opens: 0 };
+        let guard = DeleteGuard { activity, cancel: mixdog_rt::CancellationToken::new(), peers: Vec::new(), opens: 0, unused: None };
         let abort = mixdog_agent::cancel::Abort::close_session(&id, super::delete::AUTO_DELETE_REASON);
         let delete = Ctl::Delete { abort, idle: true, guard: Some(guard), closed, mark, marked };
         assert!(ctl.try_send(delete).is_ok(), "the control lane takes the close");

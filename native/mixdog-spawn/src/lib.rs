@@ -183,6 +183,9 @@ pub mod testing {
     pub enum StartFailure {
         /// The system refuses it (`ERROR_ACCESS_DENIED`).
         Refused,
+        /// The system refuses it (`ERROR_ACCESS_DENIED`) in the job of the first start, held here until a start in another, which
+        /// runs and ends the refusals.
+        RefusedInFirstJob(std::sync::OnceLock<std::os::windows::io::OwnedHandle>),
         /// The system created the child `pid`, assigning it to its job failed (`ERROR_ACCESS_DENIED`), and ending it failed
         /// too (`ERROR_INVALID_HANDLE`).
         Unended { pid: u32 },
@@ -192,7 +195,7 @@ pub mod testing {
     static START_FAILURES: std::sync::Mutex<Vec<(mixdog_protocol::ProcessHandle, StartFailure, std::sync::Arc<std::sync::atomic::AtomicUsize>)>> =
         std::sync::Mutex::new(Vec::new());
 
-    /// Every piped start of `handle` fails with `failure`, creating nothing; the count is of the starts tried.
+    /// Every piped start of `handle` that `failure` covers fails with it, creating nothing; the count is of the starts tried.
     #[cfg(windows)]
     pub fn fail_starts(handle: mixdog_protocol::ProcessHandle, failure: StartFailure) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
         let tried = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -201,12 +204,22 @@ pub mod testing {
     }
 
     #[cfg(windows)]
-    pub(crate) fn start_failure(handle: &mixdog_protocol::ProcessHandle) -> Option<std::io::Error> {
-        let failures = START_FAILURES.lock().unwrap();
-        let (_, failure, tried) = failures.iter().find(|(failing, ..)| failing == handle)?;
+    pub(crate) fn start_failure(handle: &mixdog_protocol::ProcessHandle, job: windows_sys::Win32::Foundation::HANDLE) -> Option<std::io::Error> {
+        use std::os::windows::io::AsRawHandle;
+        let mut failures = START_FAILURES.lock().unwrap();
+        let at = failures.iter().position(|(failing, ..)| failing == handle)?;
+        let (_, failure, tried) = &failures[at];
         tried.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Some(match failure {
             StartFailure::Refused => std::io::Error::from_raw_os_error(5),
+            StartFailure::RefusedInFirstJob(first) => {
+                let first = first.get_or_init(|| unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(job) }.try_clone_to_owned().unwrap());
+                if unsafe { windows_sys::Win32::Foundation::CompareObjectHandles(first.as_raw_handle(), job) } == 0 {
+                    failures.swap_remove(at);
+                    return None;
+                }
+                std::io::Error::from_raw_os_error(5)
+            }
             StartFailure::Unended { pid } => {
                 crate::winspawn::Unended { pid: *pid, error: std::io::Error::from_raw_os_error(5), ending: std::io::Error::from_raw_os_error(6) }.into_error()
             }

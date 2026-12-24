@@ -60,7 +60,6 @@ test('a refused send restores the quote as a block unless its session was delete
         transitioningRef: { current: false },
         composingRef: { current: false },
         submittingRef: { current: false },
-        submissionRetryRef: { current: null },
         mountedRef: { current: true },
         historyNavigation: { current: { index: -1, seed: '' } },
         setDraft() {},
@@ -69,8 +68,6 @@ test('a refused send restores the quote as a block unless its session was delete
         clearNotice() {},
         setAttachmentError() {},
         removeAttachments() {},
-        mergeRestoredAttachments: (_restored, text) => text,
-        restoredAttachments: (_value, text) => ({ attachments: [], text }),
         executeSlash: async () => false,
         rememberPrompt() {},
         submit: async (content) => {

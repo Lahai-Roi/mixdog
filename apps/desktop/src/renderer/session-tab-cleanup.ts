@@ -1,7 +1,7 @@
 import { t } from './i18n';
 import { nextWorkspaceTabAfterClose } from './nav-types';
 import type { WorkspaceSelection, WorkspaceTab } from './navigation';
-import { paneActiveSelection, type PaneLeaf } from './pane-layout';
+import { focusedPaneSelection, paneActiveSelection, type PaneLeaf } from './pane-layout';
 import { navigationKey } from './text-format';
 
 /** Drops the sessions' entries from the workspace tab list (the same array
@@ -30,14 +30,16 @@ export interface SessionTabsClosed {
 
 /** Closes the session's tab in every pane group. When it is the focused active
  *  tab, the fallback is the group's neighbour, else another group's active
- *  tab (the same rule as closing the tab by hand). */
+ *  tab (the same rule as closing the tab by hand), else what `now` says the
+ *  close left there: the last tab's pane shows a fresh draft. */
 export function closeSessionPaneTabs(
   sessionId: string,
   leaves: readonly PaneLeaf[],
   focusedLeafId: string,
   tabs: readonly WorkspaceTab[],
   setTabs: (update: (current: WorkspaceTab[]) => WorkspaceTab[]) => void,
-  closePaneTab: (key: string) => void
+  closePaneTab: (key: string) => void,
+  now?: () => Parameters<typeof focusedPaneSelection>[0]
 ): SessionTabsClosed {
   const key = navigationKey({ kind: 'session', id: sessionId });
   const focused = leaves.find((leaf) => leaf.id === focusedLeafId);
@@ -64,5 +66,7 @@ export function closeSessionPaneTabs(
     }
   }
   closeSessionTabsEverywhere([sessionId], setTabs, closePaneTab);
+  const left = shown && !fallback && now ? focusedPaneSelection(now()) : null;
+  if (left) fallback = { selection: left, title: t('New task') };
   return { shown, fallback };
 }

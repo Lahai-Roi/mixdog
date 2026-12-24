@@ -15,7 +15,8 @@ function composerAutoFocusBlocked(): boolean {
   return touchPrimaryPointer() || isMobileRemoteSurface();
 }
 
-function scheduleComposerAutoFocus(
+/** `preserveTyping`: not out of another field the user types in. */
+export function scheduleComposerAutoFocus(
   textarea: RefObject<HTMLTextAreaElement | null>,
   preserveTyping = false
 ): (() => void) | undefined {

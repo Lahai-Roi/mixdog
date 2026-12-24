@@ -84,6 +84,9 @@ pub enum BarrierError {
 }
 
 impl BarrierError {
+    /// The failure of a log that takes no write until it is repaired.
+    pub(crate) const STORE_DAMAGED: &str = "storeDamaged";
+
     /// A failure with no error of its own to tell: its cause is its kind.
     pub fn failed(io_kind: &str) -> Self {
         Self::Failed { io_kind: io_kind.into(), cause: io_kind.into() }
@@ -1348,7 +1351,8 @@ pub enum RunOutcome {
 
 /// A run the process died in: no terminal record ends it (recovery at open, `recoverTurnCheckpoint`).
 pub struct CrashedRun {
-    /// The model context as the log holds it (the run's rows included), oldest first.
+    /// The model context as the log holds it (the run's rows included), oldest first; none of it for a sealed run whose log
+    /// can no longer be read.
     pub context: Vec<(mixdog_core_api::ids::ItemId, Value)>,
     /// The run's input row, when the opened state names it.
     pub input: Option<mixdog_core_api::ids::ItemId>,

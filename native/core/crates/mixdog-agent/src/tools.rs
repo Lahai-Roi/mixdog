@@ -798,6 +798,7 @@ mod tests {
             mirrored_plan: false,
             background: None,
             artifacts: None,
+            prompt_limited: false,
             live_cwd: None,
             clock: Arc::new(NoClock),
             tool_env: ToolEnv {
@@ -1090,6 +1091,8 @@ pub(crate) struct CallEnv {
     pub(crate) background: Option<CallBackground>,
     /// Where the run offloads a large result; a call moved to the background offloads its result here too.
     pub(crate) artifacts: Option<Arc<dyn crate::offload::ArtifactStore>>,
+    /// The run's route limits the prompt a background call's result will share ([`crate::offload::offload_late_result`]).
+    pub(crate) prompt_limited: bool,
 }
 /// When an agent outside the loop must have the answer to the call it waits on ([`CallOptions::answer_by`]), shared by a run
 /// and its calls: cleared for a call that agent no longer waits on, which a tool that has not started yet then never sees.
@@ -1631,9 +1634,10 @@ async fn execute_gated(
                     drop(reuse_write);
                     drop(mutation_guard);
                     let running = Running { handle, cancel: tool_cancel, label, going_on, ask };
+                    let hook_call = GateCall { args: target_args_for_hook, ..target };
                     return detached(
                         env,
-                        &call.id,
+                        (&call.id, hook_call),
                         &execution_name,
                         execution_cwd.as_path(),
                         background,
@@ -1807,11 +1811,11 @@ async fn admitted(env: &CallEnv, background: &ToolBackground, launch: Launch<'_>
 
 /// Hands a call whose tool still runs on to the session's table of background tool calls: the task ends with the call,
 /// its result reaches the session as a task notification, and a cancel of the task, the session's close or the turn's undo
-/// stops the call. The call answers now with the task's running row.
+/// stops the call. The call answers now with the task's running row. `hook_call` is the call as the gate allowed it.
 #[allow(clippy::too_many_arguments, reason = "One hand-off of the call's parts.")]
 fn detached(
     env: &CallEnv,
-    call_id: &str,
+    (call_id, hook_call): (&str, GateCall),
     tool: &str,
     cwd: &std::path::Path,
     background: &ToolBackground,
@@ -1824,19 +1828,22 @@ fn detached(
     going_on.handed_on(&task_id);
     let stop = handle.abort_handle();
     let leftovers = cancel.clone();
+    let hooks = LateHooks { hooks: env.hooks.clone(), call_id: call_id.to_owned(), call: hook_call, stopped: CancellationToken::new() };
+    let stopped = hooks.stopped.clone();
     let job = NewJob {
         task_id: Some(task_id),
         operation: tool.to_owned(),
         label,
         owner: JobOwner { caller_session_id: Some(env.tool_env.thread_id.as_str().to_owned()), ..JobOwner::default() },
         cancel: Some(Arc::new(move || {
+            stopped.cancel();
             cancel.cancel();
             stop.abort();
         })),
         cwd: Some(cwd.to_string_lossy().into_owned()),
         ..NewJob::default()
     };
-    let (name, artifacts) = (tool.to_owned(), env.artifacts.clone());
+    let (name, artifacts, prompt_limited) = (tool.to_owned(), env.artifacts.clone(), env.prompt_limited);
     let limits = crate::offload::OffloadLimits::from_knobs(&env.tool_env.harness);
     let (call, board) = (going_on.clone(), background.calls.clone());
     let task_id = background
@@ -1846,10 +1853,7 @@ fn detached(
             // Never as this task is dropped unended: only the process's end does that, and a generation the media store holds
             // for its provider starts again with the next process unless it was cancelled.
             leftovers.cancel();
-            let result = match outcome {
-                Ok(outcome) => background_result(outcome, &name, artifacts.as_deref(), &limits).await,
-                Err(_) => Err("The call was stopped before it ended.".to_owned()),
-            };
+            let result = background_result(outcome, &name, &hooks, artifacts.as_deref(), &limits, prompt_limited).await;
             if call.is_told() {
                 board.told(&task_id);
             }
@@ -1877,21 +1881,71 @@ fn detached(
     Executed { message, failed: false, ..Executed::error(call_id, String::new()) }
 }
 
-/// A background call's result as its task keeps it: the text the call would have answered with, a large body offloaded as
-/// the turn's results are, and a failure as the error the call would have answered with.
+/// The hooks of a call handed on to the background, which run on its result as a foreground call's do.
+struct LateHooks {
+    hooks: Option<Arc<dyn crate::env::ToolHooks>>,
+    call_id: String,
+    call: GateCall,
+    /// Fired by the task's cancel alone: it bounds a hook as the turn's stop does in the foreground.
+    stopped: CancellationToken,
+}
+
+impl LateHooks {
+    async fn after_tool(&self, visible: &str) -> Option<String> {
+        hooked(&self.stopped, self.hooks.as_ref()?.after_tool(&self.call_id, &self.call, visible)).await.flatten()
+    }
+
+    async fn after_failure(&self, text: &str) {
+        if let Some(hooks) = &self.hooks {
+            hooked(&self.stopped, hooks.after_failure(&self.call_id, &self.call, text)).await;
+        }
+    }
+}
+
+/// A background call's result as its task keeps it: the text the call would have answered with, its hooks run, a large body
+/// offloaded as the turn's results are, and a failure as the error the call would have answered with. The task's cancel,
+/// wherever it arrives, settles it as stopped: what the call gave is neither stored nor shown.
 async fn background_result(
-    outcome: ToolOutcome,
+    outcome: Result<ToolOutcome, tokio::task::JoinError>,
     tool: &str,
+    hooks: &LateHooks,
     artifacts: Option<&dyn crate::offload::ArtifactStore>,
     limits: &crate::offload::OffloadLimits,
+    prompt_limited: bool,
 ) -> Result<Option<TaskResult>, String> {
-    let mut output = outcome.map_err(|error| crate::agent_tool::dispatch::error_line(&error.message_for_model))?;
-    let mut content = render_output(std::mem::take(&mut output.parts));
-    let failed = result_text_failed(&content, tool, output.explicit_success);
-    if let Some(store) = artifacts {
-        content = crate::offload::offload_result(store, tool, &content, false, limits).await;
+    let stopped = || "The call was stopped before it ended.".to_owned();
+    let returned = match outcome {
+        Ok(returned) if !hooks.stopped.is_cancelled() => returned.map_err(|error| crate::agent_tool::dispatch::error_line(&error.message_for_model)),
+        _ => Err(stopped()),
+    };
+    let (content, failed) = match returned {
+        Ok(mut output) => {
+            let mut content = render_output(std::mem::take(&mut output.parts));
+            if let Content::Text(visible) = &content
+                && let Some(updated) = hooks.after_tool(visible).await
+            {
+                content = Content::Text(updated.into());
+            }
+            // The cancel may have ended that hook before it gave its rewrite.
+            if hooks.stopped.is_cancelled() {
+                return Err(stopped());
+            }
+            let failed = result_text_failed(&content, tool, output.explicit_success);
+            (content, failed)
+        }
+        Err(text) => (Content::Text(text.into()), true),
+    };
+    if failed {
+        hooks.after_failure(&crate::message::content_text(&content)).await;
     }
-    let text = crate::message::content_text(&content);
+    let kept = async {
+        match artifacts {
+            Some(store) if prompt_limited => crate::offload::offload_late_result(store, tool, crate::message::content_text(&content)).await,
+            Some(store) => crate::message::content_text(&crate::offload::offload_result(store, tool, &content, false, limits).await),
+            None => crate::message::content_text(&content),
+        }
+    };
+    let text = or_cancelled(&hooks.stopped, kept).await.ok_or_else(stopped)?;
     if failed { Err(text) } else { Ok(Some(TaskResult::Content(text))) }
 }
 

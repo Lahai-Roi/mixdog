@@ -1,3 +1,5 @@
+import { FOCUS_COMMANDS } from '../browser/remote-field';
+
 export interface EgoWorkerConfig {
   /** Bearer secret of this launch; it travels only inside the script piped to the worker's stdin. */
   token: string;
@@ -11,7 +13,7 @@ export interface EgoWorkerConfig {
  *  closed; every other space (the PC user's own) is neither listed nor entered. */
 export const EGO_REMOTE_SPACE_NAME = 'Freedog Remote';
 
-/** The only CDP methods the worker relays. */
+/** The CDP methods the worker relays, beside the focused field's read (`FOCUS_COMMANDS`). */
 export const EGO_WORKER_CDP_METHODS = [
   'Page.enable',
   'Page.startScreencast',
@@ -343,6 +345,13 @@ async function onSession({ targetId, space }, method, send) {
   return answer;
 }
 
+/** Whether a command only reads which field has the focus: a script it runs is the desktop's own, word for word. */
+function readsFocus({ method, params }) {
+  if (typeof method !== 'string' || !Object.hasOwn(CONFIG.focusCommands, method)) return false;
+  const runs = CONFIG.focusCommands[method];
+  return runs === null || (params !== null && typeof params === 'object' && params[runs.param] === runs.script);
+}
+
 const OPS = {
   status: () => exclusive(async () => ({ spaceId: await ensureSpace() })),
   tabs: () => exclusive(listAllTabs),
@@ -367,7 +376,7 @@ const OPS = {
     return {};
   },
   cdp: async (body) => {
-    if (!ALLOWED_CDP.has(body.method)) throw new WorkerError('cdp_method_forbidden', 403);
+    if (!ALLOWED_CDP.has(body.method) && !readsFocus(body)) throw new WorkerError('cdp_method_forbidden', 403);
     if (body.space !== undefined && body.method.startsWith('Emulation.')) {
       throw new WorkerError('agent_tab_protected', 403);
     }
@@ -488,7 +497,8 @@ export function buildEgoWorkerScript(config: EgoWorkerConfig): string {
     ...config,
     spaceName: EGO_REMOTE_SPACE_NAME,
     cdpMethods: EGO_WORKER_CDP_METHODS,
-    cdpLightMethods: EGO_WORKER_CDP_LIGHT_METHODS,
+    cdpLightMethods: [...EGO_WORKER_CDP_LIGHT_METHODS, ...Object.keys(FOCUS_COMMANDS)],
+    focusCommands: FOCUS_COMMANDS,
     cdpEvents: EGO_WORKER_CDP_EVENTS,
   };
   return `const CONFIG = ${JSON.stringify(settings)};\n${WORKER_BODY}`;

@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
+import { BROWSER_DIALOG_BLOCKING, BROWSER_INPUT_FOCUS_MOVED } from '../../shared/browser-input-policy.ts';
 import { EGO_VIEW_ONLY_MESSAGE } from '../../shared/ego-remote.ts';
+import { FOCUS_COMMANDS } from '../browser/remote-field.ts';
 import {
   createEgoRemote,
   EGO_BLOCKED_MESSAGE,
@@ -35,12 +37,20 @@ function fixture({
   keyGate = null,
   urlGate = null,
   historyGate = null,
+  textGate = null,
+  tabsGate = () => null,
+  createGate = null,
+  focusGate = () => null,
   urlFails = (raw) => raw.startsWith('chrome:'),
 } = {}) {
   const state = { enabled, running, tabsFails: false, tabs: [{ targetId: 'T1', title: 'One', url: 'https://one.test/' }] };
   const log = {
+    /** Every command but the focused field's reads, which `focus` keeps. */
     cdp: [],
+    focus: [],
     requests: [],
+    /** The same, each with the number of the launch it went to. */
+    launches: [],
     frames: [],
     tabsChanged: 0,
     lists: [],
@@ -59,10 +69,13 @@ function fixture({
       log.requests.push([op, body]);
       if (op === 'status') return { spaceId: 7 };
       if (op === 'tabs') {
+        const tabs = state.tabs.map((tab) => ({ ...tab }));
+        await tabsGate();
         if (state.tabsFails) throw new Error(typeof state.tabsFails === 'string' ? state.tabsFails : 'ego_unavailable');
-        return { tabs: state.tabs.map((tab) => ({ ...tab })), unanswered: state.unanswered ?? [] };
+        return { tabs, unanswered: state.unanswered ?? [] };
       }
       if (op === 'createTab') {
+        if (createGate) await createGate;
         if (state.reused) return { targetId: state.reused };
         state.tabs.push({ targetId: `T${state.tabs.length + 1}`, title: '', url: body.url });
         return { targetId: state.tabs.at(-1).targetId };
@@ -73,7 +86,15 @@ function fixture({
       }
       if (op === 'detach') return {};
       if (op === 'cdp') {
+        if (Object.hasOwn(FOCUS_COMMANDS, body.method)) {
+          log.focus.push([body.targetId, body.method]);
+          if (body.method === 'Page.createIsolatedWorld') return { result: { executionContextId: 1 } };
+          await focusGate();
+          if (state.focusFails) throw new Error('cdp_timeout');
+          return { result: { result: { value: state.focused ?? '' } } };
+        }
         log.cdp.push([body.targetId, body.method, body.params]);
+        if (body.method === 'Input.insertText' && textGate) await textGate;
         if (body.method === 'Input.dispatchMouseEvent' && body.params.type === 'mousePressed' && mouseGate) await mouseGate;
         if (body.params.type === 'mouseReleased' && releaseFails) throw new Error('no_session');
         if (body.params.type === 'rawKeyDown' && keyGate) await keyGate;
@@ -106,7 +127,14 @@ function fixture({
     startBridge: async () => {
       log.started++;
       if (gated) await gate;
-      return bridge;
+      const launch = log.started;
+      return {
+        ...bridge,
+        request: (op, body = {}) => {
+          log.launches.push([launch, op, body]);
+          return bridge.request(op, body);
+        },
+      };
     },
     normalizeUrl: async (raw) => {
       if (urlGate) await urlGate;
@@ -656,6 +684,7 @@ test('resize followed by stopView during async fit never reinstalls view or rest
   const [id] = f.tabIds();
   await f.remote.stream(id, OPTIONS);
   await f.remote.stream(HOME, null);
+  await flush();
   const startsBefore = f.log.cdp.filter(([, method]) => method === 'Page.startScreencast').length;
   const framesBefore = f.log.frames.length;
 
@@ -1009,8 +1038,9 @@ test('a key a dialog held down past the end of its control only comes up again',
   await flush();
   f.emit('A1', 'Page.javascriptDialogOpening', { type: 'alert', message: 'Hi' });
   await f.remote.control(f.id, viewport('take', OTHER_PHONE));
-  down.open();
   await typed;
+  down.open();
+  await flush();
   const keys = f.sent().filter(([method]) => method === 'Input.dispatchKeyEvent');
   assert.deepEqual(
     keys.map(([, { type }]) => type),
@@ -1267,4 +1297,414 @@ test('the only viewed tab going away sends the list as it is, then the lobby as 
     ]
   );
   await f.remote.stop();
+});
+
+test('input whose answer a dialog holds back is done as the dialog opens, and an agent tab’s phone can answer it', async () => {
+  const held = new Promise(() => {});
+  const f = await viewAgentTab({ mouseGate: held, textGate: held, keyGate: held });
+  await f.remote.control(f.id, TAKE);
+  const inputs = [
+    press('mousePressed'),
+    by(PHONE, { type: 'text', documentId: 'p1:1', text: 'x' }),
+    by(PHONE, { type: 'key', documentId: 'p1:1', key: 'Enter' }),
+  ];
+  for (const [index, input] of inputs.entries()) {
+    let done = false;
+    const sent = f.remote.control(f.id, input).then(() => {
+      done = true;
+    });
+    await flush();
+    assert.equal(done, false, input.type);
+    f.emit('A1', 'Page.javascriptDialogOpening', { type: 'confirm', message: 'Sure?' });
+    await sent;
+    await f.remote.control(f.id, press('mouseReleased'));
+    await f.remote.control(f.id, KEEP);
+    const requestId = `dialog_${index + 1}`;
+    assert.equal(f.agentFrames().at(-1).dialog.id, requestId);
+    await f.remote.control(f.id, by(PHONE, { type: 'answer-dialog', documentId: 'p1:1', requestId, accept: true }));
+    assert.deepEqual(f.sent().at(-1), ['Page.handleJavaScriptDialog', { accept: true }]);
+  }
+});
+
+test('a page’s refusal of an input is told when no dialog opened', async () => {
+  const f = fixture({ cdpFails: { 'Input.insertText': true, 'Input.dispatchKeyEvent': true, 'Input.dispatchMouseEvent': true } });
+  const id = await openTab(f);
+  const page = { documentId: 'p1:1' };
+  for (const control of [
+    by(undefined, press('mousePressed')),
+    { ...page, type: 'wheel', x: 1, y: 1, deltaX: 0, deltaY: 9 },
+    { ...page, type: 'text', text: 'x' },
+    { ...page, type: 'key', key: 'Enter' },
+  ]) {
+    await assert.rejects(f.remote.control(id, control), /refused/, control.type);
+  }
+});
+
+test('a tab list read that began before a shutdown changes nothing after it, nor stands in for the next one', async () => {
+  const slow = gate();
+  let waits = null;
+  const f = fixture({ tabsGate: () => waits });
+  await openTab(f);
+  waits = slow.closed;
+  f.state.tabs.push({ targetId: 'OLD', title: 'Old', url: 'https://old.test/' });
+  const late = f.remote.control(HOME, { type: 'new-tab' }).catch((error) => error);
+  await flush();
+  await f.remote.stop();
+  waits = null;
+  f.state.tabs = [{ targetId: 'NEW', title: 'New', url: 'https://new.test/' }];
+  await f.remote.stream(HOME, OPTIONS);
+  const listed = f.remote.tabs().map((tab) => tab.title);
+  assert.deepEqual(listed, ['Ego Lite', 'New']);
+  const changes = f.log.tabsChanged;
+  slow.open();
+  await late;
+  await flush();
+  assert.deepEqual(f.remote.tabs().map((tab) => tab.title), listed);
+  assert.equal(f.log.tabsChanged, changes);
+  assert.equal(f.log.disposed, 1);
+  await f.remote.stop();
+});
+
+test('a tab list read refused after a shutdown does not end the worker that came after it', async () => {
+  const slow = gate();
+  let waits = null;
+  const f = fixture({ tabsGate: () => waits });
+  await openTab(f);
+  waits = slow.closed.then(() => Promise.reject(new Error('ego_unavailable')));
+  waits.catch(() => {});
+  const late = f.remote.control(HOME, { type: 'new-tab' }).catch((error) => error);
+  await flush();
+  await f.remote.stop();
+  waits = null;
+  await f.remote.stream(HOME, OPTIONS);
+  slow.open();
+  await late;
+  assert.equal(f.log.disposed, 1);
+  assert.equal(f.tabIds().length > 0, true);
+  await f.remote.stop();
+});
+
+test('a frame says whether the focused field takes a secret, and one that cannot be read may be one', async () => {
+  const f = fixture();
+  const id = await openTab(f);
+  const field = () => f.log.frames.at(-1).focusedField;
+  const renew = async () => {
+    await f.remote.stream(id, OPTIONS);
+    await flush();
+  };
+  await renew();
+  assert.deepEqual(field(), { id: '', secret: false });
+  f.state.focused = '1:password';
+  await f.remote.control(id, by(undefined, press('mouseReleased')));
+  await flush();
+  const password = field();
+  assert.equal(password.secret, true);
+  assert.match(password.id, /^\d+$/u);
+  f.state.focused = '2:';
+  await renew();
+  assert.equal(field().secret, false);
+  assert.notEqual(field().id, password.id);
+  f.state.focusFails = true;
+  await renew();
+  assert.deepEqual(field(), { id: '', secret: true });
+  f.state.focusFails = false;
+  await renew();
+  f.state.focusFails = true;
+  f.emit('T1', 'Page.frameNavigated', { frame: { id: 'main', url: 'https://two.test/' } });
+  f.emit('T1', 'Page.screencastFrame', { data: JPEG_BASE64, sessionId: 1, metadata: {} });
+  assert.deepEqual(field(), { id: '', secret: true, pending: true }, 'the new document has not told');
+});
+
+test('a secret is typed only into the field it was typed for, and not once control has passed on', async () => {
+  let waits = null;
+  const f = await viewAgentTab({ focusGate: () => waits });
+  assert.deepEqual(f.log.focus, [], 'a page no phone drives is not read');
+  f.state.focused = '1:password';
+  await f.remote.control(f.id, TAKE);
+  await flush();
+  const { id } = f.agentFrames().at(-1).focusedField;
+  const secret = by(PHONE, { type: 'text', documentId: 'p1:1', text: 'hunter2', secretField: id });
+  const typed = () => f.sent().filter(([method]) => method === 'Input.insertText').length;
+  await f.remote.control(f.id, secret);
+  assert.equal(typed(), 1);
+  f.state.focused = '2:';
+  await assert.rejects(f.remote.control(f.id, secret), new RegExp(BROWSER_INPUT_FOCUS_MOVED));
+  f.state.focused = '1:password';
+  const read = gate();
+  waits = read.closed;
+  const late = f.remote.control(f.id, secret);
+  await flush();
+  await f.remote.control(f.id, RETURN);
+  read.open();
+  await assert.rejects(late, viewOnly);
+  assert.equal(typed(), 1);
+
+  await f.remote.control(f.id, TAKE);
+  waits = new Promise(() => {});
+  const blocked = f.remote.control(f.id, secret);
+  await flush();
+  f.emit('A1', 'Page.javascriptDialogOpening', { type: 'alert', message: 'Hi' });
+  await assert.rejects(blocked, new RegExp(BROWSER_DIALOG_BLOCKING));
+});
+
+const PENDING = { id: '', secret: true, pending: true };
+const text = (value, secretField) =>
+  by(PHONE, { type: 'text', documentId: 'p1:1', text: value, ...(secretField === undefined ? {} : { secretField }) });
+const historyReads = (f) => f.sent().filter(([method]) => method === 'Page.getNavigationHistory').length;
+
+test('once control ends nothing more is asked of the page’s fields, whatever read was under way, and no frame tells of them', async () => {
+  const ends = {
+    returned: (f) => f.remote.control(f.id, RETURN),
+    lapsed: () => wait(60),
+    blocked: (f) => {
+      f.emit('A1', 'Page.frameNavigated', { frame: { id: 'main', url: 'https://aistudio.test/' } });
+      f.emit('A1', 'Page.navigatedWithinDocument', { frameId: 'main', url: 'chrome://settings/' });
+      return flush();
+    },
+    moved: async (f) => {
+      f.state.tabs[1] = { ...AGENT_TAB, agent: { spaceId: 5, name: 'other' } };
+      await f.remote.control(HOME, { type: 'new-tab' });
+    },
+    unviewed: (f) => f.remote.stream(f.id, null),
+    stopped: (f) => f.remote.stop(),
+  };
+  for (const [name, end] of Object.entries(ends)) {
+    for (const focusFails of [false, true]) {
+      const read = gate();
+      const f = await viewAgentTab({ focusGate: () => read.closed, leaseMs: name === 'lapsed' ? 30 : 1_000_000 });
+      f.state.focused = '1:password';
+      f.state.focusFails = focusFails;
+      await f.remote.control(f.id, TAKE);
+      await flush();
+      if (name !== 'lapsed') await f.remote.stream(f.id, OPTIONS);
+      assert.ok(f.log.focus.length > 0);
+      const ended = end(f);
+      await flush();
+      await ended;
+      const asked = f.log.focus.length;
+      const frames = f.log.frames.length;
+      read.open();
+      await flush();
+      await flush();
+      assert.equal(f.log.focus.length, asked, name);
+      assert.equal(f.log.frames.length, frames, name);
+      if (f.remote.tabs().some((tab) => tab.id === f.id) && name !== 'blocked' && name !== 'unviewed') {
+        f.emit('A1', 'Page.screencastFrame', { data: JPEG_BASE64, sessionId: 1, metadata: {} });
+        assert.deepEqual(f.agentFrames().at(-1).focusedField, PENDING, name);
+      }
+      await f.remote.stop();
+    }
+  }
+});
+
+test('a field known under control is not told once it was returned, and text that arrives later has nothing read after it', async () => {
+  const arrives = gate();
+  const f = await viewAgentTab({ textGate: arrives.closed });
+  f.state.focused = '1:password';
+  await f.remote.control(f.id, TAKE);
+  await flush();
+  const { id } = f.agentFrames().at(-1).focusedField;
+  assert.notEqual(id, '');
+  const typed = f.remote.control(f.id, text('hunter2', id));
+  await flush();
+  assert.equal(f.sent().at(-1)[0], 'Input.insertText');
+  await f.remote.control(f.id, RETURN);
+  assert.deepEqual(f.agentFrames().at(-1).focusedField, PENDING);
+  const asked = f.log.focus.length;
+  arrives.open();
+  await typed;
+  await flush();
+  assert.equal(f.log.focus.length, asked);
+});
+
+test('the history of an agent page is read only under control, whose frames then say whether it goes back', async () => {
+  const f = await viewAgentTab();
+  const navigate = async () => {
+    f.emit('A1', 'Page.frameNavigated', { frame: { id: 'main', url: 'https://aistudio.test/' } });
+    f.emit('A1', 'Page.navigatedWithinDocument', { frameId: 'main', url: 'https://aistudio.test/#a' });
+    f.emit('A1', 'Page.frameStoppedLoading', { frameId: 'main' });
+    await flush();
+  };
+  await navigate();
+  assert.equal(historyReads(f), 0);
+  await f.remote.control(f.id, TAKE);
+  await flush();
+  assert.equal(historyReads(f), 1);
+  assert.equal(f.agentFrames().at(-1).canGoBack, true);
+  await f.remote.control(f.id, RETURN);
+  await navigate();
+  assert.equal(historyReads(f), 1);
+});
+
+test('control taken again starts masked though the field last known was plain', async () => {
+  let waits = null;
+  const f = await viewAgentTab({ focusGate: () => waits });
+  const field = () => f.agentFrames().at(-1).focusedField;
+  f.state.focused = '2:';
+  await f.remote.control(f.id, TAKE);
+  await flush();
+  assert.equal(field().secret, false);
+  await f.remote.control(f.id, RETURN);
+  f.state.focused = '1:password';
+  const read = gate();
+  waits = read.closed;
+  await f.remote.control(f.id, TAKE);
+  await flush();
+  assert.deepEqual(field(), PENDING);
+  read.open();
+  await flush();
+  assert.equal(field().secret, true);
+  assert.equal(field().pending, undefined);
+});
+
+test('a press on a page with a plain field is told as pending before it arrives, until the page answers after it', async () => {
+  const mouse = gate();
+  const f = await viewAgentTab({ mouseGate: mouse.closed });
+  const field = () => f.agentFrames().at(-1).focusedField;
+  f.state.focused = '2:';
+  await f.remote.control(f.id, TAKE);
+  await flush();
+  assert.equal(field().secret, false);
+  const pressed = f.remote.control(f.id, press('mousePressed'));
+  await flush();
+  assert.deepEqual(field(), PENDING);
+  await f.remote.stream(f.id, OPTIONS);
+  await flush();
+  assert.deepEqual(field(), PENDING, 'a read from before the press arrived does not tell');
+  f.state.focused = '1:password';
+  mouse.open();
+  await pressed;
+  await flush();
+  assert.equal(field().secret, true);
+  assert.notEqual(field().id, '');
+});
+
+test('typing on in a plain field never masks it; a key that can leave it, or a page key, does', async () => {
+  const f = await viewAgentTab();
+  const key = (name) => by(PHONE, { type: 'key', documentId: 'p1:1', key: name });
+  const told = async (control) => {
+    const before = f.agentFrames().length;
+    await f.remote.control(f.id, control);
+    await flush();
+    return f.agentFrames().slice(before).map((frame) => frame.focusedField.pending === true);
+  };
+  f.state.focused = '2:';
+  await f.remote.control(f.id, TAKE);
+  await flush();
+  for (const control of [text('a'), text('b'), key('c'), key('Backspace'), key('Space')]) {
+    assert.deepEqual(await told(control), [], control.key ?? control.text);
+  }
+  for (const name of ['Tab', 'Enter', 'Escape', 'Control+l']) assert.deepEqual(await told(key(name)), [true, false], name);
+  f.state.focused = '';
+  await f.remote.stream(f.id, OPTIONS);
+  await flush();
+  assert.deepEqual(await told(key('/')), [true, false], 'no field has the focus: the page may take it as its shortcut');
+});
+
+test('text the phone took for plain waits for what the last text did, and a secret field gets none of it', async () => {
+  let waits = null;
+  const f = await viewAgentTab({ focusGate: () => waits });
+  const typed = () => f.sent().filter(([method]) => method === 'Input.insertText').map(([, params]) => params.text);
+  f.state.focused = '2:';
+  await f.remote.control(f.id, TAKE);
+  await flush();
+  const read = gate();
+  waits = read.closed;
+  await f.remote.control(f.id, text('ada'));
+  f.state.focused = '1:password';
+  const next = f.remote.control(f.id, text('hunter2'));
+  await flush();
+  assert.deepEqual(typed(), ['ada']);
+  read.open();
+  await assert.rejects(next, new RegExp(BROWSER_INPUT_FOCUS_MOVED));
+  assert.deepEqual(typed(), ['ada']);
+  f.state.focused = '2:';
+  await f.remote.stream(f.id, OPTIONS);
+  await flush();
+  await f.remote.control(f.id, text('lovelace'));
+  assert.deepEqual(typed(), ['ada', 'lovelace']);
+});
+
+test('what began on one worker neither opens, lists, types nor releases through the next one', async () => {
+  const create = gate();
+  const down = gate();
+  const read = gate();
+  let waits = null;
+  const f = await viewAgentTab({ createGate: create.closed, keyGate: down.closed, focusGate: () => waits });
+  await f.remote.control(f.id, TAKE);
+  await flush();
+  const settled = (work) => work.then(() => 'done', (error) => error.message);
+  const opened = settled(f.remote.control(HOME, { type: 'new-tab' }));
+  const pressed = settled(f.remote.control(f.id, by(PHONE, { type: 'key', documentId: 'p1:1', key: 'a' })));
+  await flush();
+  waits = read.closed;
+  const typed = settled(f.remote.control(f.id, text('hunter2', '')));
+  await flush();
+  const stopped = f.remote.stop();
+  waits = null;
+  await f.remote.stream(HOME, OPTIONS);
+  const second = () => f.log.launches.filter(([launch]) => launch === 2).map(([, op]) => op);
+  assert.deepEqual(second(), ['status', 'tabs']);
+  create.open();
+  down.open();
+  read.open();
+  await stopped;
+  assert.notEqual(await opened, 'done');
+  assert.notEqual(await typed, 'done');
+  await pressed;
+  await flush();
+  assert.deepEqual(second(), ['status', 'tabs']);
+  assert.deepEqual(
+    f.log.launches.filter(([, , body]) => body.method === 'Input.dispatchKeyEvent').map(([launch, , { params }]) => [launch, params.type]),
+    [[1, 'rawKeyDown'], [1, 'keyUp']],
+    'a key held down comes up where it went down'
+  );
+  assert.equal(f.log.started, 2);
+  await f.remote.stop();
+});
+
+test('an address asked for on one worker is not opened by the next one', async () => {
+  const url = gate();
+  const f = fixture({ urlGate: url.closed });
+  await openTab(f);
+  const late = assert.rejects(f.remote.control(HOME, { type: 'navigate', url: 'https://two.test/' }));
+  await f.remote.stop();
+  await f.remote.stream(HOME, OPTIONS);
+  url.open();
+  await late;
+  assert.ok(!f.log.requests.some(([op]) => op === 'createTab'));
+  await f.remote.stop();
+});
+
+test('text that moves the focus on to a plain field is followed there by a code, and not by a password', async () => {
+  for (const [kind, goesOn] of [['secret', true], ['password', false]]) {
+    const arrives = gate();
+    const f = await viewAgentTab({ textGate: arrives.closed });
+    f.state.focused = `1:${kind}`;
+    await f.remote.control(f.id, TAKE);
+    await flush();
+    const { id, ...told } = f.agentFrames().at(-1).focusedField;
+    assert.deepEqual(told, { secret: true });
+    const typed = () => f.sent().filter(([method]) => method === 'Input.insertText').length;
+    const first = f.remote.control(f.id, text('1', id));
+    await flush();
+    assert.equal(typed(), 1, kind);
+    f.state.focused = '2:';
+    arrives.open();
+    await first;
+    await flush();
+    const second = f.remote.control(f.id, text('2', id));
+    if (goesOn) await second;
+    else await assert.rejects(second, new RegExp(BROWSER_INPUT_FOCUS_MOVED));
+    assert.equal(typed(), goesOn ? 2 : 1, kind);
+  }
+});
+
+test('text typed under an open dialog is refused before the page is asked for its field', async () => {
+  const f = await viewAgentTab();
+  f.emit('A1', 'Page.javascriptDialogOpening', { type: 'confirm', message: 'Sure?' });
+  await f.remote.control(f.id, TAKE);
+  await assert.rejects(f.remote.control(f.id, text('x')), new RegExp(BROWSER_DIALOG_BLOCKING));
+  await flush();
+  assert.deepEqual(f.log.focus, []);
 });

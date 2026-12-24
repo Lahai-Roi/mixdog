@@ -48,7 +48,7 @@ impl SessionActor {
     }
 
     /// A draft write failed. A redaction that could not be written removes the draft (`failClosed`); a removal that fails
-    /// after it stops the run's drafts. An append that failed leaves the draft as it was (the next whole write repairs it).
+    /// after it stops the run's drafts. An append that failed is repaired at once by a whole write.
     ///
     /// The draft rule: a draft file is owned until its clear bytes are provably gone (a redaction or a removal of it
     /// succeeded): by its run while it streams, by `ended_drafts` (with the run's mark subscription, so a value marked
@@ -58,14 +58,20 @@ impl SessionActor {
     /// likewise. Only the first failure, the wait reaching its ceiling and the success are logged. A session that ends first
     /// stops trying and leaves the file itself as the record the next open acts on: `recover` sweeps the drafts of runs that
     /// ended, and recovers, then removes, those of runs left open.
-    pub(super) fn draft_failed(&mut self, write: &super::super::turn_draft::DraftWrite, error: &CoreError) {
+    /// `ack`: the failed step's own.
+    pub(super) fn draft_failed(
+        &mut self,
+        write: &super::super::turn_draft::DraftWrite,
+        error: &CoreError,
+        ack: Option<oneshot::Sender<Result<(), RunError>>>,
+    ) {
         use super::super::turn_draft::DraftWrite;
         match write {
             DraftWrite::Remove { rid } => {
                 self.drafts_removing.insert(rid.clone());
             }
             DraftWrite::Sweep { open } => self.sweep_due = Some(open.clone()),
-            DraftWrite::Append { .. } | DraftWrite::Replace { .. } => {
+            DraftWrite::Append { .. } | DraftWrite::Replace { .. } | DraftWrite::Covered { .. } => {
                 tracing::error!("session {}: a draft write failed: {error:?}", self.id.as_str());
             }
         }
@@ -77,6 +83,8 @@ impl SessionActor {
             self.arm_draft_retry();
         }
         match write {
+            DraftWrite::Replace { rid, redacts: false, .. } => return self.repair_draft(rid, false, ack),
+            DraftWrite::Append { rid, .. } => return self.repair_draft(rid, true, ack),
             DraftWrite::Replace { rid, .. } => {
                 // Before anything queued after it: the file holding the unredacted value goes first.
                 // A draft ack is best effort: a dropped write answers it as a written one does, never as a closed run.
@@ -101,15 +109,57 @@ impl SessionActor {
             DraftWrite::Remove { rid } if self.run.as_ref().is_some_and(|run| run.turn.as_str() == rid) => {
                 self.draft_stopped.insert(rid.clone());
             }
-            DraftWrite::Append { rid, .. } => {
-                // The steps drafted after it continue a file that lacks it: the next step writes the draft whole instead.
-                if let Some(run) = self.run.as_mut().filter(|run| run.turn.as_str() == rid) {
-                    run.journal.lost();
-                    self.outbox.drop_drafts(rid);
-                }
-            }
-            DraftWrite::Remove { .. } | DraftWrite::Sweep { .. } => {}
+            DraftWrite::Remove { .. } | DraftWrite::Sweep { .. } | DraftWrite::Covered { .. } => {}
         }
+        if let Some(ack) = ack {
+            let _ = ack.send(Ok(()));
+        }
+    }
+
+    /// Run `rid`'s file may end in a write that failed part way, behind which nothing is read. What the run drafted since goes
+    /// into one whole write, ahead of everything queued, unless one is queued already; `owed`: the failed step is itself in no
+    /// file. The steps that write covers, the failed one (`ack`) first, are told behind it, in order. With nothing to write,
+    /// the run's next step is written whole.
+    fn repair_draft(&mut self, rid: &str, mut owed: bool, ack: Option<oneshot::Sender<Result<(), RunError>>>) {
+        use super::super::turn_draft::DraftWrite;
+        let covered = |ack| (DraftWrite::Covered { rid: rid.to_owned() }, Some(ack));
+        let mut told: Vec<_> = ack.into_iter().collect();
+        let mut whole = false;
+        for (queued, ack) in std::mem::take(&mut self.draft_queue) {
+            match &queued {
+                DraftWrite::Append { rid: r, .. } | DraftWrite::Covered { rid: r } if !whole && r == rid => {
+                    owed |= matches!(&queued, DraftWrite::Append { .. });
+                    told.extend(ack);
+                }
+                DraftWrite::Replace { rid: r, .. } if !whole && r == rid => {
+                    whole = true;
+                    told.extend(ack);
+                    self.draft_queue.push_back((queued, None));
+                    self.draft_queue.extend(told.drain(..).map(covered));
+                }
+                _ => self.draft_queue.push_back((queued, ack)),
+            }
+        }
+        for ack in told.into_iter().rev() {
+            self.draft_queue.push_front(covered(ack));
+        }
+        if whole || self.draft_stopped.contains(rid) {
+            return;
+        }
+        owed |= self.outbox.drop_drafts(rid);
+        let marks = self.deps.sensitive.clone();
+        let journal = match self.run.as_mut().filter(|run| run.turn.as_str() == rid) {
+            Some(run) => Some(&mut run.journal),
+            None => self.ended_drafts.get_mut(rid).map(|(journal, _)| journal),
+        };
+        let Some(journal) = journal else { return };
+        if !owed {
+            return journal.torn();
+        }
+        let body = journal.reset(&*marks, &self.id);
+        // An ack nobody awaits: with it the records accepted meanwhile wait for this write ([`Self::draft_fenced`]).
+        let (fence, _) = oneshot::channel();
+        self.draft_queue.push_front((DraftWrite::Replace { rid: rid.to_owned(), body, redacts: false }, Some(fence)));
     }
 
     fn arm_draft_retry(&mut self) {
@@ -158,7 +208,7 @@ impl SessionActor {
                 self.drafts_removing.remove(rid);
             }
             DraftWrite::Sweep { .. } => self.sweep_due = None,
-            DraftWrite::Append { .. } | DraftWrite::Replace { .. } => return,
+            DraftWrite::Append { .. } | DraftWrite::Replace { .. } | DraftWrite::Covered { .. } => return,
         }
         if self.draft_backoff.is_some() && self.drafts_removing.is_empty() && self.sweep_due.is_none() {
             tracing::info!("session {}: the draft files owed removal are removed", self.id.as_str());

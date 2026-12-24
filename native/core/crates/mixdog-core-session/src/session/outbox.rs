@@ -803,18 +803,24 @@ impl Outbox {
     }
 
     /// The run `rid`'s draft steps still waiting for their turn are covered by a whole write of its draft that goes now (a
-    /// redaction): they write nothing, so no clear value lands after it; their waiters are told when they would have been.
-    pub fn drop_drafts(&mut self, rid: &str) {
+    /// redaction, a repair): they write nothing, so no clear value lands after it; their waiters are told when they would have
+    /// been, never ahead of that write. Whether there were any.
+    pub fn drop_drafts(&mut self, rid: &str) -> bool {
         use super::turn_draft::DraftWrite;
+        let mut dropped = false;
         for entry in &mut self.entries {
             entry.effects = std::mem::take(&mut entry.effects)
                 .into_iter()
                 .filter_map(|effect| match effect {
-                    Effect::Draft(DraftWrite::Append { rid: run, .. } | DraftWrite::Replace { rid: run, .. }, ack) if run == rid => ack.map(Effect::ItemAck),
+                    Effect::Draft(DraftWrite::Append { rid: run, .. } | DraftWrite::Replace { rid: run, .. }, ack) if run == rid => {
+                        dropped = true;
+                        ack.map(|ack| Effect::Draft(DraftWrite::Covered { rid: run }, Some(ack)))
+                    }
                     effect => Some(effect),
                 })
                 .collect();
         }
+        dropped
     }
 
     /// The changes not yet in the acked state, in accept order (a held or shown entry's is there already).

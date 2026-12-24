@@ -133,7 +133,7 @@ function restoreDraft(
   });
   if (!restored.text.trim() && !restored.attachments.length) return;
   if (options.ifEmpty && composerScopeHasContent(origin.scope)) return;
-  parkComposerRecovery(origin.recoveryScope, restored.text, restored.attachments);
+  parkComposerRecovery(origin.recoveryScope, restored.text, restored.attachments, origin.scope, options.submissionId);
 }
 
 /** A press of "Send now", by the session it was made in and the message. */

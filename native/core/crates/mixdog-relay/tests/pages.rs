@@ -10,7 +10,7 @@ use mixdog_relay::pages::update_pc::{is_native_app_request, render_update_pc_pag
 use mixdog_relay::pages::{PageReply, PageRequest};
 use serde_json::Value;
 
-const RELEASE_URL: &str = "https://github.com/tribgames/mixdog/releases/download/mobile-v0.1.13/Mixdog-0.1.13.apk";
+const RELEASE_URL: &str = "https://github.com/Lahai-Roi/mixdog/releases/download/mobile-v1.5.9a/Freedog-1.5.9a.apk";
 const ANDROID_AGENT: &str = "Mozilla/5.0 (Linux; Android 14; Pixel 8)";
 
 fn request<'a>(method: &'a str, user_agent: Option<&'a str>) -> PageRequest<'a> {
@@ -33,7 +33,7 @@ fn latest_json_reports_the_version_and_apk_of_the_deployed_release() {
     let ok = pages.latest_release(request("GET", None));
     assert_eq!(ok.status, 200);
     let body: Value = serde_json::from_str(text(&ok)).expect("json");
-    assert_eq!(body, serde_json::json!({"version": "0.1.13", "url": RELEASE_URL}));
+    assert_eq!(body, serde_json::json!({"version": "1.5.9a", "url": RELEASE_URL}));
     assert_eq!(header(&ok, "Cache-Control"), Some("no-store"));
     assert_eq!(header(&ok, "X-Content-Type-Options"), Some("nosniff"));
     assert!(header(&ok, "Content-Type").expect("type").starts_with("application/json"));
@@ -87,11 +87,13 @@ fn app_falls_back_to_the_releases_list_without_a_usable_deployed_link() {
         serde_json::json!({"androidUrl": "javascript:alert(1)"}).to_string(),
         serde_json::json!({"androidUrl": "https://evil.example/releases/tag/mobile-v1.0.0"}).to_string(),
         serde_json::json!({"androidUrl": format!("{RELEASE_URL}\"><script>")}).to_string(),
-        serde_json::json!({"androidUrl": "https://github.com/tribgames/mixdog/releases/tag/mobile-v0.1.13"}).to_string(),
+        serde_json::json!({"androidUrl": "https://github.com/Lahai-Roi/mixdog/releases/tag/mobile-v0.1.13"}).to_string(),
+        serde_json::json!({"androidUrl": "https://github.com/tribgames/mixdog/releases/download/mobile-v0.1.13/Mixdog-0.1.13.apk"}).to_string(),
+        serde_json::json!({"androidUrl": "https://github.com/tribgames/mixdog/releases"}).to_string(),
         serde_json::json!({"androidUrl": "https://github.com/other/repo/releases/download/mobile-v0.1.13/a.apk"}).to_string(),
-        serde_json::json!({"androidUrl": "https://github.com/tribgames/mixdog/releases/download/v1.2.3/a.apk"}).to_string(),
-        serde_json::json!({"androidUrl": "https://github.com/tribgames/mixdog/releases/download/mobile-v0.1.13/a.zip"}).to_string(),
-        serde_json::json!({"androidUrl": "https://github.com/tribgames/mixdog/releases/tag/v1.2.3"}).to_string(),
+        serde_json::json!({"androidUrl": "https://github.com/Lahai-Roi/mixdog/releases/download/v1.2.3/a.apk"}).to_string(),
+        serde_json::json!({"androidUrl": "https://github.com/Lahai-Roi/mixdog/releases/download/mobile-v0.1.13/a.zip"}).to_string(),
+        serde_json::json!({"androidUrl": "https://github.com/Lahai-Roi/mixdog/releases/tag/v1.2.3"}).to_string(),
     ];
     for contents in &bad {
         mixdog_fsio::write(&Unlaned, &file, contents).expect("write");
@@ -122,7 +124,25 @@ fn only_the_releases_list_and_a_release_apk_are_apk_links() {
     assert!(is_android_apk_url(RELEASE_URL));
     assert!(!is_android_apk_url(ANDROID_FALLBACK_URL));
     assert!(!is_android_apk_url(&format!("{RELEASE_URL}\n")));
-    assert!(!is_android_apk_url("https://github.com/tribgames/mixdog/releases/download/mobile-v\u{0661}.1.1/a.apk"));
+    for (version, taken) in [
+        ("1.5.9", true),
+        ("10.0.0", true),
+        ("20.999.999z", true),
+        ("0.1.0", true),
+        ("0.0.1", true),
+        ("0.0.0", false),
+        ("0.0.0a", false),
+        ("1.05.9", false),
+        ("21.0.0", false),
+        ("1.5.9ab", false),
+    ] {
+        assert_eq!(
+            is_android_apk_url(&format!("https://github.com/Lahai-Roi/mixdog/releases/download/mobile-v{version}/Freedog-{version}.apk")),
+            taken,
+            "{version}"
+        );
+    }
+    assert!(!is_android_apk_url("https://github.com/Lahai-Roi/mixdog/releases/download/mobile-v\u{0661}.1.1/a.apk"));
 }
 
 // ---- /connect ----

@@ -1349,6 +1349,32 @@ test('a one-time code goes on through the boxes the page moves the focus to', as
   assert.equal(await f.type(box), REFUSED, 'the page did not move it there for the code');
 });
 
+test('a password whose text moved the focus on goes on only into a field that takes a secret itself', async (t) => {
+  const f = await secretPage(t);
+  f.page.focus = '2:password';
+  const password = await f.field();
+  f.gates.input = () => {
+    f.page.focus = '1:';
+  };
+  assert.equal(await f.type(password), 1);
+  f.gates.input = undefined;
+  assert.equal(await f.type(password), REFUSED);
+  assert.equal(await f.type(undefined), 1, 'what is typed for the plain field goes to it');
+
+  f.page.focus = '2:password';
+  f.gates.input = () => {
+    f.page.focus = '3:password';
+  };
+  assert.equal(await f.type(password), 1);
+  f.gates.input = undefined;
+  assert.equal(await f.type(password), 1);
+  assert.deepEqual(
+    [...new Set(f.frames.flatMap((frame) => Object.keys(frame.focusedField ?? {})))].sort(),
+    ['id', 'pending', 'secret'],
+    'a viewer is not told which kind it is'
+  );
+});
+
 test('frames carry the dialog the pane offers, and a new or answered dialog pushes a frame', async (t) => {
   const shown = { dialog: undefined };
   const f = fixture(t, { dialog: (guest) => (guest.id === 1 ? shown.dialog : undefined) });

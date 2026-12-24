@@ -48,7 +48,13 @@ import {
   GONE_ONLY_STATE_LRU_MAX,
   EVICTED_SESSION_LRU_MAX,
 } from './visualize-store.ts';
-import { setVisualizeTweakDefs, visualizePaneTweaks, resetVisualizeTweakStore } from './visualize-tweaks-store.ts';
+import {
+  resetVisualizeTweakStore,
+  setVisualizeTweakDefs,
+  setVisualizeTweakValue,
+  visualizePaneTweaks,
+  visualizeTweakValues,
+} from './visualize-tweaks-store.ts';
 import {
   proposeVisualizeChoice,
   visualizeChoiceProposal,
@@ -3303,5 +3309,27 @@ test('genuine idle reclaim demotes inactive recent-reader pins while preserving 
     for (const id of [activeId, inactiveRecentId, ...overflowIds]) releaseVisualizeSession(id);
     resyncVisualizeStates([]);
     resetVisualizePanelMemory();
+  }
+});
+
+test('the values set on a page outlast the compaction of its evicted session; its declared controls do not', () => {
+  resetVisualizePanelMemory();
+  resyncVisualizeStates([]);
+  resetVisualizeTweakStore();
+  const ids = Array.from({ length: EVICTED_SESSION_LRU_MAX + 1 }, (_, i) => `compacted-${i}`);
+  try {
+    for (const sessionId of ids) applyVisualizeEvent({ sessionId, state: { sessionId, active: 'v1', tabs: [tab] } });
+    const block = JSON.stringify([
+      { id: 'size', type: 'range', var: '--size', min: 10, max: 20, step: 2, default: 14 },
+    ]);
+    const [size] = setVisualizeTweakDefs(ids[0], 'v1', 0, block).tweaks;
+    setVisualizeTweakValue(ids[0], 'v1', 0, 1, size, '18');
+    enforceRendererCacheBudget(0);
+    assert.deepEqual(visualizePaneTweaks(ids[0], 'v1', 0), [], 'it was compacted');
+    assert.deepEqual(visualizeTweakValues(ids[0], 'v1', 0, 1), { size: '18' });
+  } finally {
+    for (const sessionId of ids) releaseVisualizeSession(sessionId);
+    resetVisualizePanelMemory();
+    resetVisualizeTweakStore();
   }
 });

@@ -4,12 +4,13 @@ import {
   END_TOLERANCE_PX,
   JUMP_PIN_MS,
   JUMP_PIN_SETTLE_FRAMES,
-  jumpButtonVisible,
   scrollMetrics,
   standsAtEnd,
   transcriptReadingFloorHeld,
   transcriptScrollGeometryRegistered,
 } from './transcript-follow-rules';
+import { transcriptDockInset } from './transcript-list-dock-inset';
+
 export function useJumpPin({
   viewport,
   followingRef,
@@ -69,12 +70,14 @@ export function useJumpPin({
 
 /** Whether the jump-to-latest button shows, refreshed at most once a frame, wherever the distance to the end changes
  *  (a scroll, the content or the viewport resizing, follow turning on or off). Standing at the end is following: a view
- *  with follow off that stands there takes it back (`atEnd`). */
+ *  with follow off that comes to stand there takes it back (`atEnd`), unless the end only came down to it: the dock, a
+ *  keyboard or the window gave height up, or rows grew into the room a reading floor holds. */
 export function useJumpButtonState({
   followingRef,
   holds,
   arrived,
   session,
+  opening,
   atEnd,
   hasNewer,
 }: {
@@ -85,6 +88,8 @@ export function useJumpButtonState({
   arrived(): boolean;
   /** The session the view shows now. */
   session(): string;
+  /** The view is on its way to a place the reader opened: where it stands meanwhile is not where they left the end. */
+  opening(): boolean;
   /** Follow is off and the view stands at the end (or the reader's move brought it there, nothing moving it up since):
    *  takes follow back, or answers true while the reader's input still in flight has to end first. */
   atEnd: RefObject<() => boolean>;
@@ -99,6 +104,9 @@ export function useJumpButtonState({
   // reader's arrival there. A view let go of where it stood arrived nowhere. An arrival is
   // the session's it was made in: the view entering another session arrived nowhere in it.
   const reachedEnd = useRef<{ session: string; top: number } | null>(null);
+  // The height shown above the dock when the view was last seen off the end: an end that only a larger one brings is not
+  // the reader's. Over a reading floor's room the end lies above the view, and no height brings it.
+  const offEnd = useRef<{ session: string; shownHeight: number } | null>(null);
 
   /** Answers true when the view has to be looked at again next frame. */
   const updateScrollState = useCallback(
@@ -111,12 +119,23 @@ export function useJumpButtonState({
       }
       const metrics = scrollMetrics(element);
       const moreBelow = hasNewer?.() === true;
-      const standing = !moreBelow && !transcriptReadingFloorHeld(element) && standsAtEnd(metrics);
+      const overRoom = transcriptReadingFloorHeld(element);
+      const onEnd = !moreBelow && !overRoom && standsAtEnd(metrics);
       const shown = session();
+      const shownHeight = metrics.viewportHeight - transcriptDockInset(element);
+      const kept = !followingRef.current && !opening();
+      if (!kept || offEnd.current?.session !== shown) offEnd.current = null;
+      const standing =
+        onEnd &&
+        (offEnd.current === null ||
+          distanceFromBottom(metrics) + shownHeight <= offEnd.current.shownHeight + END_TOLERANCE_PX);
+      if (!onEnd && kept) {
+        offEnd.current = { session: shown, shownHeight: overRoom ? Number.NEGATIVE_INFINITY : shownHeight };
+      }
       if (reachedEnd.current?.session !== shown) reachedEnd.current = null;
       if (followingRef.current || moreBelow || !arrived()) {
         reachedEnd.current = null;
-      } else if (standing || reachedEnd.current === null || metrics.top > reachedEnd.current.top) {
+      } else if (onEnd || reachedEnd.current === null || metrics.top > reachedEnd.current.top) {
         reachedEnd.current = { session: shown, top: metrics.top };
       } else if (metrics.top < reachedEnd.current.top - END_TOLERANCE_PX) {
         reachedEnd.current = null;
@@ -124,12 +143,17 @@ export function useJumpButtonState({
       const wait = !followingRef.current && (standing || reachedEnd.current !== null) && atEnd.current();
       if (!wait) reachedEnd.current = null;
       const endKept = followingRef.current && !holds();
-      const jump = (!endKept && moreBelow) || jumpButtonVisible(metrics, endKept);
+      const jump = !endKept && !standing;
       setShowJump((current) => (current === jump ? current : jump));
       return wait;
     },
-    [arrived, atEnd, followingRef, hasNewer, holds, session]
+    [arrived, atEnd, followingRef, hasNewer, holds, opening, session]
   );
+
+  /** What brings the view to the end now is the reader's own doing: a change of the rows, or a place they open. */
+  const forgetOffEnd = useCallback(() => {
+    offEnd.current = null;
+  }, []);
 
   const scheduleScrollState = useCallback(
     (element: HTMLDivElement) => {
@@ -155,5 +179,5 @@ export function useJumpButtonState({
     []
   );
 
-  return { showJump, scheduleScrollState };
+  return { showJump, scheduleScrollState, forgetOffEnd };
 }

@@ -37,6 +37,7 @@ export function useComposerIme({
   draftRef,
   setDraft,
   setCaretOffset,
+  onCompositionClosed,
 }: {
   textarea: RefObject<HTMLTextAreaElement | null>;
   composingRef: MutableRefObject<boolean>;
@@ -44,6 +45,8 @@ export function useComposerIme({
   draftRef: MutableRefObject<string>;
   setDraft: Dispatch<SetStateAction<string>>;
   setCaretOffset: (offset: number) => void;
+  /** No composition is open any more, and its text is in the draft. */
+  onCompositionClosed?: () => void;
 }): RefObject<ComposerImeNewline> {
   const newlineRef = useRef<ComposerImeNewline>({ pending: null, done: false });
   // biome-ignore lint/correctness/useExhaustiveDependencies: mounts listeners once on the textarea; refs and setters are stable and read at event time
@@ -57,7 +60,9 @@ export function useComposerIme({
     };
     const onBlur = () => {
       composingElements.delete(element);
+      composingRef.current = false;
       newlineRef.current = { pending: null, done: false };
+      onCompositionClosed?.();
     };
     const onKeyUp = (event: KeyboardEvent) => {
       if (event.code === 'Enter' || event.code === 'NumpadEnter') newlineRef.current.done = false;
@@ -77,6 +82,7 @@ export function useComposerIme({
         newlineRef.current = { pending: null, done: true };
         newline();
       }
+      onCompositionClosed?.();
       window.cancelAnimationFrame(reconcileFrame);
       reconcileFrame = window.requestAnimationFrame(() => {
         if (composingRef.current || textarea.current !== element) return;
@@ -105,6 +111,7 @@ export function useComposerIme({
     element.addEventListener('keyup', onKeyUp);
     return () => {
       composingElements.delete(element);
+      composingRef.current = false;
       element.removeEventListener('blur', onBlur);
       element.removeEventListener('keyup', onKeyUp);
       window.cancelAnimationFrame(reconcileFrame);

@@ -2151,6 +2151,11 @@ pub(super) fn classify_load_error(code: i64, message: &str, data: &Value) -> Acp
         Regex::new(r#"(?m)(?:^[ \t]*|\b(?:http|httpstatus|http_status|code|status|statuscode|status_code)["\s:=]+)(401|403|429)\b"#)
             .expect("valid status regex")
     });
+    // The system refused a file, not the provider the account: the error names the system's code, or the file.
+    static LOCAL_FILE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b(?:eacces|eperm)\b|\b(?:open|openat|stat|lstat|read|write|mkdir|rename|remove|unlink) [^\n]*[/\\][^\n]*: permission denied")
+            .expect("valid local file regex")
+    });
     let missing = |text: &str| text.contains("session not found") || text.contains("session is unknown");
     let message_lower = message.to_ascii_lowercase();
     let mut meta_parts = Vec::new();
@@ -2178,7 +2183,7 @@ pub(super) fn classify_load_error(code: i64, message: &str, data: &Value) -> Acp
         Some(401)
     } else if lower.contains("rate limit") || lower.contains("rate_limit") || lower.contains("quota_exhausted") || lower.contains("quota exhausted") {
         Some(429)
-    } else if lower.contains("permission_denied") || lower.contains("permission denied") || lower.contains("forbidden") {
+    } else if lower.contains("permission_denied") || lower.contains("forbidden") || (lower.contains("permission denied") && !LOCAL_FILE.is_match(&lower)) {
         Some(403)
     } else {
         None
@@ -2977,6 +2982,24 @@ mod tests {
             classify_load_error(-32001, "rpc failure\r\n  403", &Value::Null),
             AcpSessionError::Provider(err) if err.kind == ErrorKind::Permission
         ));
+    }
+
+    #[test]
+    fn a_permission_the_account_lacks_is_told_from_a_file_the_system_refuses() {
+        for (message, data, kind) in [
+            ("Permission denied", Value::Null, ErrorKind::Permission),
+            ("Permission denied: open the billing page to enable this project", Value::Null, ErrorKind::Permission),
+            ("rpc failure", json!({"detail": "Permission denied on resource project p-1"}), ErrorKind::Permission),
+            ("EACCES: permission denied, open 'saved.db'", Value::Null, ErrorKind::Unknown),
+            ("EPERM: operation not permitted, rename 'a.db' -> 'b.db'", Value::Null, ErrorKind::Unknown),
+            ("open /home/user/conversations/saved.db: permission denied", Value::Null, ErrorKind::Unknown),
+        ] {
+            assert!(
+                matches!(classify_load_error(-32603, message, &data), AcpSessionError::Provider(err) if err.kind == kind),
+                "{message} {data}: {:?}",
+                classify_load_error(-32603, message, &data)
+            );
+        }
     }
 
     #[test]

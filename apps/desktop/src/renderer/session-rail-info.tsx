@@ -421,7 +421,7 @@ export function InfoSection({
   const routines = Boolean(agentIdOfHomeSession(sessionId) || roomIdOfSession(sessionId));
   const room = Boolean(roomIdOfSession(sessionId));
   const groups = useMemo(() => groupProjectSessions(projects, []), [projects]);
-  const livePath = workspace?.projectPath ?? routeProject;
+  const livePath = workspace?.projectPath ?? (routeProject || null);
   const liveKey = projectIdentity(livePath);
   const live = groups.find((group) => group.key === liveKey);
   const projectPath = livePath == null ? listedPath : (live?.path ?? '');

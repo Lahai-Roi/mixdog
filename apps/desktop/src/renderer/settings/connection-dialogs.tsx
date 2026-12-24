@@ -202,8 +202,8 @@ function ConnectBody({
           )}
           <Steps
             items={[
-              t('Scan with your phone camera to install the Mixdog app'),
-              t('In the app, tap Connect with a code and enter this code'),
+              t('Scan with your phone camera to open this PC in the browser'),
+              t('Or, in the Mixdog app, tap Connect with a code and enter this code'),
             ]}
           />
         </div>

@@ -86,7 +86,7 @@ async function fixture(t, api) {
       onSessionDeleted: (id) => deleted.push(id),
       closeSessionTabs: (id) => {
         const { leaves, focusedLeafId } = workspace.now();
-        return closeSessionPaneTabs(id, leaves, focusedLeafId, tabs, setTabs, closePaneTab);
+        return closeSessionPaneTabs(id, leaves, focusedLeafId, tabs, setTabs, closePaneTab, workspace.now);
       },
       // The app's openSession: the session's tab opens in the focused pane and is selected.
       openSession: (id) => {
@@ -397,7 +397,8 @@ test('bulk archive decides each move from the pane as each tab closes, with no r
   });
   assert.deepEqual(f.closedPaneKeys, ['session:session-a', 'session:session-b']);
   assert.deepEqual(f.state().tabs, []);
-  assert.deepEqual(f.state().selection, { kind: 'new' });
+  assert.equal(f.state().selection.kind, 'new');
+  assert.equal(navigationKey(f.state().selection), f.state().leaves[0].activeKey, 'the draft the pane shows');
   assert.deepEqual(f.opened, ['session-b']);
 });
 

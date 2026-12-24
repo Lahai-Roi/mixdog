@@ -30,6 +30,9 @@ pub struct RunDraft {
     /// When the first turn of the run's turn loop began ([`super::turn_loop`]), which a recovered end records; absent in a
     /// draft written before loops were recorded.
     pub loop_started_at: Option<i64>,
+    /// The run's final reply as the log holds it, when it is the newest message the run stored: whatever is still drafted, the
+    /// run finished.
+    pub replied: Option<(mixdog_core_api::ids::ItemId, Value)>,
 }
 
 impl RunDraft {
@@ -140,6 +143,11 @@ impl RunDraft {
     }
 }
 
+/// The message `row` is its turn's final reply: it states the turn's completion.
+pub(super) fn completes(row: &Value) -> bool {
+    row.pointer("/meta/transcript/completion").is_some()
+}
+
 /// The call a drafted result answers.
 fn result_call(result: &Value) -> Option<&str> {
     result.get("toolCallId").and_then(Value::as_str)
@@ -156,12 +164,22 @@ fn withdrawn(body: &Value) -> impl Iterator<Item = &str> {
 pub enum DraftWrite {
     /// One more body.
     Append { rid: String, body: Value },
-    /// The whole draft as one body, replacing the file atomically (a value marked sensitive).
-    Replace { rid: String, body: Value },
+    /// The whole draft as one body, replacing the file atomically. `redacts`: the file may hold a value marked sensitive since
+    /// it was written, so a write that fails removes it; one that only repairs a torn file leaves what was there.
+    Replace { rid: String, body: Value, redacts: bool },
+    /// A step whose text a whole write took over: it writes nothing and is told in its place behind that write.
+    Covered { rid: String },
     /// The run ended durably, or its draft could not be redacted: the file goes.
     Remove { rid: String },
     /// At open: the drafts of runs not in `open` (ended, the file left by a kill before its removal) go.
     Sweep { open: Vec<String> },
+}
+
+/// How a chunk goes to the run's draft file: one more body, or the whole draft in its place ([`DraftWrite::Replace`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChunkWrite {
+    Append,
+    Replace { redacts: bool },
 }
 
 /// The live run's draft as it streamed, and what of its text the log holds: each `draft` chunk is written redacted with
@@ -186,7 +204,8 @@ pub struct DraftJournal {
     loop_started_at: Option<i64>,
     /// Something of the draft is in its file.
     written: bool,
-    /// The file is gone (a redaction that could not be written removed it): the next write is the whole draft.
+    /// The file is gone (a redaction that could not be written removed it) or ends in an append that failed part way: the
+    /// next write is the whole draft.
     lost: bool,
 }
 
@@ -194,6 +213,11 @@ impl DraftJournal {
     /// Something of the draft is in its file.
     pub fn written(&self) -> bool {
         self.written
+    }
+
+    /// A body can be added to the file: it is there, and what it ends in was written whole.
+    pub fn continues(&self) -> bool {
+        self.written && !self.lost
     }
 
     /// The draft's first body, written as the run starts (Node's checkpoint header, written before the provider runs): it holds
@@ -208,6 +232,11 @@ impl DraftJournal {
     pub fn lost(&mut self) {
         self.lost = true;
         self.written = false;
+    }
+
+    /// An append failed: nothing after it in the file is read, and what the file held before it still is.
+    pub fn torn(&mut self) {
+        self.lost = true;
     }
 
     /// A request's context reading, written with the draft's next chunk.
@@ -261,9 +290,8 @@ impl DraftJournal {
         self.results.retain(|result| result_call(result) != Some(call));
     }
 
-    /// The body to write for the chunk `body` the run drafted, and whether it is the whole draft (it replaces the file);
-    /// `None` when nothing of it can be written yet.
-    pub fn chunk(&mut self, body: &Value, marks: &dyn super::seams::SensitiveMarks, thread: &ThreadId) -> Option<(Value, bool)> {
+    /// The body to write for the chunk `body` the run drafted, and how; `None` when nothing of it can be written yet.
+    pub fn chunk(&mut self, body: &Value, marks: &dyn super::seams::SensitiveMarks, thread: &ThreadId) -> Option<(Value, ChunkWrite)> {
         let part = |key: &str| body.get(key).and_then(Value::as_str).unwrap_or_default();
         self.text.push_str(part("text"));
         self.reasoning.push_str(part("reasoning"));
@@ -282,10 +310,12 @@ impl DraftJournal {
         }
         let text = marks.redact_settled(thread, &self.text);
         let reasoning = marks.redact_settled(thread, &self.reasoning);
-        if self.lost || !text.starts_with(self.written_text.as_str()) || !reasoning.starts_with(self.written_reasoning.as_str()) {
-            // What the file holds is no longer a prefix of the text as it is redacted now, or the file is gone: the whole
-            // draft again, with the chunk's seal.
-            return Some((self.reset(marks, thread), true));
+        let marked = !text.starts_with(self.written_text.as_str()) || !reasoning.starts_with(self.written_reasoning.as_str());
+        if self.lost || marked {
+            // What the file holds is no longer a prefix of the text as it is redacted now, or the file is gone or torn: the
+            // whole draft again, with the chunk's seal.
+            let redacts = marked || !self.written;
+            return Some((self.reset(marks, thread), ChunkWrite::Replace { redacts }));
         }
         let mut out = serde_json::Map::new();
         for (key, settled, written) in [("text", text, &mut self.written_text), ("reasoning", reasoning, &mut self.written_reasoning)] {
@@ -314,7 +344,7 @@ impl DraftJournal {
             return None;
         }
         self.written = true;
-        Some((Value::Object(out), false))
+        Some((Value::Object(out), ChunkWrite::Append))
     }
 
     /// The whole draft, redacted with the thread's values as they are now.
@@ -394,8 +424,8 @@ mod tests {
         let mut draft = RunDraft::default();
         for (tokens, expected) in [(Some(8000), json!(8000)), (Some(0), json!(0)), (None, Value::Null)] {
             journal.context(tokens);
-            let (append, whole) = journal.chunk(&json!({}), &marks, &thread).unwrap();
-            assert!(!whole);
+            let (append, write) = journal.chunk(&json!({}), &marks, &thread).unwrap();
+            assert_eq!(write, ChunkWrite::Append);
             assert_eq!(append.get("contextTokens"), Some(&expected));
             draft.apply_file(&[append, json!({ "text": "continued" })], |_| false, |_| false);
             assert_eq!(draft.context_tokens, Some(tokens));
@@ -437,8 +467,8 @@ mod tests {
         let mut journal = DraftJournal::default();
         let result = |call: &str| json!({ "role": "tool", "toolCallId": call, "content": format!("result of {call}") });
         for call in ["c1", "c2", "c3"] {
-            let (append, whole) = journal.chunk(&json!({ "results": [result(call)] }), &marks, &thread).unwrap();
-            assert_eq!((append["results"].clone(), whole), (json!([result(call)]), false));
+            let (append, write) = journal.chunk(&json!({ "results": [result(call)] }), &marks, &thread).unwrap();
+            assert_eq!((append["results"].clone(), write), (json!([result(call)]), ChunkWrite::Append));
         }
         assert!(journal.holds_result("c1") && !journal.holds_result("unknown"));
         journal.result_landed("c1");
@@ -486,8 +516,8 @@ mod tests {
         let mut journal = DraftJournal::default();
         let mut file = Vec::new();
         let mut write = |journal: &mut DraftJournal, body: Value| {
-            let (written, whole) = journal.chunk(&body, &marks, &thread).expect("a body to write");
-            assert!(!whole);
+            let (written, how) = journal.chunk(&body, &marks, &thread).expect("a body to write");
+            assert_eq!(how, ChunkWrite::Append);
             file.push(written);
             read(&file)
         };
@@ -523,8 +553,8 @@ mod tests {
             draft_file::append(lane, &root, "run", &open).unwrap();
             let mut acked = vec![open];
             for chunk in [json!({ "text": "a second of streamed text, " }), json!({ "reasoning": "a thought " }), json!({ "text": "the next second" })] {
-                let (body, whole) = journal.chunk(&chunk, &marks, &thread).expect("a body to write");
-                assert!(!whole);
+                let (body, write) = journal.chunk(&chunk, &marks, &thread).expect("a body to write");
+                assert_eq!(write, ChunkWrite::Append);
                 draft_file::append(lane, &root, "run", &body).unwrap();
                 acked.push(body);
             }

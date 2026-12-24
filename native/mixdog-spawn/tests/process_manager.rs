@@ -196,6 +196,32 @@ async fn a_start_whose_child_could_not_be_ended_is_reported_and_not_tried_again(
     assert_eq!(tried.load(Ordering::SeqCst), 1, "the start of a child left unended is not tried again");
 }
 
+/// A refused creation leaves its job taking no process, so the next try of a PowerShell start is made in a job of its own, and
+/// that job is the one its tree ends with.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_powershell_start_is_tried_again_in_a_fresh_job() {
+    use mixdog_spawn::testing::StartFailure;
+    use mixdog_spawn::testing::fail_starts;
+    use std::sync::atomic::Ordering;
+    let stand_in = scratch_dir("fresh-job").join("pwsh-stand-in.exe");
+    std::fs::copy(std::env::var("ComSpec").unwrap(), &stand_in).unwrap();
+    let command =
+        CommandSpec::Argv { program: stand_in.to_string_lossy().into_owned(), args: ["/d", "/c", "ping", "-n", "90", "127.0.0.1"].map(str::to_owned).to_vec() };
+    // The drain bound is past every wait here: only the end of the grandchild, which holds the output, lets the exit be announced.
+    let m = manager_with(ProcessConfig { output_drain: 2 * WAIT, ..ProcessConfig::default() });
+    let h = handle("fresh-job");
+    let tried = fail_starts(h.clone(), StartFailure::RefusedInFirstJob(Default::default()));
+    m.spawn(request(&h, command)).await.unwrap();
+    assert_eq!(tried.load(Ordering::SeqCst), 2);
+    assert_eq!(std::sync::Arc::strong_count(&tried), 1, "the refusal still holds the refused job");
+    let mut events = m.subscribe(&h, Some(0)).unwrap();
+    assert!(matches!(events.next().await, Some(ProcessEvent::Output { .. })), "the grandchild runs");
+    m.kill(&h).unwrap();
+    let (_, exit) = mixdog_rt::time::timeout(WAIT, collect(&m, &h)).await.expect("the grandchild outlived the kill");
+    assert_eq!(exit.killed, Some(KillReason::Requested));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn handles_limits_and_errors() {
     let m = manager_with(ProcessConfig { max_processes: 2, input_queue_bytes: 10, ..ProcessConfig::default() });

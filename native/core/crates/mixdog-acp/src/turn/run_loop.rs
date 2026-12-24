@@ -83,22 +83,31 @@ pub(super) fn spawn_acp_steering(
             return SteeringStep::Idle;
         };
         let stable_id = entry.queued_ids.first().map(|id| id.as_str().to_owned()).unwrap_or_else(|| qid.as_str().to_owned());
-        let Ok(armed) = permit.try_arm(vec![cancel.clone(), session.gone().clone(), turn_end.clone()]) else {
+        // Ends the agent's time to reply, which outlasts the turn by `reply_grace`: the turn's end alone settles nothing sent.
+        let reply_over = CancellationToken::new();
+        let Ok(armed) = permit.try_arm(vec![cancel.clone(), session.gone().clone(), reply_over.clone()]) else {
             return SteeringStep::Idle;
         };
-        if armed.journal_intent().await.is_err() {
+        let journaled = tokio::select! {
+            biased;
+            () = turn_end.cancelled() => false,
+            journaled = armed.journal_intent() => journaled.is_ok(),
+        };
+        if !journaled {
             let _ = armed.finish(DeliveryOutcome::NotSent).await;
             return SteeringStep::Fallback;
         }
         let carried: Vec<Value> = blocks.iter().filter(|block| block.get("type").and_then(Value::as_str) != Some("text")).cloned().collect();
-        // Only the wait for the agent's reply is bounded once the turn ends: a reply already in hand is settled in full.
+        // The turn's end takes back a line the agent was not given yet, and bounds only the wait for the reply to one it was:
+        // a reply already in hand is settled in full.
         let reply_grace = async {
             turn_end.cancelled().await;
             mixdog_rt::time::sleep(std::time::Duration::from_millis(500)).await;
+            reply_over.cancel();
         };
         let sent = tokio::select! {
             biased;
-            sent = session.send_steering(&stable_id, blocks, armed) => sent,
+            sent = session.send_steering(&stable_id, blocks, turn_end.clone(), armed) => sent,
             () = reply_grace => return SteeringStep::Idle,
         };
         match sent {
@@ -216,7 +225,7 @@ pub(super) async fn run_inner(
         in_flight_steering: None,
     };
     let cancel_expired = |qid: Option<mixdog_core_api::ids::QueuedId>, compact: Option<MidTurnCompact>| {
-        session.cancel(prompt);
+        session.cancel_told(prompt);
         left_behind.store(true, std::sync::atomic::Ordering::SeqCst);
         // An exposed steering request can be waiting on session.gone() before the turn can detach.
         session.end();
@@ -439,6 +448,7 @@ impl TurnLoop {
     /// Cancels the prompt for the queued entry `qid`, which the outer loop then sends alone.
     pub(super) fn send_now(&mut self, reply: &mut Reply<'_>, qid: mixdog_core_api::ids::QueuedId) {
         self.send_now_cancelling = Some(qid);
+        reply.mid_turn_disabled = true;
         self.taken_over.cancel();
         self.stop.cancel();
         let session = reply.session;

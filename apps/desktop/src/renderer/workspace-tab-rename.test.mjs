@@ -306,7 +306,7 @@ test('phone: tapping a New task pill names the draft in the app’s draft store;
       preferredDraftProjectPath: '',
       effectiveDraftProjectPath: (candidate) => candidate,
     });
-    const tabRename = useTabRename(() => {}, drafts.renameDraft);
+    const tabRename = useTabRename([tab], () => {}, drafts.renameDraft);
     const title = (tab.selection.kind === 'new' && drafts.draftTitleFor(tab.selection)) || tab.title;
     return workspaceMobileTabPill({
       tabs: [{ ...tab, title }],
@@ -363,6 +363,32 @@ test('phone: tapping a New task pill names the draft in the app’s draft store;
   } finally {
     await act(async () => root.unmount());
     host.remove();
+  }
+});
+
+test('a name field left open when its tab goes does not reopen on a later tab of the same key', async () => {
+  const host = document.createElement('div');
+  const root = createRoot(host);
+  let rename;
+  function Strip({ tabs }) {
+    rename = useTabRename(
+      tabs,
+      () => {},
+      () => {}
+    );
+    return null;
+  }
+  const show = (tabs) => act(async () => root.render(React.createElement(Strip, { tabs })));
+  try {
+    await show([draftTab]);
+    await act(async () => rename(draftTab).start(draftTab));
+    await act(async () => rename(draftTab).change('Left behind'));
+    assert.equal(rename(draftTab).draft, 'Left behind');
+    await show([sessionTab]);
+    await show([draftTab]);
+    assert.equal(rename(draftTab).draft, null);
+  } finally {
+    await act(async () => root.unmount());
   }
 });
 

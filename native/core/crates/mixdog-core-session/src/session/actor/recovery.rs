@@ -94,41 +94,46 @@ impl SessionActor {
                 let started = draft.started;
                 let context_tokens = draft.context_tokens;
                 let loop_started_at = draft.loop_started_at;
-                // The run's own stored messages: what the context holds after its input row.
+                // The run's own stored messages: what the context holds after its input row, else the reply its log holds.
                 let own: Vec<(mixdog_core_api::ids::ItemId, Value)> = match (&context, &draft.input) {
                     (Ok(context), Some(input)) if marked.contains(&rid) => {
                         context.iter().skip_while(|(iid, _)| iid.as_str() != input).skip(1).cloned().collect()
                     }
-                    _ => Vec::new(),
+                    _ => draft.replied.iter().cloned().collect(),
                 };
-                let crashed = match &context {
-                    Ok(context) => {
-                        let run = super::super::seams::CrashedRun {
-                            context: context.clone(),
-                            input: draft.input.clone().map(mixdog_core_api::ids::ItemId::from),
-                            draft,
-                        };
-                        let host = runs_host.clone();
-                        lanes.cpu.submit(&CancellationToken::new(), move |_| host.crashed(run)).ok()
-                    }
+                let ended_with = |rows: super::super::seams::CrashedRows| {
+                    let end = marked.contains(&rid).then(|| crashed_end(&rid, &rows, &own)).flatten().map(|mut end| {
+                        // The end closes a turn of the loop its draft names ([`SessionActor::recovered`] stamps it whole).
+                        if let Some(at) = loop_started_at {
+                            end.insert(super::super::turn_loop::LOOP_STARTED_AT.into(), json!(at));
+                        }
+                        end
+                    });
+                    (rid.clone(), super::super::seams::CrashedRows { context_tokens, ..rows }, end)
+                };
+                // The final reply is a row of the run already: nothing is left to finalize, whatever the context reads as.
+                if draft.replied.is_some() {
+                    ended.push(ended_with(super::super::seams::CrashedRows { sealed: true, ..Default::default() }));
+                    continue;
+                }
+                let readable = match &context {
+                    Ok(context) => Some(context.clone()),
+                    // No later open reads a damaged context either, and a sealed reply is stored without it.
+                    Err(CoreError::StoreDamaged { .. }) if sealed => Some(Vec::new()),
                     Err(error) => {
                         tracing::error!("session {}: the crashed turn {rid} was not finalized, its model context is unreadable: {error:?}", thread.as_str());
                         None
                     }
                 };
+                let crashed = readable.and_then(|context| {
+                    let run = super::super::seams::CrashedRun { context, input: draft.input.clone().map(mixdog_core_api::ids::ItemId::from), draft };
+                    let host = runs_host.clone();
+                    lanes.cpu.submit(&CancellationToken::new(), move |_| host.crashed(run)).ok()
+                });
                 // An unreadable partial stream closes before new work. A seal is a finished answer, not a partial stream.
                 match crashed {
                     Some(job) => match job.await {
-                        Ok(rows) => {
-                            let end = marked.contains(&rid).then(|| crashed_end(&rid, &rows, &own)).flatten().map(|mut end| {
-                                // The end closes a turn of the loop its draft names ([`SessionActor::recovered`] stamps it whole).
-                                if let Some(at) = loop_started_at {
-                                    end.insert(super::super::turn_loop::LOOP_STARTED_AT.into(), json!(at));
-                                }
-                                end
-                            });
-                            ended.push((rid, super::super::seams::CrashedRows { context_tokens, ..rows }, end));
-                        }
+                        Ok(rows) => ended.push(ended_with(rows)),
                         Err(error) => {
                             tracing::error!("session {}: finalizing the crashed turn {rid} failed: {error:?}", thread.as_str());
                             if started || sealed {
@@ -375,9 +380,10 @@ impl SessionActor {
     /// The crashed runs this open did not finalize (their context unreadable, their finalization or the recovery's save failed)
     /// end where the log stands, their drafts given up: no run of this process is any of them, and no later open finalizes
     /// them behind what the session writes after. Each close is accepted ahead of anything the session takes next; one a
-    /// failed save holds is written again before it.
+    /// failed save holds is written again before it. A sealed reply is never given up: its run is still open here only where
+    /// the log takes no write, and the open after its repair stores it.
     fn close_unfinalized(&mut self) {
-        let open: Vec<String> = self.projected.runs.keys().cloned().collect();
+        let open: Vec<String> = self.projected.runs.iter().filter(|(_, draft)| draft.sealed.is_none()).map(|(rid, _)| rid.clone()).collect();
         // What a run given up saved of the provider continuation may cover output only its draft held.
         if !open.is_empty()
             && let Some(reset) = self.provider_state_change(None)

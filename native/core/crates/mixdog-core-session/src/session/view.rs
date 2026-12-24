@@ -340,6 +340,17 @@ impl FeedView for SessionView {
         }
         frame
     }
+
+    /// The same for a runtime update delivered again: a client counts a retry's wait and a stream's silence from the moment it
+    /// receives the frame.
+    fn at_replay(&self, frame: Bytes) -> Bytes {
+        if !frame.starts_with(b"{\"method\":\"thread/runtime/updated\"") {
+            return frame;
+        }
+        let now = super::spinner::core_now_ms();
+        let frame = super::spinner::project_retry_bytes(&frame, now).map_or(frame, Bytes::from);
+        super::spinner::project_stream_delta_bytes(&frame, now).map_or(frame, Bytes::from)
+    }
 }
 
 pub(crate) fn meta(item: &ThreadItem) -> &ItemMeta {

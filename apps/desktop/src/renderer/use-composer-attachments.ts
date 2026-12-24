@@ -8,6 +8,7 @@ import {
   type RefObject,
   type SetStateAction,
 } from 'react';
+import { flushSync } from 'react-dom';
 import type { RecordValue } from './desktop-types';
 import { absolutePathsForDragPayload, localFilesFromPaths } from './file-drag';
 import {
@@ -37,12 +38,16 @@ import {
 import {
   discardParkedPayloads,
   insertComposerToken,
+  keepSubmissionIdsIn,
+  stashedComposerDraft,
+  takeStashedComposerAttachments,
   readParkedPayload,
-  subscribeComposerRefusals,
+  subscribeComposerSettled,
   takeRejectedComposerSubmissionRecoveries,
   withContentDigest,
 } from './composer-draft';
-import { leavePromptHistory, type PromptHistoryNavigation } from './use-composer-history';
+import { scheduleComposerAutoFocus } from './use-composer-focus';
+import { leavePromptHistory, type PromptHistoryNavigation, resumeWalkedDraft } from './use-composer-history';
 import {
   absolutePathTokens,
   foldAttachmentTokens,
@@ -81,9 +86,11 @@ function useCaretTokenInsert({
         const { next, caret } = insertComposerToken(current, element?.selectionStart, element?.selectionEnd, token);
         draftRef.current = next;
         if (landing) landedDraft.current = next;
+        if (landing) scheduleComposerAutoFocus(textarea, true);
         window.setTimeout(() => {
-          textarea.current?.focus();
-          textarea.current?.setSelectionRange(caret, caret);
+          const field = textarea.current;
+          if (!landing) field?.focus();
+          if (field && document.activeElement === field) field.setSelectionRange(caret, caret);
         }, 0);
         return next;
       });
@@ -405,7 +412,11 @@ export function useComposerAttachments({
   transitioningRef,
   projectScope,
   recoveryScope,
+  recoveryIdentity,
   submissionRecoveryVersion,
+  composingRef,
+  preparingSendRef,
+  shown = true,
   dropTargetRef,
 }: {
   draftRef: RefObject<string>;
@@ -415,7 +426,14 @@ export function useComposerAttachments({
   transitioningRef: RefObject<boolean>;
   projectScope: string;
   recoveryScope: string;
+  /** The conversation shown: only what was typed in it is taken back. */
+  recoveryIdentity?: string;
   submissionRecoveryVersion: number;
+  /** An IME composition is open, or a send is working out what it takes from the editor: what comes back waits. */
+  composingRef?: RefObject<boolean>;
+  preparingSendRef?: RefObject<boolean>;
+  /** The user can see this composer: what comes back waits for one that is. */
+  shown?: boolean;
   dropTargetRef: RefObject<HTMLElement | null>;
 }) {
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
@@ -620,13 +638,12 @@ export function useComposerAttachments({
       if (landing) showAttachments(next);
       else replaceAttachments(next);
       if (!attachment.token || attachment.chipOnly === true) {
-        window.setTimeout(() => {
-          textarea.current?.focus();
-        }, 0);
+        if (landing) scheduleComposerAutoFocus(textarea, true);
+        else window.setTimeout(() => textarea.current?.focus(), 0);
         leavePromptHistory(historyNavigation, attachmentsRef.current);
         return true;
       }
-      insertTokenAtCaret(attachment.token);
+      insertTokenAtCaret(attachment.token, landing);
       return true;
     },
     [historyNavigation, insertTokenAtCaret, replaceAttachments, showAttachments, textarea, setAttachmentError]
@@ -863,8 +880,10 @@ export function useComposerAttachments({
     []
   );
 
+  /** `own`: chips the user had in a message that comes back, kept whatever the composer holds; the notice says what is
+   *  over. */
   const mergeRestoredAttachments = useCallback(
-    (restored: ComposerAttachment[], restoredText: string) => {
+    (restored: ComposerAttachment[], restoredText: string, own = false) => {
       if (!restored.length) return restoredText;
       const next = [...attachmentsRef.current];
       // Restored chips join this composer's ids: none takes over a live chip
@@ -881,9 +900,11 @@ export function useComposerAttachments({
         const policyError = attachmentPolicyError(next, attachment);
         if (policyError) {
           firstError ||= policyError;
-          nextText = nextText.replace(attachment.token, '').replace(/ {2,}/g, ' ').trim();
-          discardParkedPayloads([attachment]);
-          continue;
+          if (!own) {
+            nextText = nextText.replace(attachment.token, '').replace(/ {2,}/g, ' ').trim();
+            discardParkedPayloads([attachment]);
+            continue;
+          }
         }
         next.push(attachment);
       }
@@ -895,24 +916,93 @@ export function useComposerAttachments({
     [replaceAttachments, setAttachmentError]
   );
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: submissionRecoveryVersion is the trigger that re-drains rejected-submission recoveries
-  useLayoutEffect(() => {
-    const drain = () => {
-      const recoveries = takeRejectedComposerSubmissionRecoveries(recoveryScope);
-      if (!recoveries.length) return;
-      const restoredTexts = recoveries.map((recovery) => mergeRestoredAttachments(recovery.attachments, recovery.text));
+  /** Prompts that come back go before what the composer holds now. */
+  const rejoinDraft = useCallback(
+    (returned: ReadonlyArray<{ text: string; attachments: ComposerAttachment[] }>) => {
+      resumeWalkedDraft({ navigation: historyNavigation, draftRef, setDraft, replaceAttachments });
+      const texts = returned.map(({ text, attachments: chips }) => mergeRestoredAttachments(chips, text, true));
       setDraft((current) => {
-        const next = [...restoredTexts, current].filter(Boolean).join('\n');
+        const next = [...texts, current].filter(Boolean).join('\n');
         draftRef.current = next;
         return next;
       });
-      leavePromptHistory(historyNavigation, attachmentsRef.current);
+    },
+    [draftRef, historyNavigation, mergeRestoredAttachments, replaceAttachments, setDraft]
+  );
+
+  const parkedScope = recoveryIdentity || recoveryScope;
+  const takeParkedText = () => {
+    const text = stashedComposerDraft(parkedScope);
+    if (!text || text === draftRef.current) return;
+    draftRef.current = text;
+    setDraft(text);
+  };
+  // A composer gone in the commit that mounts this one parked its text after this one's first render read it.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: runs once, as the composer is mounted
+  useLayoutEffect(takeParkedText, []);
+  // A composer the user comes to see takes what is parked, its own or another's that showed the conversation meanwhile.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: runs as the composer is shown; the scope is the one of that commit
+  useLayoutEffect(() => {
+    if (!shown) return;
+    if (!draftRef.current.trim()) takeParkedText();
+    const parked = takeStashedComposerAttachments(parkedScope);
+    if (!parked.length) return;
+    const own = attachmentsRef.current;
+    replaceAttachments(parked);
+    mergeRestoredAttachments(own, '', true);
+  }, [shown]);
+
+  // Once what is parked is in, and before the drain below, which puts a message into the draft of the next commit. In a
+  // history walk the draft waits.
+  useLayoutEffect(() => {
+    if (!shown || historyNavigation.current.index >= 0) return;
+    const chips = attachmentsRef.current.length;
+    keepSubmissionIdsIn(recoveryScope, recoveryIdentity, { text: draftRef.current, chips });
+  });
+
+  const takeBackReturned = useRef<(() => void) | null>(null);
+  /** Takes back what waits for this conversation, once the caller's own work is done. The field changes in the same
+   *  task: a composition opened between the state change and its commit would be broken by it. */
+  const deliverReturned = useCallback(() => {
+    queueMicrotask(() => {
+      const takeBack = takeBackReturned.current;
+      if (!takeBack) return;
+      const element = textarea.current;
+      const before = element && { text: element.value, start: element.selectionStart, end: element.selectionEnd };
+      flushSync(takeBack);
+      if (!element || !before || document.activeElement !== element || element.value === before.text) return;
+      if (!element.value.endsWith(before.text)) return;
+      const shift = element.value.length - before.text.length;
+      element.setSelectionRange(before.start + shift, before.end + shift);
+    });
+  }, [textarea]);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: submissionRecoveryVersion is the trigger that re-drains rejected-submission recoveries
+  useLayoutEffect(() => {
+    const drain = () => {
+      if (!shown || composingRef?.current || preparingSendRef?.current) return;
+      const recoveries = takeRejectedComposerSubmissionRecoveries(recoveryScope, recoveryIdentity);
+      if (recoveries.length) rejoinDraft(recoveries);
     };
     drain();
-    return subscribeComposerRefusals((scope) => {
-      if (scope === recoveryScope) drain();
+    takeBackReturned.current = drain;
+    const unsubscribe = subscribeComposerSettled((_identity, refused) => {
+      if (refused) deliverReturned();
     });
-  }, [draftRef, historyNavigation, mergeRestoredAttachments, recoveryScope, setDraft, submissionRecoveryVersion]);
+    return () => {
+      unsubscribe();
+      takeBackReturned.current = null;
+    };
+  }, [
+    composingRef,
+    deliverReturned,
+    preparingSendRef,
+    recoveryIdentity,
+    recoveryScope,
+    rejoinDraft,
+    shown,
+    submissionRecoveryVersion,
+  ]);
 
   const resetAttachments = useCallback(() => {
     // Wake any in-flight send awaiting pending promises without cancelling
@@ -963,6 +1053,7 @@ export function useComposerAttachments({
     attachLocalPaths,
     restoredAttachments,
     mergeRestoredAttachments,
+    deliverReturned,
     resetAttachments,
   };
 }

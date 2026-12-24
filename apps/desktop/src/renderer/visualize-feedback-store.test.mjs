@@ -803,7 +803,6 @@ async function mountComposer({ accept = false } = {}) {
         transitioningRef: useRef(false),
         composingRef: useRef(false),
         submittingRef: useRef(false),
-        submissionRetryRef: useRef(null),
         mountedRef: useRef(true),
         historyNavigation: useRef({ index: -1, seed: '' }),
         setDraft,
@@ -814,8 +813,6 @@ async function mountComposer({ accept = false } = {}) {
           if (message) errors.push(message);
         },
         removeAttachments() {},
-        mergeRestoredAttachments: (_attachments, text) => text,
-        restoredAttachments: (_value, text) => ({ attachments: [], text }),
         executeSlash: async (raw) => {
           commands.push(raw);
           return true;

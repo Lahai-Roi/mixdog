@@ -695,6 +695,7 @@ impl Run {
             mirrored_plan: self.mirrored_plan,
             background: self.background.clone(),
             artifacts: self.env.artifacts.clone(),
+            prompt_limited: crate::compact::fresh::antigravity_fresh_replay_limit(self.provider.id().as_str()).is_some(),
         })
     }
 

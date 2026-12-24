@@ -163,6 +163,19 @@ fn a_recovery_whose_rows_landed_adds_no_second_restart_line() {
     assert_eq!(kept, ["in", "partial", "restart"]);
 }
 
+/// A sealed reply is stored whatever the context holds: a row this build cannot read, or none that could be read at all.
+#[test]
+fn a_sealed_reply_is_recovered_without_a_readable_context() {
+    let sealed = json!({ "role": "assistant", "content": "the finished answer" });
+    let alien = vec![(ItemId::from("in"), json!({ "role": "user", "content": "ask" })), (ItemId::from("odd"), json!({ "role": "from a later build" }))];
+    for context in [alien, Vec::new()] {
+        let draft = mixdog_core_session::session::turn_draft::RunDraft { started: true, sealed: Some(sealed.clone()), ..Default::default() };
+        let left = crashed_rows(mixdog_core_session::session::CrashedRun { context, input: Some(ItemId::from("in")), draft });
+        assert!(left.sealed && left.context.is_none());
+        assert_eq!(left.rows.into_iter().map(|row| row.body).collect::<Vec<_>>(), std::slice::from_ref(&sealed));
+    }
+}
+
 /// A run that died with nothing drafted (only its draft's opening body) is finalized from its rows alone, as Node's reconnect
 /// recovery finalizes it (`recover_after_restart`, which the session crate's scripted runs answer a crash with): the same
 /// rows are added, in the same order.

@@ -15,6 +15,11 @@ const LIBRARIES: &[&str] = &["mixdog-core", "mixdog-core-session"];
 /// `(file under the crates dir, the item the predicate is on, why it may stay bare)`.
 const ALLOWED: &[(&str, &str, &str)] = &[
     (
+        "mixdog-core/src/run_host/tool_surface.rs",
+        "pub(super) fn registered_shells()",
+        "the embedded shell definitions the inline tests alone read: under `test-support` it would be unused",
+    ),
+    (
         "mixdog-core-session/src/session/undo.rs",
         "Err(DriveFailure::InjectedCrash(err)) => Err(err),",
         "the crash points the inline undo tests alone arm: under `test-support` nothing arms them",

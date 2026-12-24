@@ -1902,7 +1902,8 @@ mod unloading {
 
     fn registered(name: &str) -> Value {
         if name == "shell" {
-            return json!({ "name": "shell", "description": "Run programs. Never use shell for dedicated-tool work: cat→read. Git runs here.", "inputSchema": { "type": "object" } });
+            let [shell, ..] = crate::run_host::tool_surface::registered_shells();
+            return json!({ "name": "shell", "description": shell["description"], "inputSchema": { "type": "object" } });
         }
         let output = json!({ "type": "string", "description": "read/wait only. Up to 6,000 chars shared across stdout/stderr." });
         json!({ "name": name, "description": format!("{name}."), "inputSchema": { "type": "object", "properties": { "output": output } } })
@@ -1936,7 +1937,10 @@ mod unloading {
             assert_eq!(entries.iter().any(worded), applies, "applies {applies}: {entries:?}");
             for doc in entries.iter().filter(|doc| !applies && matches!(doc["name"].as_str(), Some("shell" | "task"))) {
                 let own = registered(doc["name"].as_str().unwrap_or_default());
-                assert_eq!((&doc["description"], &doc["inputSchema"]), (&own["description"], &own["inputSchema"]), "{doc}");
+                let text = own["description"].as_str().expect("text");
+                // The session holds no edit tool, so its text has no clause naming one.
+                let text = crate::run_host::tool_surface::bind_edit_dialect(text, "", false).unwrap_or_else(|| text.to_owned());
+                assert_eq!((&doc["description"], &doc["inputSchema"]), (&json!(text), &own["inputSchema"]), "{doc}");
             }
         }
     }

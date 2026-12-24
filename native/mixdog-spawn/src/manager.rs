@@ -941,7 +941,7 @@ fn start_piped(
 ) -> std::io::Result<Started> {
     use std::os::windows::io::AsHandle;
     #[cfg(feature = "core-test")]
-    if let Some(error) = crate::testing::start_failure(&request.handle) {
+    if let Some(error) = crate::testing::start_failure(&request.handle, containment.job()) {
         return Err(error);
     }
     let stdin = if request.stdin_piped { Some(std::io::pipe()?) } else { None };
@@ -1276,12 +1276,11 @@ fn launch_process(
         return Err(ProcessError::Io { os_code: Some(if cfg!(windows) { 3 } else { 2 }) });
     }
     let deadline = request.time_limit.map(|limit| inner.deadlines().map(|worker| (worker, limit))).transpose()?;
-    let containment = Containment::create(crate::contain::breakaway_ok(&request.owner), request.no_child_processes).map_err(|e| io_error(&e))?;
     let scope = match &request.owner {
         ProcessOwner::ComputerHelper { scope: Some(scope) } => Some(Arc::clone(&scope.0)),
         _ => None,
     };
-    let (started, mut commit) = start_under_scope(inner, &launch, &request, &env, &containment, scope.as_deref(), gone, abandoned)?;
+    let (started, containment, mut commit) = start_under_scope(inner, &launch, &request, &env, scope.as_deref(), gone, abandoned)?;
 
     let Started { root, pty, readers, writer } = started;
     let pid = root.pid();
@@ -1386,17 +1385,18 @@ fn launch_process(
     Ok((SpawnedProcess { handle, pid }, proc, feed, first))
 }
 
+type ScopedStart<'a> = (Started, Containment, Option<Box<dyn LaunchCommit + 'a>>);
+
 #[allow(clippy::too_many_arguments, reason = "Internal launch helper threading cancellation state across retries.")]
 fn start_under_scope<'a>(
     inner: &Inner,
     launch: &Launch,
     request: &SpawnRequest,
     env: &[(std::ffi::OsString, std::ffi::OsString)],
-    containment: &Containment,
     scope: Option<&'a dyn LaunchAuthority>,
     gone: &CancellationToken,
     abandoned: &(dyn Fn() -> bool + Sync),
-) -> Result<(Started, Option<Box<dyn LaunchCommit + 'a>>), ProcessError> {
+) -> Result<ScopedStart<'a>, ProcessError> {
     let mut attempt = 0;
     loop {
         if abandoned() {
@@ -1409,14 +1409,15 @@ fn start_under_scope<'a>(
         if inner.table().stopping || abandoned() {
             return Err(ProcessError::Revoked);
         }
+        let containment = Containment::create(crate::contain::breakaway_ok(&request.owner), request.no_child_processes).map_err(|e| io_error(&e))?;
         let result = match request.pty {
-            Some(size) => pty::spawn(launch, request.cwd.as_path(), env, size, containment, abandoned).map(|parts| Started {
+            Some(size) => pty::spawn(launch, request.cwd.as_path(), env, size, &containment, abandoned).map(|parts| Started {
                 root: parts.root,
                 pty: Some(parts.pty),
                 readers: vec![(OutputStream::Pty, parts.reader)],
                 writer: Some(parts.writer),
             }),
-            None => start_piped(launch, request, env, containment, abandoned),
+            None => start_piped(launch, request, env, &containment, abandoned),
         };
         match result.map_err(|error| spawn_error(launch.program(), &error)) {
             Err(error) => {
@@ -1426,6 +1427,8 @@ fn start_under_scope<'a>(
                 match denied_spawn_delay(launch.program(), &error, attempt) {
                     Some(delay) if !gone.is_cancelled() => {
                         drop(commit);
+                        // A job named in a refused start takes no process afterwards.
+                        drop(containment);
                         attempt += 1;
                         thread::sleep(delay);
                         if gone.is_cancelled() || abandoned() {
@@ -1436,7 +1439,7 @@ fn start_under_scope<'a>(
                     None => return Err(error),
                 }
             }
-            Ok(started) => return Ok((started, commit)),
+            Ok(started) => return Ok((started, containment, commit)),
         }
     }
 }

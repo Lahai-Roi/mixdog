@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { toolActivityParts } from './conversation-support.tsx';
+import { conversationKeyDownCapture, toolActivityParts } from './conversation-support.tsx';
+import { installTestDom } from './test-support/test-dom.mjs';
 
 const answered = 'User has answered your questions: "Q?"="A". You can now continue with these answers in mind.';
 
@@ -80,4 +81,39 @@ test('an answered question inside a roll-up stands between the members before an
       ['g:1', 1, 1],
     ]
   );
+});
+
+test('a paging key belongs to the transcript from a control among its rows, not from one that answers the key itself nor from a block that scrolls', (t) => {
+  const { document } = installTestDom(t, {
+    html: `<section>
+      <div class="transcript">
+        <button id="copy"></button>
+        <div style="overflow-y: auto" id="files"><button id="file"></button></div>
+        <div role="menu"><button role="menuitem" id="item"></button></div>
+      </div>
+      <div role="tree"><button role="treeitem" id="agent"></button></div>
+    </section>`,
+    expose: ['Element'],
+  });
+  const viewport = document.querySelector('.transcript');
+  viewport.scrollBy = viewport.scrollTo = () => {};
+  const files = document.getElementById('files');
+  Object.defineProperty(files, 'scrollHeight', { value: 900 });
+  Object.defineProperty(files, 'clientHeight', { value: 300 });
+  const paged = (id, key) => {
+    const heard = [];
+    conversationKeyDownCapture(
+      {
+        key,
+        target: document.getElementById(id),
+        currentTarget: document.querySelector('section'),
+        preventDefault: () => {},
+      },
+      { readOnly: false, viewport: { current: viewport }, onTranscriptKey: (input) => heard.push(input.key) }
+    );
+    return heard.length > 0;
+  };
+  const seen = {};
+  for (const id of ['copy', 'file', 'item', 'agent']) seen[id] = [paged(id, 'End'), paged(id, 'PageDown')];
+  assert.deepEqual(seen, { copy: [true, true], file: [false, false], item: [false, true], agent: [false, true] });
 });

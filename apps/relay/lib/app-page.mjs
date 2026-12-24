@@ -14,10 +14,10 @@ const TESTFLIGHT_URL = 'https://testflight.apple.com/join/UNPBM2hU';
 const MOBILE_RELEASE_CONFIG = new URL('../mobile-release.json', import.meta.url);
 // Without a deployed link (local runs, or a release that recorded none) the
 // releases list still reaches every published APK.
-export const ANDROID_FALLBACK_URL = 'https://github.com/tribgames/mixdog/releases';
-// The recorded link is the APK itself: this repo's mobile-v* release asset.
+export const ANDROID_FALLBACK_URL = 'https://github.com/Lahai-Roi/mixdog/releases';
+// The recorded link is the APK itself: a Freedog mobile-v* release asset, its version as AppUpdateVersion.java reads it.
 const ANDROID_APK_RE =
-  /^https:\/\/github\.com\/tribgames\/mixdog\/releases\/download\/mobile-v\d+\.\d+\.\d+\/[A-Za-z0-9_.-]+\.apk$/;
+  /^https:\/\/github\.com\/Lahai-Roi\/mixdog\/releases\/download\/mobile-v(?:(?:[1-9]|1\d|20)\.(?:0|[1-9]\d{0,2})\.(?:0|[1-9]\d{0,2})|0\.[1-9]\d{0,2}\.(?:0|[1-9]\d{0,2})|0\.0\.[1-9]\d{0,2})[a-z]?\/[A-Za-z0-9_.-]+\.apk$/;
 const isAndroidApkUrl = (value) => typeof value === 'string' && ANDROID_APK_RE.test(value);
 
 export function readAndroidUrl(file = MOBILE_RELEASE_CONFIG) {
@@ -117,7 +117,7 @@ export const sendAppPage = createAppPageHandler(readAndroidUrl());
 // Public read-only hint for the Android updater: the newest published version
 // and its APK, so the app only asks GitHub when this is newer than itself.
 export function createLatestHandler(androidUrl) {
-  const version = androidUrl.match(/\/mobile-v(\d+\.\d+\.\d+)\//)?.[1];
+  const version = androidUrl.match(/\/mobile-v(\d+\.\d+\.\d+[a-z]?)\//)?.[1];
   const body = isAndroidApkUrl(androidUrl) && version ? JSON.stringify({ version, url: androidUrl }) : null;
   return (request, response) => {
     if (request.method !== 'GET' && request.method !== 'HEAD') {

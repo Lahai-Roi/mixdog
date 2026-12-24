@@ -2994,6 +2994,7 @@ impl StoreThreads {
         let mut draft = RunDraft::default();
         let mut landed = std::collections::HashSet::new();
         let mut tool_rows = Vec::new();
+        let mut reply = None;
         let mut from = started;
         loop {
             let read = log::read_forward(lane, dir, from, 1 << 20).map_err(|e| internal("drafts", &e))?;
@@ -3002,14 +3003,20 @@ impl StoreThreads {
                     Record::Draft(record) if record.rid.as_str() == rid => {
                         draft.apply(&self.resolve(lane, record.body)?);
                     }
-                    Record::Item(item) if item.turn.as_ref().is_some_and(|turn| turn.as_str() == rid) => match item.role.as_ref().map(|role| role.as_str()) {
-                        Some("assistant") => {
-                            landed.insert(item.iid.as_str().to_owned());
-                            draft.message_committed();
+                    Record::Item(item) if item.turn.as_ref().is_some_and(|turn| turn.as_str() == rid) => {
+                        let role = item.role.as_ref().map(|role| role.as_str());
+                        if item.model {
+                            reply = (role == Some("assistant")).then(|| (ItemId::from(item.iid.as_str().to_owned()), item.body.clone()));
                         }
-                        Some("tool") => tool_rows.push(item.body),
-                        _ => {}
-                    },
+                        match role {
+                            Some("assistant") => {
+                                landed.insert(item.iid.as_str().to_owned());
+                                draft.message_committed();
+                            }
+                            Some("tool") => tool_rows.push(item.body),
+                            _ => {}
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -3035,6 +3042,9 @@ impl StoreThreads {
             }
         }
         draft.apply_file(&bodies, |iid| landed.contains(iid), |call| answered.contains(call));
+        if let Some((iid, body)) = reply {
+            draft.replied = Some((iid, self.resolve(lane, body)?)).filter(|(_, body)| super::turn_draft::completes(body));
+        }
         Ok(draft)
     }
 
@@ -3513,14 +3523,26 @@ impl StoreThreads {
         } else {
             self.index.context_page_from_on_lane(lane, &self.sessions, &lineage, cut, skip)
         }
-        .map_err(|e| internal("context", &e))?;
+        .map_err(|e| Self::context_error(&lineage, e))?;
         Ok(ContextState { lineage, cut, first: true, replay: ContextReplay::default(), at: ContextAt::Page(page), generation, skip })
+    }
+
+    /// Why the context of `lineage`'s thread could not be read: `StoreDamaged` when no later read can do better.
+    fn context_error(lineage: &[LineageLevel], error: ContextError) -> CoreError {
+        let (file_no, offset) = match &error {
+            ContextError::Read(ReadError::Damaged(at)) => (at.file_no, at.offset),
+            ContextError::Mismatch { pos, .. } => (pos.file_no, pos.offset),
+            _ => return internal("context", &error),
+        };
+        let thread = lineage[0].session.as_str();
+        tracing::error!("[session-store] the model context of {thread} is damaged: {error}");
+        CoreError::StoreDamaged { thread_id: ThreadId::from(thread), file_no: u64::from(file_no), offset }
     }
 
     /// The cpu end of a page: its messages, then the next page or the whole context.
     fn context_finish(lane: &InLane<CpuInteractive>, mut state: ContextState, decoded: DecodedContext, blobs: ContextBlobs) -> Result<ContextStep, CoreError> {
         let next = decoded.next;
-        let messages = state.replay.finish(lane, decoded, blobs).map_err(|e| internal("context", &e))?;
+        let messages = state.replay.finish(lane, decoded, blobs).map_err(|e| Self::context_error(&state.lineage, e))?;
         let rows = messages.into_iter().map(|m| (ItemId::from(m.iid), m.body)).collect();
         let first = state.first;
         let next = next.map(|cursor| {
@@ -4448,11 +4470,11 @@ impl ThreadStore for StoreThreads {
                     Err(ContextError::Db(DbError::CursorStale)) => {
                         return Ok(ContextRead(Box::new(self.context_start(lane, id, *gate, state.skip)?)));
                     }
-                    Err(e) => return Err(internal("context", &e)),
+                    Err(e) => return Err(Self::context_error(&state.lineage, e)),
                 }
             }
             ContextAt::Decoded(decoded) => {
-                let blobs = read_context_blobs(lane, &self.blobs, &decoded).map_err(|e| internal("context", &e))?;
+                let blobs = read_context_blobs(lane, &self.blobs, &decoded).map_err(|e| Self::context_error(&state.lineage, e))?;
                 ContextAt::Finish(decoded, blobs)
             }
             ContextAt::Page(_) | ContextAt::Finish(..) | ContextAt::Pending => {
@@ -4468,7 +4490,10 @@ impl ThreadStore for StoreThreads {
         let rest = |at| ContextState { lineage, cut, first, replay, at, generation, skip };
         match at {
             ContextAt::Page(page) => {
-                let decoded = decode_context(lane, page).map_err(|e| internal("context", &e))?;
+                let decoded = match decode_context(lane, page) {
+                    Ok(decoded) => decoded,
+                    Err(e) => return Err(Self::context_error(&rest(ContextAt::Pending).lineage, e)),
+                };
                 if decoded.needs_blobs() {
                     let state = rest(ContextAt::Decoded(decoded));
                     return Ok(ContextStep::More(ContextRead(Box::new(state))));
@@ -4533,7 +4558,7 @@ impl ThreadStore for StoreThreads {
         self.wait(lane, self.index.mark_dirty(id.as_str(), &opened.fold.log_id, activation)).map_err(|e| BarrierError::failed(&format!("index:{e}")))?;
         let writer = LogWriter::open(lane, opened, self.writer.clone()).map_err(|e| match e {
             // A fold that lost state with its blobs (mixdog-store FORMAT.md §4.5): read-only as a damaged log is.
-            OpenAppendError::StoreDamaged(_) | OpenAppendError::BodiesLost(_) => BarrierError::failed("storeDamaged"),
+            OpenAppendError::StoreDamaged(_) | OpenAppendError::BodiesLost(_) => BarrierError::failed(BarrierError::STORE_DAMAGED),
             OpenAppendError::Fenced(reason) => barrier(AppendError::Fenced { reason, outcome: Outcome::NotApplied }),
             OpenAppendError::Io(e) => BarrierError::Failed { io_kind: e.op.to_string().into(), cause: e.source.to_string().into() },
         })?;
@@ -4577,7 +4602,8 @@ impl ThreadStore for StoreThreads {
         let dir = self.dir(id.as_str());
         let done = match write {
             DraftWrite::Append { rid, body } => draft_file::append(lane, &dir, rid, body),
-            DraftWrite::Replace { rid, body } => draft_file::replace(lane, &dir, rid, body),
+            DraftWrite::Replace { rid, body, .. } => draft_file::replace(lane, &dir, rid, body),
+            DraftWrite::Covered { .. } => Ok(()),
             DraftWrite::Remove { rid } => draft_file::remove(lane, &dir, rid),
             DraftWrite::Sweep { open } => draft_file::list(lane, &dir)
                 .and_then(|rids| rids.iter().filter(|rid| !open.contains(rid)).try_for_each(|rid| draft_file::remove(lane, &dir, rid))),

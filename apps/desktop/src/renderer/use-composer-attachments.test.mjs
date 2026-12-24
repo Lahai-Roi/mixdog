@@ -27,6 +27,7 @@ const previous = new Map(
     'window',
     'document',
     'navigator',
+    'Element',
     'HTMLInputElement',
     'HTMLTextAreaElement',
     'FileReader',
@@ -38,6 +39,7 @@ dom.window.HTMLElement.prototype.attachEvent = () => {};
 dom.window.HTMLElement.prototype.detachEvent = () => {};
 Object.defineProperties(globalThis, {
   window: { configurable: true, value: dom.window },
+  Element: { configurable: true, value: dom.window.Element },
   HTMLInputElement: { configurable: true, value: dom.window.HTMLInputElement },
   HTMLTextAreaElement: { configurable: true, value: dom.window.HTMLTextAreaElement },
   document: { configurable: true, value: dom.window.document },
@@ -67,7 +69,15 @@ after(() => {
 });
 
 /** One conversation's composer: its draft, textarea and drop target around the attachments hook. */
-function ComposerHarness({ initialDraft = '', hidden = false, submit, showNotice, executeSlash, expose }) {
+function ComposerHarness({
+  initialDraft = '',
+  hidden = false,
+  recoveryScope = 'attachment-fallback',
+  submit,
+  showNotice,
+  executeSlash,
+  expose,
+}) {
   const [draft, setDraft] = useState(initialDraft);
   const draftRef = useRef(draft);
   draftRef.current = draft;
@@ -76,7 +86,6 @@ function ComposerHarness({ initialDraft = '', hidden = false, submit, showNotice
   const transitioningRef = useRef(false);
   const composingRef = useRef(false);
   const submittingRef = useRef(false);
-  const submissionRetryRef = useRef(null);
   const mountedRef = useRef(true);
   const dropTargetRef = useRef(null);
   const [, setSubmitting] = useState(false);
@@ -88,14 +97,14 @@ function ComposerHarness({ initialDraft = '', hidden = false, submit, showNotice
     historyNavigation,
     transitioningRef,
     projectScope: 'C:/Project/demo',
-    recoveryScope: 'attachment-fallback',
+    recoveryScope,
     submissionRecoveryVersion: 0,
     dropTargetRef,
   });
   const submission = useComposerSubmission({
     turnBusy: false,
     commandBusy: false,
-    recoveryScope: 'attachment-fallback',
+    recoveryScope,
     textarea,
     draftRef,
     attachmentsRef: attachmentsApi.attachmentsRef,
@@ -103,7 +112,6 @@ function ComposerHarness({ initialDraft = '', hidden = false, submit, showNotice
     transitioningRef,
     composingRef,
     submittingRef,
-    submissionRetryRef,
     mountedRef,
     historyNavigation,
     setDraft,
@@ -113,8 +121,6 @@ function ComposerHarness({ initialDraft = '', hidden = false, submit, showNotice
     showNotice: showNotice ?? (() => {}),
     setAttachmentError: attachmentsApi.setAttachmentError,
     removeAttachments: attachmentsApi.removeAttachments,
-    mergeRestoredAttachments: attachmentsApi.mergeRestoredAttachments,
-    restoredAttachments: attachmentsApi.restoredAttachments,
     executeSlash: executeSlash ?? (async () => true),
     rememberPrompt() {},
     submit: submit ?? (async () => true),
@@ -147,7 +153,10 @@ function mountHost(t) {
   return { host, root };
 }
 
-async function mountComposer(t, { api = {}, draft: initialDraft = '', submit, showNotice, executeSlash } = {}) {
+async function mountComposer(
+  t,
+  { api = {}, draft: initialDraft = '', recoveryScope, submit, showNotice, executeSlash } = {}
+) {
   window.mixdogDesktop = api;
   let current;
   const { host, root } = mountHost(t);
@@ -155,6 +164,7 @@ async function mountComposer(t, { api = {}, draft: initialDraft = '', submit, sh
     root.render(
       React.createElement(ComposerHarness, {
         initialDraft,
+        recoveryScope,
         submit,
         showNotice,
         executeSlash,
@@ -1464,6 +1474,7 @@ test('a refused slash command restores a still-counting PDF chip with its real p
   const slashGate = Promise.withResolvers();
   const harness2 = await mountComposer(t, {
     draft: '/compact',
+    recoveryScope: 'attachment-counted',
     executeSlash: () => slashGate.promise,
   });
   await harness2.attach([

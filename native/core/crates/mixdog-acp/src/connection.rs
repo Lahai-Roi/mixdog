@@ -337,6 +337,16 @@ struct RequestGuard<'a> {
     hands_on: bool,
 }
 
+impl RequestGuard<'_> {
+    /// Gives up a request whose write failed. The reader can deliver its answer before stdin fails or the process exits:
+    /// that answer ends it.
+    fn answered_before_fault(&mut self) -> Option<Result<Value, Fault>> {
+        let mut answer = self.answer.take()?;
+        lock(&self.connection.requests).waiting.remove(&self.id);
+        answer.try_recv().ok().filter(|answer| matches!(answer, Ok(_) | Err(Fault::Rpc(_))))
+    }
+}
+
 impl Drop for RequestGuard<'_> {
     fn drop(&mut self) {
         let Some(mut answer) = self.answer.take() else { return };
@@ -427,36 +437,46 @@ pub(crate) enum Written {
 type Waiter = oneshot::Sender<Result<(), ProcessError>>;
 
 /// Ownership handle for an armed steer/prompt write on [`Connection`].
-/// Owned by the stdin writer (`put_inner` / `write_behind`): proven pre-exposure failures settle
-/// `NotSent`, post-exposure write errors or aborts settle `PossiblySent` (held), and a completed
-/// stdin write marks `exposed` and returns the still-armed permit to the caller so `Flushed` is
-/// settled only once the agent acknowledges or emits an update for the prompt.
+/// Owned by the stdin writer (`put_inner` / `write_behind`): a line none of which was exposed settles `NotSent`, and the
+/// writer that ended an exposed one, whole or not, returns the still-armed permit to the caller, marked `exposed`:
+/// `Flushed` is settled only once the agent acknowledges or emits an update for the prompt, and a permit nobody settles
+/// is `PossiblySent` (held).
 pub(crate) struct PromptWritePermit {
     pub(crate) armed: mixdog_core_session::session::run::ArmedSteerPermit,
+    /// Keeps the line unwritten where it fires before any of it was exposed, and does nothing after that.
+    pub(crate) unwanted: CancellationToken,
     pub(crate) written_tx: Option<oneshot::Sender<mixdog_core_session::session::run::ArmedSteerPermit>>,
 }
 
 impl PromptWritePermit {
-    fn hand_back_written(mut self) {
+    /// Whether the line, none of which was exposed yet, is not to be written any more.
+    fn is_withdrawn(&self) -> bool {
+        self.armed.is_aborted() || self.unwanted.is_cancelled()
+    }
+
+    /// Resolves once [`Self::is_withdrawn`] holds.
+    fn withdrawn(&self) -> impl std::future::Future<Output = ()> + Send + use<> {
+        let (aborted, unwanted) = (self.armed.aborted(), self.unwanted.clone());
+        async move {
+            tokio::select! {
+                () = aborted => {}
+                () = unwanted.cancelled() => {}
+            }
+        }
+    }
+
+    fn hand_back(mut self) {
         self.armed.mark_exposed();
         if let Some(tx) = self.written_tx.take() {
             // If the caller already left before receiving the permit, dropping `armed` (now exposed)
             // settles `PossiblySent` automatically via `ArmedSteerPermit::drop`.
             let _ = tx.send(self.armed);
-        } else {
-            self.armed.finish_detached(mixdog_core_session::session::run::DeliveryOutcome::PossiblySent);
         }
     }
 
     fn settle_not_sent(mut self) {
         let _ = self.written_tx.take();
         self.armed.finish_detached(mixdog_core_session::session::run::DeliveryOutcome::NotSent);
-    }
-
-    fn settle_possibly_sent(mut self) {
-        let _ = self.written_tx.take();
-        self.armed.mark_exposed();
-        self.armed.finish_detached(mixdog_core_session::session::run::DeliveryOutcome::PossiblySent);
     }
 }
 
@@ -474,6 +494,13 @@ struct Line {
     permit: Option<PromptWritePermit>,
 }
 
+impl Line {
+    /// Nobody wants it written any more: its waiter left before its turn, or its permit was withdrawn.
+    fn is_given_up(&self) -> bool {
+        self.waiter.as_ref().is_some_and(oneshot::Sender::is_closed) || self.permit.as_ref().is_some_and(PromptWritePermit::is_withdrawn)
+    }
+}
+
 /// What this client writes to the agent's input, in the order it writes it.
 #[derive(Default)]
 struct Outbox {
@@ -481,6 +508,19 @@ struct Outbox {
     /// joins them.
     writing: bool,
     behind: std::collections::VecDeque<Line>,
+}
+
+/// The wait for a line given to the outbox: a caller that leaves takes it out of there.
+struct WriteGuard<'a> {
+    connection: &'a Connection,
+    written: oneshot::Receiver<Result<(), ProcessError>>,
+}
+
+impl Drop for WriteGuard<'_> {
+    fn drop(&mut self) {
+        self.written.close();
+        self.connection.drop_given_up();
+    }
 }
 
 /// `message` as a line of the agent's input.
@@ -502,21 +542,11 @@ where
                 written = writing => Some(written),
                 () = aborted => None,
             };
-            match outcome {
-                Some(Ok(())) => {
-                    permit.hand_back_written();
-                    Ok(())
-                }
-                Some(Err(err)) => {
-                    permit.settle_possibly_sent();
-                    Err(err)
-                }
-                None => {
-                    let _ = processes.kill(handle);
-                    permit.settle_possibly_sent();
-                    Err(ProcessError::StdinClosed)
-                }
+            if outcome.is_none() {
+                let _ = processes.kill(handle);
             }
+            permit.hand_back();
+            outcome.unwrap_or(Err(ProcessError::StdinClosed))
         }
         None => writing.await,
     };
@@ -537,7 +567,7 @@ async fn write_behind(
         finish_write(&processes, &handle, writing, waiter, permit).await;
     }
     loop {
-        let Line { bytes, waiter, instead, permit } = {
+        let line = {
             let mut outbox = lock(&outbox);
             match outbox.behind.pop_front() {
                 Some(line) => line,
@@ -547,12 +577,13 @@ async fn write_behind(
                 }
             }
         };
-        if waiter.as_ref().is_some_and(oneshot::Sender::is_closed) || permit.as_ref().is_some_and(|p| p.armed.is_aborted()) {
-            if let Some(permit) = permit {
+        if line.is_given_up() {
+            if let Some(permit) = line.permit {
                 permit.settle_not_sent();
             }
             continue;
         }
+        let Line { bytes, waiter, instead, permit } = line;
         let bytes = match instead {
             Some((stop, instead)) if stop.is_cancelled() => instead,
             _ => bytes,
@@ -705,21 +736,50 @@ impl Connection {
             }
             return Err(self.closed());
         }
-        if permit.as_ref().is_some_and(|p| p.armed.is_aborted()) {
+        if permit.as_ref().is_some_and(PromptWritePermit::is_withdrawn) {
             if let Some(permit) = permit {
                 permit.settle_not_sent();
             }
             return Err(Fault::Input("prompt write aborted before exposure".to_owned()));
         }
+        let withdrawn = permit.as_ref().map(PromptWritePermit::withdrawn);
         let (waiter, written) = oneshot::channel();
         match self.put_inner(line_of(&message), Some(waiter), None, permit) {
-            Ok(Written::Behind) => tokio::select! {
-                biased;
-                written = written => written.unwrap_or(Err(ProcessError::StdinClosed)).map_err(|error| self.input_fault(error)),
-                () = self.root_exited.cancelled() => Err(self.closed()),
-            },
+            Ok(Written::Behind) => {
+                let mut guard = WriteGuard { connection: self, written };
+                let ended = async {
+                    tokio::select! {
+                        biased;
+                        written = &mut guard.written => written.unwrap_or(Err(ProcessError::StdinClosed)).map_err(|error| self.input_fault(error)),
+                        () = self.root_exited.cancelled() => Err(self.closed()),
+                    }
+                };
+                tokio::pin!(ended);
+                if let Some(withdrawn) = withdrawn {
+                    tokio::select! {
+                        biased;
+                        ended = &mut ended => return ended,
+                        // Out of the queue, the line has ended; one the writer took already ends as its write does.
+                        () = withdrawn => self.drop_given_up(),
+                    }
+                }
+                ended.await
+            }
             Ok(_) => Ok(()),
             Err(error) => Err(self.input_fault(error)),
+        }
+    }
+
+    /// Takes the lines nobody wants written any more out of the queue.
+    fn drop_given_up(&self) {
+        let given_up: std::collections::VecDeque<Line> = {
+            let mut outbox = lock(&self.outbox);
+            let (given_up, kept) = std::mem::take(&mut outbox.behind).into_iter().partition(Line::is_given_up);
+            outbox.behind = kept;
+            given_up
+        };
+        for permit in given_up.into_iter().filter_map(|line| line.permit) {
+            permit.settle_not_sent();
         }
     }
 
@@ -760,7 +820,7 @@ impl Connection {
         let first = match now.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
             std::task::Poll::Ready(Ok(())) => {
                 if let Some(permit) = permit.take() {
-                    permit.hand_back_written();
+                    permit.hand_back();
                 }
                 return Ok(Written::Taken);
             }
@@ -854,15 +914,7 @@ impl Connection {
         }
         let mut guard = RequestGuard { connection: self, id, answer: Some(rx), hands_on };
         if let Err(fault) = self.write(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })).await {
-            let mut answer = guard.answer.take().expect("held until the answer is taken");
-            lock(&self.requests).waiting.remove(&id);
-            // The reader can deliver the final response before stdin fails or the process exits.
-            if matches!(fault, Fault::Closed(_) | Fault::Input(_))
-                && let Ok(response @ (Ok(_) | Err(Fault::Rpc(_)))) = answer.try_recv()
-            {
-                return response;
-            }
-            return Err(fault);
+            return guard.answered_before_fault().unwrap_or(Err(fault));
         }
         let answer = guard.answer.as_mut().expect("held until the answer is taken");
         let result = answer.await.unwrap_or_else(|_| Err(self.closed()));
@@ -904,21 +956,23 @@ impl Connection {
         lock(&self.requests).sent.insert(id);
         let mut guard = SendGuard { connection: self, id, armed: true };
         let (written_tx, written_rx) = oneshot::channel();
-        let permit = PromptWritePermit { armed, written_tx: Some(written_tx) };
+        let permit = PromptWritePermit { armed, unwanted: CancellationToken::new(), written_tx: Some(written_tx) };
         self.write_inner(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }), Some(permit)).await?;
         guard.armed = false;
         written_rx.await.map_err(|_| self.closed())
     }
 
     /// Sends a JSON-RPC request under `id` with an armed steer permit and awaits the agent's
-    /// response. Pre-exposure write failures settle `NotSent` and return `Err((fault, None))`.
-    /// Once written, the exposed permit is returned alongside the RPC result (including explicit
-    /// `Fault::Rpc` refusals) or dropped as `PossiblySent` on transport loss / abort.
+    /// response. A line none of which was exposed when its write fails, its permit is aborted or
+    /// `unwanted` fires settles `NotSent`. Once it was, the exposed permit is returned alongside the
+    /// RPC result (including explicit `Fault::Rpc` refusals), also where the write or the process
+    /// failed after the agent answered, or dropped as `PossiblySent` on transport loss / abort.
     pub(crate) async fn request_with_permit(
         &self,
         id: u64,
         method: &str,
         params: Value,
+        unwanted: CancellationToken,
         armed: mixdog_core_session::session::run::ArmedSteerPermit,
     ) -> Result<(Result<Value, Fault>, mixdog_core_session::session::run::ArmedSteerPermit), Fault> {
         let (tx, rx) = oneshot::channel();
@@ -932,11 +986,11 @@ impl Connection {
         }
         let mut guard = RequestGuard { connection: self, id, answer: Some(rx), hands_on: false };
         let (written_tx, written_rx) = oneshot::channel();
-        let permit = PromptWritePermit { armed, written_tx: Some(written_tx) };
+        let permit = PromptWritePermit { armed, unwanted, written_tx: Some(written_tx) };
         if let Err(fault) = self.write_inner(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }), Some(permit)).await {
-            guard.answer = None;
-            lock(&self.requests).waiting.remove(&id);
-            return Err(fault);
+            let Some(answer) = guard.answered_before_fault() else { return Err(fault) };
+            // The agent answered the line, so its writer has it, and hands the permit on as the write ends.
+            return written_rx.await.map(|armed| (answer, armed)).map_err(|_| fault);
         }
         let Ok(armed) = written_rx.await else {
             guard.answer = None;

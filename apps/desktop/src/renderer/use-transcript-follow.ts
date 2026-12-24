@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState, type MutableRefObject, type RefObject } from 'react';
 import { logTranscriptScroll, transcriptScrollDiagnosticsEnabled } from './transcript-scroll-diagnostics';
 import {
+  asksTranscriptDown,
+  END_TOLERANCE_PX,
   GESTURE_WINDOW_MS,
   READER_SCROLL_IDLE_MS,
   classifyScrollKey,
@@ -8,6 +10,8 @@ import {
   gestureScroller,
   keyUpRecent,
   liftLeftAboveEnd,
+  noteScrolled,
+  pagesTranscript,
   pressOnScrollbar,
   scrollerTakes,
   touchLiftNeedsJudgement,
@@ -27,7 +31,12 @@ import {
 import { TRANSCRIPT_DISCLOSURE_TOGGLE_EVENT, type TranscriptDisclosureToggle } from './transcript-disclosure-toggle';
 import { noteScrollJumpEvent } from './transcript-scroll-jump-log';
 import { useSurfaceActive } from './surface-activity';
-import { owedReaderPlace, pendingReaderPlace, useReaderPane } from './transcript-list-reader-place';
+import {
+  owedReaderPlace,
+  pendingReaderPlace,
+  settleOwedReaderPlace,
+  useReaderPane,
+} from './transcript-list-reader-place';
 import { useFollowContentObserver } from './use-follow-content-observer';
 import { useJumpButtonState, useJumpPin } from './use-follow-jump';
 import { useProgrammaticWrites } from './use-follow-programmatic';
@@ -43,7 +52,6 @@ export {
   TRANSCRIPT_OVERFLOW_ANCHOR,
   atWrittenOffset,
   classifyScrollKey,
-  jumpButtonVisible,
   judgeScrollEvent,
   pressOnScrollbar,
   touchScrollLatchOpen,
@@ -130,16 +138,19 @@ function useFollowWheel({
   markGesture,
   signals,
   followingRef,
+  askDown,
 }: {
   markGesture: () => void;
   signals: ReturnType<typeof useFollowSignals>['signals'];
   followingRef: MutableRefObject<boolean>;
+  /** The reader asks for newer rows: true when that took them to the end, with no scroll to come. */
+  askDown: RefObject<() => boolean>;
 }) {
   // A wheel that reached the transcript, and the last scroll of its ramp.
   const wheelAt = useRef(0);
   const wheelMotionAt = useRef(0);
-  // The run of notches a wheel is turning: its last notch and the scroller its first one reached.
-  const wheelRun = useRef<{ at: number; scroller: GestureScroller }>({ at: 0, scroller: null });
+  // The run of notches a wheel is turning: its last notch, the scroller its first one reached and how far down it went.
+  const wheelRun = useRef<{ at: number; scroller: GestureScroller; down: number }>({ at: 0, scroller: null, down: 0 });
   // A scrollTop write cancels Chromium's wheel-scroll animation, so a wheel ramp holds measured-size corrections until its scroll events go quiet.
   const wheelScrolling = useCallback(() => {
     const wheel = wheelAt.current;
@@ -158,13 +169,19 @@ function useFollowWheel({
       // reached. A scroller inside the transcript that takes the notch moves; the transcript does not.
       const run = wheelRun.current;
       const now = Date.now();
-      if (now - run.at >= GESTURE_WINDOW_MS) run.scroller = gestureScroller(root, event.target);
+      if (now - run.at >= GESTURE_WINDOW_MS) {
+        run.scroller = gestureScroller(root, event.target);
+        run.down = 0;
+      }
       run.at = now;
+      run.down += delta;
       if (scrollerTakes(run.scroller, delta)) return;
       if (delta > 0) {
         signals.current.wheelUpAt = 0;
         // A notch down at the kept end moves nothing: the end goes on being kept.
         if (followingRef.current) return;
+        // A small turn back at the end of a wheel up asks for nothing.
+        if (run.down > 0 && asksTranscriptDown(run.scroller) && askDown.current()) return;
       } else {
         // The notch vouches for the scroll it makes; that scroll, once it moves the view off the end, lets go.
         signals.current.wheelUpAt = now;
@@ -173,7 +190,7 @@ function useFollowWheel({
       wheelAt.current = now;
       wheelMotionAt.current = 0;
     },
-    [followingRef, markGesture, signals]
+    [askDown, followingRef, markGesture, signals]
   );
   return { wheelAt, wheelMotionAt, wheelScrolling, handleWheel };
 }
@@ -245,11 +262,14 @@ export function useTranscriptFollow({
   const hasNewer = useCallback(() => hasNewerRef.current, []);
   const arrived = useCallback(() => signals.current.arrived, [signals]);
   const session = useCallback(() => sessionKeyRef.current, []);
-  const { showJump, scheduleScrollState } = useJumpButtonState({
+  const pane = useReaderPane();
+  const opening = useCallback(() => pendingReaderPlace(pane, sessionKeyRef.current) !== null, [pane]);
+  const { showJump, scheduleScrollState, forgetOffEnd } = useJumpButtonState({
     followingRef,
     holds: endHeld,
     arrived,
     session,
+    opening,
     atEnd: settleAtEnd,
     hasNewer,
   });
@@ -302,10 +322,12 @@ export function useTranscriptFollow({
   }, [cancelJumpPin]);
 
   const hasGesture = useCallback(() => Date.now() - gestureAt.current < GESTURE_WINDOW_MS, []);
+  const askDown = useRef<() => boolean>(() => false);
   const { wheelAt, wheelMotionAt, wheelScrolling, handleWheel } = useFollowWheel({
     markGesture,
     signals,
     followingRef,
+    askDown,
   });
   // A scroll key or the scrollbar moves the viewport natively too: a scrollTop write under it fights a key's smooth
   // scroll and a dragged thumb, so corrections are held through it as through a wheel ramp, until its scrolls go quiet.
@@ -406,13 +428,20 @@ export function useTranscriptFollow({
     [publish, viewport]
   );
 
-  const pause = useCallback(() => stop('pause'), [stop]);
+  /** The view leaves the end for a place the reader opens: what comes of it is theirs, whatever kept the end from them. */
+  const pause = useCallback(() => {
+    stop('pause');
+    forgetOffEnd();
+    if (viewport.current) scheduleScrollState(viewport.current);
+  }, [forgetOffEnd, scheduleScrollState, stop, viewport]);
 
   const contentResized = useRef<() => void>(() => {});
   contentResized.current = () => {
     for (const toggle of togglesLanding.current) {
       toggle.seen = rowHeight(toggle.row);
-      if (toggle.released) togglesLanding.current.delete(toggle);
+      if (!toggle.released) continue;
+      togglesLanding.current.delete(toggle);
+      forgetOffEnd();
     }
   };
   // biome-ignore lint/correctness/useExhaustiveDependencies: contentMounted and sessionKey are re-attach triggers
@@ -430,13 +459,24 @@ export function useTranscriptFollow({
         // Landed once the timeline has taken in the row's last size: a change it has not seen yet lands with the
         // resize that brings it.
         landing.released = true;
-        if (!row.isConnected || rowHeight(row) === landing.seen) togglesLanding.current.delete(landing);
+        if (!row.isConnected || rowHeight(row) === landing.seen) {
+          togglesLanding.current.delete(landing);
+          forgetOffEnd();
+        }
         if (viewport.current) scheduleScrollState(viewport.current);
       };
     };
+    // The blocks among the rows that scroll: their scrolls do not bubble.
+    const heardScroll = ({ target }: Event) => {
+      if (target !== element && target instanceof Element) noteScrolled(target);
+    };
     element.addEventListener(TRANSCRIPT_DISCLOSURE_TOGGLE_EVENT, holdForToggle);
-    return () => element.removeEventListener(TRANSCRIPT_DISCLOSURE_TOGGLE_EVENT, holdForToggle);
-  }, [contentMounted, scheduleScrollState, sessionKey, viewport]);
+    element.addEventListener('scroll', heardScroll, { capture: true, passive: true });
+    return () => {
+      element.removeEventListener(TRANSCRIPT_DISCLOSURE_TOGGLE_EVENT, holdForToggle);
+      element.removeEventListener('scroll', heardScroll, { capture: true });
+    };
+  }, [contentMounted, forgetOffEnd, scheduleScrollState, sessionKey, viewport]);
 
   // A finger lift judges the scroll it ended; the judge is built after the
   // touch hook (it needs the finger), so the lift reaches it through a ref.
@@ -571,6 +611,9 @@ export function useTranscriptFollow({
     ) {
       judgeScroll(false);
     }
+    // A drag that took the reader up on its way, over room the floor then gave up, has not brought them down again.
+    const heldUp = metrics.top < state.touchStartTop - END_TOLERANCE_PX;
+    if (!followingRef.current && state.touchAsksDown && !heldUp && askDown.current()) return;
     restore();
   };
 
@@ -623,6 +666,7 @@ export function useTranscriptFollow({
       altKey?: boolean;
       metaKey?: boolean;
       target?: EventTarget | null;
+      defaultPrevented?: boolean;
     }) => {
       const direction = classifyScrollKey(event);
       if (direction === 'none') return;
@@ -630,12 +674,18 @@ export function useTranscriptFollow({
       // end pin off meanwhile. A down key closes it: the scroll it causes is the reader coming back.
       signals.current.keyUpAt = direction === 'up' ? Date.now() : 0;
       // A key down at the kept end moves nothing: the end goes on being kept.
-      if (direction === 'down' && followingRef.current) return;
+      if (direction === 'down') {
+        const root = viewport.current;
+        const { key, target } = event;
+        const paged = (key === 'End' || key === 'PageDown') && !event.defaultPrevented;
+        const rows = !target || target === root || (paged && root !== null && pagesTranscript(root, target, key));
+        if (followingRef.current || (rows && askDown.current())) return;
+      }
       markGesture();
       nativeAt.current = Date.now();
       nativeMotionAt.current = 0;
     },
-    [markGesture, signals]
+    [markGesture, signals, viewport]
   );
 
   const rearm = useCallback(
@@ -670,7 +720,6 @@ export function useTranscriptFollow({
   // Standing at the end is following: with nothing of the reader's in flight (a gesture, a press, a place the pane is
   // being opened at or still owes), a view with follow off that stands at the end takes follow back. A surface off
   // screen waits.
-  const pane = useReaderPane();
   const active = useSurfaceActive();
   const activeRef = useRef(active);
   activeRef.current = active;
@@ -680,7 +729,7 @@ export function useTranscriptFollow({
       hasReaderScroll() ||
       pressHeld() ||
       togglesLanding.current.size > 0 ||
-      pendingReaderPlace(pane, sessionKeyRef.current) ||
+      opening() ||
       owedReaderPlace(pane, sessionKeyRef.current)
     ) {
       return true;
@@ -689,6 +738,15 @@ export function useTranscriptFollow({
     // What streamed in while the reader's input ended is the end's now.
     scrollToBottom(false);
     return false;
+  };
+  // Where the view goes no further down, asking for newer rows makes no scroll to judge: the input is the way back.
+  askDown.current = () => {
+    const element = viewport.current;
+    if (!element || hasNewerRef.current || opening()) return false;
+    if (!standsAtEnd(scrollMetrics(element))) return false;
+    settleOwedReaderPlace(pane, sessionKeyRef.current);
+    arm();
+    return true;
   };
   useEffect(() => {
     if (active && viewport.current) scheduleScrollState(viewport.current);

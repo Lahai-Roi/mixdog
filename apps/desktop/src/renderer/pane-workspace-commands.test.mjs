@@ -138,3 +138,21 @@ test('pane commands keep one live surface per view and hand focus to the right g
   await run((w) => w.closeLeaf(w.focusedLeafId));
   assert.equal(workspace().layout, sole);
 });
+
+test('a New task pane left by a close is a draft of its own, never the one closed before it', async (t) => {
+  const { run, groups, workspace } = await mountWorkspace(t);
+  const drafts = [groups()[0].active];
+  assert.deepEqual(drafts, ['new:default'], 'the startup draft');
+  for (const close of [(w, key) => w.closeTabByKey(key), (w, key) => w.closeTab(w.focusedLeafId, key)]) {
+    await run((w) => w.openInFocused(session('a'), drafts.at(-1)));
+    await run((w) => close(w, 'session:a'));
+    drafts.push(workspace().leaves[0].activeKey);
+  }
+  await run((w) => w.openInFocused(session('a'), drafts.at(-1)));
+  await run((w) => w.closeLeaf(w.focusedLeafId));
+  drafts.push(workspace().leaves[0].activeKey);
+  await run((w) => w.splitFocused('row'));
+  drafts.push(groups()[1].active);
+  assert.ok(drafts.every((key) => key.startsWith('new:')));
+  assert.equal(new Set(drafts).size, drafts.length, drafts.join(' '));
+});

@@ -439,8 +439,11 @@ pub struct MemStore {
     pub head_reads: AtomicU64,
     /// The next `open_log` fails (a transient lock).
     pub fail_open_next: AtomicBool,
-    /// The next whole draft write waits until this is signalled or dropped, then fails.
+    /// The next whole draft write takes this (`committed` wakes), waits until it is signalled or dropped, then fails.
     pub draft_fail_on_release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    /// The next step a run appends to its draft fails part way (a full disk): the file holds `null` where the real one holds
+    /// part of a line.
+    pub draft_tears_next: AtomicBool,
     /// The next barrier fails (rolled back).
     pub fail_next: Arc<AtomicBool>,
     /// The next barrier returns an unknown outcome; a subsequent retry or append finds nothing had landed.
@@ -553,7 +556,7 @@ impl MemStore {
             return Err(CoreError::Internal { incident_id: "context-read-failed".into() });
         }
         if lock(&self.damaged).contains(id.as_str()) {
-            return Err(Self::unreadable(id.as_str()));
+            return Err(CoreError::StoreDamaged { thread_id: id.clone(), file_no: 0, offset: 0 });
         }
         Ok(())
     }
@@ -869,6 +872,18 @@ impl ThreadStore for MemStore {
                     })
                 };
                 draft.apply_file(&bodies, landed, answered);
+                draft.replied = records
+                    .iter()
+                    .filter_map(|(_, record)| match record {
+                        Record::Item(item) if item.model && item.turn.as_ref().is_some_and(|t| t.as_str() == rid) => Some(item),
+                        _ => None,
+                    })
+                    .next_back()
+                    .filter(|item| item.role.as_ref().is_some_and(|r| r.as_str() == "assistant"))
+                    .and_then(|item| match &item.body {
+                        Slot::Inline(body) if super::turn_draft::completes(body) => Some((ItemId::from(item.iid.as_str().to_owned()), body.clone())),
+                        _ => None,
+                    });
                 (rid, draft)
             })
             .collect();
@@ -1051,17 +1066,25 @@ impl ThreadStore for MemStore {
 
     fn draft_write(&self, _lane: &InLane<DurabilityIo>, id: &ThreadId, write: &super::turn_draft::DraftWrite) -> Result<(), CoreError> {
         use super::turn_draft::DraftWrite;
-        if matches!(write, DraftWrite::Replace { .. })
-            && let Some(release) = lock(&self.draft_fail_on_release).take()
-        {
+        let held = matches!(write, DraftWrite::Replace { .. }).then(|| lock(&self.draft_fail_on_release).take()).flatten();
+        if let Some(release) = held {
+            self.committed.notify_waiters();
             let _ = release.recv();
             return Err(CoreError::Internal { incident_id: "test-draft-failed".into() });
+        }
+        if let DraftWrite::Append { rid, body } = write
+            && body.get("open").is_none()
+            && self.draft_tears_next.swap(false, Ordering::SeqCst)
+        {
+            lock(&self.drafts).entry((id.as_str().to_owned(), rid.clone())).or_default().push(Value::Null);
+            return Err(CoreError::Internal { incident_id: "test-draft-torn".into() });
         }
         let thread = id.as_str().to_owned();
         let mut drafts = lock(&self.drafts);
         match write {
             DraftWrite::Append { rid, body } => drafts.entry((thread, rid.clone())).or_default().push(body.clone()),
-            DraftWrite::Replace { rid, body } => drop(drafts.insert((thread, rid.clone()), vec![body.clone()])),
+            DraftWrite::Replace { rid, body, .. } => drop(drafts.insert((thread, rid.clone()), vec![body.clone()])),
+            DraftWrite::Covered { .. } => {}
             DraftWrite::Remove { rid } => drop(drafts.remove(&(thread, rid.clone()))),
             DraftWrite::Sweep { open } => drafts.retain(|(t, rid), _| *t != thread || open.contains(rid)),
         }

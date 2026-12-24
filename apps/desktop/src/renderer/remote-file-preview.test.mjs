@@ -705,6 +705,62 @@ test('remote preview blob URLs pin while leased, revoke on trim/reclaim once unl
   }
 });
 
+test('memory pressure in front drops only previews nobody uses, and no history row or read', async () => {
+  const { createTranscriptHistory } = await import('./remote-chat-host.ts');
+  _runIdleReclaimForTest();
+  const origCreate = URL.createObjectURL;
+  const origRevoke = URL.revokeObjectURL;
+  let seq = 0;
+  const revoked = [];
+  URL.createObjectURL = () => `blob:pressure-${++seq}`;
+  URL.revokeObjectURL = (value) => {
+    revoked.push(value);
+  };
+  const pressure = () =>
+    dom.window.dispatchEvent(new dom.window.CustomEvent('mixdog:idle-reclaim', { detail: { visible: true } }));
+  const later = () => new Promise((done) => setImmediate(done));
+  const history = createTranscriptHistory();
+  try {
+    const shared = { sessionStateOf: () => ({ items: [] }), foldRows: (rows) => rows };
+    const request = { before: 'anchor', limit: 2 };
+    const row = (id) => ({ data: [{ kind: 'user', id, text: 'shown' }] });
+    await history.read(async () => row('one'), shared, 's', request, false);
+    let answer;
+    const reading = history.read(() => new Promise((done) => (answer = done)), shared, 's', request, false);
+
+    const bytes = new Uint8Array(40_000);
+    const file = { mime: 'application/octet-stream', bytes };
+    const api = createRemotePreviewApi(fakeHost({ 'idle.bin': file, 'shown.bin': file, 'fresh.bin': file }).call);
+    const idle = await api.previewProjectFile('/p', 'idle.bin');
+    const shown = await api.previewProjectFile('/p', 'shown.bin');
+    const release = retainBlobPreviewUrl(shown.url);
+    await later();
+    const fresh = await api.previewProjectFile('/p', 'fresh.bin');
+    pressure();
+    assert.deepEqual(revoked, [idle.url]);
+    const releaseFresh = retainBlobPreviewUrl(fresh.url);
+    assert.ok(releaseFresh, 'a preview just resolved can still be shown');
+    assert.deepEqual(
+      history.heldRows('s').map((held) => held.id),
+      ['one']
+    );
+    answer(row('two'));
+    await reading;
+    assert.deepEqual(
+      history.heldRows('s').map((held) => held.id),
+      ['one', 'two'],
+      'the read under way is kept'
+    );
+    release();
+    releaseFresh();
+  } finally {
+    history.reset();
+    _runIdleReclaimForTest();
+    URL.createObjectURL = origCreate;
+    URL.revokeObjectURL = origRevoke;
+  }
+});
+
 test('concurrent remote preview reads enforce byte budget and entry limit once pending reads settle', async () => {
   _runIdleReclaimForTest();
   await Promise.resolve();

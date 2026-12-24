@@ -2593,7 +2593,18 @@ impl mixdog_core_api::domain::common::EventSource<mixdog_core_api::domain::proce
     }
 }
 
+/// What [`InteractiveProcesses`] does with a line it is given.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Stdin {
+    Takes,
+    /// It has no room: the line waits until it has.
+    Full,
+    /// It takes the line, whose write fails once this is over.
+    Breaks,
+}
+
 struct InteractiveProcesses {
+    stdin: Arc<watch::Sender<Stdin>>,
     written_tx: tokio::sync::mpsc::UnboundedSender<Value>,
     events_rx: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<mixdog_core_api::domain::process::ProcessEvent>>>,
 }
@@ -2631,15 +2642,24 @@ impl mixdog_core_api::domain::process::ProcessManager for InteractiveProcesses {
     }
 
     async fn write_stdin(&self, _handle: &mixdog_protocol::ProcessHandle, bytes: Vec<u8>) -> Result<(), mixdog_core_api::domain::process::ProcessError> {
+        let stdin = *self.stdin.borrow();
+        if stdin == Stdin::Full {
+            return Err(mixdog_core_api::domain::process::ProcessError::Overloaded { queue: mixdog_core_api::domain::process::ProcessQueue::Input });
+        }
         for line in String::from_utf8_lossy(&bytes).lines() {
             if let Ok(msg) = serde_json::from_str::<Value>(line) {
                 let _ = self.written_tx.send(msg);
             }
         }
+        if stdin == Stdin::Breaks {
+            let _ = self.stdin.subscribe().wait_for(|stdin| *stdin != Stdin::Breaks).await;
+            return Err(mixdog_core_api::domain::process::ProcessError::StdinClosed);
+        }
         Ok(())
     }
 
     async fn write_stdin_whole(&self, handle: &mixdog_protocol::ProcessHandle, bytes: Vec<u8>) -> Result<(), mixdog_core_api::domain::process::ProcessError> {
+        let _ = self.stdin.subscribe().wait_for(|stdin| *stdin != Stdin::Full).await;
         self.write_stdin(handle, bytes).await
     }
 
@@ -2670,11 +2690,22 @@ async fn interactive_session() -> (
     tokio::sync::mpsc::UnboundedSender<mixdog_core_api::domain::process::ProcessEvent>,
     tokio::sync::mpsc::UnboundedReceiver<Incoming>,
 ) {
+    interactive_session_over(Arc::new(watch::Sender::new(Stdin::Takes))).await
+}
+
+async fn interactive_session_over(
+    stdin: Arc<watch::Sender<Stdin>>,
+) -> (
+    Arc<AgentSession>,
+    tokio::sync::mpsc::UnboundedReceiver<Value>,
+    tokio::sync::mpsc::UnboundedSender<mixdog_core_api::domain::process::ProcessEvent>,
+    tokio::sync::mpsc::UnboundedReceiver<Incoming>,
+) {
     let _ = mixdog_rt::testing::tokens();
     let (written_tx, written_rx) = tokio::sync::mpsc::unbounded_channel();
     let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
     let processes: Arc<dyn mixdog_core_api::domain::process::ProcessManager> =
-        Arc::new(InteractiveProcesses { written_tx, events_rx: std::sync::Mutex::new(Some(event_rx)) });
+        Arc::new(InteractiveProcesses { stdin, written_tx, events_rx: std::sync::Mutex::new(Some(event_rx)) });
     let cwd = mixdog_core_api::domain::common::AbsPath::new(std::env::current_dir().expect("cwd")).expect("abs cwd");
     let (connection, incoming) = crate::connection::Connection::start(
         processes,
@@ -2838,10 +2869,12 @@ async fn check_send_now_cancel(answer_cancel: bool) {
                     if answer_cancel {
                         session_agent.take(prompt_ends(prompt_id, "cancelled"));
                     }
+                    written
                 });
 
                 let end = run(&session, surface, hi(), ctx).await;
-                agent.await.expect("agent");
+                let mut written = agent.await.expect("agent");
+                assert_eq!(cancels_among(&mut written), 0, "the agent is told to cancel once");
                 assert_eq!(session.holds_cancelled_prompt(), !answer_cancel);
                 assert_eq!(session.gone().is_cancelled(), !answer_cancel);
                 *observed_send_now.lock().unwrap() = send_now_slot.lock().unwrap().take();
@@ -2932,10 +2965,16 @@ async fn mid_turn_rollover_retires_an_agent_that_ignores_cancel_even_after_withd
         } else {
             assert!(matches!(end, TurnEnd::CompactNeeded { due, effective_window: 1000, .. } if due.used == 900 && due.trigger == 500), "{end:?}");
         }
+        assert_eq!(cancels_among(&mut written), 0, "the agent is told to cancel once");
         assert!(left_behind.load(std::sync::atomic::Ordering::SeqCst));
         assert!(session.holds_cancelled_prompt());
         assert!(session.gone().is_cancelled());
     }
+}
+
+/// The `session/cancel` messages among what was written and not read yet.
+fn cancels_among(written: &mut tokio::sync::mpsc::UnboundedReceiver<Value>) -> usize {
+    std::iter::from_fn(|| written.try_recv().ok()).filter(|message| message["method"] == "session/cancel").count()
 }
 
 struct ZeroClock;
@@ -3039,6 +3078,8 @@ impl crate::mcp::SessionTools for OffersMedia {
 enum GenerationCut {
     /// "Send now" of a queued message the agent session takes.
     SendNow,
+    /// "Send now" whose turn still reads messages, with the agent's context one answer short of the compaction trigger.
+    SendNowAtTrigger,
     /// "Send now" as a message that takes the turn over.
     TakenOver,
     /// "Send now" while the call still waits for the person's approval.
@@ -3059,7 +3100,7 @@ impl mixdog_agent::env::ToolGate for NeverApproved {
 /// names: it may be paid for already. The user's stop ends the generation with the turn, and nothing is left of one not started.
 #[tokio::test]
 async fn send_now_leaves_a_running_generation_to_go_on_as_one_task_and_a_stop_ends_it() {
-    for cut in [GenerationCut::SendNow, GenerationCut::TakenOver, GenerationCut::SendNowUnapproved, GenerationCut::Stopped] {
+    for cut in [GenerationCut::SendNow, GenerationCut::SendNowAtTrigger, GenerationCut::TakenOver, GenerationCut::SendNowUnapproved, GenerationCut::Stopped] {
         generation_cut(cut).await;
     }
 }
@@ -3094,11 +3135,12 @@ async fn generation_cut(cut: GenerationCut) {
     parts.cancel = signal.token();
     parts.signal = Some(signal.clone());
     let calls = Arc::new(mixdog_agent::handed::HandedCalls::new(parts));
-    let (mut session, _written, _events, _incoming) = interactive_session().await;
+    let (mut session, mut written, _events, _incoming) = interactive_session().await;
     let handover = crate::mcp::Handover { thread: thread.clone(), tools: Arc::new(OffersMedia(board.clone())), bridge: None };
     Arc::get_mut(&mut session).expect("the test's own session").handed = Some(handover);
     let mut ctx = test_context(signal.token());
     ctx.calls = Some(calls);
+    ctx.mid_turn_compaction = Some(MidTurnCompaction { trigger: Arc::new(|_| Some(500)), after_rollover: false, left_behind: Arc::default() });
     let surface: Arc<dyn TurnSurface> = Arc::new(CloseProbeSurface::new(None, None));
     let (launched, launched_rows) = tokio::sync::mpsc::unbounded_channel();
     let mut reply = Reply::new(&session, surface.clone(), &ctx, launched);
@@ -3129,14 +3171,23 @@ async fn generation_cut(cut: GenerationCut) {
     };
     let abort = |reason| signal.abort_with(&mixdog_agent::cancel::Abort { message: "the turn ended".to_owned(), reason });
     match cut {
-        GenerationCut::SendNow | GenerationCut::SendNowUnapproved => turn.send_now(&mut reply, mixdog_core_api::ids::QueuedId::from("queued-1")),
+        GenerationCut::SendNow | GenerationCut::SendNowAtTrigger | GenerationCut::SendNowUnapproved => {
+            turn.send_now(&mut reply, mixdog_core_api::ids::QueuedId::from("queued-1"));
+        }
         GenerationCut::TakenOver => abort(mixdog_agent::interrupt::AbortReason::TakenOver),
         GenerationCut::Stopped => abort(mixdog_agent::interrupt::AbortReason::Interrupt),
     }
+    if cut == GenerationCut::SendNowAtTrigger {
+        reply.context_reported(&Value::Null, Some((1, ContextUse { used: 499, size: 1000 })), true).await.expect("context_reported");
+        let ended = turn.launched_rows.recv().await.expect("the call's end");
+        reply.settle_launched(ended).await.expect("the call is settled");
+        assert!(reply.mid_turn_compact.is_none(), "no rollover starts beside a send-now: {:?}", reply.mid_turn_compact);
+    }
     reply.launches_ended(surface.as_ref(), &reply.stop.clone(), &mut turn.launched_rows).await;
+    assert_eq!(cancels_among(&mut written), usize::from(turn.send_now_cancelling.is_some()), "{cut:?}");
 
     let answer = answered.await.expect("the call's answer").to_string();
-    let goes_on = matches!(cut, GenerationCut::SendNow | GenerationCut::TakenOver);
+    let goes_on = matches!(cut, GenerationCut::SendNow | GenerationCut::SendNowAtTrigger | GenerationCut::TakenOver);
     assert_eq!(answer.contains("status: running"), goes_on, "{cut:?}: {answer}");
     let listed = mixdog_tools::exec::AgentTasks::list(&board, &thread);
     let tasks: Vec<_> = listed.iter().map(|task| (task.operation.as_str(), task.status.as_str())).collect();
@@ -3886,53 +3937,126 @@ async fn acp_steering_does_not_block_turn_events_and_skips_unsteerable_entries()
     assert!(blocks.is_none(), "image-only entry for agent without image support must not be steered: {blocks:?}");
 }
 
-/// An agent that never answers `_session/steering` does not hold the turn: its end abandons the pending request.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn acp_turn_ends_while_steering_request_goes_unanswered() {
+/// What became of a message steered in as the turn ended.
+#[derive(Debug, PartialEq, Eq)]
+struct LateSteering {
+    /// It ran as the turn after.
+    ran_next: bool,
+    /// It waits in the queue, held as possibly delivered.
+    held: bool,
+    /// Its row is stored with the turn it was steered into.
+    delivered: bool,
+}
+
+/// What becomes of the request that steers a message into a turn about to end.
+#[derive(Clone, Debug)]
+enum Steering {
+    /// The agent answers it once it has ended the turn.
+    AnsweredAfterTheTurn(Value),
+    NeverAnswered,
+    /// The agent's input has no room for what stands before it, neither before the turn ends nor after.
+    NeverWritten,
+    /// The agent answers it, its input breaks before the write is acknowledged, and the turn ends.
+    AnsweredAsItsWriteFails(Value),
+}
+
+/// A message is steered in as the turn ends.
+async fn steered_as_the_turn_ends(steering: Steering) -> LateSteering {
     use mixdog_core_api::ThreadHandle;
     use mixdog_core_api::call::CallContext;
     use mixdog_core_api::call::CoreRequest;
+    use mixdog_core_api::domain::process::{OutputStream, ProcessEvent};
     use mixdog_core_api::ids::Method;
     use mixdog_core_api::ids::OpId;
     use mixdog_core_api::ids::ThreadId;
     use mixdog_core_session::session::RunOutcome;
     use mixdog_core_session::session::SessionDirectory;
     use mixdog_core_session::session::testing::Rig;
+    use mixdog_store::schema::blob::Slot;
+    use mixdog_store::schema::record::Record;
 
+    const STEERED: &str = "steered as the turn ends";
     let _ = mixdog_rt::testing::tokens();
     let rig = Rig::new();
-    let id = ThreadId::from("sess-acp-steer-unanswered");
+    let id = ThreadId::from("sess-acp-steer-late");
     let prompt_sent = Arc::new(tokio::sync::Notify::new());
+    let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     rig.set_script(Arc::new({
-        let prompt_sent = prompt_sent.clone();
+        let (prompt_sent, runs) = (prompt_sent.clone(), runs.clone());
         move |start| {
-            let prompt_sent = prompt_sent.clone();
+            let (prompt_sent, steering, first) = (prompt_sent.clone(), steering.clone(), runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0);
             Box::pin(async move {
                 start.port.input_durable().await.expect("input durable");
-                // The agent's output stays open for the whole turn: only the turn's end can release the steering request.
-                let (session, mut written, _event_tx, _incoming) = interactive_session().await;
+                if !first {
+                    return RunOutcome::Completed(Default::default());
+                }
+                let stdin = Arc::new(watch::Sender::new(Stdin::Takes));
+                let (session, mut written, event_tx, _incoming) = interactive_session_over(stdin.clone()).await;
                 session.set_steering_supported(true);
                 let surface: Arc<dyn TurnSurface> = Arc::new(start.port.clone());
                 let mut ctx = test_context(start.cancel.clone());
                 ctx.turn = start.turn.clone();
                 ctx.steer_port = Some(start.port.clone());
-                let session_agent = session.clone();
-                let agent = tokio::spawn(async move {
+                let never_written = matches!(steering, Steering::NeverWritten);
+                let agent = async {
                     let first = written.recv().await.expect("session/prompt");
                     assert_eq!(first["method"], "session/prompt");
-                    let prompt_id = first["id"].as_u64().expect("prompt id");
+                    let turn_ends = || {
+                        session.take(prompt_ends(first["id"].as_u64().expect("prompt id"), "end_turn"));
+                        mixdog_rt::time::Instant::now()
+                    };
+                    let answers = |request: &Value, outcome: Value| {
+                        let reply = json!({ "jsonrpc": "2.0", "id": request["id"], "result": outcome });
+                        event_tx.send(ProcessEvent::Output { seq: 1, stream: OutputStream::Stdout, bytes: format!("{reply}\n").into_bytes() }).expect("read");
+                    };
+                    let tick = || mixdog_rt::time::sleep(std::time::Duration::from_millis(1));
+                    match &steering {
+                        Steering::NeverWritten => {
+                            stdin.send_replace(Stdin::Full);
+                            session.tell("session/before", json!({}));
+                        }
+                        Steering::AnsweredAsItsWriteFails(_) => drop(stdin.send_replace(Stdin::Breaks)),
+                        Steering::AnsweredAfterTheTurn(_) | Steering::NeverAnswered => {}
+                    }
                     prompt_sent.notify_one();
+                    if never_written {
+                        while session.connection.waiting_len() == 0 {
+                            tick().await;
+                        }
+                        return (written, turn_ends());
+                    }
                     let steer_req = written.recv().await.expect("_session/steering");
                     assert_eq!(steer_req["method"], "_session/steering");
-                    session_agent.take(prompt_ends(prompt_id, "end_turn"));
-                    steer_req["id"].as_u64().expect("steer rpc id")
-                });
-                let end = tokio::time::timeout(std::time::Duration::from_secs(30), run(&session, surface, hi(), ctx))
-                    .await
-                    .expect("the turn ends though the steering request is never answered");
-                let steer_id = agent.await.expect("agent");
+                    let ended = match steering {
+                        Steering::AnsweredAfterTheTurn(outcome) => {
+                            let ended = turn_ends();
+                            // The clock is paused: this passes once the turn's end is taken and only the steering is waited for.
+                            mixdog_rt::time::sleep(std::time::Duration::from_millis(400)).await;
+                            answers(&steer_req, outcome);
+                            ended
+                        }
+                        Steering::AnsweredAsItsWriteFails(outcome) => {
+                            answers(&steer_req, outcome);
+                            while session.connection.waiting_len() != 0 {
+                                tick().await;
+                            }
+                            stdin.send_replace(Stdin::Takes);
+                            turn_ends()
+                        }
+                        Steering::NeverAnswered | Steering::NeverWritten => turn_ends(),
+                    };
+                    (written, ended)
+                };
+                let (end, (mut written, ended)) = tokio::join!(run(&session, surface, hi(), ctx), agent);
                 assert!(matches!(end, TurnEnd::Completed { .. }), "{end:?}");
-                assert!(!session.connection.waits_for(steer_id), "the abandoned steering request is awaited no more");
+                assert_eq!(session.connection.waiting_len(), 0, "the steering request is awaited no more");
+                if never_written {
+                    assert!(ended.elapsed() < std::time::Duration::from_millis(500), "the turn waited {:?} for a line never written", ended.elapsed());
+                    stdin.send_replace(Stdin::Takes);
+                    assert_eq!(written.recv().await.expect("the line before it")["method"], "session/before");
+                    mixdog_rt::time::sleep(std::time::Duration::from_millis(1)).await;
+                    assert!(written.try_recv().is_err(), "the steering request is not written after it settled");
+                }
                 RunOutcome::Completed(Default::default())
             })
         }
@@ -3942,30 +4066,71 @@ async fn acp_turn_ends_while_steering_request_goes_unanswered() {
     let header = json!({ "cwd": "/ws", "provider": "custom-harness", "model": "harness-model" }).as_object().cloned().expect("header");
     directory.create_with_id(id.clone(), header, json!({})).await.expect("create");
     let handle = directory.open_handle(&id, &CallContext::internal("test")).await.expect("open");
-    handle
-        .request(CoreRequest {
+    let start = async |op: &str, prompt: &str| {
+        let request = CoreRequest {
             method: Method("turn/start"),
-            params: json!({ "threadId": id, "opId": "op-un-1", "input": { "prompt": "turn-1" } }),
-            op: Some(OpId::from("op-un-1")),
+            params: json!({ "threadId": id, "opId": op, "input": { "prompt": prompt } }),
+            op: Some(OpId::from(op)),
             ctx: CallContext::internal("test"),
-        })
-        .await
-        .expect("turn 1");
+        };
+        handle.request(request).await.expect(op);
+    };
+    start("op-late-1", "turn-1").await;
     prompt_sent.notified().await;
-    handle
-        .request(CoreRequest {
-            method: Method("turn/start"),
-            params: json!({ "threadId": id, "opId": "op-un-q", "input": { "prompt": "steer never answered" } }),
-            op: Some(OpId::from("op-un-q")),
-            ctx: CallContext::internal("test"),
-        })
-        .await
-        .expect("queue");
-    let completed = wait_until_notified(handle.stepped(), &rig.store.committed, || {
-        rig.feeds.frames(id.as_str()).iter().any(|(_, m, p)| m == "turn/completed" && p["turn"]["status"] == "completed")
-    });
-    tokio::time::timeout(std::time::Duration::from_secs(60), completed).await.expect("the turn completes");
+    start("op-late-q", STEERED).await;
+
+    let completed = || rig.feeds.frames(id.as_str()).iter().filter(|(_, m, p)| m == "turn/completed" && p["turn"]["status"] == "completed").count();
+    let held = || {
+        rig.store
+            .records(&id)
+            .into_iter()
+            .any(|(_, r)| matches!(r, Record::Queue(q) if matches!(&q.entry, Some(Slot::Inline(v)) if v.get("heldByStop") == Some(&json!(true)))))
+    };
+    let stored = || {
+        rig.store.records(&id).into_iter().any(
+            |(_, r)| matches!(r, Record::Item(item) if matches!(&item.body, Slot::Inline(body) if body["role"] == "user" && body["content"].as_str() == Some(STEERED))),
+        )
+    };
+    // Every run started has ended, and the message is out of the queue or held in it.
+    wait_until_notified(handle.stepped(), &rig.store.committed, || {
+        completed() == runs.load(std::sync::atomic::Ordering::SeqCst) && (handle.queue_durable_counts() == (0, 0) || held())
+    })
+    .await;
+    let ran_next = runs.load(std::sync::atomic::Ordering::SeqCst) == 2;
+    let end = LateSteering { ran_next, held: held(), delivered: !ran_next && stored() };
     directory.shutdown().await;
+    end
+}
+
+/// The agent that ends its turn while a steering request is under way says a moment later what became of the message.
+#[tokio::test(start_paused = true)]
+async fn a_steering_reply_just_after_the_turns_end_settles_the_message() {
+    let next = LateSteering { ran_next: true, held: false, delivered: false };
+    assert_eq!(steered_as_the_turn_ends(Steering::AnsweredAfterTheTurn(json!({ "outcome": "promptRequired" }))).await, next);
+    let delivered = LateSteering { ran_next: false, held: false, delivered: true };
+    assert_eq!(steered_as_the_turn_ends(Steering::AnsweredAfterTheTurn(json!({ "outcome": "injected" }))).await, delivered);
+}
+
+/// Defect caught: a steering request the agent was never given was written after the turn it was for, and its message held as
+/// possibly delivered.
+#[tokio::test(start_paused = true)]
+async fn a_steering_request_still_unwritten_at_the_turns_end_is_taken_back_and_its_message_runs_next() {
+    assert_eq!(steered_as_the_turn_ends(Steering::NeverWritten).await, LateSteering { ran_next: true, held: false, delivered: false });
+}
+
+/// Defect caught: the agent's answer was dropped where its input failed after it, and the message held as possibly delivered.
+#[tokio::test(start_paused = true)]
+async fn a_steering_answer_already_there_as_its_write_fails_settles_the_message() {
+    let next = LateSteering { ran_next: true, held: false, delivered: false };
+    assert_eq!(steered_as_the_turn_ends(Steering::AnsweredAsItsWriteFails(json!({ "outcome": "promptRequired" }))).await, next);
+    let delivered = LateSteering { ran_next: false, held: false, delivered: true };
+    assert_eq!(steered_as_the_turn_ends(Steering::AnsweredAsItsWriteFails(json!({ "outcome": "injected" }))).await, delivered);
+}
+
+/// An agent that never answers `_session/steering` does not hold the turn, and its message is not sent twice.
+#[tokio::test(start_paused = true)]
+async fn acp_turn_ends_while_steering_request_goes_unanswered() {
+    assert_eq!(steered_as_the_turn_ends(Steering::NeverAnswered).await, LateSteering { ran_next: false, held: true, delivered: false });
 }
 
 /// Defect caught: a steered task notification was sent without the turn's tail reminder, so it (not the reminder and
@@ -4013,6 +4178,45 @@ async fn steered_typed_message_carries_the_steering_note() {
     assert_eq!(blocks, vec![json!({ "type": "text", "text": note })]);
 }
 
+struct RecordingStore(std::sync::Mutex<Vec<String>>);
+
+#[async_trait::async_trait]
+impl mixdog_agent::offload::ArtifactStore for RecordingStore {
+    async fn persist(&self, content: &str) -> Option<mixdog_agent::offload::Artifact> {
+        let mut rows = self.0.lock().unwrap();
+        rows.push(content.to_owned());
+        let path = format!("/tmp/art-{}.txt", rows.len());
+        Some(mixdog_agent::offload::Artifact { display_path: path.clone(), path, lines: content.lines().count().max(1), sha256: "0".repeat(64) })
+    }
+    async fn preview(&self, content: &str) -> Option<mixdog_agent::offload::Artifact> {
+        let path = "/tmp/art-preview.txt".to_owned();
+        Some(mixdog_agent::offload::Artifact { display_path: path.clone(), path, lines: content.lines().count().max(1), sha256: "0".repeat(64) })
+    }
+}
+
+/// Defect caught: an answer the preset's offload sizes had kept inline was offloaded after all, at the shipped ones.
+#[tokio::test]
+async fn an_answer_follows_the_presets_offload_sizes_up_to_what_the_agent_accepts() {
+    let store = Arc::new(RecordingStore(std::sync::Mutex::default()));
+    let mut parts = mixdog_agent::handed::HandedParts { artifacts: Some(store.clone()), ..handed_parts("sizes") };
+    parts.tool_env.harness.offload_default_chars = Some(60_000);
+    let mut ctx = test_context(CancellationToken::new());
+    ctx.calls = Some(Arc::new(mixdog_agent::handed::HandedCalls::new(parts)));
+    let mut gated = gated_session().await;
+    let body = "x".repeat(55_000);
+    for (accepts, offloads) in [(None, 0), (Some(44 * 1024), 1)] {
+        Arc::get_mut(&mut gated.session).expect("the test's own session").preset.quirks.max_inline_text_bytes = accepts;
+        let surface: Arc<dyn TurnSurface> = Arc::new(CloseProbeSurface::new(None, None));
+        let (launched, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut answer = crate::mcp::result_text(body.clone(), false);
+        Reply::new(&gated.session, surface, &ctx, launched).fit_answer("list", &mut answer).await;
+        let text = answer["content"][0]["text"].as_str().expect("an answer");
+        assert_eq!(text == body, offloads == 0, "the agent accepts {accepts:?}");
+        assert!(accepts.is_none_or(|bytes| text.len() <= bytes), "{} bytes of {accepts:?}", text.len());
+        assert_eq!(store.0.lock().unwrap().len(), offloads);
+    }
+}
+
 /// Defect caught: passing raw `ask.name` (`"call_tool"`) instead of the wrapped target tool name caused
 /// `call_tool -> grep` to miss the 20k grep threshold and `call_tool -> read/skill_view` to lose their
 /// aggregate exclusion.
@@ -4025,20 +4229,6 @@ async fn budget_tool_name_resolves_call_tool_and_strips_mcp_prefix_for_runtime_b
     assert_eq!(budget_tool_name("mcp__plugin_mixdog_mixdog__call_tool", &json!({ "name": "skill_view" })), "skill_view");
     assert_eq!(budget_tool_name("call_tool", &json!({})), "call_tool");
 
-    struct RecordingStore(std::sync::Mutex<Vec<String>>);
-    #[async_trait::async_trait]
-    impl mixdog_agent::offload::ArtifactStore for RecordingStore {
-        async fn persist(&self, content: &str) -> Option<mixdog_agent::offload::Artifact> {
-            let mut rows = self.0.lock().unwrap();
-            rows.push(content.to_owned());
-            let path = format!("/tmp/art-{}.txt", rows.len());
-            Some(mixdog_agent::offload::Artifact { display_path: path.clone(), path, lines: content.lines().count().max(1), sha256: "0".repeat(64) })
-        }
-        async fn preview(&self, content: &str) -> Option<mixdog_agent::offload::Artifact> {
-            let path = "/tmp/art-preview.txt".to_owned();
-            Some(mixdog_agent::offload::Artifact { display_path: path.clone(), path, lines: content.lines().count().max(1), sha256: "0".repeat(64) })
-        }
-    }
     let store = Arc::new(RecordingStore(std::sync::Mutex::default()));
     let parts = mixdog_agent::handed::HandedParts { artifacts: Some(store.clone()), ..handed_parts("budget") };
     let calls = Arc::new(mixdog_agent::handed::HandedCalls::new(parts));

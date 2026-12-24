@@ -1421,6 +1421,7 @@ impl Inner {
         if owner.is_empty() {
             return Err(UndoToPointError::Refused { refusals: vec![refusal("", None, UndoToPointRefusalReason::InvalidOperation, "session_id is required")] });
         }
+        self.reconcile_startup_recovery().await;
 
         let mut fp_buf: Vec<u8> = Vec::new();
         let put_str = |buf: &mut Vec<u8>, s: &str| {
@@ -2040,6 +2041,7 @@ impl Inner {
 
         let inner = self.clone();
         let owner_for_lock = owner.clone();
+        self.reconcile_startup_recovery().await;
         self.serialize_mutation(&owner_for_lock, async move { inner.prepare_undo_to_point_locked(op_id, owner, request).await }).await
     }
 
@@ -2809,7 +2811,8 @@ impl Inner {
         })
     }
 
-    pub(super) async fn classify_undo_to_point(&self, session_id: &str, operation_id: &str) -> Result<UndoClassification, UndoToPointError> {
+    pub(super) async fn classify_undo_to_point(self: &Arc<Self>, session_id: &str, operation_id: &str) -> Result<UndoClassification, UndoToPointError> {
+        self.reconcile_startup_recovery().await;
         let (manifest, _checksum, op_dir) = self.load_verified_manifest(session_id, operation_id).await?;
         let root_check_manifest = manifest.clone();
         let op_dir_check = op_dir.clone();
@@ -2897,6 +2900,7 @@ impl Inner {
     }
 
     pub(super) async fn install_undo_to_point(self: &Arc<Self>, session_id: &str, operation_id: &str) -> Result<UndoInstallOutcome, UndoToPointError> {
+        self.reconcile_startup_recovery().await;
         let (manifest, _checksum, op_dir) = self.load_verified_manifest(session_id, operation_id).await?;
         let owner = manifest.session_id.clone();
         let inner = self.clone();
@@ -3153,6 +3157,7 @@ impl Inner {
     }
 
     pub(super) async fn rollback_undo_to_point(self: &Arc<Self>, session_id: &str, operation_id: &str) -> Result<UndoRollbackOutcome, UndoToPointError> {
+        self.reconcile_startup_recovery().await;
         let (manifest, _checksum, op_dir) = self.load_verified_manifest(session_id, operation_id).await?;
         let owner = manifest.session_id.clone();
         let inner = self.clone();
@@ -3360,6 +3365,7 @@ impl Inner {
                 workspace_verified: true,
             });
         }
+        self.reconcile_startup_recovery().await;
         let op_dir = operation_dir(self.store.root(), &owner, &op_id);
         let store_root = self.store.root().to_path_buf();
         let manifest_opt = match self.load_verified_manifest(&owner, &op_id).await {

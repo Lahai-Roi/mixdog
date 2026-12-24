@@ -135,7 +135,6 @@ test('phone send: a refused or failed submit removes the row and keeps the text 
           transitioningRef: { current: false },
           composingRef: { current: false },
           submittingRef: { current: false },
-          submissionRetryRef: { current: null },
           mountedRef: { current: true },
           historyNavigation: { current: { index: -1, seed: '' } },
           setDraft: (update) => drafts.push(typeof update === 'function' ? update('keep this text') : update),
@@ -148,8 +147,6 @@ test('phone send: a refused or failed submit removes the row and keeps the text 
             if (message) errors.push(message);
           },
           removeAttachments() {},
-          mergeRestoredAttachments: (_restored, text) => text,
-          restoredAttachments: (_value, text) => ({ attachments: [], text }),
           executeSlash: async () => false,
           rememberPrompt() {},
           submit: actions.composerSubmit,

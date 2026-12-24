@@ -29,7 +29,6 @@ use super::route_chain::hop_primary;
 use super::route_chain::live_route_chain;
 use super::route_chain::live_route_fallbacks_info;
 use super::route_chain::next_route_fallback_index_from_start;
-use super::route_chain::resolve_session_mode;
 use super::route_chain::route_fallback_hopped;
 use super::route_chain::route_leaf;
 use super::route_chain::same_route_model;
@@ -773,11 +772,9 @@ impl RouteHop {
         self
     }
 
-    // An outside runner rebuilds RouteHop, and an ordinary owner chain may become promoted during the handoff.
-    fn track_failure(&self, session: &Value, mut failure: Value) -> Value {
-        if let Some(turn) = &self.turn
-            && !resolve_session_mode(session).1.is_empty()
-        {
+    // An outside runner rebuilds RouteHop without `failed_here`: only the stamp keeps the route out for the rest of the turn.
+    fn track_failure(&self, mut failure: Value) -> Value {
+        if let Some(turn) = &self.turn {
             failure["turnId"] = json!(turn);
         }
         failure
@@ -1329,7 +1326,7 @@ impl RouteHop {
             payload = payload.detail(error.message.trim());
         }
         let mut failures = standing;
-        failures.push(self.track_failure(&session, failed));
+        failures.push(self.track_failure(failed));
         let write = HopWrite { chain: chain.clone(), primary, index: index + 1, failures, checkpoint_route_changed: has_checkpoint(&session) };
         let kind = kind_name(error.kind);
         let (landed, runner_name) = match runner {
@@ -1629,7 +1626,7 @@ impl RouteHop {
         if let (Some(at), Some(obj)) = (reset_at, failure_entry.as_object_mut()) {
             obj.insert("resetAt".into(), json!(at));
         }
-        failures.push(self.track_failure(&session, failure_entry));
+        failures.push(self.track_failure(failure_entry));
         let session_primary = session_route_primary(&session);
         if !same_route_model(Some(next), Some(&session_primary)) {
             failures.retain(|f| !same_route_model(Some(f), Some(next)));
@@ -2101,7 +2098,7 @@ impl RouteHop {
             if let (Some(at), Some(obj)) = (info.and_then(|info| info.reset_at), failure.as_object_mut()) {
                 obj.insert("resetAt".into(), json!(at));
             }
-            failures.push(self.track_failure(&session, failure));
+            failures.push(self.track_failure(failure));
         }
         let session_primary = session_route_primary(&session);
         if !same_route_model(Some(next), Some(&session_primary)) {
@@ -5035,10 +5032,24 @@ mod reconsider_tests {
 
     #[tokio::test]
     async fn registered_pick_excludes_an_ordinary_transient_after_outside_handoff_until_next_turn() {
-        let mut first = neon_pick();
-        first.session = Mutex::new(json!({
+        a_transient_is_excluded_after_outside_handoff_until_next_turn(json!({
             "id": "sess_lead", "agent": "lead", "provider": "openai-oauth", "model": "gpt-6.3-astra"
-        }));
+        }))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn delegated_worker_excludes_a_transient_after_outside_handoff_until_next_turn() {
+        a_transient_is_excluded_after_outside_handoff_until_next_turn(json!({
+            "id": "sess_worker", "owner": "agent", "agent": "worker", "provider": "openai-oauth", "model": "gpt-6.3-astra",
+            "routeFallbackSource": { "preset": "workflow-lead" }
+        }))
+        .await;
+    }
+
+    async fn a_transient_is_excluded_after_outside_handoff_until_next_turn(session: Value) {
+        let mut first = neon_pick();
+        first.session = Mutex::new(session);
         first.config["presets"][0]["fallbacks"].as_array_mut().unwrap().swap(0, 1);
         let first = Arc::new(first);
         let route = RouteHop::new(first.clone()).with_turn("turn-a");

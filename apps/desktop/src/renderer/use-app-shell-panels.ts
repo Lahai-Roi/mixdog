@@ -35,9 +35,9 @@ import {
 } from './app-shell-components';
 import { useSidePanelOpenFlip } from './app-side-panel-flip';
 import { usePageHideFlush } from './layout-persistence';
-import { usePhoneSurfaceMarked, useWideTouchRemoteSurface } from './mobile-surface';
+import { useMobileRemoteSurface, useWideTouchRemoteSurface } from './mobile-surface';
 import { NEW_SCHEDULE_REQUEST_EVENT } from './routine-editor-request';
-import { BOTTOM_SHEET_QUERY, NARROW_SHELL_QUERY, useResponsiveShellBands } from './use-responsive-shell-bands';
+import { useResponsiveShellBands } from './use-responsive-shell-bands';
 
 const withPanel = <T extends string>(current: ReadonlySet<T>, panel: T): ReadonlySet<T> =>
   current.has(panel) ? current : new Set([...current, panel]);
@@ -228,11 +228,8 @@ export function useAppShellPanels(activeBottomPanelPaneId: string) {
     getSidePanelMode,
     (): SidePanelMode => 'close-both'
   );
-  // Narrow web/desktop windows use the both-folding policy, except wide touch
-  // remote surfaces (e.g. unfolded foldables >= 640px) which can dock inline.
-  const { narrowShell, bottomSheetBand } = useResponsiveShellBands();
+  const { overlaySidePanels: responsiveSidePanels, bottomSheetBand } = useResponsiveShellBands();
   const wideTouchRemote = useWideTouchRemoteSurface();
-  const responsiveSidePanels = narrowShell && !wideTouchRemote;
   const activeSidePanelMode = responsiveSidePanels ? 'close-both' : preferredSidePanelMode;
   const activeSidePanelLayout = sidePanelLayout(activeSidePanelMode);
   const wasNarrowShell = useRef(responsiveSidePanels);
@@ -245,18 +242,15 @@ export function useAppShellPanels(activeBottomPanelPaneId: string) {
     if (activeSidePanelLayout.sidebarLockedOpen) return true;
     return !responsiveSidePanels && readSidebarOpen();
   });
-  // A window booted narrow has no wide-window state yet: once it has been on the
-  // phone surface (a folded foldable) and left it and the narrow band, in either
-  // order (unfolded), the saved preference is restored. A phone only turned
-  // sideways stays on the phone surface.
-  const phoneSurface = usePhoneSurfaceMarked();
+  // A window booted with the drawer has no docked state yet: once it leaves the
+  // phone surface (a foldable unfolded), the saved preference is restored. A phone
+  // only turned sideways stays on the phone surface.
+  const phoneSurface = useMobileRemoteSurface();
   const [bootedNarrow] = useState(responsiveSidePanels);
   const savedSidebarDue = useRef(false);
   const desktopSidebarOpen = useRef(sidebarOpen);
   const persistSidebarState = useCallback(() => {
     if (responsiveSidePanels || wasNarrowShell.current) return;
-    // While the restore is due, the folded drawer is not a choice: only a change to it is saved.
-    if (savedSidebarDue.current && sidebarOpen === desktopSidebarOpen.current) return;
     desktopSidebarOpen.current = sidebarOpen;
     try {
       window.localStorage.setItem(SIDEBAR_OPEN_KEY, String(sidebarOpen));
@@ -321,15 +315,9 @@ export function useAppShellPanels(activeBottomPanelPaneId: string) {
   useLayoutEffect(() => {
     settleDrawerIntent(sidebarOpen, sidebarOpenIntent.current);
   });
-  const dismissBottomPanelForSheet = useCallback(
-    (band: 'dock' | 'drawer') => {
-      const query = band === 'dock' ? BOTTOM_SHEET_QUERY : NARROW_SHELL_QUERY;
-      if (window.matchMedia?.(query).matches === true && bottomPanel.open) {
-        bottomPanel.setOpen(false);
-      }
-    },
-    [bottomPanel]
-  );
+  const dismissBottomPanelForDrawer = useCallback(() => {
+    if (narrowShellRef.current && bottomPanel.open) bottomPanel.setOpen(false);
+  }, [bottomPanel]);
   const appliedSidePanelMode = useRef(activeSidePanelMode);
   // biome-ignore lint/correctness/useExhaustiveDependencies: applies only when the side-panel mode changes; layout and applySidebarOpen are read at that moment
   useEffect(() => {
@@ -344,9 +332,9 @@ export function useAppShellPanels(activeBottomPanelPaneId: string) {
   const openSidebar = useCallback(() => {
     if (sidebarOpenIntent.current) return;
     sidebarOpenIntent.current = true;
-    dismissBottomPanelForSheet('drawer');
+    dismissBottomPanelForDrawer();
     applySidebarOpen(true);
-  }, [applySidebarOpen, dismissBottomPanelForSheet]);
+  }, [applySidebarOpen, dismissBottomPanelForDrawer]);
   const sidePanelToggleReady = useSidePanelToggleGate();
   const toggleSidebar = useCallback(
     (event?: { timeStamp?: number }) => {
@@ -354,16 +342,15 @@ export function useAppShellPanels(activeBottomPanelPaneId: string) {
       if (!sidePanelToggleReady(event?.timeStamp)) return;
       const nextOpen = !sidebarOpenIntent.current;
       setSidebarIntent(nextOpen);
-      if (nextOpen) dismissBottomPanelForSheet('drawer');
+      if (nextOpen) dismissBottomPanelForDrawer();
       applySidebarOpen(nextOpen);
     },
-    [applySidebarOpen, dismissBottomPanelForSheet, setSidebarIntent, sidePanelToggleReady]
+    [applySidebarOpen, dismissBottomPanelForDrawer, setSidebarIntent, sidePanelToggleReady]
   );
-  // Expanding the bottom panel in the sheet band dismisses the overlay
+  // Expanding the bottom panel dismisses the overlay
   // drawer — last press wins. The right dock lives INSIDE each pane now, so
   // it no longer competes with the bottom panel as a window sheet.
   const dismissSheetsForBottomPanel = useCallback(() => {
-    if (window.matchMedia?.(BOTTOM_SHEET_QUERY).matches !== true) return;
     if (narrowShellRef.current && sidebarOpenIntent.current) applySidebarOpen(false);
   }, [applySidebarOpen]);
   const toggleBottomPanel = useCallback(() => {
@@ -378,9 +365,8 @@ export function useAppShellPanels(activeBottomPanelPaneId: string) {
       if (bandChanged && sidebarOpenIntent.current) applySidebarOpen(false, 'instant');
       return;
     }
-    const unfolded = savedSidebarDue.current && !phoneSurface;
-    if (!bandChanged && !unfolded) return;
-    if (unfolded) {
+    if (!bandChanged) return;
+    if (savedSidebarDue.current) {
       savedSidebarDue.current = false;
       desktopSidebarOpen.current =
         desktopFeatureEnabled('sessions') &&

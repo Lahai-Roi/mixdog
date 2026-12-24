@@ -65,7 +65,6 @@ async function sendThroughComposer(draft, attachments) {
       transitioningRef: { current: false },
       composingRef: { current: false },
       submittingRef: { current: false },
-      submissionRetryRef: { current: null },
       mountedRef: { current: true },
       historyNavigation: { current: { index: -1, seed: '' } },
       setDraft() {},
@@ -77,8 +76,6 @@ async function sendThroughComposer(draft, attachments) {
         if (message) throw new Error(message);
       },
       removeAttachments() {},
-      mergeRestoredAttachments: (_restored, text) => text,
-      restoredAttachments: (_value, text) => ({ attachments: [], text }),
       executeSlash: async () => false,
       rememberPrompt() {},
       submit: actions.composerSubmit,

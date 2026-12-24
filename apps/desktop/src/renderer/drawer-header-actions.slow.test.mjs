@@ -39,6 +39,7 @@ const harness = `
       invokeCapability: async ({ capability }) => ({
         value: capability === 'getLeadStatus' ? { created: false, name: '', avatar: null } : null,
       }),
+      getNotificationPreferences: async () => ({ devices: [], preferences: {}, currentDeviceId: 'pc' }),
     },
     {
       get: (target, name) =>

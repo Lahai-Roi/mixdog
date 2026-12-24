@@ -16,22 +16,24 @@ use crate::js;
 use crate::logline::{self, Line};
 
 /// Without a deployed link the releases list still reaches every published APK.
-pub const ANDROID_FALLBACK_URL: &str = "https://github.com/tribgames/mixdog/releases";
+pub const ANDROID_FALLBACK_URL: &str = "https://github.com/Lahai-Roi/mixdog/releases";
 
 /// The file the deploy writes beside the relay.
 pub const MOBILE_RELEASE_FILE: &str = "mobile-release.json";
 
 const TEMPLATE: &str = include_str!("../../assets/pages/app.html");
 
-/// The recorded link is the APK itself: this repository's `mobile-v*` release asset.
+/// The recorded link is the APK itself: a Freedog `mobile-v*` release asset, its version as AppUpdateVersion.java reads it.
 static ANDROID_APK_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^https://github\.com/tribgames/mixdog/releases/download/mobile-v[0-9]+\.[0-9]+\.[0-9]+/[A-Za-z0-9_.-]+\.apk$")
-        .unwrap_or_else(|error| unreachable!("the APK pattern is a literal: {error}"))
+    Regex::new(
+        r"^https://github\.com/Lahai-Roi/mixdog/releases/download/mobile-v(?:(?:[1-9]|1[0-9]|20)\.(?:0|[1-9][0-9]{0,2})\.(?:0|[1-9][0-9]{0,2})|0\.[1-9][0-9]{0,2}\.(?:0|[1-9][0-9]{0,2})|0\.0\.[1-9][0-9]{0,2})[a-z]?/[A-Za-z0-9_.-]+\.apk$",
+    )
+    .unwrap_or_else(|error| unreachable!("the APK pattern is a literal: {error}"))
 });
 
-/// The first `/mobile-vN.N.N/` of a URL: the version `/app/latest.json` reports.
+/// The first `/mobile-vN.N.N[a-z]/` of a URL: the version `/app/latest.json` reports.
 static VERSION_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"/mobile-v([0-9]+\.[0-9]+\.[0-9]+)/").unwrap_or_else(|error| unreachable!("the version pattern is a literal: {error}")));
+    LazyLock::new(|| Regex::new(r"/mobile-v([0-9]+\.[0-9]+\.[0-9]+[a-z]?)/").unwrap_or_else(|error| unreachable!("the version pattern is a literal: {error}")));
 
 /// `isAndroidApkUrl`.
 pub fn is_android_apk_url(value: &str) -> bool {

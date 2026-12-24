@@ -63,6 +63,7 @@ impl SessionActor {
                 || self.queue_holds_work()
                 || !self.projected.approvals.is_empty()
                 || peers_changed
+                || guard.unused.as_ref().is_some_and(|judged| !self.unused_since(judged))
             {
                 let _ = closed.send(Err("changed"));
                 return;
@@ -114,6 +115,11 @@ impl SessionActor {
             return;
         }
         self.delete_turn_ended();
+    }
+
+    /// Whether nobody used or claimed the session since `judged` was its header.
+    fn unused_since(&self, judged: &Header) -> bool {
+        self.evictable() && self.projected.queue.is_empty() && self.turns_from(0).is_empty() && *self.projected.header == *judged
     }
 
     /// The deleted thread's turn ended (or it had none).

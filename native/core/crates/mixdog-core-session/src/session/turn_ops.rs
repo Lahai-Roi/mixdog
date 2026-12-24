@@ -20,6 +20,12 @@ use serde_json::Value;
 pub type CompactionHeader =
     Box<dyn FnOnce(&mixdog_store::schema::record::Header, &[(mixdog_core_api::ids::ItemId, Value)]) -> mixdog_store::schema::record::HeaderChange + Send>;
 
+/// The provider and model a thread's requests go out on: what a compaction's plan and a held summary belong to.
+pub fn route_of(header: &mixdog_store::schema::record::Header) -> (String, String) {
+    let field = |key: &str| header.get(key).and_then(Value::as_str).map_or_else(String::new, |value| mixdog_js::js_trim(value).to_owned());
+    (field("provider"), field("model"))
+}
+
 /// What committing a manual compaction's result came to (`commitSessionCompaction`).
 #[derive(Debug, PartialEq, Eq)]
 pub enum CompactionCommit {
@@ -122,25 +128,27 @@ impl super::SessionDirectory {
         compaction: super::run::Compaction,
         header: Option<CompactionHeader>,
     ) -> Result<CompactionCommit, CoreError> {
-        self.commit_compaction_unless_aborted(thread, snapshot, compaction, header, None).await
+        self.commit_compaction_unless_aborted(thread, snapshot, Some(compaction), header, None, None).await
     }
 
     /// [`Self::commit_compaction`] of a compaction run under `cancel`: refused (`Moved`) once `cancel` is aborted, as the
-    /// actor decides the commit.
+    /// actor decides the commit, and once the thread left `route`, the one it was planned on ([`route_of`]). No `compaction`: the
+    /// pass changed nothing, and only `header` is written.
     pub async fn commit_compaction_unless_aborted(
         &self,
         thread: &ThreadId,
         snapshot: Vec<mixdog_core_api::ids::ItemId>,
-        compaction: super::run::Compaction,
+        compaction: Option<super::run::Compaction>,
         header: Option<CompactionHeader>,
         cancel: Option<mixdog_agent::cancel::Cancel>,
+        route: Option<(String, String)>,
     ) -> Result<CompactionCommit, CoreError> {
         let ctx = mixdog_core_api::call::CallContext::internal("compaction");
         let handle = self.open_handle(thread, &ctx).await?;
         let (tx, rx) = tokio::sync::oneshot::channel();
         handle
             .inbox
-            .send(super::actor::Inbox::CommitCompaction { snapshot, compaction, header, cancel, tx })
+            .send(super::actor::Inbox::CommitCompaction { snapshot, compaction, header, cancel, route, tx })
             .await
             .map_err(|_| CoreError::Internal { incident_id: "compaction-closed".into() })?;
         rx.await.map_err(|_| CoreError::Internal { incident_id: "compaction-dropped".into() })?

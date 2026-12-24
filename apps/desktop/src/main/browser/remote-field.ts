@@ -2,21 +2,24 @@ import type { WebFrameMain } from 'electron';
 
 import type { DesktopRemoteBrowserFocusedField } from '../../shared/contract-browser';
 
-/** In one document or shadow tree: '' when no field has the focus, `<id>:` or
- *  `<id>:secret` for a text field, or the element itself when it is a frame, or
- *  may hold the focus in a closed shadow root. The field's value is never read. */
+/** In one document or shadow tree: '' when no field has the focus, `<id>:`,
+ *  `<id>:password` or `<id>:secret` (a one-time code) for a text field, or the
+ *  element itself when it is a frame, or may hold the focus in a closed shadow root.
+ *  An editable element is a text field too; such an element is asked itself (READ_INSIDE) once it holds neither. The field's value is never read. */
 const READ_FOCUS = `(root, idOf) => {
   let field = root.activeElement;
   while (field?.shadowRoot?.activeElement) field = field.shadowRoot.activeElement;
-  if (!field || field === document.body || field === document.documentElement) return '';
+  if (!field) return '';
+  const editor = field.isContentEditable ? idOf(field) + ':' : '';
+  if (field === document.body || field === document.documentElement) return editor;
   const name = field.localName;
   if (name !== 'input' && name !== 'textarea') {
     const opaque = name.includes('-') ||
       /^(iframe|frame|object|embed|article|aside|blockquote|div|footer|h[1-6]|header|main|nav|p|section|span)$/.test(name);
-    return opaque && !field.shadowRoot ? field : '';
+    return opaque && !field.shadowRoot ? field : editor;
   }
   const code = (field.getAttribute('autocomplete') ?? '').toLowerCase().split(/\\s+/).includes('one-time-code');
-  return idOf(field) + ':' + (field.type === 'password' || code ? 'secret' : '');
+  return idOf(field) + ':' + (field.type === 'password' ? 'password' : code ? 'secret' : '');
 }`;
 /** A number that stays with the element, kept in the host's own script world. */
 const NUMBER_OF = `(field) => {
@@ -24,10 +27,30 @@ const NUMBER_OF = `(field) => {
   if (!fields.ids.has(field)) fields.ids.set(field, ++fields.last);
   return fields.ids.get(field);
 }`;
+const READ_DOCUMENT = `(${READ_FOCUS})(document, ${NUMBER_OF})`;
+/** Of a shadow root: the focus in it. Of an element: whether it is an editor. */
+const READ_INSIDE = `function() {
+  if (this.nodeType === 11) return (${READ_FOCUS})(this, ${NUMBER_OF});
+  return this.isContentEditable ? (${NUMBER_OF})(this) + ':' : '';
+}`;
+
+/** The commands a read sends besides `Page.getFrameTree`. One that runs a script runs only these: `param` names where
+ *  it carries it. */
+export const FOCUS_COMMANDS: Record<string, { param: string; script: string } | null> = {
+  'Page.createIsolatedWorld': null,
+  'DOM.describeNode': null,
+  'DOM.resolveNode': null,
+  'Runtime.releaseObjectGroup': null,
+  'Runtime.evaluate': { param: 'expression', script: READ_DOCUMENT },
+  'Runtime.callFunctionOn': { param: 'functionDeclaration', script: READ_INSIDE },
+};
 /** The same for the page's own world, where nothing may be left: the field's place and name. */
 const PLACE_OF = `(field) => {
-  const fields = [...field.getRootNode().querySelectorAll('input, textarea')];
-  return [performance.timeOrigin, fields.indexOf(field), field.name.slice(0, 100), field.id.slice(0, 100)].join('.');
+  const typed = field.localName === 'input' || field.localName === 'textarea';
+  const kind = typed ? 'input, textarea' : CSS.escape(field.localName);
+  const fields = [...field.getRootNode().querySelectorAll(kind)];
+  const name = String(field.name ?? '').slice(0, 100);
+  return [performance.timeOrigin, kind, fields.indexOf(field), name, field.id.slice(0, 100)].join('.');
 }`;
 
 const OBJECT_GROUP = 'mixdog-focus';
@@ -63,6 +86,11 @@ interface DescribedNode {
 
 let lastField = 0;
 
+/** The answers that name a one-time code's field. Kept beside them: a viewer is told `secret` and no more. */
+const codeFields = new WeakSet<DesktopRemoteBrowserFocusedField>();
+/** Whether `field`, as a read answered it, takes a one-time code; any other secret one counts as a password. */
+export const takesCode = (field: DesktopRemoteBrowserFocusedField): boolean => codeFields.has(field);
+
 /** A field as a viewer is told of it: `key` names the frame and the page's own words, so it stays here. */
 function fieldOf(memory: FocusMemory, frame: string, answer: unknown): DesktopRemoteBrowserFocusedField {
   const text = String(answer ?? '');
@@ -75,7 +103,10 @@ function fieldOf(memory: FocusMemory, frame: string, answer: unknown): DesktopRe
     id = String(lastField);
     memory.ids.set(key, id);
   }
-  return { id, secret: text.endsWith(':secret') };
+  const code = text.endsWith(':secret');
+  const field = { id, secret: code || text.endsWith(':password') };
+  if (code) codeFields.add(field);
+  return field;
 }
 
 const GONE = 'the frame is gone';
@@ -148,7 +179,7 @@ async function readOnce(page: FocusReaderPage, memory: FocusMemory): Promise<Des
       let answer = await answerOf(
         send(
           'Runtime.evaluate',
-          { expression: `(${READ_FOCUS})(document, ${NUMBER_OF})`, contextId, objectGroup: OBJECT_GROUP },
+          { expression: READ_DOCUMENT, contextId, objectGroup: OBJECT_GROUP },
           sessionId
         )
       );
@@ -162,16 +193,18 @@ async function readOnce(page: FocusReaderPage, memory: FocusMemory): Promise<Des
         );
         const closed = node.shadowRoots?.find((root) => root.shadowRootType === 'closed');
         if (node.frameId) inner = node.frameId;
-        else if (!closed) answer = { value: '' };
         else {
-          const { object } = await send<{ object: Remote }>(
-            'DOM.resolveNode',
-            { backendNodeId: closed.backendNodeId, executionContextId: contextId, objectGroup: OBJECT_GROUP },
-            sessionId
-          );
-          const inShadow = `function() { return (${READ_FOCUS})(this, ${NUMBER_OF}); }`;
+          let objectId: string | undefined = answer.objectId;
+          if (closed) {
+            const { object } = await send<{ object: Remote }>(
+              'DOM.resolveNode',
+              { backendNodeId: closed.backendNodeId, executionContextId: contextId, objectGroup: OBJECT_GROUP },
+              sessionId
+            );
+            objectId = object.objectId;
+          }
           answer = await answerOf(
-            send('Runtime.callFunctionOn', { objectId: object.objectId, functionDeclaration: inShadow }, sessionId)
+            send('Runtime.callFunctionOn', { objectId, functionDeclaration: READ_INSIDE }, sessionId)
           );
         }
       }

@@ -19,7 +19,7 @@ import { enforceRendererCacheBudget, registerBudgetedCache } from './renderer-ca
 import { estimateRetainedChars } from './renderer-value-weight';
 import { useSurfaceActive } from './surface-activity';
 import { timeFormatOptions } from './time-format-preference';
-import { livePanes, releaseVisualizeSessionCards, sameTarget, trimVisualizeCardMemory } from './visualize-card-model';
+import { livePanes, releaseVisualizeSessionCards, sameTarget } from './visualize-card-model';
 import { releaseChatInlinePreviews } from './visualize-chat-inline';
 import { pruneVisualizeProposals, releaseVisualizeProposals } from './visualize-feedback-gate';
 import { pruneVisualizeInlineBodies } from './visualize-inline-body';
@@ -451,9 +451,9 @@ function trimEvictedSessions(maxEntries: number): boolean {
     entry.compacted = true;
     recentReaderSessions.delete(sessionId);
     if (!entry.goneOnly) {
-      // Its pages stay: a place or a text of the user's cannot be made again (visualize-page-memory.ts).
+      // Its pages and set values stay: a place or a choice of the user's cannot be made again (visualize-page-memory.ts).
       pruneVisualizeInlineBodies(sessionId, []);
-      pruneVisualizeTweaks(sessionId, []);
+      dropVisualizeTweakDefs((id) => id === sessionId);
       pruneVisualizeProposals(sessionId, []);
     }
     excess -= 1;
@@ -642,8 +642,7 @@ registerIdleReclaim(() => {
     if (!isActiveSession(sessionId)) recentReaderSessions.delete(sessionId);
   }
   evictUnpinnedStates(0);
-  // What cards and pages of conversations nobody shows said is noted again as they are drawn or loaded.
-  trimVisualizeCardMemory(isPinnedSession);
+  // What pages of conversations nobody shows declared is noted again as they load.
   dropVisualizeTweakDefs((sessionId) => !isPinnedSession(sessionId));
 });
 

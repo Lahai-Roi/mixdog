@@ -7,6 +7,7 @@ import {
   CARD_VERSIONS_LIMIT,
   NEWEST_CARDS_TABS_LIMIT,
   noteVisualizeCards,
+  noteVisualizeTurnCards,
   previewFileLabel,
   rememberVisualizeTabTitles,
   resetVisualizeCardMemory,
@@ -15,8 +16,10 @@ import {
   TAB_TITLES_PER_SESSION_LIMIT,
   visualizeCallTabTitle,
   visualizeCardCalls,
+  visualizeCardMemoryStats,
   visualizeCardNewest,
   visualizeCardOwnVersion,
+  visualizeCardSupersededInTurn,
   visualizeCardsShown,
   visualizeCardKind,
   visualizeCardLiveThumbnail,
@@ -612,4 +615,45 @@ test('newestCards, cardVersions, and tabTitles are bounded by LRU caps', () => {
   assert.equal(titleOf('titles', 'v0'), '');
   assert.equal(titleOf('titles', 'v1'), 'Page 1');
   resetVisualizeCardMemory();
+});
+
+test('a card on screen keeps its records however many others come', (t) => {
+  resetVisualizeCardMemory();
+  t.after(resetVisualizeCardMemory);
+  const card = (id, tabId, at) => ({ id, pending: false, targets: ['site/a.html'], label: '', tabId, at });
+  const earlier = card('earlier', 'v0', 1);
+  const later = card('later', 'v0', 2);
+  noteVisualizeCards('s', [earlier]);
+  visualizeCardOwnVersion('s', earlier, 1, true);
+  noteVisualizeCards('s', [later]);
+  noteVisualizeTurnCards('s', 'turn', [later]);
+  // What a drawn card reads each time the cards are told of a change.
+  const stop = subscribeVisualizeCards(() => {
+    visualizeCardNewest('s', earlier);
+    visualizeCardSupersededInTurn('s', 'turn', earlier);
+  });
+  t.after(stop);
+  const kept = (after) => {
+    assert.equal(visualizeCardNewest('s', earlier), false, `${after}: still folded`);
+    assert.equal(visualizeCardOwnVersion('s', earlier, 9, false), 1, `${after}: still version 1`);
+    assert.equal(visualizeCardSupersededInTurn('s', 'turn', earlier), true, `${after}: still the later open's`);
+  };
+
+  for (let i = 1; i <= NEWEST_CARDS_TABS_LIMIT + 5; i += 1) noteVisualizeCards('s', [card(`t${i}`, `v${i}`, 10)]);
+  kept('many tabs');
+  for (let i = 0; i < CARD_VERSIONS_LIMIT + 5; i += 1) {
+    noteVisualizeTurnCards('s', `turn-${i}`, [card(`n${i}`, 'v9', 20 + i)]);
+  }
+  kept('many turns');
+  // Known cards drawn again and again change no record of theirs, yet each records its version.
+  const known = Array.from({ length: 3 }, (_, part) =>
+    Array.from({ length: 200 }, (_, i) => card(`k${i}`, `v${i}`, 10)).map((call) => [`known-${part}`, call])
+  ).flat();
+  for (const [session, call] of known) noteVisualizeCards(session, [call]);
+  for (const [session, call] of known) {
+    visualizeCardOwnVersion(session, call, 4, true);
+    noteVisualizeCards(session, [call]);
+  }
+  kept('many versions');
+  assert.equal(visualizeCardMemoryStats().versions, CARD_VERSIONS_LIMIT);
 });

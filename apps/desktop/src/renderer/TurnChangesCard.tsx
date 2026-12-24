@@ -20,7 +20,7 @@ import { isAbsolutePath } from './session-diff-model';
 import { defaultSessionLaneStore, useSessionLane } from './session-lane-store';
 import { MarkdownProjectContext } from './MarkdownLink';
 import { transcriptDockInset } from './transcript-list-dock-inset';
-import { HeightSeat } from './transcript-height-motion';
+import { HeightMotionHostContext, HeightSeat } from './transcript-height-motion';
 import type { TranscriptRowModel } from './transcript-rows';
 import {
   FileActionControl,
@@ -245,6 +245,7 @@ function TurnChangesCardBody({
   const superseded = read !== null && read === held;
   const acted = useRef(false);
   const seat = useRef<HTMLElement | null>(null);
+  const motionHost = useContext(HeightMotionHostContext);
   const shownHeight = useRef<number | null>(null);
   const take = (next: TurnChangesReply): void => {
     acted.current = false;
@@ -265,7 +266,13 @@ function TurnChangesCardBody({
     if (box.height <= 0 || port.height <= 0) return true;
     // What the dock floating over the viewport's bottom covers is out of view.
     const bottom = port.bottom - transcriptDockInset(view);
-    return box.bottom > port.top && box.top < bottom;
+    // Cards above laid out to be measured in the same commit push this row down: it is where it was painted.
+    let pushed = 0;
+    for (let above = left ? null : row.previousElementSibling; above; above = above.previousElementSibling) {
+      const painted = motionHost?.paintedHeight(above);
+      if (painted !== undefined) pushed += above.getBoundingClientRect().height - painted;
+    }
+    return box.bottom - pushed > port.top && box.top - pushed < bottom;
   };
   const seatHeight = (): number => seat.current?.getBoundingClientRect().height ?? 0;
   /** How many tiles the turn's preview card draws beside this card for `of` (the files it takes out of it). */

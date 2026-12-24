@@ -1080,16 +1080,31 @@ impl InstructionsService {
             return Err(bad_argument("instruction text must be plain text".into()));
         }
         let expected = input.get("expectedRevision").cloned();
-        let target = item.clone();
-        self.write_then_state(req, item, move |lane| Self::write_override(&target, &body, expected.as_ref(), lane)).await
+        let (target, paths) = (item.clone(), self.paths.clone());
+        let pinned = input.get("pinnedPreset").and_then(Value::as_str).map(str::to_owned);
+        self.write_then_state(req, item, move |lane| {
+            Self::write_override(&target, &body, expected.as_ref(), pinned.as_deref().map(|preset| (&paths, preset)), lane)
+        })
+        .await
     }
 
     /// Saves `body` as the user's copy, or drops the copy when it equals the shipped text so it follows the shipped version.
     /// The bytes that reach the disk must pass the reader's check, or the saved file would be ignored. A dropped copy and its
     /// backup move into the harness archive. Under the data folder's lock, which a settings import holds for its writes.
-    fn write_override(item: &Item, body: &str, expected: Option<&Value>, lane: &mixdog_rt::InLane<mixdog_rt::DurabilityIo>) -> Result<(), CoreError> {
+    /// A save for a conversation `pinned` to a harness preset is refused when that preset takes the text's place: decided
+    /// under the same lock, which every preset write holds.
+    fn write_override(
+        item: &Item,
+        body: &str,
+        expected: Option<&Value>,
+        pinned: Option<(&InstructionPaths, &str)>,
+        lane: &mixdog_rt::InLane<mixdog_rt::DurabilityIo>,
+    ) -> Result<(), CoreError> {
         locked(&item.data_dir, || {
             locked(&item.user, || {
+                if let Some((paths, preset)) = pinned {
+                    setup_actions::assert_global(lane, paths, preset, item.group_name(), &item.id)?;
+                }
                 let before = item.state();
                 Self::assert_current(expected, &before, &item.id)?;
                 let shipped_found = read_instruction_file(&item.shipped);

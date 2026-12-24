@@ -13,6 +13,7 @@ use mixdog_agent::handed::Handed;
 use mixdog_agent::offload::Artifact;
 use mixdog_agent::offload::ArtifactStore;
 use mixdog_agent::offload::OFFLOAD_PREFIX;
+use mixdog_agent::offload::OffloadLimits;
 use mixdog_ai::providers::file_text;
 #[cfg(any(test, feature = "test-support"))]
 use mixdog_core_api::domain::ext::FittedToolImage;
@@ -396,6 +397,22 @@ async fn offload_large_blocks(blocks: &mut [Value], label: &str, max_bytes: usiz
     }
 }
 
+/// Narrows the wide previews among `blocks`' pointers, the widest first, while the answer is `over` its limit.
+fn narrow_previews(blocks: &mut [Value], tool_name: &str, over: impl Fn(&[Value]) -> bool) {
+    while over(blocks) {
+        let widest = blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, block)| {
+                let text = block_inline_text(block)?;
+                Some((text.len(), i, mixdog_agent::offload::narrow_wide_pointer(tool_name, text)?))
+            })
+            .max_by_key(|(len, i, _)| (*len, *i));
+        let Some((_, index, narrowed)) = widest else { return };
+        blocks[index] = json!({ "type": "text", "text": narrowed });
+    }
+}
+
 async fn consolidate_text_to_artifact(blocks: &mut Vec<Value>, label: &str, max_bytes: usize, store: &dyn ArtifactStore) {
     let mut parts = Vec::new();
     let mut combined_bytes = 0usize;
@@ -450,6 +467,8 @@ fn truncate_text_blocks(blocks: &mut Vec<Value>, label: &str, max_bytes: usize) 
         }
     }
     let Some(first_slot) = first_slot else { return };
+    // The cut takes the end: what a saved file holds is named ahead of the text that no file holds.
+    parts.sort_by_key(|part| !part.starts_with(OFFLOAD_PREFIX));
     let full_text = parts.join("\n");
     let max_kb = (max_bytes / 1024).max(1);
     let make_suffix = |omitted: usize| {
@@ -494,6 +513,7 @@ async fn enforce_inline_text_budget(blocks: &mut Vec<Value>, tool_name: &str, ma
         return;
     }
     offload_large_blocks(blocks, tool_name, max_bytes, store).await;
+    narrow_previews(blocks, tool_name, |blocks| total_inline_text_bytes(blocks) > max_bytes);
     if total_inline_text_bytes(blocks) <= max_bytes {
         return;
     }
@@ -530,7 +550,7 @@ pub(crate) fn answer_inline_u16_chars(answer: &Value) -> usize {
     answer.get("content").and_then(Value::as_array).map_or(0, |blocks| blocks_inline_u16_chars(blocks))
 }
 
-async fn offload_blocks_to_u16_limit(blocks: &mut Vec<Value>, tool_name: &str, limit: usize, store: Option<&dyn ArtifactStore>) {
+async fn offload_blocks_to_u16_limit(blocks: &mut Vec<Value>, tool_name: &str, limit: usize, limits: &OffloadLimits, store: Option<&dyn ArtifactStore>) {
     let mut candidates: Vec<(usize, usize)> = blocks
         .iter()
         .enumerate()
@@ -555,12 +575,14 @@ async fn offload_blocks_to_u16_limit(blocks: &mut Vec<Value>, tool_name: &str, l
         }
         let Some(store) = store else { continue };
         let Some(text) = block_inline_text(&blocks[index]).map(str::to_owned) else { continue };
-        if let Some(pointer) = mixdog_agent::offload::offload_text(store, tool_name, &text, &mixdog_agent::offload::OffloadLimits::default()).await
+        if let Some(pointer) = mixdog_agent::offload::offload_text(store, tool_name, &text, limits).await
             && mixdog_agent::offload::u16_len(&pointer) < old_chars
         {
             blocks[index] = json!({ "type": "text", "text": pointer });
         }
     }
+    let over = |blocks: &[Value]| blocks_inline_u16_chars(blocks) > limit;
+    narrow_previews(blocks, tool_name, over);
     let remaining = blocks_inline_u16_chars(blocks);
     if remaining > limit
         && remaining >= mixdog_agent::offload::MIN_PART
@@ -586,31 +608,37 @@ async fn offload_blocks_to_u16_limit(blocks: &mut Vec<Value>, tool_name: &str, l
             && (has_non_offloaded || text_block_count > 1)
         {
             let combined = parts.join("\n");
-            if let Some(pointer) = mixdog_agent::offload::offload_text(store, tool_name, &combined, &mixdog_agent::offload::OffloadLimits::default()).await
+            if let Some(pointer) = mixdog_agent::offload::offload_text(store, tool_name, &combined, limits).await
                 && mixdog_agent::offload::u16_len(&pointer) < old_chars
             {
                 *blocks = replace_text_blocks(blocks, first_slot, &pointer);
+                narrow_previews(blocks, tool_name, over);
             }
         }
     }
 }
 
-async fn enforce_native_char_budget(blocks: &mut Vec<Value>, tool_name: &str, batch_inline_chars: usize, store: Option<&dyn ArtifactStore>) {
+async fn enforce_native_char_budget(
+    blocks: &mut Vec<Value>,
+    tool_name: &str,
+    batch_inline_chars: usize,
+    limits: &OffloadLimits,
+    store: Option<&dyn ArtifactStore>,
+) {
     let inline_chars = blocks_inline_u16_chars(blocks);
     if inline_chars == 0 {
         return;
     }
-    let limits = mixdog_agent::offload::OffloadLimits::default();
-    let tool_limit = mixdog_agent::offload::threshold(tool_name, &limits);
+    let tool_limit = mixdog_agent::offload::threshold(tool_name, limits);
     let first_text = blocks.iter().find_map(block_inline_text);
     let error_exempt = first_text.is_some_and(mixdog_agent::offload::reads_as_error) && inline_chars <= limits.default_chars;
     if !error_exempt && inline_chars > tool_limit {
-        offload_blocks_to_u16_limit(blocks, tool_name, tool_limit, store).await;
+        offload_blocks_to_u16_limit(blocks, tool_name, tool_limit, limits, store).await;
     }
     if !mixdog_agent::offload::aggregate_excluded(tool_name) {
         let aggregate_remaining = mixdog_agent::offload::MESSAGE_MAX.saturating_sub(batch_inline_chars);
         if blocks_inline_u16_chars(blocks) > aggregate_remaining {
-            offload_blocks_to_u16_limit(blocks, tool_name, aggregate_remaining, store).await;
+            offload_blocks_to_u16_limit(blocks, tool_name, aggregate_remaining, limits, store).await;
         }
     }
 }
@@ -620,18 +648,19 @@ pub(crate) fn blocks_inline_tokens(blocks: &[Value], chars_per_token: Option<f64
     blocks.iter().filter_map(block_inline_text).map(|text| estimate_agent_tokens(text, chars_per_token)).sum()
 }
 
-/// Enforces native `mixdog-agent` runtime tool-result offloading (per-tool UTF-16 thresholds and the 200,000-char
-/// aggregate batch ceiling for non-excluded tools), followed by any preset transport inline byte ceiling
+/// Enforces native `mixdog-agent` runtime tool-result offloading (the turn's per-tool UTF-16 `limits` and the
+/// 200,000-char aggregate batch ceiling for non-excluded tools), followed by any preset transport inline byte ceiling
 /// (`max_inline_text_bytes`).
 pub(crate) async fn enforce_answer_runtime_budget(
     answer: &mut Value,
     tool_name: &str,
     batch_inline_chars: usize,
+    limits: &OffloadLimits,
     max_bytes: Option<usize>,
     store: Option<&dyn ArtifactStore>,
 ) {
     let Some(blocks) = answer.get_mut("content").and_then(Value::as_array_mut) else { return };
-    enforce_native_char_budget(blocks, tool_name, batch_inline_chars, store).await;
+    enforce_native_char_budget(blocks, tool_name, batch_inline_chars, limits, store).await;
     if let Some(max_bytes) = max_bytes.filter(|b| *b > 0) {
         enforce_inline_text_budget(blocks, tool_name, max_bytes, store).await;
     }
@@ -1083,6 +1112,21 @@ mod tests {
         }
     }
 
+    /// Saves what it is first given and nothing after it.
+    struct SavesOnce(MemoryArtifactStore);
+
+    #[async_trait]
+    impl ArtifactStore for SavesOnce {
+        async fn persist(&self, content: &str) -> Option<mixdog_agent::offload::Artifact> {
+            let saved = !self.0.0.lock().unwrap().is_empty();
+            if saved { None } else { self.0.persist(content).await }
+        }
+
+        async fn preview(&self, content: &str) -> Option<mixdog_agent::offload::Artifact> {
+            self.0.preview(content).await
+        }
+    }
+
     struct FailingArtifactStore;
 
     #[async_trait]
@@ -1186,19 +1230,20 @@ mod tests {
     #[tokio::test]
     async fn runtime_budget_matches_native_per_tool_and_200k_aggregate_policy() {
         let store = MemoryArtifactStore(Mutex::default());
+        let limits = OffloadLimits::default();
 
         // (a) ~43 KB `read` stays inline even with a 44 KiB transport cap.
         let read_43k = "a".repeat(43 * 1024);
         assert!(estimate_agent_tokens(&read_43k, Some(3.0)) > 12_800);
         let mut read_answer = result_text(read_43k.clone(), false);
-        enforce_answer_runtime_budget(&mut read_answer, "read", 0, Some(44 * 1024), Some(&store)).await;
+        enforce_answer_runtime_budget(&mut read_answer, "read", 0, &limits, Some(44 * 1024), Some(&store)).await;
         assert_eq!(read_answer["content"][0]["text"].as_str(), Some(read_43k.as_str()));
         assert_eq!(store.0.lock().unwrap().len(), 0);
 
         // (b) >50,000-char non-excluded tool (`list`) and >20,000-char `grep` offload cleanly.
         let big_list = "x".repeat(55_000);
         let mut list_answer = result_text(big_list.clone(), false);
-        enforce_answer_runtime_budget(&mut list_answer, "list", 0, None, Some(&store)).await;
+        enforce_answer_runtime_budget(&mut list_answer, "list", 0, &limits, None, Some(&store)).await;
         let list_text = list_answer["content"][0]["text"].as_str().expect("offloaded list");
         assert!(list_text.starts_with(OFFLOAD_PREFIX), "list > 50k must offload: {list_text}");
         assert_eq!(store.0.lock().unwrap().len(), 1);
@@ -1207,7 +1252,7 @@ mod tests {
         // `grep` error <= 50,000 chars stays inline, matching native `mixdog-agent`.
         let grep_err = format!("Error: {}", "e".repeat(25_000));
         let mut grep_err_answer = result_text(grep_err.clone(), true);
-        enforce_answer_runtime_budget(&mut grep_err_answer, "grep", 0, None, Some(&store)).await;
+        enforce_answer_runtime_budget(&mut grep_err_answer, "grep", 0, &limits, None, Some(&store)).await;
         assert_eq!(grep_err_answer["content"][0]["text"].as_str(), Some(grep_err.as_str()));
 
         // (c) 200,000-char aggregate batch ceiling: 4 x 49,000 stay inline, 5th offloads;
@@ -1216,7 +1261,7 @@ mod tests {
         for i in 0..5 {
             let payload = format!("item-{i}: {}", "y".repeat(48_990));
             let mut ans = result_text(payload.clone(), false);
-            enforce_answer_runtime_budget(&mut ans, "glob", batch_chars, None, Some(&store)).await;
+            enforce_answer_runtime_budget(&mut ans, "glob", batch_chars, &limits, None, Some(&store)).await;
             let out = ans["content"][0]["text"].as_str().expect("glob text");
             if i < 4 {
                 assert_eq!(out, payload.as_str(), "call {i} within 200k aggregate stays inline");
@@ -1230,9 +1275,51 @@ mod tests {
         for excluded in ["read", "shell", "task", "diff", "skill", "skill_view"] {
             let payload = "z".repeat(40_000);
             let mut ans = result_text(payload.clone(), false);
-            enforce_answer_runtime_budget(&mut ans, excluded, mixdog_agent::offload::MESSAGE_MAX, None, Some(&store)).await;
+            enforce_answer_runtime_budget(&mut ans, excluded, mixdog_agent::offload::MESSAGE_MAX, &limits, None, Some(&store)).await;
             assert_eq!(ans["content"][0]["text"].as_str(), Some(payload.as_str()), "{excluded} must be excluded from 200k aggregate");
         }
+    }
+
+    /// Defect caught: a preset's wide previews kept an answer over what its message or its agent takes, and the cut to size dropped
+    /// the pointers to the saved files.
+    #[tokio::test]
+    async fn wide_previews_are_narrowed_to_what_is_left_and_no_saved_file_loses_its_pointer() {
+        let limits = |preview: usize| OffloadLimits { preview_chars: Some(preview), ..OffloadLimits::default() };
+        let agent_takes = 44 * 1024;
+        let lines: String = (0..6_000).map(|i| format!("row {i:05}\n")).collect();
+        let korean = "가나다라마바사\n".repeat(7_500);
+        // What a call answers beside others of its message, in blocks, and the files its answer names.
+        let cases = [
+            ("the message is almost full", 8_000, mixdog_agent::offload::MESSAGE_MAX - 3_000, None, vec![lines.clone()]),
+            ("one preview is over the agent's limit", 48_000, 0, Some(agent_takes), vec![lines.clone()]),
+            ("three previews are over the agent's limit", 8_000, 0, Some(agent_takes), vec![korean.clone(), korean.clone(), korean]),
+        ];
+        for (case, preview, others, max_bytes, texts) in cases {
+            let store = MemoryArtifactStore(Mutex::default());
+            let blocks: Vec<Value> = texts.iter().map(|text| json!({ "type": "text", "text": text })).collect();
+            let mut answer = json!({ "content": blocks, "isError": false });
+            enforce_answer_runtime_budget(&mut answer, "list", others, &limits(preview), max_bytes, Some(&store)).await;
+            let blocks = answer["content"].as_array().expect("blocks");
+            let told = blocks_text(blocks);
+            assert!(others + blocks_inline_u16_chars(blocks) <= mixdog_agent::offload::MESSAGE_MAX, "{case}: {} chars", blocks_inline_u16_chars(blocks));
+            assert!(max_bytes.is_none_or(|max| total_inline_text_bytes(blocks) <= max), "{case}: {} bytes", total_inline_text_bytes(blocks));
+            let saved = store.0.lock().unwrap();
+            assert_eq!(saved.iter().map(|(_, text)| text).collect::<Vec<_>>(), texts.iter().collect::<Vec<_>>(), "{case}");
+            assert!(saved.iter().all(|(path, _)| told.contains(path.as_str())), "{case}: {told}");
+            assert!(!told.contains("could not be saved"), "{case}: {told}");
+        }
+
+        // The file was saved, the rest could not be: the cut takes the rest.
+        let store = SavesOnce(MemoryArtifactStore(Mutex::default()));
+        let small = "x".repeat(1_500);
+        let mut blocks: Vec<Value> = (0..40).map(|_| json!({ "type": "text", "text": small })).collect();
+        blocks.push(json!({ "type": "text", "text": lines }));
+        let mut answer = json!({ "content": blocks, "isError": false });
+        enforce_answer_runtime_budget(&mut answer, "list", 0, &limits(8_000), Some(agent_takes), Some(&store)).await;
+        let blocks = answer["content"].as_array().expect("blocks");
+        assert!(total_inline_text_bytes(blocks) <= agent_takes);
+        let told = blocks_text(blocks);
+        assert!(told.contains("C:/tmp/artifacts/artifact-1.txt") && told.contains("could not be saved"), "{told}");
     }
 
     /// Defect caught: non-image `ContentPart::File` and `ContentPart::Document` parts were unconditionally

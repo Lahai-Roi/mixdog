@@ -385,6 +385,7 @@ function dockFixture(t, { onSubmit } = {}) {
     heldItems = [],
     steerItems = [],
     settledItems = [],
+    routeProject = 'C:/project',
   } = {}) => {
     const route = {
       sessionId,
@@ -422,7 +423,7 @@ function dockFixture(t, { onSubmit } = {}) {
           agentMode: false,
           reviewActive: true,
           dropTargetRef,
-          routeProject: 'C:/project',
+          routeProject,
           island,
           submission: {
             goalSubmissionId,
@@ -444,6 +445,12 @@ function dockFixture(t, { onSubmit } = {}) {
 
   return { host, render, metrics, syncs };
 }
+
+test('a session whose route names no project yet shows the project it is listed under', async (t) => {
+  const view = dockFixture(t);
+  await view.render({ sessionId: 'listed-project', routeProject: '' });
+  assert.equal(view.host.querySelector('.composer-session-project-name')?.textContent, 'project');
+});
 
 test('Composer snaps the input tray on submit (attachment, reply quote, visualize feedback) and animates interactive remove', async (t) => {
   let resolveSubmit = null;

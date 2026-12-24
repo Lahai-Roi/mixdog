@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { useMobileRemoteSurface, useWideTouchRemoteSurface } from './mobile-surface';
 
 /** The two shell bands, named once for script. The stylesheets repeat the same
  *  widths as literals (760/761px and 940px) because a media query cannot read
@@ -20,8 +21,17 @@ export function useMediaBand(queryText: string): boolean {
   return matches;
 }
 
+/** Whether the side panels are overlays under the both-folding policy: a phone at any width, and a narrow window except
+ *  on a wide touch screen (an unfolded foldable), which docks its sidebar. */
+export function useOverlaySidePanels(): boolean {
+  const narrow = useMediaBand(NARROW_SHELL_QUERY);
+  const phone = useMobileRemoteSurface();
+  const wideTouchRemote = useWideTouchRemoteSurface();
+  return phone || (narrow && !wideTouchRemote);
+}
+
 export function useResponsiveShellBands() {
-  const narrowShell = useMediaBand(NARROW_SHELL_QUERY);
+  const overlaySidePanels = useOverlaySidePanels();
   const bottomSheetBand = useMediaBand(BOTTOM_SHEET_QUERY);
 
   useEffect(() => {
@@ -43,5 +53,5 @@ export function useResponsiveShellBands() {
     };
   }, []);
 
-  return { narrowShell, bottomSheetBand };
+  return { overlaySidePanels, bottomSheetBand };
 }

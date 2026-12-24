@@ -587,7 +587,7 @@ function createBlobUrlCache() {
       });
     }
     if (!unregisterReclaim) {
-      unregisterReclaim = registerIdleReclaim(reclaim);
+      unregisterReclaim = registerIdleReclaim(reclaim, () => trim(0));
     }
     if (!listeningVisibility && typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', onVisibilityChange);

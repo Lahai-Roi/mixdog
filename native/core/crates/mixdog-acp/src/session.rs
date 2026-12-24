@@ -1177,12 +1177,13 @@ impl AgentSession {
 
     /// Sends a capability-gated `_session/steering` request with a stable per-entry `id`.
     /// Explicit agent answers return `Ok((outcome, armed))` so the caller settles `Flushed` or `NotSent`;
-    /// pre-exposure write errors settle `NotSent` and return `Err(SteeringFault::NotSent)`; post-exposure
+    /// pre-exposure write errors, aborts and `turn_end` settle `NotSent` and return `Err(SteeringFault::NotSent)`; post-exposure
     /// transport loss or aborts settle `PossiblySent` (held) and return `Err(SteeringFault::Unknown)`.
     pub(crate) async fn send_steering(
         &self,
         stable_id: &str,
         blocks: Vec<Value>,
+        turn_end: CancellationToken,
         armed: mixdog_core_session::session::run::ArmedSteerPermit,
     ) -> Result<(SteeringOutcome, mixdog_core_session::session::run::ArmedSteerPermit), SteeringFault> {
         let id = self.connection.reserve();
@@ -1192,7 +1193,7 @@ impl AgentSession {
             "prompt": blocks,
             "idleBehavior": "promptRequired",
         });
-        let (result, armed) = match self.connection.request_with_permit(id, "_session/steering", params, armed).await {
+        let (result, armed) = match self.connection.request_with_permit(id, "_session/steering", params, turn_end, armed).await {
             Ok(pair) => pair,
             Err(_) => {
                 // `request_with_permit` already settled `NotSent` (pre-exposure) or `PossiblySent` (post-exposure).
@@ -1474,6 +1475,15 @@ impl AgentSession {
     /// cancelled reply's. Neither starts a turn. The agent is told behind what was written to it before: a turn's end
     /// never waits for that ([`Self::tell`]).
     pub fn cancel(&self, prompt: Option<u64>) {
+        self.cancelled(prompt, || self.tell("session/cancel", json!({ "sessionId": self.session_id })));
+    }
+
+    /// [`Self::cancel`] of a prompt the agent was told to cancel already.
+    pub(crate) fn cancel_told(&self, prompt: Option<u64>) {
+        self.cancelled(prompt, || {});
+    }
+
+    fn cancelled(&self, prompt: Option<u64>, tell: impl FnOnce()) {
         let dropped = {
             let mut routing = lock(&self.routing);
             routing.unanswered = prompt;
@@ -1482,7 +1492,7 @@ impl AgentSession {
             std::mem::take(&mut routing.waiting)
         };
         self.refuse_waiting(dropped, NO_TURN);
-        self.tell("session/cancel", json!({ "sessionId": self.session_id }));
+        tell();
         self.settle_shared();
         self.settled();
     }

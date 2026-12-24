@@ -53,7 +53,7 @@ import { label, rows, type PanelContext, sectionError } from './capability-data'
 import { ImportConversationsDialog } from './import-conversations-dialog';
 import { SessionRetentionSettings } from './session-retention-settings';
 import { AutoCleanupSetting } from './auto-cleanup-setting';
-import { NARROW_SHELL_QUERY, TOUCH_POINTER_QUERY, useMediaBand } from '../use-responsive-shell-bands';
+import { TOUCH_POINTER_QUERY, useMediaBand, useOverlaySidePanels } from '../use-responsive-shell-bands';
 import { desktopBridge } from './desktop-bridge';
 
 function UiLanguageChoices({ pending }: Pick<PanelContext, 'pending'>) {
@@ -252,15 +252,15 @@ function StartupViewChoice({ pending }: Pick<PanelContext, 'pending'>) {
 
 function SidePanelChoices({ pending }: Pick<PanelContext, 'pending'>) {
   const configuredMode = useSyncExternalStore(subscribeSidePanelMode, getSidePanelMode, () => 'close-both');
-  const narrow = window.matchMedia?.(NARROW_SHELL_QUERY).matches === true;
-  const mode = narrow ? 'close-both' : configuredMode;
+  const overlay = useOverlaySidePanels();
+  const mode = overlay ? 'close-both' : configuredMode;
   const position = useSyncExternalStore(subscribeSidePanelPosition, getSidePanelPosition, () => 'right');
   return (
     <>
       <SelectRow
         title={t('Side panels')}
         value={mode}
-        disabled={Boolean(pending) || narrow}
+        disabled={Boolean(pending) || overlay}
         options={[
           { value: 'close-left', label: t('Left closed') },
           { value: 'close-right', label: t('Right closed') },

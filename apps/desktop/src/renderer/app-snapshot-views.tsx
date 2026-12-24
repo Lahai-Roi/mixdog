@@ -1,18 +1,10 @@
-import React, {
-  memo,
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  useSyncExternalStore,
-} from 'react';
+import type React from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { deferredModule, useDeferredModule } from './deferred-module';
 import { InitialSurface } from './InitialSurface';
 import { useMobileRemoteSurface } from './mobile-surface';
 
-import { beginBootSurface, reportBootSurfaceReady, reportBootSurfaceStage } from './boot-metrics';
+import { beginBootSurface, holdBootSurface, reportBootSurfaceReady, reportBootSurfaceStage } from './boot-metrics';
 import { Conversation } from './Conversation';
 import {
   contextSlice,
@@ -28,7 +20,7 @@ import {
   type DesktopSnapshotStore,
 } from './desktop-snapshot-store';
 import { EMPTY_SNAPSHOT, type Snapshot } from './desktop-types';
-import { todoPresent } from './session-goal-presentation';
+import { todoPresent, todoProgress } from './session-goal-presentation';
 import { draftModelSelectionFromSnapshot } from './draft-pane-prefs-store';
 import { focusedDraftModelSelection } from './use-focused-draft-route';
 import { createSurfaceHoldSignal, PaneSurfaceCover } from './PaneSurfaceGate';
@@ -793,25 +785,41 @@ if (typeof window !== 'undefined') {
   window.addEventListener('mixdog:remote-state-gap', recoverSessionLanesFromRemoteGap);
 }
 
-let sessionGoalModulePromise: Promise<typeof import('./SessionGoalIsland')> | null = null;
+const sessionGoalModule = deferredModule(() => import('./SessionGoalIsland'));
 export function preloadSessionGoalIsland(): Promise<typeof import('./SessionGoalIsland')> {
-  sessionGoalModulePromise ||= import('./SessionGoalIsland').catch((error) => {
-    sessionGoalModulePromise = null;
-    throw error;
-  });
-  return sessionGoalModulePromise;
+  return sessionGoalModule.load();
 }
-const SessionGoalIsland = React.lazy(() =>
-  preloadSessionGoalIsland().then((module) => ({ default: module.SessionGoalIsland }))
-);
 
-/** Holds a boot reveal until a restored Goal capsule has painted, so it never
- *  pops in above the composer after the shell is shown. */
-function GoalIslandBootReady({ bootKey }: { bootKey: string }) {
-  useEffect(() => {
-    reportBootSurfaceReady('goal-island', bootKey);
-  }, [bootKey]);
-  return null;
+/** The To-do segment while SessionGoalIsland is not loaded: the look of its idle trigger; a press asks for it again. */
+function GoalIslandPlaceholder({ snapshot, onPress }: { snapshot: Snapshot; onPress(): void }) {
+  const { completed, total } = todoProgress(snapshot.todo);
+  return (
+    <div className="session-goal-island" data-state="active" data-empty={total ? undefined : 'true'}>
+      <button
+        type="button"
+        className="session-goal-trigger"
+        aria-label={t('To-do {{completed}} of {{total}} done', { completed, total })}
+        onClick={onPress}
+      >
+        <span className="session-goal-state" data-state="active">
+          <svg
+            className="session-goal-ring"
+            width="16"
+            height="16"
+            viewBox="0 0 16 16"
+            aria-hidden="true"
+            focusable="false"
+          >
+            <circle className="session-goal-ring-track" cx="8" cy="8" r="6.2" fill="none" strokeWidth="1.8" />
+            <circle cx="8" cy="8" r="2.2" fill="currentColor" />
+          </svg>
+        </span>
+        <span className="session-goal-meta">
+          <span className="session-goal-progress">{`${completed}/${total}`}</span>
+        </span>
+      </button>
+    </div>
+  );
 }
 
 /** Goal capsule for the composer, on its own part of the lane: a shown session's To-do
@@ -819,13 +827,30 @@ function GoalIslandBootReady({ bootKey }: { bootKey: string }) {
 export function PaneGoalIsland({ sessionId, hidden }: { sessionId: string; hidden: boolean }) {
   const snapshot = usePaneSlice(hidden ? '' : sessionId, goalIslandSlice);
   const goalPresent = Boolean(snapshot.goal) || todoPresent(snapshot.todo);
-  if (!sessionId || hidden) return null;
-  if (goalPresent) beginBootSurface('goal-island', sessionId);
-  return (
-    <React.Suspense fallback={<span hidden data-entry-pending />}>
-      <SessionGoalIsland snapshot={snapshot} />
-      {goalPresent ? <GoalIslandBootReady bootKey={sessionId} /> : null}
-    </React.Suspense>
+  const module = useDeferredModule(sessionGoalModule, { load: false });
+  const [failed, setFailed] = useState(false);
+  const shown = Boolean(sessionId) && !hidden;
+  const load = useCallback(() => {
+    sessionGoalModule.load().catch(() => setFailed(true));
+  }, []);
+  // A plan or another session coming after a failed load asks again.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: sessionId and goalPresent are the triggers of another try
+  useEffect(() => {
+    if (shown && !module) load();
+  }, [shown, module, load, sessionId, goalPresent]);
+  // The placeholder is all there is to draw at 0/0, or once the load failed; a restored Goal holds the boot reveal
+  // until its own capsule has painted.
+  const settled = Boolean(module) || failed || !goalPresent;
+  useEffect(() => (shown ? holdBootSurface('goal-island', sessionId) : undefined), [shown, sessionId]);
+  useEffect(() => {
+    if (shown && settled) reportBootSurfaceReady('goal-island', sessionId);
+  }, [shown, settled, sessionId]);
+  if (!shown) return null;
+  beginBootSurface('goal-island', sessionId);
+  return module ? (
+    <module.SessionGoalIsland snapshot={snapshot} />
+  ) : (
+    <GoalIslandPlaceholder snapshot={snapshot} onPress={load} />
   );
 }
 

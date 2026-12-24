@@ -556,7 +556,7 @@ test('Disconnect all runs rotateRemoteAccess after the "Disconnect N" confirmati
   assert.equal(document.querySelector('.conn-dialog'), null);
 });
 
-test('Connect a device: the phone view shows the install QR, the code and the approval step in one view; the code is released when it closes', async (t) => {
+test('Connect a device: the phone view shows the QR of this PC, the code and the approval step in one view; the code is released when it closes', async (t) => {
   const { document, calls } = await mount(t);
   await click(buttonNamed(document, 'Connect a device'));
   const dialog = document.querySelector('.conn-dialog');
@@ -575,8 +575,8 @@ test('Connect a device: the phone view shows the install QR, the code and the ap
   assert.deepEqual(
     [...dialog.querySelectorAll('.conn-steps li')].map((li) => [li.dataset.n, li.textContent]),
     [
-      ['1', 'Scan with your phone camera to install the Mixdog app'],
-      ['2', 'In the app, tap Connect with a code and enter this code'],
+      ['1', 'Scan with your phone camera to open this PC in the browser'],
+      ['2', 'Or, in the Mixdog app, tap Connect with a code and enter this code'],
       ['3', 'Allow the request on this PC'],
     ]
   );

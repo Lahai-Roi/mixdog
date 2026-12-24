@@ -180,6 +180,19 @@ test('a key that keeps the field its height writes no style; a new line lets the
   assert.equal(field.style.height, RELEASED, 'the new line lands with the text');
 });
 
+test('Shift+Enter lets the field go before its new line is laid out', async (t) => {
+  const { area, field } = await mountComposer(t, 'eased-shift-enter');
+  await key(area, 'one line', { inputType: 'insertText', data: 'e' });
+  assert.notEqual(field.style.height, RELEASED);
+  await act(async () => {
+    area.dispatchEvent(
+      new window.KeyboardEvent('keydown', { key: 'Enter', shiftKey: true, bubbles: true, cancelable: true })
+    );
+  });
+  assert.equal(area.value.split('\n').length, 2);
+  assert.equal(field.style.height, RELEASED);
+});
+
 test('a composition step lets the field go at every step, its height kept or not', async (t) => {
   const { area, field } = await mountComposer(t, 'eased-composition');
   for (const [text, init] of [

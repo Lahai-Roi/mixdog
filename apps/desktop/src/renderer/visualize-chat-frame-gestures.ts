@@ -1,4 +1,12 @@
-import { boundaryGestureReached, wheelIsVerticalScroll } from './transcript-follow-rules';
+import {
+  boundaryGestureReached,
+  GESTURE_WINDOW_MS,
+  gestureScroller,
+  hadRoomBelow,
+  handOnFromFrame,
+  noteScrolled,
+  wheelIsVerticalScroll,
+} from './transcript-follow-rules';
 
 const TOUCH_TYPES = ['touchstart', 'touchmove', 'touchend', 'touchcancel'] as const;
 const SCROLLS = /^(auto|scroll|overlay)$/;
@@ -34,19 +42,32 @@ export function forwardFrameGestures(frame: HTMLIFrameElement): () => void {
     }
     return !boundaryGestureReached(root, step);
   };
+  const frameRoot = (): Element => doc.scrollingElement ?? doc.documentElement;
+  const onScroll = ({ target }: Event): void => noteScrolled(isElement(target) ? target : frameRoot());
+  /** Whether a gesture beginning over `target` had something of the frame's own left to scroll down. */
+  const beginsInside = (target: EventTarget | null): boolean =>
+    gestureScroller(frameRoot(), target)?.spent === false || hadRoomBelow(frameRoot());
+  const wheelRun = { at: 0, inside: false };
   const onWheel = (event: WheelEvent): void => {
-    if (!wheelIsVerticalScroll(event) || takes(event.deltaY, event.target)) return;
-    frame.dispatchEvent(
+    if (!wheelIsVerticalScroll(event)) return;
+    const now = Date.now();
+    if (now - wheelRun.at >= GESTURE_WINDOW_MS) wheelRun.inside = beginsInside(event.target);
+    wheelRun.at = now;
+    if (takes(event.deltaY, event.target)) return;
+    handOnFromFrame(
+      frame,
       new view.WheelEvent('wheel', {
         bubbles: true,
         deltaX: event.deltaX,
         deltaY: event.deltaY,
         deltaMode: event.deltaMode,
-      })
+      }),
+      wheelRun.inside
     );
   };
   let lastY: number | null = null;
   let chaining = false;
+  let touchInside = false;
   let priorTouches: PlacedTouch[] = [];
   let priorTargetTouches: PlacedTouch[] = [];
   const copyTouches = (list: TouchList | undefined): PlacedTouch[] =>
@@ -74,12 +95,13 @@ export function forwardFrameGestures(frame: HTMLIFrameElement): () => void {
       targetTouches: { value: place(targetTouches) },
       changedTouches: { value: place(changedTouches) },
     });
-    frame.dispatchEvent(relayed);
+    handOnFromFrame(frame, relayed, touchInside);
   };
   const onTouch = (event: TouchEvent): void => {
     const y = event.touches[0]?.clientY;
     if (event.type === 'touchstart') {
       lastY = y ?? null;
+      if (event.touches.length === event.changedTouches.length) touchInside = beginsInside(event.target);
       if (chaining) {
         dispatchTouch(
           'touchstart',
@@ -125,19 +147,16 @@ export function forwardFrameGestures(frame: HTMLIFrameElement): () => void {
         copyTouches(event.targetTouches),
         copyTouches(event.changedTouches)
       );
-      if (!event.touches.length) {
-        chaining = false;
-        priorTouches = [];
-        priorTargetTouches = [];
-      }
-    } else if (!event.touches.length) {
-      priorTouches = [];
-      priorTargetTouches = [];
+      if (!event.touches.length) chaining = false;
     }
+    priorTouches = copyTouches(event.touches);
+    priorTargetTouches = copyTouches(event.targetTouches);
   };
+  doc.addEventListener('scroll', onScroll, { capture: true, passive: true });
   doc.addEventListener('wheel', onWheel, { passive: true });
   for (const type of TOUCH_TYPES) doc.addEventListener(type, onTouch, { passive: true });
   return () => {
+    doc.removeEventListener('scroll', onScroll, { capture: true });
     doc.removeEventListener('wheel', onWheel);
     for (const type of TOUCH_TYPES) doc.removeEventListener(type, onTouch);
   };

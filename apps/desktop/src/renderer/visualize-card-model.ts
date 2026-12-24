@@ -329,13 +329,23 @@ function readRecent<V>(map: Map<string, V>, key: string): V | undefined {
   return value;
 }
 
+function dropOldest<V>(map: Map<string, V>, limit: number): void {
+  while (map.size > limit) map.delete(map.keys().next().value as string);
+}
+
+/** Has every card on screen ask again, which makes its records the most recently used. */
+function tellCards(): void {
+  for (const listener of newestListeners) listener();
+}
+
+/** Whether `calls` changed the records; the cards were told then, before the oldest records went. */
 function recordNewestTabCalls(
   registry: Map<string, Map<string, { id: string; at: number }>>,
   key: string,
   calls: readonly VisualizeCardCall[],
   limit?: number,
   tabLimit?: number
-): void {
+): boolean {
   let tabs = readRecent(registry, key);
   let changed = false;
   for (const call of calls) {
@@ -343,16 +353,18 @@ function recordNewestTabCalls(
     if (!tabs) {
       tabs = new Map();
       registry.set(key, tabs);
-      while (limit !== undefined && registry.size > limit) registry.delete(registry.keys().next().value as string);
     }
     const known = tabs.get(call.tabId);
     if (known && (known.id === call.id || known.at > call.at)) continue;
     tabs.delete(call.tabId);
     tabs.set(call.tabId, { id: call.id, at: call.at });
-    while (tabLimit !== undefined && tabs.size > tabLimit) tabs.delete(tabs.keys().next().value as string);
     changed = true;
   }
-  if (changed) for (const listener of newestListeners) listener();
+  if (!changed) return false;
+  tellCards();
+  if (limit !== undefined) dropOldest(registry, limit);
+  if (tabs && tabLimit !== undefined) dropOldest(tabs, tabLimit);
+  return true;
 }
 
 /** Conversations whose cards are remembered: more than a day's work goes through, a few KB each. The least recently
@@ -369,7 +381,9 @@ export const CARD_VERSIONS_LIMIT = 500;
 export function noteVisualizeCards(sessionId: string, calls: readonly VisualizeCardCall[]): void {
   // Telling of it has every card on screen ask again, so what is shown is the most recently used by the time any goes.
   lastCardSession = sessionId;
-  recordNewestTabCalls(newestCards, sessionId, calls, undefined, NEWEST_CARDS_TABS_LIMIT);
+  const told = recordNewestTabCalls(newestCards, sessionId, calls, undefined, NEWEST_CARDS_TABS_LIMIT);
+  // A known card drawn again may record its version, for which the oldest goes.
+  if (!told && cardVersions.size >= CARD_VERSIONS_LIMIT) tellCards();
   while (newestCards.size > CARD_SESSIONS_LIMIT) {
     releaseVisualizeSessionCards(newestCards.keys().next().value as string);
   }
@@ -380,7 +394,8 @@ export function visualizeCardNewest(sessionId: string, call: Pick<VisualizeCardC
   if (!call.tabId) return true;
   const cards = sessionId === lastCardSession ? newestCards.get(sessionId) : readRecent(newestCards, sessionId);
   lastCardSession = sessionId;
-  const known = cards?.get(call.tabId);
+  const known = cards && readRecent(cards, call.tabId);
+  readRecent(cardVersions, cardVersionKey(sessionId, call.id));
   return !known || known.id === call.id;
 }
 
@@ -399,10 +414,13 @@ export function noteVisualizeTurnCards(sessionId: string, turnKey: string, calls
 
 /** Whether a later open of the same turn took over `call`'s tab (its card
  *  then shows under that later open only). Preview tiles are never collapsed
- *  when live panel state happens to group files in one split tab. */
+ *  when live panel state happens to group files in one split tab. A card asks
+ *  this of every call it has, drawn as a tile or not, so all their records stay. */
 export function visualizeCardSupersededInTurn(sessionId: string, turnKey: string, call: VisualizeCardCall): boolean {
+  visualizeCardNewest(sessionId, call);
   if (call.preview) return false;
-  const known = turnKey && call.tabId ? turnCards.get(turnCardsKey(sessionId, turnKey))?.get(call.tabId) : undefined;
+  const known =
+    turnKey && call.tabId ? readRecent(turnCards, turnCardsKey(sessionId, turnKey))?.get(call.tabId) : undefined;
   return Boolean(known && known.id !== call.id && known.at >= call.at);
 }
 
@@ -593,6 +611,7 @@ export function visualizeCardVersion(tab: VisualizeTabView | null): number {
 // turn's end records it, so once a later turn opens the tab again the earlier
 // card keeps naming its own version.
 const cardVersions = new Map<string, number>();
+const cardVersionKey = (sessionId: string, callId: string) => `${sessionId}\0${callId}`;
 
 /** Whether the host recorded, at the end of `call`'s own turn, that its tab
  *  had nothing left to show (closed, or its file gone): the state's
@@ -610,13 +629,6 @@ export function resetVisualizeCardMemory(): void {
   newestCards.clear();
   tabTitles.clear();
   turnCards.clear();
-}
-
-/** Forgets the card records of every session `kept` does not name. */
-export function trimVisualizeCardMemory(kept: (sessionId: string) => boolean): void {
-  const sessions = new Set([...newestCards.keys(), ...tabTitles.keys()]);
-  for (const key of [...cardVersions.keys(), ...turnCards.keys()]) sessions.add(key.slice(0, key.indexOf('\0')));
-  for (const sessionId of sessions) if (!kept(sessionId)) releaseVisualizeSessionCards(sessionId);
 }
 
 export function visualizeCardMemoryStats(): { sessions: number; versions: number; titles: number; turns: number } {
@@ -646,10 +658,10 @@ export function visualizeCardOwnVersion(
 ): number {
   if (newest) {
     const recordedNewest = newestCards.get(sessionId)?.get(call.tabId)?.id === call.id;
-    const versionKey = `${sessionId}\0${call.id}`;
+    const versionKey = cardVersionKey(sessionId, call.id);
     if (recordedNewest && live && !cardVersions.has(versionKey)) {
       cardVersions.set(versionKey, live);
-      while (cardVersions.size > CARD_VERSIONS_LIMIT) cardVersions.delete(cardVersions.keys().next().value as string);
+      dropOldest(cardVersions, CARD_VERSIONS_LIMIT);
     }
     // An open tab showing unkept live files has version 0: never fall back to a
     // remembered kept version (only a closed tab keeps the version it showed).
@@ -657,7 +669,8 @@ export function visualizeCardOwnVersion(
     return live || (readRecent(cardVersions, versionKey) ?? call.version ?? 0);
   }
   return (
-    versionProducedAt(tab?.versions, call.at) || (readRecent(cardVersions, `${sessionId}\0${call.id}`) ?? call.version ?? 0)
+    versionProducedAt(tab?.versions, call.at) ||
+    (readRecent(cardVersions, cardVersionKey(sessionId, call.id)) ?? call.version ?? 0)
   );
 }
 // Tab titles as the agent gave them at open ("v1" → "요금제 배치 시안"), per
@@ -702,7 +715,8 @@ export function rememberVisualizeTabTitles(sessionId: string, items: readonly Tr
 /** The remembered title of the tab a visualize call acts on; '' when unknown. */
 export function visualizeCallTabTitle(sessionId: string, item: TranscriptItem): string {
   const tab = callArgs(item).input.tab;
-  return typeof tab === 'string' ? (readRecent(tabTitles, sessionId)?.get(tab.trim()) ?? '') : '';
+  const titles = typeof tab === 'string' ? readRecent(tabTitles, sessionId) : undefined;
+  return titles ? (readRecent(titles, String(tab).trim()) ?? '') : '';
 }
 
 /** What an inline content is called on the tool row when it has no title. */

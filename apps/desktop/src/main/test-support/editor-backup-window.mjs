@@ -19,8 +19,10 @@ export function backupWindow(name = 'window', events = []) {
       reached();
     },
   });
-  const leave = joinEditorBackupFlush({ isDestroyed: () => false, webContents: contents });
+  const window = { isDestroyed: () => false, webContents: contents };
+  const leave = joinEditorBackupFlush(window);
   return {
+    window,
     contents,
     asked,
     leave,

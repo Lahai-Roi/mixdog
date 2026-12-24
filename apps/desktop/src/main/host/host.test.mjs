@@ -1064,3 +1064,30 @@ test('the computer pill source keeps every open session, oldest first', () => {
     ]
   );
 });
+
+test('a display change is reported once after every claim, and not while the core is away', async () => {
+  const { screen } = await import('electron');
+  const events = new EventEmitter();
+  screen.on = events.on.bind(events);
+  screen.removeListener = events.removeListener.bind(events);
+  try {
+    const { wire, host } = build();
+    const told = () => wire.sent.notifications.filter(([method]) => method === 'host/screen/displaysChanged').length;
+    for (let round = 1; round <= 3; round += 1) {
+      await host.claim();
+      for (let turn = 0; turn < 5; turn += 1) await flush();
+      events.emit('display-metrics-changed');
+      assert.equal(told(), round);
+      wire.close();
+      events.emit('display-metrics-changed');
+      assert.equal(told(), round);
+    }
+    await host.claim();
+    wire.close();
+    for (let turn = 0; turn < 5; turn += 1) await flush();
+    assert.equal(events.listenerCount('display-metrics-changed'), 0, 'the core left before the reports began');
+  } finally {
+    delete screen.on;
+    delete screen.removeListener;
+  }
+});

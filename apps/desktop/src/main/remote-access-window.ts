@@ -54,21 +54,17 @@ export async function remoteAccessInfoFromDescriptor(descriptor: unknown): Promi
   }
 }
 
-export async function showRemoteAccessWindow(
-  info: DesktopRemoteAccessInfo,
-  parent?: BrowserWindow | null
-): Promise<void> {
-  const { BrowserWindow: ElectronBrowserWindow } = await import('electron');
+export function remoteAccessWindowHtml(info: DesktopRemoteAccessInfo): string {
   const browserQr = info.relayBrowserQrSvg || info.relayAppQrSvg;
   const paired = Boolean(browserQr);
   const body = paired
     ? `<div class="grid single">
-  <div class="card"><b>Scan with your phone camera to install the Mixdog app</b>${browserQr}<small>Then open the app, tap Connect with a code, and enter the 6-digit code shown in Settings → Connection.<br/>Every new device asks this PC for approval.</small></div>
+  <div class="card"><b>Scan with your phone camera to open this PC in the browser</b>${browserQr}<small>Or, in the Mixdog app, tap Connect with a code and enter the 6-digit code shown in Settings → Connection.<br/>Every new device asks this PC for approval.</small></div>
 </div>`
     : `<div class="grid single">
   <div class="card"><b>Connecting…</b><small>Establishing the secure relay link. Close this window and press Ctrl+Shift+R again in a moment. If this persists, check this PC's internet connection.</small></div>
 </div>`;
-  const html = `<!doctype html><meta charset="utf-8"><title>Remote access</title>
+  return `<!doctype html><meta charset="utf-8"><title>Remote access</title>
 <style>
   body { margin: 0; padding: 28px; background: #111114; color: #e9e9e9;
     font: 400 14px/21px system-ui, sans-serif; user-select: text; }
@@ -86,6 +82,13 @@ export async function showRemoteAccessWindow(
 <h1>Connect a device</h1>
 <p>Works on any network. Approve the connection request that appears here.</p>
 ${body}`;
+}
+
+export async function showRemoteAccessWindow(
+  info: DesktopRemoteAccessInfo,
+  parent?: BrowserWindow | null
+): Promise<void> {
+  const { BrowserWindow: ElectronBrowserWindow } = await import('electron');
   const window = new ElectronBrowserWindow({
     width: 560,
     height: 560,
@@ -100,5 +103,5 @@ ${body}`;
     webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false },
   });
   window.setMenuBarVisibility(false);
-  await window.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
+  await window.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(remoteAccessWindowHtml(info))}`);
 }

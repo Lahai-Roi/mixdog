@@ -3,6 +3,7 @@
 import type { WorkspaceSelection } from './nav-types';
 import { createPaneLeaf, normalizePaneLayoutSessions, paneLeaves, type PaneLeaf, type PaneNode } from './pane-layout';
 import { parsePaneLayout } from './pane-layout-parse';
+import { newDraftSelection } from './text-format';
 
 export const PANE_LAYOUT_KEY = 'mixdog.desktop.pane-layout.v1';
 
@@ -13,8 +14,9 @@ export interface PaneWorkspaceState {
 
 type StorageLike = Pick<Storage, 'getItem'>;
 
+/** A draft of its own: a shared key would send this pane's prompt into another draft's task. */
 export function createNewTaskPaneLeaf(id?: string): PaneLeaf {
-  return createPaneLeaf({ kind: 'new' }, id);
+  return createPaneLeaf(newDraftSelection(), id);
 }
 
 function fillEmptyPaneLeaves(layout: PaneNode): PaneNode {
@@ -61,6 +63,7 @@ export function initialPaneWorkspaceState(
   initialSelection: WorkspaceSelection | null
 ): PaneWorkspaceState {
   if (stored) return stored;
-  const leaf = initialSelection ? createPaneLeaf(initialSelection) : createNewTaskPaneLeaf();
+  // The draft the startup selection names (app-frame-navigation-state.ts).
+  const leaf = createPaneLeaf(initialSelection ?? { kind: 'new' });
   return { layout: leaf, focusedLeafId: leaf.id };
 }

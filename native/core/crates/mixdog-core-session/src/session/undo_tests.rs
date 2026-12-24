@@ -1836,6 +1836,33 @@ async fn undo_cut_drops_post_cut_queued_followups_and_scheduled_compaction() {
     assert!(env.rig.compaction.calls.lock().unwrap().is_empty(), "cleared afterTurn compaction must not fire on later turn");
 }
 
+/// A manual compaction still writing its summary ends with the undo: the request stops, and the undo does not wait for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undo_ends_a_running_manual_compaction() {
+    let env = UndoTestEnv::new();
+    let handle = env.start_thread().await;
+    env.run_turn(&handle, "t1", "sub-1").await;
+    env.run_turn(&handle, "t2", "sub-2").await;
+    let hold = Arc::new(tokio::sync::Notify::new());
+    *env.rig.compaction.hold.lock().unwrap() = Some(hold.clone());
+    let compacting = {
+        let handle = handle.clone();
+        tokio::spawn(async move {
+            let params = json!({ "threadId": handle.id, "opId": "op-compact" });
+            handle.request(request("thread/compact/start", params, "op-compact")).await
+        })
+    };
+    wait_until(|| !env.rig.compaction.cancels.lock().unwrap().is_empty()).await;
+    let preview = env.preview(&handle, "sub-2").await;
+    let resp = env.execute(&handle, &preview.position, &preview.preview_token, UndoMode::ConversationOnly, "op-undo-compact").await.expect("undo commits");
+    assert_eq!(resp.outcome, UndoOutcome::Committed);
+    assert!(env.rig.compaction.cancels.lock().unwrap()[0].is_aborted(), "its summary request stops");
+    hold.notify_one();
+    awaiting(|| "the compaction's answer".to_owned(), compacting).await.expect("joined").expect("answered");
+    wait_until(|| !handle.cell.compacting.load(Ordering::SeqCst)).await;
+    assert_eq!(rows(&handle), vec![("user", "t1".into()), ("assistant", "re: t1".into())]);
+}
+
 // ── 14. Item 8: Tokenless opId-only retry + replay after cleared receipt ──
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6585,4 +6612,27 @@ async fn restart_cleanup_of_older_undo_does_not_overwrite_newer_undo_marker() {
     let persisted = reopened2.cell.view.load_full().state.pending_undo.clone().expect("op-f4-b persists across restart");
     assert_eq!(persisted.op_id.as_str(), "op-f4-b");
     assert!(!super::undo::is_blocking(&persisted));
+}
+
+/// A compaction scheduled while an undo holds the thread waits for it, and runs once that undo is abandoned without its cut.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_compaction_owed_under_an_undo_runs_once_the_undo_is_abandoned() {
+    let env = UndoTestEnv::new();
+    let handle = env.start_thread().await;
+    env.run_turn(&handle, "t1", "sub-1").await;
+    let sub2 = env.run_turn(&handle, "t2", "sub-2").await;
+    let preview = env.preview(&handle, &sub2).await;
+    arm_undo_crash(handle.id.as_str(), "op-owed", UndoCrashPoint::AfterStoppingPersisted);
+    let cut = env.execute(&handle, &preview.position, &preview.preview_token, UndoMode::ConversationOnly, "op-owed").await;
+    cut.expect_err("injected crash after Stopping persisted");
+    clear_undo_crash(handle.id.as_str(), "op-owed");
+    assert!(super::undo::is_blocking(&handle.cell.view.load_full().state.pending_undo.clone().expect("pending undo")));
+
+    env.directory.schedule_compact_after_turn(&handle.id).expect("scheduled");
+    crate::session::tests::caught_up(&handle).await;
+    let compacts = || env.rig.compaction.calls.lock().unwrap().iter().filter(|call| call.starts_with("compact ")).cloned().collect::<Vec<_>>();
+    assert!(compacts().is_empty(), "none runs under the undo");
+    let abandoned = env.abandon(&handle, "op-owed").await.expect("abandoned");
+    assert!(matches!(abandoned.outcome, UndoOutcome::Abandoned { .. }));
+    crate::eventually_on!(&[&env.rig.compaction.called, &handle.cell.stepped], || (compacts() == ["compact manual false"]).then_some(())).await;
 }

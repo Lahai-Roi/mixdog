@@ -228,7 +228,7 @@ final class MixdogAppUpdater {
   private void startDownload(boolean automatic) throws JSONException {
     File dir = updatesDir();
     if (dir == null) {
-      fail("storage");
+      failStorage(available);
       return;
     }
     dropDownload();
@@ -241,7 +241,7 @@ final class MixdogAppUpdater {
               .setDestinationInExternalFilesDir(context, null, UPDATES_DIR + "/" + fileName(available.version));
       downloadId = downloads().enqueue(request);
     } catch (RuntimeException e) {
-      fail("storage");
+      failStorage(available);
       return;
     }
     target = available;
@@ -260,9 +260,14 @@ final class MixdogAppUpdater {
     schedulePoll();
   }
 
-  /** Never auto-download this version again (explicit cancel, or its auto-download failed verification). */
+  /** Never auto-download this version again (cancelled, deleted, out of storage, or failed verification); a tap still can. */
   private void blockAuto(String version) {
     prefs().edit().putString(AUTO_BLOCKED, version).apply();
+  }
+
+  private void failStorage(Release release) {
+    blockAuto(release.version);
+    fail("storage");
   }
 
   synchronized JSONObject cancel() throws JSONException {
@@ -701,19 +706,22 @@ final class MixdogAppUpdater {
       if (closed || generation != pollGeneration || !"downloading".equals(status)) return;
       if (downloadStatus == -1) {
         // Removed outside the app (system Downloads UI).
+        blockAuto(target.version);
         dropDownload();
         status = available != null ? "available" : "idle";
         changed();
         return;
       }
       if (downloadStatus == DownloadManager.STATUS_FAILED) {
+        Release failed = target;
         dropDownload();
-        fail(
-            reason == DownloadManager.ERROR_INSUFFICIENT_SPACE
-                    || reason == DownloadManager.ERROR_DEVICE_NOT_FOUND
-                    || reason == DownloadManager.ERROR_FILE_ERROR
-                ? "storage"
-                : "network");
+        if (reason == DownloadManager.ERROR_INSUFFICIENT_SPACE
+            || reason == DownloadManager.ERROR_DEVICE_NOT_FOUND
+            || reason == DownloadManager.ERROR_FILE_ERROR) {
+          failStorage(failed);
+        } else {
+          fail("network");
+        }
         return;
       }
       if (all > 0) total = all;
@@ -746,7 +754,7 @@ final class MixdogAppUpdater {
         status = "ready";
         error = null;
       } else {
-        if (auto) blockAuto(release.version);
+        if (release != null) blockAuto(release.version);
         dropDownload();
         status = "failed";
         error = "verify";
@@ -766,7 +774,7 @@ final class MixdogAppUpdater {
     synchronized (this) {
       if (closed || !"installing".equals(status)) return;
       if (!ok) {
-        if (auto && release != null) blockAuto(release.version);
+        if (release != null) blockAuto(release.version);
         dropDownload();
         status = "failed";
         error = "verify";

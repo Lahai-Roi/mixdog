@@ -10,7 +10,7 @@ installTestDom(null, {
   jsdom: {
     url: 'https://mixdog.test/',
   },
-  expose: ['navigator'],
+  expose: ['navigator', 'Element', 'HTMLElement', 'MutationObserver'],
 });
 
 const { useAppSubmitRouting } = await import('./use-app-submit-routing.ts');
@@ -392,4 +392,94 @@ test('a named draft closed while the large-repository question is open still sta
     ['Release plan', {}],
     ['Release plan', { confirmLarge: true }],
   ]);
+});
+
+test('two New tasks closed while their prompts were on the way each keep a way back when both fail alike', async (t) => {
+  const { DesktopToastRegion } = await import('./desktop-toasts.tsx');
+  const { rejectComposerSubmissionRecovery, resolveComposerSubmissionRecovery, retainComposerSubmissionRecovery } =
+    await import('./composer-draft.ts');
+  const activated = [];
+  const mounted = mountRouting({}, NO_PICK, {
+    activateSelection: (selection, _title, replaceKey) => activated.push([selection, replaceKey]),
+  });
+  const host = document.createElement('main');
+  document.body.append(host);
+  const root = createRoot(host);
+  t.after(async () => {
+    for (const id of ['1', '2', '3']) resolveComposerSubmissionRecovery(`closed-${id}`);
+    await act(async () => root.unmount());
+    host.remove();
+    await mounted.cleanup();
+  });
+  await mounted.render();
+  await act(async () =>
+    root.render(React.createElement(DesktopToastRegion, { toasts: [], bridgeError: '', onDismissBridgeError() {} }))
+  );
+  const refuse = (id, draft) =>
+    act(async () => {
+      const prompt = { id: `closed-${id}`, scope: 'pane', identity: `draft:${draft}`, text: 'go', attachments: [] };
+      retainComposerSubmissionRecovery(prompt);
+      rejectComposerSubmissionRecovery(prompt.id);
+    });
+  const open = () => [...document.querySelectorAll('.mx-toast button')].filter((node) => node.textContent === 'Open');
+  await refuse('1', 'd1');
+  assert.equal(open().length, 0, 'an open tab needs no toast');
+  await refuse('2', 'd2');
+  await refuse('3', 'd3');
+  assert.equal(open().length, 2);
+  await act(async () => open()[0].click());
+  await act(async () => open()[0].click());
+  assert.deepEqual(activated, [
+    [{ kind: 'new', draftId: 'd2' }, undefined],
+    [{ kind: 'new', draftId: 'd3' }, undefined],
+  ]);
+});
+
+test('single tab: a New task being sent, or holding a prompt that came back, keeps its tab until it lands', async (t) => {
+  const { rejectComposerSubmissionRecovery, resolveComposerSubmissionRecovery, retainComposerSubmissionRecovery } =
+    await import('./composer-draft.ts');
+  const { singleTabReplaceKey } = await import('./pane-workspace-state.ts');
+  const { openTabInPaneLeaf } = await import('./pane-layout.ts');
+  const { setSessionTabMode } = await import('./session-tab-mode.ts');
+  setSessionTabMode('single');
+  t.after(() => setSessionTabMode('multiple'));
+  const other = { kind: 'session', id: 'other' };
+  const leaf = { type: 'leaf', id: 'leaf-1', tabs: [DRAFT], activeKey: 'new:d1' };
+  const replaced = () => singleTabReplaceKey([leaf], 'leaf-1', other);
+  assert.equal(replaced(), 'new:d1');
+  const prompt = { id: 'single-send', scope: 'pane', identity: 'draft:d1', text: 'go', attachments: [] };
+  retainComposerSubmissionRecovery(prompt);
+  assert.equal(replaced(), '');
+  rejectComposerSubmissionRecovery('single-send');
+  assert.equal(replaced(), '');
+  resolveComposerSubmissionRecovery('single-send');
+  assert.equal(replaced(), 'new:d1');
+
+  const landing = async (tabs, activeKey) => {
+    let layout = { type: 'leaf', id: 'leaf-1', tabs, activeKey };
+    const mounted = mountRouting(
+      {
+        async submitNewTask() {
+          mounted.refs.selectionRef.current = other;
+          mounted.refs.paneLeavesRef.current = [layout];
+          return { accepted: true, sessionId: 's1', snapshot: { sessionId: 's1' } };
+        },
+      },
+      NO_PICK,
+      {
+        promoteSelectionInLeaf: (leafId, selection, replaceKey) => {
+          layout = openTabInPaneLeaf(layout, leafId, selection, replaceKey);
+        },
+      }
+    );
+    await mounted.render();
+    await mounted.submitDraft('go');
+    await mounted.cleanup();
+    return [layout.tabs.map((tab) => tab.id), layout.activeKey];
+  };
+  const studio = { kind: 'studio', id: 'studio-1' };
+  assert.deepEqual(await landing([DRAFT, other], 'session:other'), [['other'], 'session:other']);
+  assert.deepEqual(await landing([DRAFT, studio], 'studio:studio-1'), [['s1', 'studio-1'], 'studio:studio-1']);
+  setSessionTabMode('multiple');
+  assert.deepEqual(await landing([DRAFT, other], 'session:other'), [['s1', 'other'], 'session:other']);
 });

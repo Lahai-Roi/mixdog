@@ -195,7 +195,8 @@ async fn held_sealed_answer() -> (Rig, mixdog_core_api::ids::ThreadId) {
         let failing = failing.clone();
         Box::pin(async move {
             run.port.input_durable().await.unwrap();
-            let body = json!({ "role": "assistant", "content": "final answer 482913" });
+            let meta = json!({ "transcript": { "completion": { "status": "done" } } });
+            let body = json!({ "role": "assistant", "content": "final answer 482913", "meta": meta });
             run.port.draft(json!({ "text": "final answer 482913", "sealed": body })).await.unwrap();
             *failing.lock().unwrap() = Some("EIO: held answer".into());
             let item = ItemCommit { iid: ItemId::from("reply"), role: Some("assistant".into()), model: true, visible: true, body, prompt: None };
@@ -265,6 +266,80 @@ async fn a_failed_recovery_read_preserves_the_seal_and_refuses_work_until_a_heal
     assert_eq!(rig.store.draft_files(&id), checkpoint);
     assert_eq!(rig.store.records(&id).iter().filter(|(_, record)| matches!(record, Record::Run(_))).count(), 1);
     assert_sealed_recovery(&rig, &id, &directory).await;
+    assert_sealed_recovery(&rig, &id, &SessionDirectory::new(deps)).await;
+}
+
+/// A context no later open can read either keeps neither the finished answer nor the conversation closed.
+#[tokio::test(start_paused = true)]
+async fn a_damaged_context_opens_with_the_sealed_answer_stored() {
+    let (rig, id) = held_sealed_answer().await;
+    let mut deps = rig.deps_parts(rig.store.clone());
+    deps.runs = Arc::new(SealRecovery);
+    rig.store.damaged.lock().unwrap().insert(id.as_str().to_owned());
+    assert_sealed_recovery(&rig, &id, &SessionDirectory::new(Arc::new(deps))).await;
+}
+
+/// The answer is a row of the log and its run's end is not when the process dies, the context is damaged and the draft still seals
+/// the answer: the next open ends the run with the row it has. The row is the run's own, or the one a recovery that died before
+/// its end was stored had written.
+#[tokio::test(start_paused = true)]
+async fn an_answer_the_log_holds_is_not_stored_again_over_a_damaged_context() {
+    for recovered in [true, false] {
+        let (first, id) = held_sealed_answer().await;
+        let draft = first.store.draft_files(&id);
+        let mut deps = first.deps_parts(first.store.clone());
+        deps.runs = Arc::new(SealRecovery);
+        first.store.damaged.lock().unwrap().insert(id.as_str().to_owned());
+        assert_sealed_recovery(&first, &id, &SessionDirectory::new(Arc::new(deps))).await;
+
+        let cut = Rig::new();
+        for (_, mut record) in first.store.records(&id) {
+            let answer = matches!(&record, Record::Item(item) if item.role.as_ref().is_some_and(|role| role.as_str() == "assistant"));
+            if let Record::Item(item) = &mut record
+                && answer
+                && !recovered
+            {
+                item.iid = serde_json::from_value(json!("reply")).expect("an item id");
+            }
+            cut.store.append_record(&id, record);
+            if answer {
+                break;
+            }
+        }
+        for (rid, bodies) in draft {
+            cut.store.drafts.lock().unwrap().insert((id.as_str().to_owned(), rid), bodies);
+        }
+        cut.store.damaged.lock().unwrap().insert(id.as_str().to_owned());
+        let mut deps = cut.deps_parts(cut.store.clone());
+        deps.runs = Arc::new(SealRecovery);
+        assert_sealed_recovery(&cut, &id, &SessionDirectory::new(Arc::new(deps))).await;
+    }
+}
+
+/// A log that takes no write until it is repaired is opened to be read; its run stays open with the sealed draft, also when the
+/// log takes writes again while it is open, and the first open after the repair stores it.
+#[tokio::test(start_paused = true)]
+async fn a_log_that_takes_no_write_opens_and_keeps_the_sealed_draft() {
+    let (rig, id) = held_sealed_answer().await;
+    let mut deps = rig.deps_parts(rig.store.clone());
+    deps.runs = Arc::new(SealRecovery);
+    let deps = Arc::new(deps);
+    let checkpoint = rig.store.draft_files(&id);
+    *rig.store.failing.lock().unwrap() = Some(super::seams::BarrierError::STORE_DAMAGED.into());
+    let directory = SessionDirectory::new(deps.clone());
+    let handle = directory.open_handle(&id, &mixdog_core_api::call::CallContext::internal("test")).await.expect("opened to be read");
+    crate::eventually_on!(&[&handle.cell.stepped], || (handle.recovered() && idle(&handle)).then_some(())).await;
+    assert_eq!(texts(&rig, &id), ["question"]);
+    *rig.store.failing.lock().unwrap() = None;
+    let patch = mixdog_core_api::call::CoreRequest {
+        method: mixdog_core_api::ids::Method("thread/header/patch"),
+        params: json!({ "threadId": id, "set": { "favorite": true } }),
+        op: None,
+        ctx: mixdog_core_api::call::CallContext::internal("test"),
+    };
+    handle.request(patch).await.expect("the repaired log takes it");
+    crate::eventually_on!(&[&handle.cell.stepped], || super::tests::settled_idle(&handle).then_some(())).await;
+    assert_eq!(rig.store.draft_files(&id), checkpoint);
     assert_sealed_recovery(&rig, &id, &SessionDirectory::new(deps)).await;
 }
 
@@ -570,7 +645,7 @@ async fn a_manual_compaction_read_before_a_history_reset_cannot_restore_the_remo
 }
 
 /// A manual compaction whose save fails is answered with the failure (`commitCompaction` throws) and none of its records is
-/// written later: the next write holds no replacement and no count.
+/// written later: the next write holds no replacement and no count. The one the session tool asked for is still owed.
 #[tokio::test(start_paused = true)]
 async fn a_manual_compaction_whose_save_fails_is_refused_and_never_written() {
     use super::run::Compaction;
@@ -590,9 +665,11 @@ async fn a_manual_compaction_whose_save_fails_is_refused_and_never_written() {
     let mut set = serde_json::Map::new();
     set.insert("compaction".into(), json!({ "compactCount": 1, "lastStage": "manual" }));
     let header: super::turn_ops::CompactionHeader = Box::new(move |_, _| HeaderChange { set, unset: Vec::new(), patch: Default::default() });
+    directory.schedule_compact_after_turn(&handle.id).expect("scheduled");
     *rig.store.failing.lock().unwrap() = Some("EIO: injected".into());
     let refused = directory.commit_compaction(&handle.id, snapshot, compaction, Some(header)).await;
     assert!(refused.is_err(), "{refused:?}");
+    assert!(handle.cell.pending_compact.load(std::sync::atomic::Ordering::SeqCst));
     *rig.store.failing.lock().unwrap() = None;
     handle.request(internal_title(&handle, "next")).await.expect("the next write lands");
     let records = rig.store.records(&handle.id);
@@ -1272,4 +1349,256 @@ async fn a_failed_draft_write_does_not_end_the_live_turn_through_the_drafts_queu
     crate::eventually_on!(&[&handle.cell.stepped], || (idle(&handle) && !handle.turn_busy()).then_some(())).await;
     assert_eq!(*answers.lock().unwrap(), ["Ok(()) Ok(())"]);
     directory.shutdown().await;
+}
+
+/// The one draft file of `id` as a recovery reads it: up to the first line that is no body.
+fn readable_draft(rig: &Rig, id: &mixdog_core_api::ids::ThreadId) -> super::turn_draft::RunDraft {
+    let files = rig.store.draft_files(id);
+    assert_eq!(files.len(), 1, "one run, one draft file: {files:?}");
+    let whole: Vec<serde_json::Value> = files[0].1.iter().take_while(|body| body.is_object()).cloned().collect();
+    let mut draft = super::turn_draft::RunDraft::default();
+    draft.apply_file(&whole, |_| false, |_| false);
+    draft
+}
+
+/// A draft append fails part way with the turn's finished answer queued behind it: the answer is in the file a crash leaves,
+/// whether the run goes on or ended before the failure was known.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_torn_draft_append_leaves_the_answer_queued_behind_it_to_a_recovery() {
+    use mixdog_store::schema::record::RunPhase;
+    use std::sync::atomic::Ordering::SeqCst;
+    for ends in [false, true] {
+        let rig = Rig::new();
+        let handed = Arc::new(tokio::sync::Notify::new());
+        let signal = handed.clone();
+        let seal = json!({ "role": "assistant", "content": "one\ntwo\n" });
+        let sealed = seal.clone();
+        rig.set_script(Arc::new(move |run| {
+            let (signal, sealed) = (signal.clone(), sealed.clone());
+            Box::pin(async move {
+                run.port.input_durable().await.expect("input durable");
+                let body = json!({ "role": "tool", "toolCallId": "c1", "content": "read" });
+                let row = ItemCommit { iid: ItemId::from("a-result"), role: Some("tool".into()), model: true, visible: true, body, prompt: None };
+                run.port.queue_item(row).await.expect("queued");
+                run.port.queue_draft(json!({ "text": "one\n" })).await.expect("queued");
+                run.port.queue_draft(json!({ "text": "two\n", "sealed": sealed })).await.expect("queued");
+                // Producer messages are taken in order: once this answers, both drafts wait behind the row.
+                let request = super::run::DrainRequest { stage: super::run::DrainStage::PreSend, max_priority: super::run::Priority::Next };
+                assert!(run.port.take_steers(request).await.expect("answered").is_empty());
+                signal.notify_one();
+                if !ends {
+                    std::future::pending::<()>().await;
+                }
+                RunOutcome::Completed(Default::default())
+            })
+        }));
+        let directory = SessionDirectory::new(rig.deps());
+        let handle = start_thread(&directory).await;
+        // The row's save held, both drafts are handed on in the one step that stores it.
+        let (saving, save) = rig.store.hold_record(|record| matches!(record, Record::Item(item) if item.iid.as_str() == "a-result"));
+        rig.store.draft_tears_next.store(true, SeqCst);
+        turn(&handle, "work", "op-1").await;
+        crate::session::testing::awaiting(|| "the row's save".to_owned(), saving.notified()).await;
+        crate::session::testing::awaiting(|| "both drafts handed over".to_owned(), handed.notified()).await;
+        // The run's end is not stored: its draft is all a crash leaves of the answer.
+        let (_ending, end) = rig.store.hold_record(|record| matches!(record, Record::Run(run) if run.phase == RunPhase::Completed));
+        if ends {
+            crate::eventually_on!(&[&handle.cell.stepped], || handle.cell.run.load_full().is_none().then_some(())).await;
+        }
+        save.send(()).expect("the save waits");
+        crate::eventually_on!(&[&rig.store.committed, &handle.cell.stepped], || {
+            rig.store.draft_files(&handle.id).iter().any(|(_, bodies)| bodies.iter().any(|body| body["sealed"].is_object())).then_some(())
+        })
+        .await;
+        assert!(!rig.store.draft_tears_next.load(SeqCst), "the first draft was torn");
+        let draft = readable_draft(&rig, &handle.id);
+        assert_eq!((draft.text.as_str(), draft.sealed), ("one\ntwo\n", Some(seal)), "ends: {ends}");
+        end.send(()).expect("the end's gate stands");
+    }
+}
+
+/// The whole write that repairs a torn draft fails too (the disk stays full): what the file held before is kept, a value
+/// marked since is still taken out of it, and the next step writes the draft whole.
+#[tokio::test(start_paused = true)]
+async fn a_repair_that_fails_too_keeps_what_the_draft_held_and_the_next_step_writes_it_whole() {
+    use std::sync::atomic::Ordering::SeqCst;
+    const CODE: &str = "482913";
+    for marked in [false, true] {
+        let rig = Rig::new();
+        let (arm, go) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+        let (store, armed, next) = (rig.store.clone(), arm.clone(), go.clone());
+        rig.set_script(Arc::new(move |run| {
+            let (store, armed, next) = (store.clone(), armed.clone(), next.clone());
+            Box::pin(async move {
+                run.port.input_durable().await.expect("input durable");
+                run.port.draft(json!({ "text": format!("the code is {CODE} \n") })).await.expect("drafted");
+                store.draft_tears_next.store(true, SeqCst);
+                *store.draft_fail_on_release.lock().unwrap() = Some(std::sync::mpsc::channel().1);
+                run.port.draft(json!({ "text": "two \n" })).await.expect("a draft is best effort");
+                let _ = run.port.applied_skills(Vec::new()).await;
+                armed.notify_one();
+                next.notified().await;
+                run.port.draft(json!({ "text": "three \n" })).await.expect("drafted");
+                armed.notify_one();
+                std::future::pending::<RunOutcome>().await
+            })
+        }));
+        let directory = SessionDirectory::new(rig.deps());
+        let handle = start_thread(&directory).await;
+        turn(&handle, "work", "op-1").await;
+        crate::session::testing::awaiting(|| "the repair failed".to_owned(), arm.notified()).await;
+        crate::eventually_on!(&[&handle.cell.stepped], || rig.store.draft_fail_on_release.lock().unwrap().is_none().then_some(())).await;
+        assert_eq!(readable_draft(&rig, &handle.id).text, format!("the code is {CODE} \n"), "what was written before the disk filled");
+        if marked {
+            let fill = json!({ "name": "browser", "arguments": { "action": "fill", "input": { "sensitive": true, "text": CODE } } });
+            assert!(rig.sensitive.remember(handle.id.as_str(), &[fill]));
+            let holds_code = || rig.store.draft_files(&handle.id).iter().any(|(_, bodies)| bodies.iter().any(|body| body.to_string().contains(CODE)));
+            crate::eventually_on!(&[&rig.store.committed, &handle.cell.stepped], || (!holds_code()).then_some(())).await;
+        }
+        go.notify_one();
+        crate::session::testing::awaiting(|| "the next step written".to_owned(), arm.notified()).await;
+        let text = readable_draft(&rig, &handle.id).text;
+        assert!(text.ends_with("two \nthree \n") && text.contains(CODE) != marked, "{text}");
+    }
+}
+
+/// Drafts `text` as an append that fails part way, whose repair fails as well: the disk is full.
+async fn draft_on_a_full_disk(run: &super::RunStart, store: &super::testing::MemStore, text: &str) {
+    store.draft_tears_next.store(true, std::sync::atomic::Ordering::SeqCst);
+    *store.draft_fail_on_release.lock().unwrap() = Some(std::sync::mpsc::channel().1);
+    run.port.draft(json!({ "text": text })).await.expect("a draft is best effort");
+}
+
+/// The disk stays full past a torn draft and its repair: a later step's whole write that fails leaves the draft that can still be
+/// read, for nothing in it was marked, and the first one the disk takes holds every step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disk_that_stays_full_leaves_the_last_readable_draft() {
+    let rig = Rig::new();
+    let (arm, (release, held)) = (Arc::new(tokio::sync::Notify::new()), std::sync::mpsc::channel());
+    let (store, armed, held) = (rig.store.clone(), arm.clone(), Arc::new(Mutex::new(Some(held))));
+    rig.set_script(Arc::new(move |run| {
+        let (store, armed, held) = (store.clone(), armed.clone(), held.clone());
+        Box::pin(async move {
+            run.port.input_durable().await.expect("input durable");
+            run.port.draft(json!({ "text": "one \n" })).await.expect("drafted");
+            draft_on_a_full_disk(&run, &store, "two \n").await;
+            *store.draft_fail_on_release.lock().unwrap() = Some(std::sync::mpsc::channel().1);
+            run.port.draft(json!({ "text": "three \n" })).await.expect("a draft is best effort");
+            // Draft writes run one at a time: while this one waits, all that the failures before it led to is done.
+            *store.draft_fail_on_release.lock().unwrap() = held.lock().unwrap().take();
+            let four = run.port.queue_draft(json!({ "text": "four \n" })).await.expect("queued");
+            armed.notify_one();
+            run.port.saved(four).await.expect("a draft is best effort");
+            run.port.draft(json!({ "text": "five \n" })).await.expect("drafted");
+            armed.notify_one();
+            std::future::pending::<RunOutcome>().await
+        })
+    }));
+    let directory = SessionDirectory::new(rig.deps());
+    let handle = start_thread(&directory).await;
+    turn(&handle, "work", "op-1").await;
+    crate::session::testing::awaiting(|| "the fourth step".to_owned(), arm.notified()).await;
+    crate::eventually_on!(&[&rig.store.committed], || rig.store.draft_fail_on_release.lock().unwrap().is_none().then_some(())).await;
+    assert_eq!(readable_draft(&rig, &handle.id).text, "one \n");
+    release.send(()).expect("the write waits");
+    crate::session::testing::awaiting(|| "the fifth step".to_owned(), arm.notified()).await;
+    assert_eq!(readable_draft(&rig, &handle.id).text, "one \ntwo \nthree \nfour \nfive \n");
+}
+
+/// Steps queued behind a torn append are told once the whole write that takes them over has run, not while it runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn steps_a_repair_takes_over_are_told_behind_its_write() {
+    let rig = Rig::new();
+    let (handed, check) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+    let (tell, told) = tokio::sync::oneshot::channel();
+    let (signal, checked, tell) = (handed.clone(), check.clone(), Arc::new(Mutex::new(Some(tell))));
+    rig.set_script(Arc::new(move |run| {
+        let (signal, checked, tell) = (signal.clone(), checked.clone(), tell.clone());
+        Box::pin(async move {
+            run.port.input_durable().await.expect("input durable");
+            let body = json!({ "role": "tool", "toolCallId": "c1", "content": "read" });
+            let row = ItemCommit { iid: ItemId::from("a-result"), role: Some("tool".into()), model: true, visible: true, body, prompt: None };
+            run.port.queue_item(row).await.expect("queued");
+            let mut steps = Vec::new();
+            for text in ["one\n", "two\n", "three\n"] {
+                steps.push(run.port.queue_draft(json!({ "text": text })).await.expect("queued"));
+            }
+            // Producer messages are taken in order: once this answers, the steps wait behind the row.
+            let request = super::run::DrainRequest { stage: super::run::DrainStage::PreSend, max_priority: super::run::Priority::Next };
+            assert!(run.port.take_steers(request).await.expect("answered").is_empty());
+            signal.notify_one();
+            checked.notified().await;
+            let mut saved: Vec<_> = steps.into_iter().map(|step| Box::pin(run.port.saved(step))).collect();
+            let mut early = 0;
+            for step in &mut saved {
+                early += usize::from(futures::poll!(step.as_mut()).is_ready());
+            }
+            let _ = tell.lock().unwrap().take().expect("one run").send(early);
+            if early == 0 {
+                for step in saved {
+                    step.await.expect("a draft is best effort");
+                }
+            }
+            RunOutcome::Completed(Default::default())
+        })
+    }));
+    let directory = SessionDirectory::new(rig.deps());
+    let handle = start_thread(&directory).await;
+    // The row's save held, the steps are handed on in the one step that stores it.
+    let (saving, save) = rig.store.hold_record(|record| matches!(record, Record::Item(item) if item.iid.as_str() == "a-result"));
+    let (release, held) = std::sync::mpsc::channel();
+    rig.store.draft_tears_next.store(true, std::sync::atomic::Ordering::SeqCst);
+    *rig.store.draft_fail_on_release.lock().unwrap() = Some(held);
+    turn(&handle, "work", "op-1").await;
+    crate::session::testing::awaiting(|| "the row's save".to_owned(), saving.notified()).await;
+    crate::session::testing::awaiting(|| "the steps handed over".to_owned(), handed.notified()).await;
+    save.send(()).expect("the save waits");
+    crate::eventually_on!(&[&rig.store.committed], || rig.store.draft_fail_on_release.lock().unwrap().is_none().then_some(())).await;
+    check.notify_one();
+    let early = crate::session::testing::awaiting(|| "the check".to_owned(), told).await.expect("checked");
+    assert_eq!(early, 0, "the write that covers them has not run");
+    release.send(()).expect("the write waits");
+    crate::eventually_on!(&[&handle.cell.stepped], || (idle(&handle) && !handle.turn_busy()).then_some(())).await;
+    directory.shutdown().await;
+}
+
+/// A message that ends behind a torn draft whose repair failed ends in the draft file too: committed, the row's own save decides
+/// whether its text is still owed; dropped by a new attempt, it is gone.
+#[tokio::test(start_paused = true)]
+async fn a_message_that_ends_behind_a_draft_left_torn_ends_in_its_file() {
+    for dropped in [false, true] {
+        let rig = Rig::new();
+        let arm = Arc::new(tokio::sync::Notify::new());
+        let (store, armed) = (rig.store.clone(), arm.clone());
+        rig.set_script(Arc::new(move |run| {
+            let (store, armed) = (store.clone(), armed.clone());
+            Box::pin(async move {
+                run.port.input_durable().await.expect("input durable");
+                run.port.draft(json!({ "text": "one \n" })).await.expect("drafted");
+                draft_on_a_full_disk(&run, &store, "two \n").await;
+                if dropped {
+                    let settled = run.port.queue_display_settled(vec![(ItemId::from("shown"), "one \ntwo \n".to_owned())], None).await.expect("queued");
+                    run.port.saved(settled).await.expect("settled");
+                } else {
+                    let body = json!({ "role": "assistant", "content": "one \ntwo \n" });
+                    let row = ItemCommit { iid: ItemId::from("reply"), role: Some("assistant".into()), model: true, visible: true, body, prompt: None };
+                    run.port.commit_item(row).await.expect("the row lands");
+                }
+                armed.notify_one();
+                std::future::pending::<RunOutcome>().await
+            })
+        }));
+        let directory = SessionDirectory::new(rig.deps());
+        let handle = start_thread(&directory).await;
+        turn(&handle, "work", "op-1").await;
+        crate::session::testing::awaiting(|| "the message to end".to_owned(), arm.notified()).await;
+        let left = |landed: bool| {
+            let files = rig.store.draft_files(&handle.id);
+            let whole: Vec<serde_json::Value> = files[0].1.iter().take_while(|body| body.is_object()).cloned().collect();
+            let mut draft = super::turn_draft::RunDraft::default();
+            draft.apply_file(&whole, |iid| landed && iid == "reply", |_| false);
+            draft.text
+        };
+        assert_eq!((left(true).as_str(), left(false).as_str()), ("", if dropped { "" } else { "one \ntwo \n" }), "dropped: {dropped}");
+    }
 }

@@ -13,6 +13,8 @@ const ENTRY = `
   import './bootstrap-styles.ts';
   import { CommandSurface } from './CommandSurface.tsx';
   import { installDecorativeMotionSync } from './decorative-motion-sync.ts';
+  import { openEgoRemote, closeEgoRemote } from './ego-remote-request.ts';
+  import { EgoRemoteHost } from './EgoRemoteHost.tsx';
   import { SET_DOCK_OPEN_EVENT } from './open-dock-tab-event.ts';
   import { PaneSideDock } from './pane-side-dock.tsx';
   import { openRemoteScreen, closeRemoteScreen } from './remote-screen-request.ts';
@@ -69,6 +71,8 @@ const ENTRY = `
   window.show = (layer) => {
     if (layer === 'screen') openRemoteScreen();
     else closeRemoteScreen();
+    if (layer === 'ego') openEgoRemote();
+    else closeEgoRemote();
     flushSync(() =>
       root.render(
         h('div', { className: 'app-shell' },
@@ -82,6 +86,7 @@ const ENTRY = `
             h(Dock, { open: layer === 'dock' })
           ),
           h(RemoteScreenHost),
+          h(EgoRemoteHost),
           h(SessionSearchHost, { key: layer === 'search' ? 'search' : 'none', sessions: [], onOpenSession: noop }),
           layers[layer]?.()
         )
@@ -166,6 +171,12 @@ async function bundle() {
             contents: 'export default class {}',
             loader: 'js',
           }));
+          // Its layer is under test, not the page view, which needs a host that streams one.
+          builder.onResolve({ filter: /\/RemoteBrowserPane$/ }, (args) => ({ path: args.path, namespace: 'page-view' }));
+          builder.onLoad({ filter: /.*/, namespace: 'page-view' }, () => ({
+            contents: 'export default () => null',
+            loader: 'js',
+          }));
         },
       },
     ],
@@ -232,6 +243,7 @@ const LAYERS = {
   editor: '.schedules-dialog-layer',
   search: '.workbench-quick-access-layer',
   screen: '.remote-screen-overlay',
+  ego: '.remote-screen-overlay',
 };
 /** The layers the conversation shows through. */
 const TRANSLUCENT = {

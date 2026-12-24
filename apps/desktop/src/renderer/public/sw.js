@@ -186,7 +186,8 @@ async function cacheFirst(request) {
   // observe or reproduce; the decoded body it stores is the same either way.
   const lookup = () => cache.match(key, { ignoreVary: true });
   let hit = await lookup();
-  if (!hit && (await assetStores.get(key)?.catch(() => false))) hit = await lookup();
+  const storing = hit ? undefined : assetStores.get(key);
+  if (storing && (await storing.catch(() => false))) hit = await lookup();
   if (hit) return { response: hit, maintenance: null };
   // Return the original response immediately. The extending fetch event owns
   // the streamed clone until cache.put and one coalesced trim complete.
@@ -200,8 +201,9 @@ async function cacheFirst(request) {
 /** Puts one file of a release into the cache, unless the page's own request already did. */
 // biome-ignore lint/correctness/noUnusedVariables: used by sw-shell.js, loaded above via importScripts.
 async function storeAsset(cache, key, url, init) {
-  if (await assetStores.get(key)?.catch(() => false)) return;
   if (await cache.match(key, { ignoreVary: true })) return;
+  const storing = assetStores.get(key);
+  if (storing && (await storing.catch(() => false))) return;
   const { response, stored } = fetchAsset(cache, key, new Request(url), init);
   if (await stored) return;
   const { status } = await response;

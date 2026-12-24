@@ -572,11 +572,12 @@ test('notifyOnly reports available updates without downloading or installing', a
   const calls = [];
   let persisted = { version: '1.9.0' };
   let shouldFail = false;
+  let autoUpdate = false;
   const controller = createUpdaterController({
     enabled: true,
     currentVersion: '1.5.7',
     notifyOnly: true,
-    automaticAllowed: async () => false,
+    automaticAllowed: async () => autoUpdate,
     service: {
       async checkForUpdates() {
         calls.push('check');
@@ -604,6 +605,18 @@ test('notifyOnly reports available updates without downloading or installing', a
     },
   });
 
+  for (const off of [false, undefined]) {
+    autoUpdate = off;
+    assert.deepEqual(await controller.start(), { status: 'idle' });
+    assert.deepEqual(await controller.check(true), { status: 'idle' });
+  }
+  assert.deepEqual(calls, []);
+  assert.deepEqual(await controller.check(), { status: 'available', version: '1.6.0' });
+  assert.deepEqual(await controller.check(true), { status: 'available', version: '1.6.0' });
+  assert.deepEqual(calls, ['check']);
+  calls.length = 0;
+
+  autoUpdate = true;
   assert.deepEqual(await controller.start(), { status: 'available', version: '1.6.0' });
   assert.equal(persisted, undefined);
   assert.deepEqual(calls, ['check']);

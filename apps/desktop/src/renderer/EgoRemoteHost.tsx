@@ -1,5 +1,6 @@
-import { lazy, Suspense } from 'react';
+import { lazy, Suspense, useRef } from 'react';
 
+import { useConversationCover } from './conversation-cover';
 import { closeEgoRemote, useEgoRemoteOpen } from './ego-remote-request';
 import { EGO_REMOTE_HOME_TAB_ID } from '../shared/ego-remote';
 import { useRootFlag } from './expanded-surface-flag';
@@ -16,8 +17,10 @@ function EgoRemoteOverlay() {
   useMobileBack(true, closeEgoRemote);
   // The ⋯ menu is portalled to <body>: lifted over this overlay, as over the PC screen's.
   useRootFlag('data-remote-screen', true);
+  const overlay = useRef<HTMLDivElement>(null);
+  useConversationCover(true, overlay);
   return (
-    <div className="remote-screen-overlay" style={style} role="dialog" aria-label={t('Ego Lite')}>
+    <div ref={overlay} className="remote-screen-overlay" style={style} role="dialog" aria-label={t('Ego Lite')}>
       <Suspense
         fallback={
           <ScreenStateCard>

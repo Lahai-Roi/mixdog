@@ -771,6 +771,16 @@ test('TranscriptList reading scroll reads live anchors before mutating minHeight
     'live anchor geometry reads happen before minHeight write'
   );
   assert.equal(events.slice(firstWrite + 1).includes('read-rect'), false, 'no row rect read after minHeight write');
+  // The floor reaches the rows' end: the scrolls that follow, either way, write nothing.
+  events.length = 0;
+  for (const top of [80, 160]) {
+    scrollTop = top;
+    await act(async () => viewport.dispatchEvent(new window.Event('scroll')));
+  }
+  assert.deepEqual(
+    events.filter((entry) => entry.startsWith('write-minHeight:')),
+    []
+  );
   window.HTMLElement.prototype.getBoundingClientRect = prevRowRect;
   // Switch back to following at end and verify MutationObserver ignores pure <mx-fade> style updates
   // and pins end without triggering syncLayoutReadiness DOM scans on streaming content mutations.
@@ -790,4 +800,63 @@ test('TranscriptList reading scroll reads live anchors before mutating minHeight
   await act(async () => {});
   assert.equal(scrollTop, 360, 'content mutation while following still pins end immediately');
   assert.equal(pendingSelectorCalls.length, 0, 'ready streaming mutation skips full readiness scan');
+});
+
+test('TranscriptList leaves no floor of a held end written once follow is let go, under a dock that covers the view too', async (t) => {
+  const { TranscriptList } = await import('./TranscriptList.tsx');
+  const { root, document, window } = installTestDom(t, {
+    html: `<!doctype html><div id="root"></div>
+      <div class="conversation">
+        <div class="transcript-shell"><div class="transcript"></div></div><div class="composer-region"></div>
+      </div>`,
+    rootId: 'root',
+    jsdom: { url: 'http://localhost/', pretendToBeVisual: true },
+    expose: ['HTMLElement', 'Element', 'MutationObserver'],
+  });
+  const viewport = document.querySelector('.transcript');
+  Object.defineProperties(viewport, {
+    clientHeight: { value: 200 },
+    clientWidth: { value: 600 },
+    scrollHeight: { value: 800 },
+    // Near the top: the dock covers what stands under the reader.
+    scrollTop: { get: () => 5, set: () => {} },
+  });
+  window.HTMLElement.prototype.getBoundingClientRect = function getBoundingClientRect() {
+    const height = this.matches('.composer-region') ? 190 : this.matches('.transcript-virtual-row') ? 50 : 200;
+    return { top: 0, bottom: height, height, left: 0, right: 600, width: 600, x: 0, y: 0 };
+  };
+  // The rows begin this far down the content, and 3000px of them are laid out.
+  Object.defineProperties(window.HTMLElement.prototype, { offsetTop: { value: 44 }, offsetHeight: { value: 3_000 } });
+  const content = { current: null };
+  const setAnchorBottomRef = { current: () => {} };
+  await act(async () =>
+    root.render(
+      React.createElement(TranscriptList, {
+        sessionKey: 'covered',
+        rows: Array.from({ length: 10 }, (_, i) => ({
+          _tag: 'UserMessage',
+          key: `r${i}`,
+          turnKey: `t${i}`,
+          item: { kind: 'user', id: `u${i}`, text: `msg ${i}` },
+        })),
+        viewport: { current: viewport },
+        content,
+        shouldAnchorBottom: true,
+        scrollToEndRef: { current: () => {} },
+        setAnchorBottomRef,
+        renderRow: (row) => React.createElement('div', null, row.key),
+        markProgrammaticScroll: () => {},
+        hasScrollGesture: () => false,
+        onSelectionAutoScroll: () => {},
+      })
+    )
+  );
+  const space = content.current;
+  await act(async () => setAnchorBottomRef.current(false, true));
+  assert.equal(space.style.minHeight, '3000px', 'the held end keeps the height it stood on');
+  await act(async () => setAnchorBottomRef.current(false));
+  const laid = space.style.minHeight;
+  assert.notEqual(laid, '3000px');
+  await act(async () => viewport.dispatchEvent(new window.Event('scroll')));
+  assert.equal(space.style.minHeight, laid, 'it is the floor a scroll there lays');
 });

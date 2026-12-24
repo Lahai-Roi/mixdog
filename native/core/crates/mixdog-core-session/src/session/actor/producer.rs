@@ -10,6 +10,8 @@ use super::super::run::SteerFinishReply;
 use super::super::run::SteerIntentReply;
 use super::super::run::SteerPermit;
 use super::super::run::SteerReserveReply;
+use super::super::turn_draft::ChunkWrite;
+use super::super::turn_draft::DraftWrite;
 use super::*;
 
 mod steer;
@@ -303,16 +305,23 @@ impl SessionActor {
             return;
         }
         self.prompt_committed();
-        let marker = self.run.as_mut().and_then(|run| {
-            let marker = run
-                .journal
-                .written()
-                .then(|| super::super::turn_draft::DraftWrite::Append { rid: run.turn.as_str().to_owned(), body: json!({ "committed": item.iid.as_str() }) });
+        let marks = self.deps.sensitive.clone();
+        let told = self.run.as_mut().and_then(|run| {
             run.journal.message_committed();
-            marker
+            run.journal.committing(item.iid.as_str());
+            let rid = run.turn.as_str().to_owned();
+            if run.journal.continues() {
+                return Some(Effect::Draft(DraftWrite::Append { rid, body: json!({ "committed": item.iid.as_str() }) }, None));
+            }
+            // Behind a torn end a marker is not read: the whole draft names the row, which waits for that write (its ack is
+            // nobody's), so a recovery never finds the row stored and its text still drafted.
+            let (fence, _) = oneshot::channel();
+            run.journal
+                .written()
+                .then(|| Effect::Draft(DraftWrite::Replace { rid, body: run.journal.reset(&*marks, &self.id), redacts: false }, Some(fence)))
         });
-        if let Some(marker) = marker {
-            self.accept_view_with(Change::Barrier, Vec::new(), vec![Effect::Draft(marker, None)]);
+        if let Some(told) = told {
+            self.accept_view_with(Change::Barrier, Vec::new(), vec![told]);
         }
     }
 
@@ -425,15 +434,14 @@ impl SessionActor {
                 }
                 let marks = self.deps.sensitive.clone();
                 let written = self.run.as_mut().and_then(|run| run.journal.chunk(&body, &*marks, &self.id));
-                let Some((body, whole)) = written else {
+                let Some((body, write)) = written else {
                     let _ = ack.send(Ok(()));
                     return;
                 };
                 let rid = turn.as_str().to_owned();
-                let write = if whole {
-                    super::super::turn_draft::DraftWrite::Replace { rid, body }
-                } else {
-                    super::super::turn_draft::DraftWrite::Append { rid, body }
+                let write = match write {
+                    ChunkWrite::Replace { redacts } => DraftWrite::Replace { rid, body, redacts },
+                    ChunkWrite::Append => DraftWrite::Append { rid, body },
                 };
                 self.accept_view_with(Change::Barrier, Vec::new(), vec![Effect::Draft(write, Some(ack))]);
             }

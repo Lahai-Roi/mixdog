@@ -201,7 +201,7 @@ pub(super) async fn finish_turn(
             let answer = match &ended {
                 Ended::Agent(Some(Ok(answer))) => answer,
                 _ => {
-                    session.cancel(prompt);
+                    reply.cancel_wait.give_up(session, prompt);
                     &Value::Null
                 }
             };

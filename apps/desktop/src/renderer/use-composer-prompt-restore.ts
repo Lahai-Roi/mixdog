@@ -2,7 +2,7 @@
 // prompt back through the session state (`promptRestore`) instead of through
 // the canceller's reply. Only the composer whose device minted one of the
 // submission ids applies it, and it never replaces a draft that is already there.
-import { useEffect, type Dispatch, type RefObject, type SetStateAction } from 'react';
+import { useEffect, type RefObject } from 'react';
 import type { Snapshot } from './desktop-types';
 import {
   appliedPromptRestores,
@@ -12,6 +12,7 @@ import {
   stashedComposerDraft,
   wasSubmittedHere,
 } from './composer-draft';
+import { scheduleComposerAutoFocus } from './use-composer-focus';
 
 type AppliedRestores = typeof appliedPromptRestores;
 
@@ -72,28 +73,23 @@ export function useHeldPromptRestore(
 export function useComposerPromptRestore({
   promptRestore,
   sessionId,
-  setDraft,
-  draftRef,
+  giveBack,
   textarea,
   onQueuedRestored,
 }: {
   promptRestore: Snapshot['promptRestore'];
   sessionId: string;
-  setDraft: Dispatch<SetStateAction<string>>;
-  draftRef: RefObject<string>;
+  /** Returns a prompt to this composer's conversation, as a refused one is. */
+  giveBack(text: string): void;
   textarea: RefObject<HTMLTextAreaElement | null>;
   onQueuedRestored?(ids: string[]): void;
 }): void {
   useEffect(() => {
     if (!promptRestore) return;
-    const next = applyPromptRestore(promptRestore, draftRef.current ?? '', sessionId);
-    if (next === null) return;
-    setDraft((current) => {
-      const merged = draftWithRestoredPrompt(current, promptRestore.text);
-      draftRef.current = merged;
-      return merged;
-    });
+    const returned = applyPromptRestore(promptRestore, '', sessionId);
+    if (returned === null) return;
+    giveBack(returned);
     onQueuedRestored?.(promptRestore.ids);
-    window.setTimeout(() => textarea.current?.focus(), 0);
-  }, [promptRestore, sessionId, draftRef, setDraft, textarea, onQueuedRestored]);
+    scheduleComposerAutoFocus(textarea, true);
+  }, [promptRestore, sessionId, giveBack, textarea, onQueuedRestored]);
 }

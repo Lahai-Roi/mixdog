@@ -3182,6 +3182,7 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
                 // `list_harness_texts`, `read_harness_text`, `save_harness_text`: over the instructions service the Harness configuration page uses.
                 owners.push(Arc::new(mixdog_core_domains::domains::instructions::setup_actions::HarnessTextSetup::new(
                     crate::late_setup_actions::DomainCoreCalls(pre.late.clone()),
+                    crate::late_session::LateCallerSessions(late.clone()),
                 )));
                 owners
             },

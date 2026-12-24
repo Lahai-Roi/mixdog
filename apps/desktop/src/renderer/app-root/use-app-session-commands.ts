@@ -51,7 +51,7 @@ export function useAppSessionCommands(
     paneLeavesRef,
     paneWorkspace,
   } = shell;
-  const closePaneTab = paneWorkspace.closeTabByKey;
+  const { closeTabByKey: closePaneTab, now: paneNow } = paneWorkspace;
   const { projects, refreshProjects } = projectCatalog;
   const { releaseDeletedSessionSurfaces } = sessionPaneSurfaces;
   const {
@@ -94,8 +94,16 @@ export function useAppSessionCommands(
   });
   const closeSessionTabs = useCallback(
     (sessionId: string) =>
-      closeSessionPaneTabs(sessionId, paneLeavesRef.current, focusedLeafIdRef.current, tabs, setTabs, closePaneTab),
-    [paneLeavesRef, focusedLeafIdRef, tabs, setTabs, closePaneTab]
+      closeSessionPaneTabs(
+        sessionId,
+        paneLeavesRef.current,
+        focusedLeafIdRef.current,
+        tabs,
+        setTabs,
+        closePaneTab,
+        paneNow
+      ),
+    [paneLeavesRef, focusedLeafIdRef, tabs, setTabs, closePaneTab, paneNow]
   );
   const { renameSession, archiveSession, favoriteSession, moveSessionToProject, deleteSession } = useAppSessionActions({
     sessions,

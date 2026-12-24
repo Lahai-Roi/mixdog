@@ -24,6 +24,8 @@ export type FollowSignals = {
   touchMoved: boolean;
   /** The finger's last move dragged the transcript toward older rows. */
   touchDragsUp: boolean;
+  /** The drag that just ended asked the transcript itself, by all of its way from landing to lift, for newer rows. */
+  touchAsksDown: boolean;
   touchScrolled: boolean;
 };
 
@@ -43,6 +45,7 @@ function freshSignals(): FollowSignals {
     touchStartWriteAt: 0,
     touchMoved: false,
     touchDragsUp: false,
+    touchAsksDown: false,
     touchScrolled: false,
   };
 }

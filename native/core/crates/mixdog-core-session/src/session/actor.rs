@@ -1318,13 +1318,16 @@ pub(crate) enum Inbox {
         tx: oneshot::Sender<Result<super::quota_resume_scheduler::FireOutcome, String>>,
     },
     /// `commitSessionCompaction`: a manual compaction's result, committed when no turn runs.
-    /// `snapshot`: the model context (item ids) the compaction was planned on.
+    /// `snapshot`: the model context (item ids) the compaction was planned on. No `compaction`: the pass changed nothing, and
+    /// only `header` is written.
     CommitCompaction {
         snapshot: Vec<mixdog_core_api::ids::ItemId>,
-        compaction: super::run::Compaction,
+        compaction: Option<super::run::Compaction>,
         header: Option<super::turn_ops::CompactionHeader>,
         /// The compaction's own cancel: once aborted (a turn took over from a given-up clear), its result is not applied.
         cancel: Option<mixdog_agent::cancel::Cancel>,
+        /// The provider and model it was planned on ([`super::turn_ops::route_of`]): on any other it is not applied.
+        route: Option<(String, String)>,
         tx: oneshot::Sender<Result<super::turn_ops::CompactionCommit, CoreError>>,
     },
     /// `pushNotice(text, tone)` of the hosted runtime with no `transcript` option: the polished
@@ -1721,9 +1724,10 @@ fn changes_history(record: &Record) -> bool {
 /// A manual compaction's result and the context read to reconcile it with.
 pub(crate) struct CommitRows {
     snapshot: Vec<mixdog_core_api::ids::ItemId>,
-    compaction: super::run::Compaction,
+    compaction: Option<super::run::Compaction>,
     header: Option<super::turn_ops::CompactionHeader>,
     cancel: Option<mixdog_agent::cancel::Cancel>,
+    route: Option<(String, String)>,
     /// `runs_begun` when the read started: a turn begun since owns the context.
     begun: u64,
     epoch: u64,
@@ -3290,14 +3294,6 @@ impl SessionActor {
 
     /// [`Self::accept_view`], with `effects` that run when the change is released.
     fn accept_view_with(&mut self, change: Change, notes: Vec<Note>, effects: Vec<Effect>) {
-        for effect in &effects {
-            if let Effect::Draft(super::turn_draft::DraftWrite::Append { rid, body }, _) = effect
-                && let Some(iid) = body.get("committed").and_then(Value::as_str)
-                && let Some(run) = self.run.as_mut().filter(|run| run.turn.as_str() == rid.as_str())
-            {
-                run.journal.committing(iid);
-            }
-        }
         self.accept_view_after(None, change, notes, effects);
     }
 
@@ -3612,11 +3608,13 @@ impl SessionActor {
                 self.draft_busy = false;
                 self.draft_busy_fenced = false;
                 match &result {
-                    Err(error) => self.draft_failed(&write, error),
-                    Ok(()) => self.draft_settled(&write),
-                }
-                if let Some(ack) = ack {
-                    let _ = ack.send(Ok(()));
+                    Err(error) => self.draft_failed(&write, error, ack),
+                    Ok(()) => {
+                        self.draft_settled(&write);
+                        if let Some(ack) = ack {
+                            let _ = ack.send(Ok(()));
+                        }
+                    }
                 }
                 self.draft_pump();
             }
@@ -3673,7 +3671,9 @@ impl SessionActor {
             JobDone::RecoveryDone(done) => {
                 if let Err(error) = done {
                     tracing::warn!("[session] the recovered turn of {} could not be saved: {error:?}", self.id.as_str());
-                    if self.acked.runs.values().any(|draft| draft.sealed.is_some()) {
+                    // A log that takes no write keeps the run and its draft as they are, and is still opened to be read.
+                    let passing = &*self.save_failure != super::seams::BarrierError::STORE_DAMAGED;
+                    if passing && self.acked.runs.values().any(|draft| draft.sealed.is_some()) {
                         self.cell.close();
                         self.exit_unwritten(CoreError::ThreadClosing { thread_id: self.id.clone() }, "recovery save failed");
                         let _ = self.opened.take();
@@ -3724,7 +3724,7 @@ impl SessionActor {
                 if self.idle_clear_compaction == Some(id) {
                     self.idle_clear_compaction = None;
                 }
-                if !self.compacting() {
+                if !self.resume_owed_compaction() && !self.compacting() {
                     self.end_command_status();
                     // What queued behind the command goes on (`drain.mjs`: the commandBusy release re-kicks the queue).
                     self.start_next_queued();
@@ -3893,7 +3893,7 @@ impl SessionActor {
         }
         for (rid, body) in rewrites {
             self.outbox.drop_drafts(&rid);
-            self.draft_push(super::turn_draft::DraftWrite::Replace { rid, body }, None);
+            self.draft_push(super::turn_draft::DraftWrite::Replace { rid, body, redacts: true }, None);
         }
         if self.run.is_some() {
             let marks = self.deps.sensitive.clone();
@@ -3903,7 +3903,7 @@ impl SessionActor {
                 let body = run.journal.reset(&*marks, &self.id);
                 let rid = run.turn.as_str().to_owned();
                 self.outbox.drop_drafts(&rid);
-                self.draft_push(super::turn_draft::DraftWrite::Replace { rid, body }, None);
+                self.draft_push(super::turn_draft::DraftWrite::Replace { rid, body, redacts: true }, None);
             }
             let ack = self.ingest_when_durable();
             self.outbox.push(None, Change::Barrier, Vec::new(), vec![Effect::ItemAck(ack)]);
@@ -3924,8 +3924,7 @@ impl SessionActor {
             return;
         }
         let skip_drain = std::mem::take(&mut self.skip_drain_after_settle);
-        if !self.pending_undo_blocking() && (std::mem::take(&mut self.compact_scheduled) | self.cell.pending_compact.swap(false, SeqCst)) {
-            self.run_scheduled_compaction(active);
+        if self.run_owed_compaction(active) {
             self.flush_settling_retries();
             return;
         }
@@ -5133,7 +5132,9 @@ impl SessionActor {
             }
             #[cfg(any(test, feature = "test-support"))]
             Inbox::GateCompactionRead(read, resume) => self.compaction_read_gate = Some((read, resume)),
-            Inbox::CommitCompaction { snapshot, compaction, header, cancel, tx } => self.commit_compaction(snapshot, compaction, header, cancel, tx),
+            Inbox::CommitCompaction { snapshot, compaction, header, cancel, route, tx } => {
+                self.commit_compaction(snapshot, compaction, header, cancel, route, tx);
+            }
             Inbox::PushToast { text, tone, notice, tx } => {
                 // The caller is told when the toast is published, not when it is queued: an earlier unacknowledged record holds it back.
                 self.push_toast_with(&super::live_rows::polish_notice_text(&text), &tone, None, notice.as_ref(), vec![Effect::AfterPublish(tx)]);

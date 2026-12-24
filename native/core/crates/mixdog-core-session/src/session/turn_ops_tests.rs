@@ -684,8 +684,9 @@ async fn a_swapped_in_idle_summary_adds_no_notice() {
     directory.shutdown().await;
 }
 
-/// No summary is prepared for a cache that never expires, with auto-clear off, for a context below its minimum share, for
-/// an idle agent's session, or while a turn runs; a new turn lets go of the one written for the idle thread.
+/// No summary is prepared for a cache that never expires, with auto-clear off (as the preset says, else the route), for a
+/// context below its minimum share, for an idle agent's session, or while a turn runs; a new turn lets go of the one written
+/// for the idle thread.
 #[tokio::test(start_paused = true)]
 async fn an_idle_summary_is_skipped_where_the_auto_clear_would_not_use_it() {
     let on = json!({ "enabled": true, "idleMs": 3_600_000, "minContextPercent": 0 });
@@ -703,6 +704,23 @@ async fn an_idle_summary_is_skipped_where_the_auto_clear_would_not_use_it() {
         tokio::time::advance(IDLE_PREP_LEAD * 2).await;
         idle_prep_settles().await;
         assert_eq!(idle_prepared(&rig), 0, "{case}");
+        directory.shutdown().await;
+    }
+
+    // The conversation's harness preset decides over the route's switch, as it does for the clear itself.
+    for (knob, prepared) in [(false, 0), (true, 1)] {
+        let rig = Rig::new();
+        let directory = SessionDirectory::new(rig.deps());
+        let pinned = mixdog_core_api::ids::ThreadId::from("sess_pinned");
+        let header = json!({ "harnessPresetId": "freedog", "harnessKnobs": { "idleAutoClear": knob } });
+        directory.create_with_id(pinned.clone(), header.as_object().cloned().unwrap(), json!({})).await.expect("pinned");
+        let handle = directory.open_handle(&pinned, &CallContext::internal("test")).await.expect("opened");
+        idle_prep_route(&rig, json!({ "enabled": !knob, "idleMs": 3_600_000, "minContextPercent": 0 }), true);
+        turn(&handle, "work", "op-1").await;
+        eventually_on!(&[&handle.cell.stepped], || idle(&handle).then_some(())).await;
+        tokio::time::advance(IDLE_PREP_LEAD * 2).await;
+        idle_prep_settles().await;
+        assert_eq!(idle_prepared(&rig), prepared, "idleAutoClear: {knob}");
         directory.shutdown().await;
     }
 

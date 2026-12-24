@@ -463,6 +463,7 @@ async fn delete_opened_if_idle(
         cancel: cancel.clone(),
         peers: Vec::new(),
         opens: 0,
+        unused: None,
     });
     // A close that could not be carried out (the thread is closing) landed nothing: `close-failed`.
     let hold = match directory.close_for_delete(thread, &abort, true, guard).await {

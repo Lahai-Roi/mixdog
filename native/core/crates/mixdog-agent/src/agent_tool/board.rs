@@ -1303,7 +1303,9 @@ impl JobBoard {
             task.result_text = Some(text);
         }
         if let Some(error) = completion.error {
-            task.error = Some(completion.error_notes.iter().fold(self.present(&error), |text, note| format!("{text} {note}")));
+            // The presenter cuts a text and rewords the ids in it, which the path an offloaded failure names would not survive.
+            let text = if crate::offload::is_offloaded(&error) { error } else { self.present(&error) };
+            task.error = Some(completion.error_notes.iter().fold(text, |text, note| format!("{text} {note}")));
         }
         effects.changed.push(task.session_id.clone().unwrap_or_default());
         if let Some(cwd) = task.cwd.clone() {

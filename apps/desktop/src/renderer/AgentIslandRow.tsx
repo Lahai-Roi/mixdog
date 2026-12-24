@@ -3,7 +3,7 @@ import type { DesktopAgentActivityState } from '../shared/agent-activity';
 import type { DesktopAgentPoolRow } from '../shared/contract';
 import { AgentRowElapsed, AgentRowFrame } from './agent-activity-groups';
 import { agentRoleLabel, poolSessionId } from './agent-activity-model';
-import { agentFinishedAtMs, agentStateWord } from './agent-row-meta';
+import { agentElapsedText, agentFinishedAtMs, agentStateWord } from './agent-row-meta';
 import { rememberedRoute, useAgentRouteText } from './agent-row-parts';
 import { AgentTodoRing, type StepGlyph, agentTodoFigure, agentTodoLabel } from './AgentTodoMark';
 import { formatCompactTokens, tokensReadoutItem } from './composer-usage-readout';
@@ -48,18 +48,14 @@ function rememberTurnStart(ownerSessionId: string, agent: DesktopAgentPoolRow): 
   }
 }
 
-/** How long a finished agent ran: prefers the turn's start (direct, the pool's kept `lastTurnStartedAt`, or remembered
- *  while active) and falls back to `startedAt`. */
+/** How long a finished agent ran, from its turn's start: 0 when the pool says it does not know that start. A row of an
+ *  older core, which says neither, goes by the start remembered while it was active, else by `startedAt`. */
 function workedMs(ownerSessionId: string, agent: DesktopAgentPoolRow, end: number): number {
-  const key = turnStartKey(ownerSessionId, agent);
-  const remembered = key ? lastTurnStarts.get(key) ?? 0 : 0;
-  const direct = timeMs(agent.turnStartedAt);
-  const kept = timeMs(agent.lastTurnStartedAt);
-  const start =
-    (direct && end >= direct ? direct : 0) ||
-    (kept && end >= kept ? kept : 0) ||
-    (remembered && end >= remembered ? remembered : 0) ||
-    timeMs(agent.startedAt);
+  const told = [timeMs(agent.turnStartedAt), timeMs(agent.lastTurnStartedAt)].find((start) => start && end >= start);
+  if (told) return end - told;
+  if (agent.lastTurnStartedAt !== undefined) return 0;
+  const remembered = lastTurnStarts.get(turnStartKey(ownerSessionId, agent)) ?? 0;
+  const start = remembered && end >= remembered ? remembered : timeMs(agent.startedAt);
   return start && end > start ? end - start : 0;
 }
 
@@ -198,7 +194,9 @@ export const AgentIslandRow = memo(function AgentIslandRow({
             <span className="agent-row-worked">{workedText}</span>
           </>
         )}
-        {(showModel || (!finished && agent.todo) || workedText) && sep}
+        {(showModel || (!finished && agent.todo) || workedText) &&
+          (end > 0 || agentElapsedText(state, agent, 0) !== '') &&
+          sep}
         {end ? (
           <AgentFinishedAge end={end} state={state} />
         ) : (

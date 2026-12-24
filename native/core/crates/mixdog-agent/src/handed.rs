@@ -62,6 +62,7 @@ use crate::message::AgentMessage;
 use crate::message::ToolKind;
 use crate::offload::ArtifactStore;
 use crate::offload::ImageCompactor;
+use crate::offload::OffloadLimits;
 use crate::run::Run;
 use crate::run::RunCarry;
 use crate::run::RunConfig;
@@ -453,6 +454,11 @@ impl HandedCalls {
     /// The session's artifact store for offloading large tool results, if configured.
     pub fn artifacts(&self) -> Option<Arc<dyn ArtifactStore>> {
         self.artifacts.clone()
+    }
+
+    /// The offload sizes the turn's calls run with ([`OffloadLimits::from_knobs`] of its pinned knobs).
+    pub fn offload_limits(&self) -> OffloadLimits {
+        OffloadLimits::from_knobs(&self.env.tool_env.harness)
     }
 
     /// Runs `call` as a batch of one: a `call_tool` as its target, any other call as itself.

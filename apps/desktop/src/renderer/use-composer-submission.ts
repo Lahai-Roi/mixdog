@@ -7,7 +7,7 @@ import type {
   DesktopRendererComposerActionDiagnostic,
   DesktopSubmitOptions,
 } from '../shared/contract';
-import { restoreAttachmentsFromRecord } from './composer-attachment-restore';
+import { foldAttachmentTokens, restoreAttachmentsFromRecord } from './composer-attachment-restore';
 import {
   attachmentContextNotice,
   awaitWhileAttached,
@@ -16,6 +16,7 @@ import {
 } from './composer-attachments';
 import { reportComposerAction } from './composer-diagnostics';
 import { finishComposerComposition } from './use-composer-ime';
+import { scheduleComposerAutoFocus } from './use-composer-focus';
 import { skillTitle, withSelectedSkill } from './composer-skill';
 import type { RecordValue } from './desktop-types';
 import { replyRestoreApplied } from './use-composer-prompt-restore';
@@ -36,12 +37,14 @@ import {
   visualizeFeedbackPrompt,
 } from './visualize-feedback-store';
 import {
-  discardParkedPayloads,
   nextComposerSubmissionId,
+  promptRestoreOwner,
   rejectComposerSubmissionRecovery,
   resolveComposerSubmissionRecovery,
   retainComposerSubmissionRecovery,
+  type SubmissionRetry,
   submissionRetryKey,
+  takeSubmissionId,
   textRetryKey,
   wasSubmittedHere,
 } from './composer-draft';
@@ -72,13 +75,31 @@ export type SubmittedDraft = { draft: string; settle(sent: boolean): void; cance
 
 let parkedSequence = 0;
 
-/** A prompt for a conversation the composer no longer shows waits in that conversation's recovery scope, as a refused
- *  send does, and joins its draft when it is shown again. */
-export function parkComposerRecovery(scope: string, text: string, attachments: ComposerAttachment[]): void {
-  if (!text.trim() && !attachments.length) return;
+/** A prompt or command that left the editor of `identity`: refused, it comes back there. */
+function holdComposerPrompt(
+  scope: string,
+  text: string,
+  attachments: ComposerAttachment[],
+  identity?: string,
+  submission?: SubmissionRetry
+): string {
   const id = `parked-${++parkedSequence}`;
-  retainComposerSubmissionRecovery({ id, scope, text, attachments });
-  rejectComposerSubmissionRecovery(id);
+  retainComposerSubmissionRecovery({ id, scope, identity, text, attachments, submission });
+  return id;
+}
+
+/** The one road back to a composer: the prompt waits for the conversation it was typed in (`identity`), as a refused send
+ *  does, and joins its draft at once when a composer shows it, else when one opens it again. */
+export function parkComposerRecovery(
+  scope: string,
+  text: string,
+  attachments: ComposerAttachment[],
+  identity?: string,
+  submissionId?: string
+): void {
+  if (!text.trim() && !attachments.length) return;
+  const submission = submissionId ? returnedSubmission(submissionId, text, attachments) : undefined;
+  rejectComposerSubmissionRecovery(holdComposerPrompt(scope, text, attachments, identity, submission));
 }
 
 /** The core's code for a submission a user Stop ended before it ran (`TURN_STOPPED`, session/actor.rs). */
@@ -152,6 +173,27 @@ export function buildSubmissionContent(submittedDraft: string, submittedAttachme
   }
   const content: DesktopPromptContent = imageAttachments.length || pdfAttachments.length ? contentParts : expandedText;
   return { expandedText, used, pastedImages, pastedTexts, imageAttachments, content };
+}
+
+/** A message sent under `id` as it comes back: in the editor with its attachments as cards, and the key of sending that
+ *  again. `sent`: its text with the reply quotes, which go back to their blocks. */
+function returnedSubmission(
+  id: string,
+  text: string,
+  attachments: ComposerAttachment[],
+  { sent = text, skill = '', feedback = '' }: { sent?: string; skill?: string; feedback?: string } = {}
+): SubmissionRetry {
+  const shown = (value: string) =>
+    attachments.length ? foldAttachmentTokens(value, attachments) : { text: value, attachments };
+  const again = shown(sent);
+  const { expandedText, used } = buildSubmissionContent(again.text, again.attachments);
+  const texts = feedback ? [skill, expandedText, feedback] : [skill, expandedText];
+  return {
+    id,
+    text: shown(text).text,
+    chips: attachments.length,
+    key: used.length ? submissionRetryKey(texts, used) : textRetryKey(texts),
+  };
 }
 
 /** The visualize feedback block goes right after the user's own text. */
@@ -277,8 +319,10 @@ interface ComposerSubmissionOptions {
   tagged?: RefObject<readonly string[]>;
   transitioningRef: RefObject<boolean>;
   composingRef: RefObject<boolean>;
+  /** Set while a send works out what it takes from the editor; `onSendPrepared` runs as it ends. */
+  preparingSendRef?: RefObject<boolean>;
+  onSendPrepared?(): void;
   submittingRef: RefObject<boolean>;
-  submissionRetryRef: RefObject<{ key: string; id: string } | null>;
   mountedRef: RefObject<boolean>;
   historyNavigation: RefObject<PromptHistoryNavigation>;
   setDraft: Dispatch<SetStateAction<string>>;
@@ -289,14 +333,6 @@ interface ComposerSubmissionOptions {
   showNotice(message: string, tone?: 'info' | 'error'): void;
   setAttachmentError(message: string): void;
   removeAttachments(ids: Set<number>): void;
-  mergeRestoredAttachments(restored: ComposerAttachment[], restoredText: string): string;
-  restoredAttachments(
-    value: RecordValue,
-    restoredText: string
-  ): {
-    attachments: ComposerAttachment[];
-    text: string;
-  };
   executeSlash(raw: string): Promise<boolean>;
   rememberPrompt(value: string, submittedAttachments?: ComposerAttachment[]): void;
   submit(content: DesktopPromptContent, options?: DesktopSubmitOptions): Promise<unknown>;
@@ -332,8 +368,9 @@ export function useComposerSubmission({
   deferUntilLoaded,
   transitioningRef,
   composingRef,
+  preparingSendRef,
+  onSendPrepared,
   submittingRef,
-  submissionRetryRef,
   mountedRef,
   historyNavigation,
   setDraft,
@@ -343,8 +380,6 @@ export function useComposerSubmission({
   showNotice,
   setAttachmentError,
   removeAttachments,
-  mergeRestoredAttachments,
-  restoredAttachments,
   executeSlash,
   rememberPrompt,
   submit,
@@ -362,7 +397,8 @@ export function useComposerSubmission({
   tagged,
 }: ComposerSubmissionOptions) {
   // A send is working out its retry key (it awaits chip digests).
-  const keyingRef = useRef(false);
+  const ownKeyingRef = useRef(false);
+  const keyingRef = preparingSendRef ?? ownKeyingRef;
   // The conversation this composer sends into now: the one it shows, its
   // pane and its session.
   const routeRef = useRef('');
@@ -424,7 +460,6 @@ export function useComposerSubmission({
         setAttachmentError(t('Wait for the current command to finish. Your command is still in the editor.'));
         return;
       }
-      const origin = routeRef.current;
       if (editorDraft && draftRef.current === editorDraft) onTrayCleared?.('draft');
       setDraft((current) => (current === editorDraft ? '' : current));
       const removedAttachments = new Set(submittedAttachments.map((attachment) => attachment.id));
@@ -432,25 +467,24 @@ export function useComposerSubmission({
       if (removedAttachments.size > 0) onTrayCleared?.('attachments');
       cleared?.();
       leavePromptHistory(historyNavigation, attachmentsRef.current);
-      const accepted = await executeSlash(text);
-      if (accepted) {
-        for (const attachment of submittedAttachments) {
-          if (attachment.pendingPageCount) cancelPendingPageCount(attachment.pendingPageCount);
-        }
-        // The accepted command took the chips with it.
-        discardParkedPayloads(submittedAttachments);
-        rememberPrompt(text);
+      const running = holdComposerPrompt(recoveryScope, submittedDraft, submittedAttachments, identityScope);
+      let accepted: boolean;
+      try {
+        accepted = await executeSlash(text);
+      } catch (error) {
+        rejectComposerSubmissionRecovery(running);
+        throw error;
+      }
+      if (!accepted) {
+        rejectComposerSubmissionRecovery(running);
         return;
       }
-      // Refused after the composer moved to another conversation (or went away): the command goes back to the one
-      // it was typed in.
-      if (!mountedRef.current || routeRef.current !== origin) {
-        parkComposerRecovery(recoveryScope, submittedDraft, submittedAttachments);
-        if (mountedRef.current) setSubmissionRecoveryVersion((current) => current + 1);
-        return;
+      for (const attachment of submittedAttachments) {
+        if (attachment.pendingPageCount) cancelPendingPageCount(attachment.pendingPageCount);
       }
-      setDraft((current) => (current ? current : submittedDraft));
-      mergeRestoredAttachments(submittedAttachments, submittedDraft);
+      // The accepted command took the chips with it.
+      resolveComposerSubmissionRecovery(running);
+      rememberPrompt(text);
     },
     [
       attachmentsRef,
@@ -458,15 +492,13 @@ export function useComposerSubmission({
       draftRef,
       executeSlash,
       historyNavigation,
-      mergeRestoredAttachments,
-      mountedRef,
+      identityScope,
       recoveryScope,
       rememberPrompt,
       onTrayCleared,
       removeAttachments,
       setAttachmentError,
       setDraft,
-      setSubmissionRecoveryVersion,
     ]
   );
   /** `submitted`: what is sent when the editor does not hold it (a voice take's words joined to its draft); the editor's
@@ -582,6 +614,7 @@ export function useComposerSubmission({
             if (resolvedNotice && resolvedNotice !== preNotice) showNotice(resolvedNotice, 'info');
           } finally {
             keyingRef.current = false;
+            onSendPrepared?.();
           }
         }
         const {
@@ -611,6 +644,7 @@ export function useComposerSubmission({
             retryKey = await submissionRetryKey(keyTexts, committedAttachments);
           } finally {
             keyingRef.current = false;
+            onSendPrepared?.();
           }
         }
         // The composer moved to another conversation (or went away) while the
@@ -623,8 +657,7 @@ export function useComposerSubmission({
         ]
           .filter(Boolean)
           .join('\n');
-        const priorRetry = submissionRetryRef.current;
-        const submissionId = priorRetry?.key === retryKey ? priorRetry.id : nextComposerSubmissionId();
+        const submissionId = takeSubmissionId(recoveryScope, identityScope, retryKey) ?? nextComposerSubmissionId();
         // Keyed by this submission, unique across chats: attachment ids restart at 1.
         registerSentImages(
           submissionId,
@@ -638,6 +671,7 @@ export function useComposerSubmission({
           {
             id: submissionId,
             scope: recoveryScope,
+            identity: identityScope,
             // The quotes go back to their blocks on a failed send, never into the text.
             text: typedDraft,
             attachments: committedAttachments,
@@ -664,7 +698,12 @@ export function useComposerSubmission({
         submitted?.settle(true);
         leavePromptHistory(historyNavigation, attachmentsRef.current);
         const restoreSubmitted = () => {
-          if (!rejectComposerSubmissionRecovery(submissionId)) return;
+          const returned = returnedSubmission(submissionId, typedDraft, committedAttachments, {
+            sent: submittedDraft,
+            skill: selectedSkill,
+            feedback: feedbackText,
+          });
+          if (!rejectComposerSubmissionRecovery(submissionId, returned)) return;
           if (quotes.length && sessionId) restoreReplyQuotes(sessionId, quotes);
           if (mountedRef.current) setSubmissionRecoveryVersion((current) => current + 1);
         };
@@ -682,10 +721,8 @@ export function useComposerSubmission({
           // error shows, and a resend mints a new id (the stopped one never runs again).
           if (stoppedSubmission(error)) {
             resolveComposerSubmissionRecovery(submissionId);
-            if (submissionRetryRef.current?.id === submissionId) submissionRetryRef.current = null;
             return;
           }
-          submissionRetryRef.current = { key: retryKey, id: submissionId };
           restoreSubmitted();
           throw error;
         }
@@ -703,12 +740,10 @@ export function useComposerSubmission({
           registerSentAttachments(submissionId, sentAttachmentData(committedAttachments));
           if (selectedSkill) onSkillSubmitted?.(selectedSkill);
           resolveComposerSubmissionRecovery(submissionId);
-          if (submissionRetryRef.current?.id === submissionId) submissionRetryRef.current = null;
           rememberPrompt(expandedText, committedAttachments);
         } else {
           // Refused: the draft comes back and the visualize chips stay; say
           // so, rather than leave an emptied composer and no message.
-          submissionRetryRef.current = { key: retryKey, id: submissionId };
           restoreSubmitted();
           if (routeRef.current === origin) {
             setAttachmentError(t('The message was not sent. It has been kept for retry.'));
@@ -731,7 +766,10 @@ export function useComposerSubmission({
       draftMode,
       draftRef,
       historyNavigation,
+      identityScope,
+      keyingRef,
       mountedRef,
+      onSendPrepared,
       pendingLoads,
       deferUntilLoaded,
       pressMessage,
@@ -745,7 +783,6 @@ export function useComposerSubmission({
       setSubmissionRecoveryVersion,
       setSubmitting,
       showNotice,
-      submissionRetryRef,
       submit,
       submittingRef,
       textarea,
@@ -817,59 +854,31 @@ export function useComposerSubmission({
       }
       // A hand-back that already reached this composer as the session state's `promptRestore` (one id on both paths) is
       // not inserted twice.
-      if (result?.restoreText && !restoreAlreadyApplied(result, sessionId || '')) {
-        const restoredText = String(result.restoreText);
-        // The composer moved to another conversation (or went away) while the Stop was answered: the prompt goes
-        // back to the one it was stopped in.
-        if (!mountedRef.current || routeRef.current !== origin) {
-          const parked = restoreAttachmentsFromRecord(result, restoredText, {
-            reservedIds: new Set(),
-            sequence: { current: 1 },
-          });
-          parkComposerRecovery(recoveryScope, parked.text, parked.attachments);
-          if (mountedRef.current) setSubmissionRecoveryVersion((current) => current + 1);
-          return;
-        }
-        const restored = restoredAttachments(result, restoredText);
-        const acceptedText = mergeRestoredAttachments(restored.attachments, restored.text);
-        setDraft((current) => {
-          const next = [acceptedText, current].filter(Boolean).join('\n');
-          draftRef.current = next;
-          return next;
+      if (result?.restoreText && !restoreAlreadyApplied(result, promptRestoreOwner(sessionId || '', identityScope))) {
+        const returned = restoreAttachmentsFromRecord(result, String(result.restoreText), {
+          reservedIds: new Set(),
+          sequence: { current: 1 },
         });
-        window.setTimeout(() => textarea.current?.focus(), 0);
+        parkComposerRecovery(recoveryScope, returned.text, returned.attachments, identityScope);
+        if (!mountedRef.current || routeRef.current !== origin) return;
+        scheduleComposerAutoFocus(textarea, true);
       }
     },
     [
       abort,
       composingRef,
       draftRef,
-      mergeRestoredAttachments,
+      identityScope,
       mountedRef,
       onQueuedRestored,
       queued,
       recoveryScope,
-      restoredAttachments,
       sessionId,
-      setDraft,
-      setSubmissionRecoveryVersion,
       showNotice,
       textarea,
       turnBusy,
     ]
   );
 
-  // The draft is a message handed back after a send under `submissionId` that may have landed: sent again unchanged,
-  // it goes out under that id, so the core acknowledges it instead of posting it twice.
-  const keepSubmissionId = useCallback(
-    (submissionId: string) => {
-      const { expandedText, used } = buildSubmissionContent(draftRef.current, [...attachmentsRef.current]);
-      void submissionRetryKey([selectedSkill, expandedText], used).then((key) => {
-        submissionRetryRef.current = { key, id: submissionId };
-      });
-    },
-    [attachmentsRef, draftRef, selectedSkill, submissionRetryRef]
-  );
-
-  return { send, stop, keepSubmissionId, pressMessage, pressedStillHolds };
+  return { send, stop, pressMessage, pressedStillHolds };
 }

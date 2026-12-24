@@ -35,6 +35,8 @@ struct Probe {
     asks: Mutex<Option<BackgroundAsk>>,
     /// The meta its result carries.
     meta: Mutex<Option<JsonValue>>,
+    /// What it is released with is the error it fails with, not its result.
+    fails: std::sync::atomic::AtomicBool,
 }
 
 impl Probe {
@@ -46,6 +48,7 @@ impl Probe {
             background: Mutex::default(),
             asks: Mutex::default(),
             meta: Mutex::default(),
+            fails: std::sync::atomic::AtomicBool::default(),
         })
     }
 
@@ -96,6 +99,9 @@ impl Tool for HeldFetch {
             page = release.wait_for(Option::is_some) => page.ok().and_then(|page| page.clone()).unwrap_or_default(),
             () = ctx.cancel.cancelled() => "cancelled".to_owned(),
         };
+        if self.probe.fails.load(Ordering::SeqCst) {
+            return Err(ToolError::new(ToolErrorCode::Internal { incident_id: "test".to_owned() }, page));
+        }
         let meta = self.probe.meta.lock().unwrap().clone();
         Ok(ToolOutput { parts: vec![ToolPart::Text(page)], meta, ..ToolOutput::default() })
     }
@@ -305,6 +311,234 @@ async fn a_large_page_fetched_in_the_background_is_offloaded_as_the_turns_result
     assert!(notification.contains("[tool output offloaded: web_fetch → /art/r.txt"), "{notification}");
     assert!(notification.len() < page.len() / 10, "the page is not inlined: {} bytes", notification.len());
     assert_eq!(*r.artifacts.0.lock().unwrap(), vec![page]);
+}
+
+/// The files a session's results are stored in, each named as the real store names it: in the session's own folder.
+#[derive(Default)]
+struct SessionFiles(Mutex<Vec<String>>);
+
+impl SessionFiles {
+    fn path(at: usize) -> String {
+        format!("/data/tool-results/sess_4688_1797942601603/{at}.txt")
+    }
+}
+
+#[async_trait]
+impl mixdog_agent::offload::ArtifactStore for SessionFiles {
+    async fn persist(&self, content: &str) -> Option<mixdog_agent::offload::Artifact> {
+        let mut files = self.0.lock().unwrap();
+        files.push(content.to_owned());
+        let path = Self::path(files.len() - 1);
+        Some(mixdog_agent::offload::Artifact { display_path: path.clone(), path, lines: 1, sha256: "cd".repeat(32) })
+    }
+    async fn preview(&self, _: &str) -> Option<mixdog_agent::offload::Artifact> {
+        None
+    }
+}
+
+/// [`rig_of`] over `provider` whose results are stored as [`SessionFiles`].
+fn filed_rig(provider: &str, calls: usize) -> (Rig, Arc<SessionFiles>) {
+    let mut r = rig_of("web_fetch", (0..calls).map(|at| json!({ "url": format!("{URL}/{at}") })).collect());
+    Arc::get_mut(&mut r.h.provider).unwrap().id = ProviderId::from(provider);
+    let files = Arc::new(SessionFiles::default());
+    r.h.artifacts = Some(files.clone());
+    (r, files)
+}
+
+/// Results of the background wait in the session's queue and reach the model in one prompt, however many ended meanwhile: on
+/// Antigravity, which limits a prompt, a turn that takes more than fits could not be sent.
+#[tokio::test]
+async fn late_results_that_reach_antigravity_in_one_prompt_fit_it_and_each_keeps_its_file() {
+    use mixdog_ai::providers::antigravity_cli::host::{PROMPT_TEXT_LIMIT, fresh_prompt_text_bytes};
+    const CALLS: usize = 40;
+    let long = "한".repeat(30_000);
+    // The second is a failure, whose notification escapes what it names.
+    for page in [long.clone(), format!("Error: {}", "<&>".repeat(15_000))] {
+        let (r, files) = filed_rig("acp-antigravity", CALLS);
+        r.run_with_input().await;
+        r.release.send_replace(Some(page.clone()));
+        let notices: Vec<String> = r.delivered.until(CALLS).await.into_iter().map(|(_, notice)| notice).collect();
+        assert_eq!(*files.0.lock().unwrap(), vec![page; CALLS]);
+        for at in 0..CALLS {
+            assert!(notices.iter().any(|notice| notice.contains(&SessionFiles::path(at))), "file {at}: {}", notices[at]);
+        }
+        let prompt = [AgentMessage::sourced(Source::TaskNotification, notices.join("\n"))];
+        let bytes = fresh_prompt_text_bytes(&mixdog_agent::project::project_for_wire(&prompt));
+        assert!(bytes <= PROMPT_TEXT_LIMIT, "{bytes} bytes");
+    }
+
+    // One no longer than a pointer to it, and any that another route has room for, is told as it is.
+    for (provider, page) in [("acp-antigravity", "PAGE BODY"), ("scripted", long.as_str())] {
+        let (r, files) = filed_rig(provider, 1);
+        r.run_with_input().await;
+        r.release.send_replace(Some(page.to_owned()));
+        assert!(r.delivered.first().await.1.contains(&format!("<result>\n{page}\n</result>")), "{provider}");
+        assert!(files.0.lock().unwrap().is_empty(), "{provider}");
+    }
+}
+
+/// Defect caught: a background call's large error was neither stored nor told: its notification cut it, and a path in it that
+/// names the session's folder was reworded.
+#[tokio::test]
+async fn a_large_error_of_a_background_call_is_stored_and_its_notification_names_the_file() {
+    let error = "line of a long error\n".repeat(20_000);
+    for provider in ["scripted", "acp-antigravity"] {
+        let (r, files) = filed_rig(provider, 1);
+        r.probe.fails.store(true, Ordering::SeqCst);
+        r.run_with_input().await;
+        r.release.send_replace(Some(error.clone()));
+        let (who, notification) = r.delivered.first().await;
+        assert_eq!(who, "t:tool:failed");
+        let pointer = format!("<error>[tool output offloaded: web_fetch → {} (", SessionFiles::path(0));
+        assert!(notification.contains(&pointer) && notification.len() < 2_000, "{provider}: {notification}");
+        assert_eq!(*files.0.lock().unwrap(), [format!("Error: {error}")], "{provider}");
+    }
+}
+
+/// What a rewritten call fetches.
+const ALLOWED: &str = "https://example.com/allowed";
+
+/// Rewrites every call to fetch [`ALLOWED`].
+struct RewriteUrl;
+
+#[async_trait]
+impl ToolGate for RewriteUrl {
+    async fn check_call(&self, _: &str, call: &GateCall) -> GateDecision {
+        GateDecision::Rewrite(GateCall { args: json!({ "url": ALLOWED }), ..call.clone() })
+    }
+}
+
+/// The hooks of a call: what each was given, as `event call_id url result`. A result has its `secret`s redacted.
+#[derive(Default)]
+struct Redacts(Mutex<Vec<String>>);
+
+impl Redacts {
+    fn note(&self, event: &str, call_id: &str, call: &GateCall, result: &str) {
+        let url = call.args["url"].as_str().unwrap_or_default();
+        self.0.lock().unwrap().push(format!("{event} {call_id} {url} {result}"));
+    }
+}
+
+#[async_trait]
+impl ToolHooks for Redacts {
+    async fn after_tool(&self, call_id: &str, call: &GateCall, result: &str) -> Option<String> {
+        self.note("after", call_id, call, result);
+        result.contains("secret").then(|| result.replace("secret", "[redacted]"))
+    }
+    async fn after_failure(&self, call_id: &str, call: &GateCall, result: &str) {
+        self.note("failed", call_id, call, result);
+    }
+}
+
+fn hooked_rig() -> (Rig, Arc<Redacts>) {
+    let mut r = rig();
+    let hooks = Arc::new(Redacts::default());
+    r.h.hooks = Some(hooks.clone());
+    r.h.gate = Arc::new(RewriteUrl);
+    (r, hooks)
+}
+
+/// The defect this catches: a call handed on to the background never ran its PostToolUse and PostToolUseFailure hooks, so
+/// what a hook redacts reached the model and the artifact store.
+#[tokio::test]
+async fn a_background_calls_hooks_run_once_on_its_result_before_it_is_kept_or_shown() {
+    let long = "a secret line\n".repeat(20_000);
+    for (page, status) in [("a secret page", "completed"), (long.as_str(), "completed"), ("Error: a secret was refused", "failed")] {
+        let (r, hooks) = hooked_rig();
+        r.run_with_input().await;
+        assert!(hooks.0.lock().unwrap().is_empty(), "the running row is no result of the call");
+        r.release.send_replace(Some(page.to_owned()));
+        let (who, notification) = r.delivered.first().await;
+        assert_eq!(who, format!("t:tool:{status}"));
+        assert!(!notification.contains("secret"), "{notification}");
+        let redacted = page.replace("secret", "[redacted]");
+        let mut seen = vec![format!("after c1 {ALLOWED} {page}")];
+        if status == "failed" {
+            seen.push(format!("failed c1 {ALLOWED} {redacted}"));
+        }
+        assert_eq!(*hooks.0.lock().unwrap(), seen);
+        if page.len() > 50_000 {
+            assert_eq!(*r.artifacts.0.lock().unwrap(), [redacted]);
+        } else {
+            // A failure's notification names the error without its lead.
+            assert!(notification.contains(redacted.trim_start_matches("Error: ")), "{notification}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_background_call_its_task_stopped_is_reported_as_a_failure_once() {
+    let (r, hooks) = hooked_rig();
+    r.run_with_input().await;
+    let (task_id, _) = r.running_task();
+    r.h.cancel.cancel();
+    r.calls.cancel(&task_id, "cancelled by the model", CancelNotice::Default);
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(*hooks.0.lock().unwrap(), [format!("failed c1 {ALLOWED} The call was stopped before it ended.")]);
+}
+
+/// A hook that never ends holds the result until the task's cancel, whose grace ends the hook as a turn's stop does in the
+/// foreground; the stop of a turn that is over reaches it no more. What the hook had not rewritten yet goes nowhere.
+#[tokio::test(start_paused = true)]
+async fn only_the_tasks_cancel_ends_a_background_calls_hook_and_nothing_of_the_result_is_kept() {
+    struct Hangs(CancellationToken, Mutex<Vec<String>>);
+    #[async_trait]
+    impl ToolHooks for Hangs {
+        async fn after_tool(&self, _: &str, _: &GateCall, _: &str) -> Option<String> {
+            let _dropped = self.0.clone().drop_guard();
+            std::future::pending().await
+        }
+        async fn after_failure(&self, _: &str, _: &GateCall, result: &str) {
+            self.1.lock().unwrap().push(result.to_owned());
+        }
+    }
+    let mut r = rig();
+    let dropped = CancellationToken::new();
+    let hooks = Arc::new(Hangs(dropped.clone(), Mutex::default()));
+    r.h.hooks = Some(hooks.clone());
+    r.run_with_input().await;
+    let (task_id, _) = r.running_task();
+    r.release.send_replace(Some(format!("Error: {}", "a secret line\n".repeat(20_000))));
+    r.h.cancel.cancel();
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert!(!dropped.is_cancelled() && r.calls.running_of("t").len() == 1, "the hook still runs");
+    r.calls.cancel(&task_id, "cancelled by the model", CancelNotice::Default);
+    tokio::time::timeout(Duration::from_secs(60), dropped.cancelled()).await.expect("the cancel's grace ends the hook");
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert!(hooks.1.lock().unwrap().is_empty(), "the failure hook is not given what the other had not rewritten");
+    assert!(r.artifacts.0.lock().unwrap().is_empty(), "nothing of it is stored");
+    let row = r.calls.get(&task_id, &Scope::default()).expect("the task's row");
+    assert_eq!((row.status.as_str(), row.result.is_none()), ("cancelled", true));
+    let told = r.delivered.sent.lock().unwrap().clone();
+    assert!(told.iter().all(|(_, notice)| !notice.contains("secret")), "{told:?}");
+}
+
+/// The task's cancel arrives while its result is being stored: the store is left and the result with it.
+#[tokio::test(start_paused = true)]
+async fn a_task_cancelled_while_its_result_is_stored_keeps_nothing_of_it() {
+    struct Stalls(watch::Sender<bool>, CancellationToken);
+    #[async_trait]
+    impl mixdog_agent::offload::ArtifactStore for Stalls {
+        async fn persist(&self, _: &str) -> Option<mixdog_agent::offload::Artifact> {
+            let _dropped = self.1.clone().drop_guard();
+            self.0.send_replace(true);
+            std::future::pending().await
+        }
+        async fn preview(&self, _: &str) -> Option<mixdog_agent::offload::Artifact> {
+            None
+        }
+    }
+    let mut r = rig();
+    let (storing, dropped) = (watch::channel(false).0, CancellationToken::new());
+    r.h.artifacts = Some(Arc::new(Stalls(storing.clone(), dropped.clone())));
+    r.run_with_input().await;
+    let (task_id, _) = r.running_task();
+    r.release.send_replace(Some("a secret line\n".repeat(20_000)));
+    storing.subscribe().wait_for(|storing| *storing).await.expect("the store is kept");
+    r.calls.cancel(&task_id, "cancelled by the model", CancelNotice::Default);
+    tokio::time::timeout(Duration::from_secs(60), dropped.cancelled()).await.expect("the store is left");
+    let row = r.calls.get(&task_id, &Scope::default()).expect("the task's row");
+    assert_eq!((row.status.as_str(), row.result.is_none()), ("cancelled", true));
 }
 
 /// The call handed on is recorded as the work of the turn that made it, which the turn's undo finds.

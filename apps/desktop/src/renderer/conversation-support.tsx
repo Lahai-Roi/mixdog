@@ -30,7 +30,7 @@ import { TranscriptAssistantRow, type TranscriptAssistantRowProps } from './Tran
 import { submissionIdentity, transcriptRowArchived, turnPromptText, type TranscriptRowModel } from './transcript-rows';
 import { showsResponseFooter, TranscriptResponseFooter, TranscriptRow } from './transcript-row';
 import { completionActivityKey, LiveActivity } from './transcript-status';
-import { dropTranscriptScrollDeviation } from './transcript-follow-rules';
+import { controlTakesKey, dropTranscriptScrollDeviation, gestureScroller } from './transcript-follow-rules';
 import { ToolActivityGroup } from './transcript-tool-ui';
 import { HeightSeat } from './transcript-height-motion';
 import { BAND_REST, fitBandRest } from './transcript-list-geometry';
@@ -368,8 +368,8 @@ export function conversationKeyDownCapture(
 ): void {
   if (readOnly) return;
   const target = event.target as HTMLElement | null;
-  if (ownsTranscriptKey(event, target)) {
-    const element = viewport.current;
+  const element = viewport.current;
+  if (ownsTranscriptKey(event, target, element)) {
     if (element) {
       event.preventDefault();
       onTranscriptKey({ key: event.key });
@@ -382,13 +382,20 @@ export function conversationKeyDownCapture(
 
 const EDITABLE_SELECTOR = 'textarea, input, select, [contenteditable="true"]';
 
-function ownsTranscriptKey(event: ReactKeyboardEvent<HTMLElement>, target: HTMLElement | null): boolean {
+function ownsTranscriptKey(
+  event: ReactKeyboardEvent<HTMLElement>,
+  target: HTMLElement | null,
+  viewport: HTMLDivElement | null
+): boolean {
   const homeOrEnd = event.key === 'Home' || event.key === 'End';
   if (!homeOrEnd && event.key !== 'PageUp' && event.key !== 'PageDown') return false;
   if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return false;
   if (homeOrEnd && target?.closest(EDITABLE_SELECTOR)) return false;
   if (event.currentTarget.querySelector('[data-composer-palette-open="true"], [role="listbox"]')) return false;
-  return !target?.closest('[data-scrollable]');
+  if (!target) return true;
+  if (target.closest('[data-scrollable]') || controlTakesKey(target, event.key)) return false;
+  // A block among the rows that scrolls takes the key as the marked ones do.
+  return !viewport || gestureScroller(viewport, target) === null || !viewport.contains(target);
 }
 
 function scrollTranscriptForKey(element: HTMLDivElement, key: string): void {

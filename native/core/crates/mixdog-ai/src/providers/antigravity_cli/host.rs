@@ -509,6 +509,8 @@ enum SessionStart<'a> {
 enum StartOutcome {
     Started,
     MissingCheckpoint,
+    /// The saved session is there but cannot be brought back, for a reason other than the account.
+    UnloadableCheckpoint(ErrorKind),
 }
 
 impl Checkpoint {
@@ -904,7 +906,11 @@ impl AgyHost {
                                 tracing::warn!(reason = "native_session_missing", excluded = missing.len(), "Antigravity checkpoint rejected");
                                 continue;
                             }
-                            load_failed = result.is_err();
+                            load_failed = !matches!(result, Ok(StartOutcome::Started));
+                            if let Ok(StartOutcome::UnloadableCheckpoint(kind)) = &result {
+                                tracing::warn!(reason = "native_session_unloadable", ?kind, "Antigravity checkpoint rejected");
+                                break;
+                            }
                             restored = Some(result.map(|_| ()));
                             break;
                         }
@@ -1329,6 +1335,7 @@ impl AgyHost {
         };
         let connection = started.connection;
         let meta = session_meta(system_prompt, !params.request.tools.is_empty());
+        let loads_saved = supports_load && matches!(start, SessionStart::Saved(..));
         let mut blocks = replay_blocks;
         let mut loaded = None;
         if !supports_load && matches!(start, SessionStart::Rebind(_)) {
@@ -1344,10 +1351,9 @@ impl AgyHost {
                 }
                 failed => {
                     shutdown_started(&connection, started.mcp_bridge).await;
-                    return Err(match failed {
-                        Err(err) => (err, false),
+                    let (err, missing) = match failed {
+                        Err(err) => return Err((err, false)),
                         Ok(Err(AcpRpcError::Rpc { code, message, data })) => match classify_load_error(code, &message, &data) {
-                            AcpSessionError::LostSession(_) if matches!(start, SessionStart::Saved(..)) => return Ok(StartOutcome::MissingCheckpoint),
                             AcpSessionError::LostSession(msg) => (lost_session_error(msg), true),
                             AcpSessionError::Provider(mut err) => {
                                 err.delivery = DeliveryState::NotSent;
@@ -1356,7 +1362,15 @@ impl AgyHost {
                         },
                         Ok(Err(err)) => (map_rpc_error(err, false).0, false),
                         Ok(Ok(_)) => unreachable!(),
-                    });
+                    };
+                    if account_refused(&err) {
+                        return Err((err, false));
+                    }
+                    return match (loads_saved, missing) {
+                        (true, true) => Ok(StartOutcome::MissingCheckpoint),
+                        (true, false) => Ok(StartOutcome::UnloadableCheckpoint(err.kind)),
+                        (false, _) => Err((err, true)),
+                    };
                 }
             }
             while let Ok(incoming) = started.acp_incoming.try_recv() {
@@ -1392,9 +1406,13 @@ impl AgyHost {
             throwaway.add(&session_config.session_id);
         }
 
-        if let Err(err) = configure_session(&*connection, &mut session_config, &params.request, false, startup_timeout, cancel).await {
+        if let Err((err, lost)) = configure_session(&*connection, &mut session_config, &params.request, false, startup_timeout, cancel).await {
             shutdown_started(&connection, started.mcp_bridge).await;
-            return Err(err);
+            // What the request asks for is refused: no other session would take it.
+            if loads_saved && !cancel.is_cancelled() && !account_refused(&err) && err.kind != ErrorKind::InvalidRequest {
+                return Ok(StartOutcome::UnloadableCheckpoint(err.kind));
+            }
+            return Err((err, lost));
         }
 
         if supports_load && let SessionStart::Saved(slot, record, _) = start {
@@ -4377,7 +4395,27 @@ fn permission_schema(req: &PermissionRequest, tools: &[ToolDefinition]) -> Optio
 }
 
 fn configuration_error(err: AcpRpcError) -> (ProviderError, bool) {
-    let (err, _, lost) = map_rpc_error(err, false);
+    let refusal = match &err {
+        AcpRpcError::Rpc { code, message, data } => Some((*code, classify_load_error(*code, message, data))),
+        _ => None,
+    };
+    let (mut err, _, lost) = map_rpc_error(err, false);
+    if let Some((code, refusal)) = refusal.filter(|_| lost || err.kind == ErrorKind::Unknown) {
+        match refusal {
+            // The account is refused here in the forms a load is refused in: a bare status for the code, a permission denied. A
+            // refusal that also names the session is the account's: no other session would be served.
+            AcpSessionError::Provider(mut refused) if account_refused(&refused) => {
+                refused.delivery = DeliveryState::NotSent;
+                return (refused, false);
+            }
+            // `Invalid params`: the value itself is refused, as an effort the model does not offer is.
+            _ if code == -32602 && !lost => {
+                err.kind = ErrorKind::InvalidRequest;
+                err.should_retry = Some(false);
+            }
+            _ => {}
+        }
+    }
     (err, lost)
 }
 
@@ -4568,6 +4606,11 @@ fn classify_closed_error(exit_code: Option<i32>, stderr_tail: &str) -> ProviderE
     transient_error(detail, DeliveryState::Accepted)
 }
 
+/// The account turned the call down, so no other session would be served either.
+fn account_refused(err: &ProviderError) -> bool {
+    matches!(err.kind, ErrorKind::Auth | ErrorKind::Permission | ErrorKind::RateLimited | ErrorKind::QuotaExhausted)
+}
+
 fn map_rpc_error(err: AcpRpcError, accepted: bool) -> (ProviderError, bool, bool) {
     let delivery = if accepted { DeliveryState::Accepted } else { DeliveryState::NotSent };
     match err {
@@ -4636,6 +4679,7 @@ mod tests {
         prompt_error: Mutex<Option<AcpRpcError>>,
         session_metas: Mutex<Vec<Option<Value>>>,
         load_error: Mutex<Option<AcpRpcError>>,
+        load_hangs: AtomicBool,
         fork_calls: Mutex<Vec<(String, PathBuf, Vec<Value>)>>,
         fork_results: Mutex<VecDeque<Result<String, AcpRpcError>>>,
         fork_waiters: Mutex<VecDeque<oneshot::Receiver<Result<String, AcpRpcError>>>>,
@@ -4711,6 +4755,7 @@ mod tests {
                     prompt_error: Mutex::new(None),
                     session_metas: Mutex::new(Vec::new()),
                     load_error: Mutex::new(None),
+                    load_hangs: AtomicBool::new(false),
                     fork_calls: Mutex::new(Vec::new()),
                     fork_results: Mutex::new(VecDeque::new()),
                     fork_waiters: Mutex::new(VecDeque::new()),
@@ -4826,6 +4871,9 @@ mod tests {
             _timeout: Duration,
         ) -> Result<AgySessionConfig, AcpRpcError> {
             lock(&self.session_metas).push(meta);
+            if self.load_hangs.load(Ordering::Acquire) {
+                std::future::pending::<()>().await;
+            }
             if let Some(err) = lock(&self.load_error).take() {
                 return Err(err);
             }
@@ -6721,15 +6769,20 @@ mod tests {
             Unconfirmed,
             LostRpc,
             LostNotice,
+            Unloadable,
             Exited,
         }
-        for case in [Rebind::Success, Rebind::Unconfirmed, Rebind::LostRpc, Rebind::LostNotice, Rebind::Exited] {
+        for case in [Rebind::Success, Rebind::Unconfirmed, Rebind::LostRpc, Rebind::LostNotice, Rebind::Unloadable, Rebind::Exited] {
             let acknowledged = !matches!(case, Rebind::Unconfirmed);
             let lost_after_load = matches!(case, Rebind::LostRpc | Rebind::LostNotice);
+            let unloadable = matches!(case, Rebind::Unloadable);
             let (old, mut original) = FakeAcpConnection::new("held");
             let (new, mut prompts) = FakeAcpConnection::new("not-the-held-session");
             for conn in [&old, &new] {
                 lock(&conn.init_result)["agentCapabilities"]["loadSession"] = json!(true);
+            }
+            if unloadable {
+                *lock(&new.load_error) = Some(AcpRpcError::Timeout { method: "session/load".into(), timeout_ms: 1 });
             }
             let (incoming, old_rx) = mpsc::unbounded_channel();
             let (calls, old_calls) = mpsc::unbounded_channel();
@@ -6750,7 +6803,7 @@ mod tests {
             let held = root.path().join("antigravity-cli").join("conversations").join("held.db");
             std::fs::create_dir_all(held.parent().unwrap()).unwrap();
             std::fs::write(&held, b"turns").unwrap();
-            let history = "앞선 기록".repeat(if lost_after_load { 1 } else { 20_000 });
+            let history = "앞선 기록".repeat(if lost_after_load || unloadable { 1 } else { 20_000 });
             let (reply, mut parked) = oneshot::channel();
             let (tx, rx) = mpsc::channel(16);
             let park = async {
@@ -6797,17 +6850,22 @@ mod tests {
                 continue;
             }
             let prompt = tokio::select! {
-                () = &mut step => panic!("credential rotation lost the parked turn: {:?}", collect_events(rx).await),
+                () = &mut step => panic!("{case:?}: credential rotation lost the parked turn: {:?}", collect_events(rx).await),
                 call = prompts.recv() => call.unwrap(),
+                call = fallback.recv() => call.unwrap(),
             };
             assert!(old.was_shut_down());
             assert_eq!(old.cancel_count(), 1);
             assert!(parked.await.unwrap().is_error);
-            assert_eq!(prompt.session_id, "held");
-            assert!(held.exists(), "the conversation to reload keeps its files past its first process");
-            assert!(matches!(&prompt.blocks[..], [notice, AcpContentBlock::Text { text }, steer]
-                if *notice == AcpContentBlock::text(LOAD_NOTICE) && text.matches("unique result").count() == 1 && text.contains("[result_record id=\"c1\"")
-                    && !text.contains("<tool_call") && !text.contains("conversation-checkpoint") && *steer == AcpContentBlock::text("steering")));
+            if unloadable {
+                assert_eq!(prompt.session_id, "recovered");
+            } else {
+                assert_eq!(prompt.session_id, "held");
+                assert!(held.exists(), "the conversation to reload keeps its files past its first process");
+                assert!(matches!(&prompt.blocks[..], [notice, AcpContentBlock::Text { text }, steer]
+                    if *notice == AcpContentBlock::text(LOAD_NOTICE) && text.matches("unique result").count() == 1 && text.contains("[result_record id=\"c1\"")
+                        && !text.contains("<tool_call") && !text.contains("conversation-checkpoint") && *steer == AcpContentBlock::text("steering")));
+            }
             if matches!(case, Rebind::Exited) {
                 let (tool, reply) = oneshot::channel();
                 new_tools.send(ParkedToolCall::new("new".into(), "read_file".into(), json!({"path":"file"}), tool)).unwrap();
@@ -6837,6 +6895,8 @@ mod tests {
                 };
                 assert_eq!(retry.session_id, "recovered");
                 (retry, retried)
+            } else if unloadable {
+                (prompt, retried)
             } else {
                 (prompt, next)
             };
@@ -7152,6 +7212,8 @@ mod tests {
             (-32001, "Authentication required", Value::Null, ErrorKind::Auth),
             (-32002, "HTTP 401 Unauthorized", json!({"detail":"Session not found"}), ErrorKind::Auth),
             (429, "Session not found", Value::Null, ErrorKind::RateLimited),
+            (-32603, "Individual quota reached. Resets in 4h10m37s.", Value::Null, ErrorKind::QuotaExhausted),
+            (-32603, "Permission denied", Value::Null, ErrorKind::Permission),
         ] {
             let root = tempfile::tempdir().unwrap();
             let mut params = make_step_params(
@@ -7180,6 +7242,147 @@ mod tests {
             assert!(prompts.try_recv().is_err());
             assert_eq!(store.take().await.unwrap().unwrap().conversation_id, "latest");
         }
+    }
+
+    fn saved_thread_params(root: &Path) -> StepParams {
+        let tokens = mixdog_rt::testing::tokens();
+        let mut params = make_step_params(
+            vec![Message::new(Role::User, Content::Text("First".into())), Message::new(Role::Assistant, Content::Text("Done".into()))],
+            sample_tools(),
+        );
+        params.gemini_dir = root.to_owned();
+        params.io = Some(CredentialIo { read: tokens.interactive_io, write: tokens.durability_io });
+        Arc::make_mut(&mut params.request).options.session_id = Some("thread".into());
+        params
+    }
+
+    #[tokio::test]
+    async fn a_saved_session_that_cannot_be_brought_back_is_replayed_in_full_in_the_same_turn() {
+        let _ = mixdog_rt::testing::tokens();
+        let rpc = |code: i64, message: &str| AcpRpcError::Rpc { code, message: message.into(), data: Value::Null };
+        let exited = || AcpRpcError::Closed { exit_code: Some(1), stderr_tail: String::new() };
+        for (case, load, configure) in [
+            ("rebuild", Some(rpc(-32001, "Failed to rebuild agent state")), None),
+            ("lost turn code", Some(rpc(-32002, "rpc failure")), None),
+            ("locked file", Some(rpc(-32603, "EACCES: permission denied, open 'saved.db'")), None),
+            ("timeout", Some(AcpRpcError::Timeout { method: "session/load".into(), timeout_ms: 1 }), None),
+            ("exit", Some(exited()), None),
+            ("exit after load", None, Some(exited())),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let mut params = saved_thread_params(root.path());
+            let store = Checkpoint::for_step(&params, &resolve_cwd(None, params.io).await).unwrap();
+            store.save(&Ledger::from_request("latest", &params.request)).await.unwrap();
+            store.completed(2).save(&Ledger::from_request("fork", &params.request)).await.unwrap();
+            Arc::make_mut(&mut params.request).messages.push(Message::new(Role::User, Content::Text("Continue".into())));
+
+            let (failed, mut unsent) = FakeAcpConnection::with_active_model("failed", configure.is_none().then(|| params.request.model.clone()));
+            let (next, mut prompts) = FakeAcpConnection::new("new");
+            for conn in [&failed, &next] {
+                lock(&conn.init_result)["agentCapabilities"]["loadSession"] = json!(true);
+            }
+            *lock(&failed.load_error) = load;
+            *lock(&failed.model_config_result) = configure.map(Err);
+            let (_in1, rx1) = mpsc::unbounded_channel();
+            let (incoming, rx2) = mpsc::unbounded_channel();
+            let (_tx1, tools1) = mpsc::unbounded_channel();
+            let (_tx2, tools2) = mpsc::unbounded_channel();
+            let transport = FakeAgyTransport::sequence(vec![
+                FakeSessionSlot { connection: failed.clone(), incoming_rx: rx1, mcp_rx: tools1 },
+                FakeSessionSlot { connection: next, incoming_rx: rx2, mcp_rx: tools2 },
+            ]);
+            let mut host = AgyHost::with_transport(AgyHostTimers::default(), transport.clone());
+            let (tx, rx) = mpsc::channel(16);
+            let step = host.run_step(params.clone(), tx, CancellationToken::new());
+            tokio::pin!(step);
+            let prompt = tokio::select! {
+                () = &mut step => panic!("{case}: the saved session blocked the turn: {:?}", collect_events(rx).await),
+                call = prompts.recv() => call.unwrap(),
+            };
+            assert_eq!(prompt.session_id, "new", "{case}");
+            assert_eq!(prompt.blocks, build_replay_checkpoint(&params.request.messages), "{case}");
+            assert!(failed.was_shut_down(), "{case}");
+            assert!(unsent.try_recv().is_err(), "{case}");
+            incoming.send(AcpIncoming::Update { session_id: prompt.session_id, update: AcpNotification::TextChunk("ok".into()) }).unwrap();
+            let usage = Some(AcpUsage { input_tokens: 11, cost_ticks: Some(2), ..Default::default() });
+            prompt.responder.send(Ok(PromptResult { usage, ..Default::default() })).unwrap();
+            step.await;
+            let events = collect_events(rx).await;
+            assert!(matches!(events.last(), Some(Ok(StreamEvent::Completed { .. }))), "{case}");
+            let billed: Vec<_> = events
+                .iter()
+                .filter_map(|e| match e {
+                    Ok(StreamEvent::Usage(u)) => Some(u.input_tokens),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(billed, [11], "{case}");
+            assert!(prompts.try_recv().is_err(), "{case}");
+            assert_eq!(transport.start_count(), 2, "{case}");
+            assert_eq!(store.take().await.unwrap().unwrap().conversation_id, "new", "{case}");
+        }
+    }
+
+    /// A loaded session whose configuration the provider refuses is no broken checkpoint: the refusal is the turn's answer.
+    #[tokio::test]
+    async fn a_refused_configuration_of_a_loaded_session_is_answered_and_starts_nothing_else() {
+        let _ = mixdog_rt::testing::tokens();
+        for (code, message, kind) in [
+            (-32602, "rpc failure", ErrorKind::InvalidRequest),
+            (401, "rpc failure", ErrorKind::Auth),
+            (403, "rpc failure", ErrorKind::Permission),
+            (429, "rpc failure", ErrorKind::RateLimited),
+            (-32002, "HTTP 401 Unauthorized", ErrorKind::Auth),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let mut params = saved_thread_params(root.path());
+            let store = Checkpoint::for_step(&params, &resolve_cwd(None, params.io).await).unwrap();
+            store.save(&Ledger::from_request("latest", &params.request)).await.unwrap();
+            store.completed(2).save(&Ledger::from_request("fork", &params.request)).await.unwrap();
+            Arc::make_mut(&mut params.request).messages.push(Message::new(Role::User, Content::Text("Continue".into())));
+            let (conn, mut prompts) = FakeAcpConnection::with_active_model("saved", None);
+            lock(&conn.init_result)["agentCapabilities"]["loadSession"] = json!(true);
+            *lock(&conn.model_config_result) = Some(Err(AcpRpcError::Rpc { code, message: message.into(), data: Value::Null }));
+            let (_incoming, incoming_rx) = mpsc::unbounded_channel();
+            let (_tools, mcp_rx) = mpsc::unbounded_channel();
+            let transport = FakeAgyTransport::single(conn, incoming_rx, mcp_rx);
+            let mut host = AgyHost::with_transport(AgyHostTimers::default(), transport.clone());
+            let (tx, rx) = mpsc::channel(16);
+            host.run_step(params, tx, CancellationToken::new()).await;
+            let error = collect_events(rx).await.into_iter().find_map(Result::err).unwrap();
+            assert_eq!((error.kind, error.delivery), (kind, DeliveryState::NotSent), "{code}");
+            assert_eq!(transport.start_count(), 1, "{code}");
+            assert!(prompts.try_recv().is_err(), "{code}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancel_while_a_saved_session_loads_starts_nothing_else() {
+        let _ = mixdog_rt::testing::tokens();
+        let root = tempfile::tempdir().unwrap();
+        let mut params = saved_thread_params(root.path());
+        let store = Checkpoint::for_step(&params, &resolve_cwd(None, params.io).await).unwrap();
+        store.save(&Ledger::from_request("latest", &params.request)).await.unwrap();
+        Arc::make_mut(&mut params.request).messages.push(Message::new(Role::User, Content::Text("Continue".into())));
+        let (conn, mut prompts) = FakeAcpConnection::new("new");
+        lock(&conn.init_result)["agentCapabilities"]["loadSession"] = json!(true);
+        conn.load_hangs.store(true, Ordering::Release);
+        let (_incoming, incoming_rx) = mpsc::unbounded_channel();
+        let (_tools, mcp_rx) = mpsc::unbounded_channel();
+        let transport = FakeAgyTransport::single(conn.clone(), incoming_rx, mcp_rx);
+        let mut host = AgyHost::with_transport(AgyHostTimers::default(), transport.clone());
+        let (tx, rx) = mpsc::channel(16);
+        let cancel = CancellationToken::new();
+        tokio::join!(host.run_step(params, tx, cancel.clone()), async {
+            while conn.session_metas().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            cancel.cancel();
+        });
+        assert!(collect_events(rx).await.is_empty());
+        assert_eq!(transport.start_count(), 1);
+        assert!(prompts.try_recv().is_err());
+        assert_eq!(store.take().await.unwrap().unwrap().conversation_id, "latest");
     }
 
     #[tokio::test]

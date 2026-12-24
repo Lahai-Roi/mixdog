@@ -560,10 +560,29 @@ function assertReadingKept(frames, before, atEnd, label) {
   }
 }
 
+/** Display → Composer → Git segments, switched on (off unless a reader asks): the strip lists what the Files read answers. */
+const showGitSegments = () => {
+  localStorage.setItem('mixdog.desktop.island-git-segments.v1', 'shown');
+  dispatchEvent(new Event('mixdog:island-git-segments-changed'));
+};
+
+/** Whether the strip of pane `leaf` shows its Files segment. */
+const filesListed = (p, leaf) =>
+  p.run(
+    (id) =>
+      Boolean(
+        document.querySelector(
+          `#pane-conversation-slot-${id} > .persistent-pane-surface:not([data-retained]):not([data-preparing]) .composer-island-slot .turn-review-segment`
+        )
+      ),
+    leaf
+  );
+
 // A band that opens, changes height or closes after the conversation is shown moves the list's inset under its reader: a
-// reader at the end keeps the end in view over the dock, one scrolled up keeps the rows where they are, and the band
-// closing leaves the rows where they are for both. The band opens from a late dock read (the session's changed files),
-// grows and shrinks back with an approval card in the composer's place, and closes from a later read listing nothing.
+// reader at the end keeps the end in view over the dock, one scrolled up keeps the rows where they are. The strip over
+// the composer always stands, so a late dock read (the session's changed files) only fills it and moves nothing. The band
+// is the queue's: a command queued from another device opens it, an approval card in the composer's place changes the
+// dock's height and gives it back, and the queue let go closes it.
 for (const panes of ['one pane', 'split panes'])
   for (const entry of ['cold', 'warm'])
     for (const place of ['at the end', 'scrolled up'])
@@ -572,6 +591,7 @@ for (const panes of ['one pane', 'split panes'])
         const split = panes === 'split panes';
         const atEnd = place === 'at the end';
         const leaf = split ? 'pane-2' : 'pane-1';
+        await p.act(showGitSegments);
         await p.act(() => {
           for (const id of ['A', 'B', 'C']) window.rig.core.seed(id, 300, { tools: 1 });
           window.rig.core.sessionChanges('B', 12);
@@ -605,7 +625,16 @@ for (const panes of ['one pane', 'split panes'])
         assert.ok((await p.run(() => window.rig.core.heldReviews())) > 0, 'the dock reads are out');
         const sibling = split ? (await p.act(() => {})).find((view) => view.pane === 'pane-1') : null;
 
-        const opening = await p.frames(({ core }) => core.answerReviews(), { count: 40 });
+        const answered = await p.frames(({ core }) => core.answerReviews(), { count: 40 });
+        assertStill(paneFrames(answered, leaf), before, 'the dock reads answering');
+        assert.deepEqual(
+          [...new Set(paneFrames(answered, leaf).map((view) => view.dock))],
+          [before.dock],
+          'the reads fill the strip, which stands at one height'
+        );
+        assert.equal(await filesListed(p, leaf), true, 'the strip lists the files of the read');
+
+        const opening = await p.frames(({ core }) => core.queue('B', ['/compact']), { count: 40 });
         const opened = paneFrames(opening, leaf);
         assertReadingKept(opened, before, atEnd, 'the band opening');
         assert.ok(opened.at(-1).dock < before.dock, `the band opened (${before.dock}\u2192${opened.at(-1).dock})`);
@@ -621,10 +650,9 @@ for (const panes of ['one pane', 'split panes'])
         assertReadingKept(shrunk, before, atEnd, 'the band shrinking');
 
         before = shrunk.at(-1);
-        await p.run(() => window.rig.core.sessionChanges('B', 0));
-        // The emptied band keeps its room through the island's grace before it closes (ISLAND_COLLAPSE_GRACE_MS).
-        const closed = paneFrames(await p.frames(({ mutated }) => mutated('B'), { count: 120 }), leaf);
-        assertReadingKept(closed, before, false, 'the band closing');
+        assert.equal(before.dock, opened.at(-1).dock, 'the band is as high as it was');
+        const closed = paneFrames(await p.frames(({ core }) => core.queue('B', []), { count: 60 }), leaf);
+        assertReadingKept(closed, before, atEnd, 'the band closing');
         assert.equal(closed.at(-1).following, atEnd, 'the reader is where they were');
         assert.ok(closed.at(-1).dock > before.dock, `the band closed (${before.dock}\u2192${closed.at(-1).dock})`);
       });

@@ -324,12 +324,12 @@ macro_rules! unwinding_cancel_sql {
 pub(crate) const SETTLE_DEAD_MAPS_SQL: &str = concat!(
     "SELECT id, worker, 0 FROM sessions WHERE worker_tag IS NOT NULL AND +deleted = 0 AND log_id <> '' ",
     "AND NOT EXISTS (SELECT 1 FROM withheld_sessions w WHERE w.id = sessions.id) ",
-    "AND (json_type(worker) IS NOT 'object' OR ((NOT ",
+    "AND (json_type(worker) IS NOT 'object' OR ",
+    unwinding_cancel_sql!(),
+    " OR ((NOT ",
     provably_inactive_sql!(),
     " OR ",
     js_truthy_sql!("$.awaitingUser"),
-    " OR ",
-    unwinding_cancel_sql!(),
     ") AND ",
     foreign_runtime_pid_sql!(),
     ")) ORDER BY created_at DESC, id"
@@ -342,12 +342,12 @@ pub(crate) const SETTLE_ALL_MAPS_SQL: &str = concat!(
     "AND (json_type(worker) IS NOT 'object' OR NOT ",
     provably_inactive_sql!(),
     " OR (NOT EXISTS (SELECT 1 FROM withheld_sessions w WHERE w.id = sessions.id) AND (",
-    js_truthy_sql!("$.awaitingUser"),
-    " OR ",
     unwinding_cancel_sql!(),
-    ") AND ",
+    " OR (",
+    js_truthy_sql!("$.awaitingUser"),
+    " AND ",
     foreign_runtime_pid_sql!(),
-    ")) ORDER BY created_at DESC, id"
+    ")))) ORDER BY created_at DESC, id"
 );
 
 /// Worker maps failed with `process-restart` (`failureReason` is non-structural, so withheld rows cannot match).

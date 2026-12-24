@@ -405,6 +405,12 @@ pub trait FeedView: Send + Sync + 'static {
         frame
     }
 
+    /// A frame published earlier, as it is delivered to one lane now (a replay, or what the view lags an attach by): what
+    /// [`Self::at_delivery`] is to the snapshot. Read under the feed lock. The default delivers the frame as it is.
+    fn at_replay(&self, frame: Bytes) -> Bytes {
+        frame
+    }
+
     /// The encoded snapshot of a [`Window::Positioned`] window as the subscription whose grant takes `version` gets
     /// it: the shared encoding states the feed seq, and a subscription's window version never repeats, so a snapshot
     /// that recovers a lane states the version its grant took. The default delivers the frame as it is.

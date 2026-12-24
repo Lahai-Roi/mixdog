@@ -387,6 +387,38 @@ impl FeedView for ClockView {
         let seq = String::from_utf8_lossy(&frame).split(' ').nth(1).unwrap_or("0").to_owned();
         Bytes::from(format!("s {seq} wait={}", self.now.load(Ordering::SeqCst)))
     }
+
+    fn at_replay(&self, frame: Bytes) -> Bytes {
+        Bytes::from(format!("{} wait={}", String::from_utf8_lossy(&frame), self.now.load(Ordering::SeqCst)))
+    }
+}
+
+/// A frame delivered as it is published is sent as it was encoded; one delivered later, to a client that comes back or to one
+/// the view lags, is sent as it reads then, whatever its new length.
+#[tokio::test]
+async fn a_frame_delivered_again_is_sent_as_it_reads_at_that_moment() {
+    use mixdog_core_api::feed::Feed as _;
+    let now = Arc::new(std::sync::atomic::AtomicU64::new(100));
+    let view = Arc::new(ClockView { encodes: Default::default(), now: now.clone() });
+    let feed = Arc::new(CoreFeed::new(FeedId::from("clock"), epoch(43), view, feed_limits(MockLimits::default()), cpu()));
+    let conn = |id| MockConnection::new(ConnectionId(id), MockLimits::default());
+    let live = conn(1);
+    attach(&feed, &live, "a", Window::Fixed, None);
+    let from = feed.position();
+    feed.publish_deferred(&[FeedFrame::new(1, Bytes::from_static(b"e 1"))]).unwrap();
+    let last = |conn: MockConnection| async move {
+        let ended = conn.drain_text_until(|written| written.iter().any(|frame| frame.contains(":e 1")));
+        mixdog_rt::time::timeout(Duration::from_secs(10), ended).await.expect("the frame was delivered").pop().expect("a frame")
+    };
+    assert_eq!(last(live).await, "a:e 1");
+    now.store(60_000, Ordering::SeqCst);
+    let returning = conn(2);
+    let resume = ResumeFrom { position: from, window: Window::Fixed, positioned: None };
+    assert_eq!(attach(&feed, &returning, "b", Window::Fixed, Some(resume)).mode, AttachMode::Replay);
+    assert_eq!(last(returning).await, "b:e 1 wait=60000");
+    let lagged = conn(3);
+    assert_eq!(attach(&feed, &lagged, "c", Window::Fixed, None).mode, AttachMode::Snapshot);
+    assert_eq!(last(lagged).await, "c:e 1 wait=60000");
 }
 
 fn first_snapshot(conn: &MockConnection) -> String {
@@ -1464,5 +1496,26 @@ mod positioned {
         feed.close(CoreError::ConnectionClosed);
         assert_eq!(feed.ring_held(), 0, "close must release all buffered ring frames and deliveries");
         assert_eq!(feed.snapshots_held(), 0, "close must release cached snapshots");
+    }
+}
+
+/// What a returning phone missed is weighed against the snapshot as it is sent to it, not as the ring holds it.
+#[test]
+fn a_returning_phones_frames_are_weighed_as_they_read_at_that_moment() {
+    let now = Arc::new(std::sync::atomic::AtomicU64::new(100));
+    let view = Arc::new(ClockView { encodes: Default::default(), now: now.clone() });
+    let feed = Arc::new(CoreFeed::new(FeedId::from("clock"), epoch(44), view, feed_limits(MockLimits::default()), cpu()));
+    let phone = |id| MockConnection::phone(ConnectionId(id), MockLimits::default());
+    let window = Window::LastItems(50);
+    let left = phone(1);
+    attach(&feed, &left, "left", window.clone(), None);
+    assert_eq!(left.snapshot_told("left"), Some(first_snapshot(&left).len()));
+    feed.publish(&[FeedFrame::new(1, Bytes::from_static(b"e 1"))], None).unwrap();
+    // The frame is three bytes in the ring; it is sent as "e 1 wait=1", or as "e 1 wait=60000", which is more than the snapshot "s 0 wait=100".
+    for (id, wait, mode) in [(2, 1, AttachMode::Replay), (3, 60_000, AttachMode::Snapshot)] {
+        now.store(wait, Ordering::SeqCst);
+        let resume = ResumeFrom { position: FeedPosition { epoch: epoch(44), seq: 0 }, window: window.clone(), positioned: None };
+        assert_eq!(attach(&feed, &phone(id), "back", window.clone(), Some(resume)).mode, mode, "wait={wait}");
+        feed.detach(SubscriptionId::from("back"));
     }
 }

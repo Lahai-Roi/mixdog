@@ -163,7 +163,7 @@ test('idle shows no bubble: the pet itself idles (breathes, blinks), paused off 
 test('every idle animation steps, so the transparent pet window is not recomposited every frame', async (t) => {
   const page = await petWindowInChrome(t);
   const idle = await page.evaluate(() => {
-    // A picture face as well: the face holding the picture itself.
+    // A picture face as well, the face holding the picture itself: it idles still, and one that moves again must step too.
     const pet = document.querySelector('.skin-companion');
     const picture = pet.cloneNode(true);
     picture.querySelector('.skin-companion-face').replaceChildren(document.createElement('img'));
@@ -173,7 +173,7 @@ test('every idle animation steps, so the transparent pet window is not recomposi
       .filter((animation) => animation.animationName.startsWith('pet-'))
       .map((animation) => [animation.animationName, getComputedStyle(animation.effect.target).animationTimingFunction]);
   });
-  assert.ok(new Set(idle.map(([name]) => name)).size >= 5, JSON.stringify(idle));
+  assert.ok(new Set(idle.map(([name]) => name)).size >= 4, JSON.stringify(idle));
   for (const [name, timing] of idle) assert.match(timing, /^(step-end|steps\(1(, (end|jump-end))?\))$/, name);
 });
 

@@ -493,8 +493,7 @@ impl SessionActor {
         if super::super::close::is_worker(header) || self.deleting || self.tombstoned || self.cell.closed.load(SeqCst) {
             return None;
         }
-        let route = self.deps.compaction.route_config(header);
-        route.auto_clear.as_ref().and_then(super::super::idle_auto_clear::idle_config_of).filter(|config| config.enabled)
+        idle_config_for_header(header, self.deps.compaction.route_config(header).auto_clear.as_ref()).filter(|config| config.enabled)
     }
 
     /// A turn settled: shortly before the cache of the thread's last request expires, its summary is written in the
@@ -623,6 +622,27 @@ impl SessionActor {
             tracing::warn!(session = self.id.as_str(), reason = %reason, "auto-clear skipped");
         }
         self.scheduled_compaction_ended();
+    }
+
+    /// The compaction the session tool scheduled runs, once no other's task is alive (a given-up clear's still ending would
+    /// refuse it) and the thread takes one; until then it stays owed. `goal_active`: the Goal's continuation follows it. False
+    /// when none was started.
+    pub(super) fn run_owed_compaction(&mut self, goal_active: bool) -> bool {
+        if self.compactions > 0 || self.compaction_blocked() || !self.take_scheduled_compaction() {
+            return false;
+        }
+        self.run_scheduled_compaction(goal_active);
+        true
+    }
+
+    /// What held an owed compaction back is gone: it runs now unless a turn or another compaction has the session, whose own
+    /// end looks again. False when none was started.
+    pub(super) fn resume_owed_compaction(&mut self) -> bool {
+        !self.turn_busy() && !self.compaction_held() && self.run_owed_compaction(self.goal_active())
+    }
+
+    fn take_scheduled_compaction(&mut self) -> bool {
+        std::mem::take(&mut self.compact_scheduled) | self.cell.pending_compact.swap(false, SeqCst)
     }
 
     pub(super) fn run_scheduled_compaction(&mut self, goal_active: bool) {
@@ -1183,9 +1203,10 @@ impl SessionActor {
     pub(super) fn commit_compaction(
         &mut self,
         snapshot: Vec<mixdog_core_api::ids::ItemId>,
-        compaction: super::super::run::Compaction,
+        compaction: Option<super::super::run::Compaction>,
         header: Option<super::super::turn_ops::CompactionHeader>,
         cancel: Option<mixdog_agent::cancel::Cancel>,
+        route: Option<(String, String)>,
         tx: oneshot::Sender<Result<super::super::turn_ops::CompactionCommit, CoreError>>,
     ) {
         use super::super::turn_ops::CompactionCommit;
@@ -1209,7 +1230,7 @@ impl SessionActor {
                 let _ = read.send(());
                 let _ = resume.await;
             }
-            let _ = jobs.send(JobDone::CompactionRows(Box::new(CommitRows { snapshot, compaction, header, cancel, begun, epoch, rows, tx })));
+            let _ = jobs.send(JobDone::CompactionRows(Box::new(CommitRows { snapshot, compaction, header, cancel, route, begun, epoch, rows, tx })));
         });
     }
 
@@ -1219,15 +1240,24 @@ impl SessionActor {
 
     /// `isSessionCompactionBlocked`: a turn's provider or tool work runs now, or the thread is going.
     pub(super) fn compaction_blocked(&self) -> bool {
-        self.deleting || self.cell.closed.load(SeqCst) || self.ui_busy() || self.pending_undo_blocking()
+        self.deleting || self.tombstoned || self.cell.closed.load(SeqCst) || self.ui_busy() || self.pending_undo_blocking()
     }
 
     pub(super) fn compaction_rows(&mut self, done: CommitRows) {
         use super::super::turn_ops::CompactionCommit;
-        let CommitRows { snapshot, mut compaction, header, cancel, begun, epoch, rows, tx } = done;
+        let CommitRows { snapshot, compaction, header, cancel, route, begun, epoch, rows, tx } = done;
         // An aborted compaction's result never lands: a given-up clear's summary that finished after the turn took over included.
         let aborted = cancel.as_ref().is_some_and(mixdog_agent::cancel::Cancel::is_aborted);
         if aborted || self.compaction_blocked() || self.runs_begun != begun || self.history_epoch != epoch || self.history_pending() {
+            return drop(tx.send(Ok(CompactionCommit::Moved)));
+        }
+        // A pending route move holds a change computed over the header before this commit: the commit waits behind it, as every
+        // header write does ([`Self::take_inbox`]).
+        if self.route_move.is_some() {
+            return self.route_queue.push_back(Inbox::CommitCompaction { snapshot, compaction, header, cancel, route, tx });
+        }
+        // A route moved in place (`thread/continueInModel`) takes no turn, so nothing above sees it.
+        if route.is_some_and(|planned| planned != super::super::turn_ops::route_of(&self.projected.header)) {
             return drop(tx.send(Ok(CompactionCommit::Moved)));
         }
         let rows = match rows {
@@ -1239,6 +1269,14 @@ impl SessionActor {
             return drop(tx.send(Ok(CompactionCommit::Moved)));
         }
         let appended: Vec<_> = rows.into_iter().skip(snapshot.len()).collect();
+        let Some(mut compaction) = compaction else {
+            // The rows of a turn that finished since are a reading of their own, which the record of a pass that changed nothing
+            // would reset.
+            if !appended.is_empty() {
+                return drop(tx.send(Ok(CompactionCommit::Moved)));
+            }
+            return self.commit_unchanged(header, tx);
+        };
         // The header the commit carries is computed here, where the rows a finished turn appended
         // meanwhile are known (withAppendedMessages), from the header as it stands.
         // The actor computes it itself once the compaction is applied (`ProducerMsg::Compacted`).
@@ -1268,6 +1306,8 @@ impl SessionActor {
         let pass = self.next_status_pass();
         let (gauge, thread) = (self.deps.context_status.clone(), self.id.clone());
         let (ack, durable) = oneshot::channel();
+        // The conversation is compacted between turns: what a schedule standing now asked for is done, unless the commit fails.
+        let (scheduled, cell) = (self.take_scheduled_compaction(), self.cell.clone());
         // No turn: the divider is shown live with no turn id, as a card outside a turn is.
         self.on_producer(ProducerMsg::Compacted { turn: TurnId::from(""), compaction, header, ack });
         tokio::spawn(async move {
@@ -1282,9 +1322,31 @@ impl SessionActor {
                     let _ = jobs.send(JobDone::ContextStatus(pass, status));
                     Ok(CompactionCommit::Applied)
                 }
-                _ => Err(CoreError::Internal { incident_id: "compaction-commit".into() }),
+                _ => {
+                    cell.pending_compact.fetch_or(scheduled, SeqCst);
+                    Err(CoreError::Internal { incident_id: "compaction-commit".into() })
+                }
             };
             let _ = tx.send(answer);
+        });
+    }
+
+    /// A pass that replaced nothing writes only what it says of the thread's header, over the header as it stands.
+    fn commit_unchanged(
+        &mut self,
+        header: Option<super::super::turn_ops::CompactionHeader>,
+        tx: oneshot::Sender<Result<super::super::turn_ops::CompactionCommit, CoreError>>,
+    ) {
+        self.save_usage();
+        let change = header.map(|header| header(&self.projected.header, &[])).unwrap_or_default();
+        let (ack, durable) = oneshot::channel();
+        let meta = Record::Meta(MetaRecord { op: None, change: Slot::Inline(change) });
+        self.accept_record(meta, Class::Normal, Display::None, Vec::new(), vec![Effect::MarkAck(ack)]);
+        tokio::spawn(async move {
+            let _ = tx.send(match durable.await {
+                Ok(Ok(())) => Ok(super::super::turn_ops::CompactionCommit::Applied),
+                _ => Err(CoreError::Internal { incident_id: "compaction-commit".into() }),
+            });
         });
     }
 }

@@ -6,7 +6,8 @@ import type {
 import type { RemoteWebrtcGeometry, RemoteWebrtcResize, RemoteWebrtcVideoLimit } from '../../shared/remote-webrtc';
 import { browserDocumentId } from './host-state';
 import { navigatePage } from './page-surface-control';
-import { createSecretInput, isPageInputControl, pageInputGuard } from './remote-input';
+import { isPageInputControl, pageInputGuard } from './remote-input';
+import { createSecretInput } from './remote-secret-input';
 import { createRemoteStreamEngine } from './remote-stream-engine';
 import { type BrowserRemoteControlHost, createRemoteStream, type RemoteStream, viewportKey } from './remote-stream';
 import { controlSessionTab, isSessionTabControl } from './tabs-close-result';

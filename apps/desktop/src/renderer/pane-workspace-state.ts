@@ -4,7 +4,7 @@ import type { WorkspaceSelection } from './nav-types';
 import { paneDropDirection, paneDropPosition } from './pane-drop-zone';
 import { createNewTaskPaneLeaf, type PaneWorkspaceState } from './pane-workspace-storage';
 import { usePaneWorkspaceState } from './use-pane-workspace-restore';
-import { navigationKey } from './text-format';
+import { navigationKey, newDraftSelection } from './text-format';
 import { isAgentChatSession } from './agent-chat-mode';
 import { isMobileRemoteSurface } from './mobile-surface';
 import { composerScopeHasContent } from './composer-draft';
@@ -517,7 +517,7 @@ export function usePaneWorkspace(initialSelection: WorkspaceSelection | null = n
   const splitFocused = useCallback(
     (
       direction: PaneDirection,
-      selection: WorkspaceSelection = { kind: 'new' },
+      selection: WorkspaceSelection = newDraftSelection(),
       availableSize?: { width: number; height: number }
     ) => {
       if (availableSize && !canSplitPaneSize(direction, availableSize.width, availableSize.height)) return;

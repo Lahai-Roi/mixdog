@@ -202,6 +202,9 @@ pub(crate) struct DeleteGuard {
     /// The directory's open count when the peers' stored activity was read; an open since
     /// (which could have changed a peer and unloaded it again) refuses.
     pub opens: u64,
+    /// The header a session nobody used was judged by, when only such a session may go: any use or claim since refuses, a start
+    /// still on its way to the actor included.
+    pub unused: Option<mixdog_store::schema::record::Header>,
 }
 
 /// The admission word's closed bit.

@@ -1197,6 +1197,27 @@ test('departure: closing the direct carrier fails the claims on it at once', asy
   assert.equal(await settledState(departed), 'failed', 'its bytes did not leave, and no timer has run to find out');
 });
 
+test('departure: a claim open when the relay leg goes away is not answered by the next, empty socket; the record goes again once', async () => {
+  const s = await session();
+  s.relay.bufferedAmount = 4_096;
+  const { departed } = await s.peer.sendDeparting({ id: 62 });
+  assert.equal(await settledState(departed), 'pending');
+  await s.peer.park(false);
+  const lost = s.relay.sent.splice(0).length;
+  assert.ok(lost > 0);
+  s.relay.bufferedAmount = 0;
+  s.peer.resumeRelay();
+  s.timers.run();
+  assert.equal(await settledState(departed), 'failed', 'the bytes went down with the old socket');
+  s.clock.now += 10_000;
+  s.timers.run();
+  await expectOn(s, s.relay.sent, relayLane, (d) => d.apps.length > 0, 'the record on the next leg');
+  await s.barrier();
+  assert.deepEqual(s.desk.apps, [{ id: 62 }], 'neither lost nor doubled');
+  const next = await s.peer.sendDeparting({ id: 63 });
+  assert.equal(await settledState(next.departed), 'left', 'the next leg answers for its own bytes');
+});
+
 test('held signals: no RTCPeerConnection is made until the page releases the offer, then the offer is answered in order', async () => {
   let release;
   const s = await session({ holdSignals: new Promise((resolve) => (release = resolve)) });

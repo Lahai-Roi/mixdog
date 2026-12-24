@@ -1274,6 +1274,48 @@ test('a cancel or failed retry that completes after a session switch restores in
   assert.deepEqual(editor.restored, [['s1', 'message q2', { ifEmpty: true }]]);
 });
 
+test('a retry refused after a switch to another New task of the pane waits for the draft it was typed in', async (t) => {
+  const { root } = mount(t);
+  const failed = queuedItem('f1', {
+    steer: 'failed',
+    steerLocal: true,
+    queueEntry: undefined,
+    retry: { content: 'message f1', options: { id: 'f1' } },
+  });
+  const refusal = Promise.withResolvers();
+  let shown = 'draft:steer-a';
+  let steer;
+  function Harness() {
+    steer = useSteerActions({
+      steerItems: [failed],
+      turnId: '',
+      sessionId: '',
+      recoveryScope: 'draft-pane',
+      invokeResult: (action) => action(),
+      applySnapshot() {},
+      submit: () => refusal.promise,
+      answerQuestion: { current: null },
+      onTaken() {},
+    });
+    steer.context.draft.current = {
+      scope: () => shown,
+      recoveryScope: () => 'draft-pane',
+      restore: () => assert.fail('the other draft is never written'),
+    };
+    return null;
+  }
+  await act(async () => root.render(React.createElement(Harness)));
+  await act(async () => steer.context.actions.retry('f1'));
+  shown = 'draft:steer-b';
+  await act(async () => {
+    refusal.resolve(false);
+    await refusal.promise;
+  });
+  const parked = (scope, identity) => takeRejectedComposerSubmissionRecoveries(scope, identity).map(({ text }) => text);
+  assert.deepEqual(parked('draft-pane', 'draft:steer-b'), []);
+  assert.deepEqual(parked('draft-pane-again', 'draft:steer-a'), ['message f1']);
+});
+
 test('Send again resubmits the failed message under its own id; ✕ on it returns its text', async (t) => {
   const failed = queuedItem('f1', {
     steer: 'failed',

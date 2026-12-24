@@ -11,8 +11,18 @@ import {
   isTrailingTurnTools,
   trailingOpenTurnKey,
 } from './transcript-visualize-card.tsx';
+import { runIdleReclaim } from './idle-reclaim.ts';
 import { enforceRendererCacheBudget } from './renderer-cache-budget.ts';
-import { resetVisualizeCardMemory, visualizeCardGone } from './visualize-card-model.ts';
+import {
+  CARD_SESSIONS_LIMIT,
+  NEWEST_CARDS_TABS_LIMIT,
+  noteVisualizeCards,
+  noteVisualizeTurnCards,
+  resetVisualizeCardMemory,
+  visualizeCardGone,
+  visualizeCardNewest,
+} from './visualize-card-model.ts';
+import { SurfaceActiveContext } from './surface-activity.ts';
 import {
   applyVisualizeEvent,
   hydrateVisualizeStates,
@@ -156,6 +166,120 @@ test('the record outlives the card: a remount, and a fresh renderer that never s
   hydrateVisualizeStates([final]);
   await view.mount();
   assert.deepEqual(view.tiles('gone-fresh'), closed, 'a fresh renderer');
+});
+
+test('after an idle reclaim an older card is still the older version, hidden meanwhile or mounted again without the newer one', async (t) => {
+  resetStores();
+  const { dom, document, root } = installTestDom(t, {
+    expose: ['HTMLElement', 'Node', 'Event', 'MouseEvent', 'CustomEvent'],
+    rootId: 'root',
+  });
+  t.after(resetStores);
+  const sessionId = 'reclaimed';
+  const withVersions = (...ns) =>
+    state(sessionId, [tabView('v4', 'Page', TARGET, { versions: ns.map((n) => ({ n, at: n })) })]);
+  let host = withVersions(1);
+  const commands = [];
+  dom.window.mixdogDesktop = {
+    visualizeCommand: async (command) => void commands.push(command),
+    visualizeState: async () => [host],
+  };
+  const older = [openItem('o1', 'v4', TARGET, 10, 'Page')];
+  const newer = [openItem('o2', 'v4', TARGET, 20, 'Page')];
+  const surface = { sessionId, busy: false, turnRunning: false, onOpenSessionDiff() {}, onOpenFile() {} };
+  const render = (groups, active = true) =>
+    act(async () =>
+      root.render(
+        h(
+          SurfaceActiveContext.Provider,
+          { value: active },
+          h(
+            TurnChangesContext.Provider,
+            { value: surface },
+            groups.map((items) => h(ToolVisualizeCards, { key: items[0].id, items, sessionId }))
+          )
+        )
+      )
+    );
+  const tiles = () =>
+    [...document.querySelectorAll('.transcript-visualize-tile')].map((tile) => [
+      tile.dataset.visualizeCard,
+      tile.dataset.version,
+    ]);
+  const both = [
+    ['folded', '1'],
+    ['open', '2'],
+  ];
+  await act(async () => applyVisualizeEvent({ sessionId, state: host }));
+  await render([older]);
+  host = { ...host, active: null };
+  await act(async () => applyVisualizeEvent({ sessionId, state: host }));
+  host = withVersions(1, 2);
+  await act(async () => applyVisualizeEvent({ sessionId, state: host }));
+  await render([older, newer]);
+  assert.deepEqual(tiles(), both);
+
+  await render([older, newer], false);
+  runIdleReclaim();
+  assert.equal(isVisualizeStateRehydrating(sessionId), true, 'its tabs went');
+  await render([older, newer]);
+  assert.deepEqual(tiles(), both, 'the parked chat');
+
+  await act(async () => root.render(null));
+  runIdleReclaim();
+  await render([older]);
+  assert.deepEqual(tiles(), [both[0]], 'the newer card is out of the drawn rows');
+  commands.length = 0;
+  await act(async () => document.querySelector('.transcript-visualize-tile').click());
+  assert.deepEqual(
+    commands.filter(({ action }) => action === 'version').map(({ tabId, version }) => [tabId, version]),
+    [['v4', 1]]
+  );
+});
+
+test('a mounted card keeps the records of the tiles on its other pages', async (t) => {
+  const sessionId = 'other-page';
+  const items = Array.from({ length: 8 }, (_, i) => openItem(`o${i}`, `v${i}`, `C:/Temp/p${i}.html`, 10 + i, `P${i}`));
+  const view = await mountCards(t, [{ sessionId, items }]);
+  const tabs = items.map((_, i) => tabView(`v${i}`, `P${i}`, `C:/Temp/p${i}.html`));
+  await view.send(sessionId, { state: state(sessionId, tabs) });
+  const open = (id, tabId, at) => ({ id, callId: id, pending: false, targets: [TARGET], label: '', tabId, at });
+  const note = (calls) => act(async () => noteVisualizeCards(sessionId, calls));
+  await note([open('again', 'v7', 50)]);
+  assert.equal(view.tiles(sessionId).length, 6, 'the last two tiles are on another page');
+  await note(Array.from({ length: NEWEST_CARDS_TABS_LIMIT - 6 }, (_, i) => open(`n${i}`, `w${i}`, 100 + i)));
+  await act(async () => view.card(sessionId).querySelector('[aria-label="Next page"]').click());
+  assert.deepEqual(view.tiles(sessionId), [
+    ['P6', 'open'],
+    ['P7', 'folded'],
+  ]);
+});
+
+test('a mounted card whose every open a later one took stays away however many conversations come', async (t) => {
+  resetStores();
+  const { dom, document, root } = installTestDom(t, {
+    expose: ['HTMLElement', 'Node', 'Event', 'MouseEvent', 'CustomEvent'],
+    rootId: 'root',
+  });
+  t.after(resetStores);
+  dom.window.mixdogDesktop = { visualizeCommand: async () => {} };
+  const sessionId = 'all-taken';
+  const again = { id: 'o2', callId: 'o2', pending: false, targets: [TARGET], label: '', tabId: 'v4', at: 20 };
+  noteVisualizeTurnCards(sessionId, 'turn', [again]);
+  noteVisualizeCards(sessionId, [again]);
+  const items = [openItem('o1', 'v4', TARGET, 10, 'Page')];
+  const surface = { sessionId, busy: false, turnRunning: false, onOpenSessionDiff() {}, onOpenFile() {} };
+  await act(async () =>
+    root.render(
+      h(TurnChangesContext.Provider, { value: surface }, h(ToolVisualizeCards, { items, sessionId, turnKey: 'turn' }))
+    )
+  );
+  const drawn = () => document.querySelectorAll('.transcript-visualize-tile').length;
+  assert.equal(drawn(), 0);
+  for (let i = 0; i <= CARD_SESSIONS_LIMIT; i += 1)
+    await act(async () => noteVisualizeCards(`other-${i}`, [{ ...again, id: `x${i}` }]));
+  assert.equal(drawn(), 0);
+  assert.equal(visualizeCardNewest(sessionId, { id: 'o1', tabId: 'v4' }), false);
 });
 
 test('an earlier turn keeps its tile: the record covers only the turn it was made for', async (t) => {

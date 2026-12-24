@@ -1282,3 +1282,37 @@ async fn listings_that_read_one_session_at_once_read_its_record_once() {
     assert_eq!(first, second);
     assert_eq!(reads() - before, 1, "the record of one session was read once for two listings at once");
 }
+
+/// A turn cut between its final reply's row and its end is finished from the rows its own log holds: the host is not asked what it
+/// left, and the reply stays one row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_cut_behind_its_final_reply_is_finished_from_its_own_rows() {
+    let data = tempfile::tempdir().expect("data dir");
+    let store = real_store(data.path()).await;
+    let rig = Rig::new();
+    let landed = Arc::new(tokio::sync::Notify::new());
+    let told = landed.clone();
+    rig.set_script(Arc::new(move |run| {
+        let told = told.clone();
+        Box::pin(async move {
+            run.port.input_durable().await.expect("input durable");
+            let body = json!({ "role": "assistant", "content": "the final answer" });
+            run.port.draft(json!({ "sealed": body })).await.expect("drafted");
+            let row = ItemCommit { iid: ItemId::from("reply"), role: Some("assistant".into()), model: true, visible: true, body, prompt: None };
+            run.port.commit_final_item(row).await.expect("the reply lands");
+            told.notify_one();
+            // The process dies here: the run's end never lands.
+            std::future::pending::<RunOutcome>().await
+        })
+    }));
+    let first = SessionDirectory::new(rig.deps_on(store.clone()));
+    let cut = start_thread(&first).await;
+    turn(&cut, "question", "op-1").await;
+    crate::session::testing::awaiting(|| "the reply's row".to_owned(), landed.notified()).await;
+
+    let second = SessionDirectory::new(rig.deps_on(store));
+    let opened = second.open_handle(&cut.id, &CallContext::internal("test")).await.expect("open");
+    eventually_on!(&[&opened.cell.stepped], || opened.recovered().then_some(())).await;
+    assert!(lock(&rig.runs.crashed).is_empty(), "nothing is left to finalize");
+    assert_eq!(second.model_context(&cut.id).read().await.expect("context").len(), 2, "the question and one reply");
+}

@@ -401,7 +401,7 @@ test('a New task promoted to its session carries the chips attached while its fi
   }
 });
 
-test('switching a sending New task to an unrelated session leaves its chips parked under the draft', async () => {
+test('switching a sending New task to an unrelated session leaves its chips waiting for the session it became', async () => {
   const acknowledge = Promise.withResolvers();
   const mounted = mountComposer('draft:carry-f', { draftMode: true, submit: () => acknowledge.promise });
   try {
@@ -414,10 +414,7 @@ test('switching a sending New task to an unrelated session leaves its chips park
     noteDraftPromotion('carry-f', 'sess_minted_f');
     await mounted.render('sess_unrelated_f');
     assert.equal(chipCount(), 0, 'the unrelated session never shows the draft chips');
-    // Back on the draft the chips are still there, parked.
-    await mounted.render('draft:carry-f');
-    assert.deepEqual(chipNames(), ['mine.png']);
-    // The promotion to the session that WAS minted still carries them.
+    // The session that WAS minted has them.
     await mounted.render('sess_minted_f');
     assert.deepEqual(chipNames(), ['mine.png']);
   } finally {

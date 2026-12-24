@@ -16,7 +16,7 @@ interface Member {
   loaded: boolean;
   responsive: boolean;
   /** The requests waiting on its answer. */
-  waiting: Set<() => void>;
+  waiting: Set<(left: boolean) => void>;
 }
 
 const members = new Set<Member>();
@@ -26,8 +26,8 @@ let nextRequest = 1;
 export function joinEditorBackupFlush(window: EditorBackupWindow): () => void {
   const contents = window.webContents;
   const member: Member = { window, loaded: false, responsive: true, waiting: new Set() };
-  const release = (): void => {
-    for (const settle of [...member.waiting]) settle();
+  const release = (left: boolean): void => {
+    for (const settle of [...member.waiting]) settle(left);
   };
   // A page that finished loading answers, whatever its predecessor was reported as: a reload after a hang brings no
   // `responsive` event.
@@ -37,7 +37,7 @@ export function joinEditorBackupFlush(window: EditorBackupWindow): () => void {
   };
   const leaving = (): void => {
     member.loaded = false;
-    release();
+    release(true);
   };
   const navigating = (details: { isMainFrame: boolean; isSameDocument: boolean }): void => {
     if (details.isMainFrame && !details.isSameDocument) leaving();
@@ -47,7 +47,7 @@ export function joinEditorBackupFlush(window: EditorBackupWindow): () => void {
   };
   const unresponsive = (): void => {
     member.responsive = false;
-    release();
+    release(false);
   };
   const responsive = (): void => {
     member.responsive = true;
@@ -62,7 +62,7 @@ export function joinEditorBackupFlush(window: EditorBackupWindow): () => void {
   members.add(member);
   return () => {
     if (!members.delete(member)) return;
-    release();
+    release(true);
     contents.removeListener('did-finish-load', loaded);
     contents.removeListener('did-start-navigation', navigating);
     contents.removeListener('did-fail-load', failed);
@@ -80,19 +80,43 @@ export function flushEditorBackups(): Promise<void> {
   return Promise.all([...members].map(ask)).then(() => undefined);
 }
 
-function ask(member: Member): Promise<void> {
+/** Loads a live window's page again once its editor backups are written; its composer stores its own text as it goes.
+ *  Asked again while it waits, it loads at once. A page that left meanwhile (a crash, a navigation) is not loaded here:
+ *  whoever recovers it does. */
+export function createWindowReload(window: EditorBackupWindow, reload: () => void): () => void {
+  let waiting: object | null = null;
+  return () => {
+    if (waiting) {
+      waiting = null;
+      reload();
+      return;
+    }
+    const mine = {};
+    waiting = mine;
+    void Promise.all([...members].filter((member) => member.window === window).map(ask)).then((left) => {
+      if (waiting !== mine) return;
+      waiting = null;
+      if (!left.includes(true)) reload();
+    });
+  };
+}
+
+/** Whether the page left before it answered. */
+function ask(member: Member): Promise<boolean> {
   const { window } = member;
   const contents = window.webContents;
-  if (window.isDestroyed() || contents.isDestroyed() || !member.loaded || !member.responsive) return Promise.resolve();
+  if (window.isDestroyed() || contents.isDestroyed() || !member.loaded || !member.responsive) {
+    return Promise.resolve(false);
+  }
   const request = nextRequest++;
   return new Promise((resolve) => {
-    const settle = (): void => {
+    const settle = (left: boolean): void => {
       member.waiting.delete(settle);
       contents.ipc.removeListener(DESKTOP_IPC.editorBackupsFlushed, answered);
-      resolve();
+      resolve(left);
     };
     const answered = (_event: unknown, answer: unknown): void => {
-      if (answer === request) settle();
+      if (answer === request) settle(false);
     };
     member.waiting.add(settle);
     contents.ipc.on(DESKTOP_IPC.editorBackupsFlushed, answered);

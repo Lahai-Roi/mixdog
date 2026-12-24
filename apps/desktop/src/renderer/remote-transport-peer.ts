@@ -1490,6 +1490,8 @@ const park = async (s: PeerState, tell: boolean): Promise<void> => {
   }
   if (s.ended) return;
   s.relayParked = true;
+  s.departures.get(s.relayPath)?.end();
+  s.departures.delete(s.relayPath);
   if (s.direct) closePeer(s, s.direct, 'suspended');
   clearTimer(s);
 };

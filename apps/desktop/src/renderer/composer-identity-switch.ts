@@ -5,7 +5,9 @@ import {
   composerAttachmentsCarryOver,
   composerDraftAfterScopeChange,
   composerScopeOpensFreshDraft,
+  discardReplacedPayloads,
   dropComposerDraft,
+  openDraftScope,
   persistComposerDrafts,
   stashComposerAttachments,
   stashComposerDraft,
@@ -13,7 +15,7 @@ import {
   takeDraftPromotion,
   takeStashedComposerAttachments,
 } from './composer-draft';
-import { leavePromptHistory } from './use-composer-history';
+import { draftTextOf, draftToPark, type PromptHistoryNavigation, resumeWalkedDraft } from './use-composer-history';
 import type { ComposerImeNewline } from './use-composer-ime';
 import { useUnsentInput } from './use-unsent-input';
 
@@ -23,6 +25,12 @@ export function liveDraftText(
 ): string {
   const element = textarea.current;
   return document.activeElement === element && element ? element.value : draftRef.current;
+}
+
+/** Parks a composer's text. An empty field parks nothing and removes nothing: another composer may hold text of the same
+ *  conversation, and emptying a field drops what it had parked (`dropComposerDraft`). */
+export function parkComposerDraft(scope: string, text: string): void {
+  if (text.trim()) stashComposerDraft(scope, text);
 }
 
 /** Identity-scope transition: park the text of the pane being left, then open
@@ -56,7 +64,7 @@ export function switchComposerIdentity({
   composingRef: { current: boolean };
   suppressImeLineBreakRef: { current: boolean };
   imeNewlineRef: { current: ComposerImeNewline };
-  historyNavigation: { current: { index: number; seed: string } };
+  historyNavigation: { current: PromptHistoryNavigation };
   attachmentsRef: { current: ComposerAttachment[] };
   resetAttachments(): void;
   replaceAttachments(attachments: ComposerAttachment[]): void;
@@ -67,36 +75,48 @@ export function switchComposerIdentity({
   setComposerFocused(focused: boolean): void;
   setDraggingFiles(dragging: boolean): void;
 }): boolean {
-  // Park the text the user typed in the tab being left, so returning to
-  // that tab hands it back instead of opening empty. A draft that became
-  // this session is never shown again: nothing is parked under it.
+  // Park the draft of the tab being left, so returning to that tab hands it
+  // back instead of opening empty. A draft that became this session is never
+  // shown again: nothing is parked under it.
   const promotingDraft = takeDraftPromotion(previousScope, identityScope);
+  const typingElement = textarea.current;
+  const typingLive = document.activeElement === typingElement;
+  const resumed =
+    promotingDraft && resumeWalkedDraft({ navigation: historyNavigation, draftRef, setDraft, replaceAttachments });
+  const left = draftToPark(historyNavigation, liveDraftText(textarea, draftRef), attachmentsRef.current);
   if (promotingDraft) {
     dropComposerDraft(previousScope);
   } else {
-    stashComposerDraft(previousScope, liveDraftText(textarea, draftRef));
+    parkComposerDraft(previousScope, left.text);
   }
-  const typingElement = textarea.current;
-  const typingLive = document.activeElement === typingElement;
   // A fresh New Task pane is the exception: it ALWAYS opens clean.
   const freshDraft = composerScopeOpensFreshDraft(identityScope);
-  const parkedAttachments = takeStashedComposerAttachments(identityScope);
+  if (freshDraft) openDraftScope(identityScope);
+  let parkedAttachments = takeStashedComposerAttachments(identityScope);
+  // What the session has parked here is an older copy of the draft on screen.
+  if (promotingDraft) {
+    discardReplacedPayloads(parkedAttachments, left.attachments);
+    parkedAttachments = [];
+  }
   if (composerAttachmentsCarryOver({ freshDraft, promotingDraft, parkedCount: parkedAttachments.length })) {
-    stashComposerAttachments(previousScope, []);
+    stashComposerAttachments(identityScope, []);
   } else {
-    stashComposerAttachments(previousScope, attachmentsRef.current);
+    if (left.attachments.length) stashComposerAttachments(previousScope, left.attachments);
     resetAttachments();
     replaceAttachments(parkedAttachments);
   }
-  composingRef.current = false;
-  suppressImeLineBreakRef.current = false;
-  imeNewlineRef.current = { pending: null, done: false };
+  // The field of a draft that became its session goes on as it is, an open composition included.
+  if (!promotingDraft) {
+    composingRef.current = false;
+    suppressImeLineBreakRef.current = false;
+    imeNewlineRef.current = { pending: null, done: false };
+  }
   palettes.invalidateSearch();
   setDraft((current) => {
     const next = composerDraftAfterScopeChange({
       currentDraft: current,
       liveDomDraft: typingElement?.value ?? current,
-      typingLive,
+      typingLive: typingLive && !resumed,
       stashedDraft: stashedComposerDraft(identityScope),
       sameConversation: promotingDraft,
     });
@@ -109,7 +129,6 @@ export function switchComposerIdentity({
   palettes.reset();
   setDraggingFiles(false);
   selector.reset();
-  leavePromptHistory(historyNavigation, attachmentsRef.current);
   return promotingDraft;
 }
 
@@ -118,12 +137,13 @@ export function switchComposerIdentity({
 export function usePersistDraftOnHide(
   identityScope: string,
   textarea: React.RefObject<HTMLTextAreaElement | null>,
-  draftRef: React.RefObject<string>
+  draftRef: React.RefObject<string>,
+  historyNavigation: React.RefObject<PromptHistoryNavigation>
 ) {
   const store = useCallback(() => {
-    stashComposerDraft(identityScope, liveDraftText(textarea, draftRef));
+    parkComposerDraft(identityScope, draftTextOf(historyNavigation.current, liveDraftText(textarea, draftRef)));
     return persistComposerDrafts();
-  }, [identityScope, textarea, draftRef]);
+  }, [identityScope, textarea, draftRef, historyNavigation]);
   useUnsentInput(() => !store());
   useEffect(() => {
     const save = (event: Event): void => {

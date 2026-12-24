@@ -90,7 +90,7 @@ function composerHandoff() {
     data: 'old',
     token: '[Pasted text #1]',
   };
-  const composer = { draft: 'half typed', attachments: [oldChip] };
+  const composer = { draft: 'half typed', attachments: [oldChip], returned: [] };
   const deps = {
     draftRef: {
       get current() {
@@ -120,6 +120,7 @@ function composerHandoff() {
     setDraft: (value) => {
       composer.draft = value;
     },
+    giveBack: (text, attachments) => composer.returned.push([text, attachments.length]),
   };
   return { composer, deps };
 }
@@ -145,10 +146,11 @@ test('editing a plain message drops the old chips and keeps only its text', () =
   assert.deepEqual(composer.attachments, []);
 });
 
-test('taking a message back while steering merges it before the live draft', () => {
+test('a message taken back while steering returns as a refused prompt does, the live draft untouched', () => {
   const { composer, deps } = composerHandoff();
   composer.draft = 'typing';
   assert.equal(restoreDraftHandoff(deps, { text: 'taken back' }, {}), true);
-  assert.equal(composer.draft, 'taken back\ntyping');
+  assert.deepEqual(composer.returned, [['taken back', 0]]);
+  assert.equal(composer.draft, 'typing');
   assert.equal(composer.attachments.length, 1);
 });

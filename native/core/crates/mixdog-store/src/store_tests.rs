@@ -5780,6 +5780,9 @@ async fn lightweight_worker_map_queries_match_worker_rows_preserve_withheld_priv
     ))
     .await;
     upsert(worker_head("w_tomb", 95, json!({"tag":"t12","tombstone":{"tag":"t12"}}))).await;
+    // An unwinding cancel is read whatever its pid says.
+    upsert(worker_head("w_unwind_own", 96, json!({"tag":"t13","status":"cancelled","stage":"cancelling","runtimePid":4242}))).await;
+    upsert(worker_head("w_unwind_none", 97, json!({"tag":"t14","status":"cancelled","stage":"cancelling"}))).await;
     upsert(head("plain", "task", "t")).await;
     s.withhold(vec!["w_withheld_dead".into(), "w_withheld_await".into(), "w_withheld_fail".into()]).await.unwrap();
 
@@ -5798,13 +5801,13 @@ async fn lightweight_worker_map_queries_match_worker_rows_preserve_withheld_priv
     assert_eq!(listed, std::collections::HashSet::from(["w_idle".to_owned()]));
     let dead = s.settlement_worker_maps(true, 4242).await.unwrap();
     let dead_ids: Vec<&str> = dead.iter().map(|(id, _)| id.as_str()).collect();
-    assert_eq!(dead_ids, ["w_await", "w_stage_run", "w_dead_run"]);
+    assert_eq!(dead_ids, ["w_unwind_none", "w_unwind_own", "w_await", "w_stage_run", "w_dead_run"]);
 
     let all_stale = s.settlement_worker_maps(false, 4242).await.unwrap();
     let all_stale_ids: Vec<&str> = all_stale.iter().map(|(id, _)| id.as_str()).collect();
-    assert_eq!(all_stale_ids, ["w_withheld_dead", "w_await", "w_stage_run", "w_dead_run", "w_own_run"]);
-    assert!(!serde_json::Value::Object(all_stale[0].1.clone()).to_string().contains("secret-payload"));
-    assert!(!all_stale[0].1.contains_key("runtimePid") && !all_stale[0].1.contains_key("awaitingUser"));
+    assert_eq!(all_stale_ids, ["w_unwind_none", "w_unwind_own", "w_withheld_dead", "w_await", "w_stage_run", "w_dead_run", "w_own_run"]);
+    assert!(!serde_json::Value::Object(all_stale[2].1.clone()).to_string().contains("secret-payload"));
+    assert!(!all_stale[2].1.contains_key("runtimePid") && !all_stale[2].1.contains_key("awaitingUser"));
 
     let failures = s.restart_failure_worker_maps(false).await.unwrap();
     let failure_ids: Vec<&str> = failures.iter().map(|(id, _)| id.as_str()).collect();
@@ -5829,7 +5832,18 @@ async fn lightweight_worker_map_queries_match_worker_rows_preserve_withheld_priv
 
     // Releasing withheld rows and settling/adding rows immediately reflects live state with no stale cache.
     s.withhold(Vec::new()).await.unwrap();
-    for id in ["w_dead_run", "w_stage_run", "w_await", "w_fail_pending", "w_fail_done", "w_withheld_dead", "w_withheld_await", "w_withheld_fail"] {
+    for id in [
+        "w_dead_run",
+        "w_stage_run",
+        "w_await",
+        "w_fail_pending",
+        "w_fail_done",
+        "w_withheld_dead",
+        "w_withheld_await",
+        "w_withheld_fail",
+        "w_unwind_own",
+        "w_unwind_none",
+    ] {
         upsert(worker_head(id, 100, json!({"tag": id, "status": "idle", "runtimePid": 4242}))).await;
     }
     assert!(s.settlement_worker_maps(true, 4242).await.unwrap().is_empty());

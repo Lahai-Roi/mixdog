@@ -850,7 +850,8 @@ mod tests {
     /// session, and every other tool, is sent the registered text.
     #[tokio::test]
     async fn a_pinned_session_is_sent_the_neutral_shell_and_task_wording() {
-        let shell_text = "Run programs. Never use shell for dedicated-tool work: cat→read. Git runs here.";
+        let [registered, ..] = crate::run_host::tool_surface::registered_shells();
+        let shell_text = registered["description"].as_str().expect("text");
         let shell: Arc<dyn Tool> = Arc::new(Stub(ToolSpec { description: shell_text.into(), ..spec_of("shell") }));
         let output = |cap: &str| format!("read/wait only. Up to {cap} chars shared across stdout/stderr; full logs preserved.");
         let schema = json!({ "type": "object", "properties": { "output": { "type": "string", "description": output("6,000") } } });
@@ -858,7 +859,11 @@ mod tests {
         let builder = SessionToolBuilder::new(vec![shell, task, stub("read")], Arc::new(NoServers), Arc::new(NoSkills)).expect("the pool");
         let surface = SessionSurface { active_tools: ["shell", "task", "read"].map(String::from).to_vec(), ..SessionSurface::default() };
         let knobs = json!({ "deliveryShellChars": 24000, "freedogWording": true });
-        let worded_shell = "Run programs. Git runs here. Output up to 24,000 chars is delivered whole; longer output keeps its head and tail and names the full log.";
+        let pinned = harness_described(registered.clone(), &HarnessKnobs { delivery_shell_chars: Some(24_000), ..HarnessKnobs::default() });
+        let worded_shell = pinned["description"].as_str().expect("text");
+        assert!(shell_text.contains("dedicated-tool work") && !worded_shell.contains("dedicated-tool work"), "{worded_shell}");
+        // The surface holds no edit tool, so the registered text is sent without the clause naming one.
+        let shell_text = crate::run_host::tool_surface::bind_edit_dialect(shell_text, "", false).expect("the text names the edit tool");
         for (header, worded) in [
             (json!({}), false),
             (json!({ "harnessKnobs": knobs }), false),
@@ -867,7 +872,7 @@ mod tests {
         ] {
             let tools = builder.tools(header.as_object().expect("header"), &surface).await.expect("the tools").tools;
             let of = |name: &str| tools.iter().find(|tool| tool.spec().name == name).cloned().expect("listed");
-            assert_eq!(of("shell").spec().description, if worded { worded_shell } else { shell_text }, "{header}");
+            assert_eq!(of("shell").spec().description, if worded { worded_shell } else { shell_text.as_str() }, "{header}");
             let cap = if worded { "24,000" } else { "6,000" };
             for spec in [of("task").spec().clone(), of("task").agent_spec().cloned().expect("the agent's task")] {
                 assert_eq!(spec.input_schema["properties"]["output"]["description"], json!(output(cap)), "{header}");
@@ -885,7 +890,8 @@ mod tests {
             let tool = stub(name);
             assert!(Arc::ptr_eq(&harness_worded(tool.clone(), &knobs), &tool), "{name}");
         }
-        let shell: Arc<dyn Tool> = Arc::new(Stub(ToolSpec { description: "Run programs. Never use shell for dedicated-tool work: cat→read.".into(), ..spec_of("shell") }));
+        let [registered, ..] = crate::run_host::tool_surface::registered_shells();
+        let shell: Arc<dyn Tool> = Arc::new(Stub(ToolSpec { description: registered["description"].as_str().expect("text").into(), ..spec_of("shell") }));
         assert!(!Arc::ptr_eq(&harness_worded(shell.clone(), &knobs), &shell), "shell is reworded");
     }
 

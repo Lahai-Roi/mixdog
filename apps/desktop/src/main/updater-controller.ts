@@ -159,7 +159,7 @@ export function createUpdaterController(input: {
     pending = Promise.resolve()
       .then(async () => {
         if (input.notifyOnly) {
-          if (installing) return state;
+          if ((await preference()) !== true || installing) return state;
           if (!availableAtStart) transition({ status: 'checking' });
           const result = await input.service.checkForUpdates();
           if (installing) return state;

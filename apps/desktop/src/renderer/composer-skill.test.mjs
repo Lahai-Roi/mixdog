@@ -3,6 +3,7 @@ import test from 'node:test';
 import React, { act, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { installTestDom } from './test-support/test-dom.mjs';
+import { takeRejectedComposerSubmissionRecoveries } from './composer-draft.ts';
 import {
   selectableComposerSkills,
   withSelectedSkill,
@@ -15,7 +16,7 @@ import { selectedSkillName } from '../shared/core-src/runtime/shared/skill-selec
 const { dom } = installTestDom(null, {
   html: '<html><body></body></html>',
   jsdom: { url: 'https://mixdog.test/' },
-  expose: ['sessionStorage', 'navigator'],
+  expose: ['sessionStorage', 'navigator', 'Element'],
 });
 window.mixdogDesktop = { rendererDiagnostic() {} };
 dom.window.HTMLElement.prototype.attachEvent ??= () => {};
@@ -106,7 +107,6 @@ test('selection survives rejected submission and scope switches, clears only aft
         transitioningRef: useRef(false),
         composingRef: useRef(false),
         submittingRef: useRef(false),
-        submissionRetryRef: useRef(null),
         mountedRef: useRef(true),
         historyNavigation: useRef({ index: -1, seed: '' }),
         setDraft,
@@ -115,8 +115,6 @@ test('selection survives rejected submission and scope switches, clears only aft
         clearNotice() {},
         setAttachmentError() {},
         removeAttachments() {},
-        mergeRestoredAttachments: (_attachments, text) => text,
-        restoredAttachments: (_value, text) => ({ attachments: [], text }),
         executeSlash: async () => true,
         rememberPrompt() {},
         selectedSkill: skill.name,
@@ -145,7 +143,8 @@ test('selection survives rejected submission and scope switches, clears only aft
     assert.equal(current.skill.name, '');
     await act(async () => root.render(React.createElement(Harness, { scope: 'skill-test-a' })));
     assert.equal(current.skill.name, 'pdf');
-    await act(async () => current.setDraft('Make a report'));
+    const [returned] = takeRejectedComposerSubmissionRecoveries('skill-test-a');
+    await act(async () => current.setDraft(returned.text));
     accept = true;
     await act(async () => current.send());
     assert.equal(current.skill.name, '');

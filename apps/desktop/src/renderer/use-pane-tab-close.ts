@@ -4,7 +4,7 @@ import { t } from './i18n';
 import { disposeTerminalPane } from './lazy-widgets';
 import { nextWorkspaceTabAfterClose } from './nav-types';
 import type { NavigationSelection, WorkspaceTab } from './navigation';
-import { paneActiveSelection } from './pane-layout';
+import { focusedPaneSelection, paneActiveSelection } from './pane-layout';
 import {
   dirtySideFilesClosedWith,
   paneDockHandoverTarget,
@@ -128,10 +128,12 @@ export function usePaneTabClose({
   };
 
   const resetToNewTask = () => {
-    selectionRef.current = { kind: 'new' };
+    const shown = focusedPaneSelection(paneWorkspace.now());
+    const draft: NavigationSelection = shown?.kind === 'new' ? shown : { kind: 'new' };
+    selectionRef.current = draft;
     viewedSessionRef.current = '';
     unreadViewedSessionRef.current = '';
-    setSelection({ kind: 'new' });
+    setSelection(draft);
     setRequestedSessionId('');
     try {
       window.localStorage.removeItem(lastSessionStorageKey);

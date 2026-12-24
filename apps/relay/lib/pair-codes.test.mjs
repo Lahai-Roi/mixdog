@@ -327,7 +327,7 @@ test('relay: /app is a parameterless install page, never the web client or an ap
       assert.match(page.headers.get('content-type') || '', /text\/html/);
       const html = await page.text();
       assert.match(html, /https:\/\/testflight\.apple\.com\/join\/UNPBM2hU/);
-      assert.match(html, /github\.com\/tribgames\/mixdog\/releases/);
+      assert.match(html, /github\.com\/Lahai-Roi\/mixdog\/releases/);
       assert.match(html, /Install Mixdog/);
       assert.doesNotMatch(html, /mixdog:\/\//);
       assert.doesNotMatch(html, /<a[^>]+href="[^"]*\/d\//);

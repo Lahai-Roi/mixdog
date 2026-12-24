@@ -176,7 +176,7 @@ export function WorkspaceTabStrip({
   single = false,
   onClosePane,
 }: WorkspaceTabStripProps) {
-  const tabRename = useTabRename(onRenameSession, onRenameDraft);
+  const tabRename = useTabRename(tabs, onRenameSession, onRenameDraft);
   // The strip's owner hands fresh handlers on every App commit; the cells
   // call them through these, so an unchanged tab skips the commit.
   const selectTabEvent = useStableEvent(onSelectTab);

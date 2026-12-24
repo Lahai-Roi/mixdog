@@ -93,12 +93,20 @@ async fn the_heirs_pass_ends_the_background_summary_in_flight_before_it_writes_i
     run_passes(Passes::HeirStopsPrep).await;
 }
 
+/// A pass that hands the conversation back as it was writes only its record, computed over the header the session has when it
+/// ends, and one aborted meanwhile writes nothing.
+#[tokio::test]
+async fn a_pass_that_changed_nothing_writes_its_record_over_the_live_header_unless_it_was_aborted() {
+    run_passes(Passes::Unchanged).await;
+}
+
 enum Passes {
     PreSwitch,
     Retirement,
     ForegroundStopsPrep,
     CustomRefusesPrepared,
     HeirStopsPrep,
+    Unchanged,
 }
 
 async fn run_passes(passes: Passes) {
@@ -257,14 +265,19 @@ async fn run_passes(passes: Passes) {
             &self,
             _: &ThreadId,
             _: Vec<ItemId>,
-            compaction: Compaction,
+            compaction: Option<Compaction>,
             header: CompactionHeader,
             _: &Cancel,
+            _: (String, String),
         ) -> Result<CompactionCommit, CoreError> {
             let _ = header(&self.header, &[]);
-            *self.rows.lock().unwrap() = compaction.replacement;
+            *self.rows.lock().unwrap() = compaction.expect("a changed pass").replacement;
             self.commits.fetch_add(1, Ordering::SeqCst);
             Ok(CompactionCommit::Applied)
+        }
+        async fn update_header(&self, _: &ThreadId, update: HeaderUpdate) -> Result<(), CoreError> {
+            let _ = update(&self.header);
+            Ok(())
         }
     }
 
@@ -449,6 +462,54 @@ async fn run_passes(passes: Passes) {
         }
     };
 
+    /// A thread's stored header and the fields last written to it.
+    struct Stored(Header, Arc<Mutex<Option<serde_json::Map<String, Value>>>>);
+    #[async_trait]
+    impl ThreadState for Stored {
+        async fn header(&self, _: &ThreadId) -> Result<Header, mixdog_tools::orch::util::PortError> {
+            Ok(self.0.clone())
+        }
+        async fn held_fields(
+            &self,
+            _: &ThreadId,
+            _: &'static [&'static str],
+        ) -> Result<serde_json::Map<String, Value>, mixdog_tools::orch::util::PortError> {
+            unreachable!("no pass writes so")
+        }
+        async fn patch_header(&self, _: &ThreadId, set: serde_json::Map<String, Value>, _: Vec<String>) -> Result<(), mixdog_tools::orch::util::PortError> {
+            *self.1.lock().unwrap() = Some(set);
+            Ok(())
+        }
+        async fn patch_header_if(
+            &self,
+            _: &ThreadId,
+            _: serde_json::Map<String, Value>,
+            _: serde_json::Map<String, Value>,
+            _: Vec<String>,
+        ) -> Result<Option<serde_json::Map<String, Value>>, mixdog_tools::orch::util::PortError> {
+            unreachable!("no pass writes so")
+        }
+        async fn patch_header_at(
+            &self,
+            _: &ThreadId,
+            _: &mixdog_core_ports::ports::threads::RunFence,
+            _: serde_json::Map<String, Value>,
+            _: serde_json::Map<String, Value>,
+            _: Vec<String>,
+        ) -> Result<mixdog_core_ports::ports::threads::FencedPatch, mixdog_tools::orch::util::PortError> {
+            unreachable!("no pass writes so")
+        }
+        async fn publish(&self, _: &ThreadId, _: mixdog_core_ports::ports::threads::Section) -> Result<(), mixdog_tools::orch::util::PortError> {
+            unreachable!("no pass publishes")
+        }
+        async fn store_header(&self, _: &ThreadId, _: mixdog_core_ports::ports::threads::HeaderWrite) -> mixdog_core_ports::ports::threads::HeaderStored {
+            unreachable!("no pass writes so")
+        }
+        fn log_identity(&self, _: &ThreadId) -> Option<String> {
+            None
+        }
+    }
+
     if let Passes::Retirement = passes {
         #[derive(Default)]
         struct Warm(AtomicUsize);
@@ -468,13 +529,24 @@ async fn run_passes(passes: Passes) {
             async fn context(&self, thread: &ThreadId) -> Result<Vec<(ItemId, Value)>, CoreError> {
                 self.0.context(thread).await
             }
-            async fn commit(&self, _: &ThreadId, _: Vec<ItemId>, _: Compaction, header: CompactionHeader, _: &Cancel) -> Result<CompactionCommit, CoreError> {
+            async fn commit(
+                &self,
+                _: &ThreadId,
+                _: Vec<ItemId>,
+                _: Option<Compaction>,
+                header: CompactionHeader,
+                _: &Cancel,
+                _: (String, String),
+            ) -> Result<CompactionCommit, CoreError> {
                 self.0.commits.fetch_add(1, Ordering::SeqCst);
                 if self.1 {
                     return Ok(CompactionCommit::Moved);
                 }
                 let _ = header(&self.0.header, &[]);
                 Err(CoreError::Internal { incident_id: "compaction-commit".into() })
+            }
+            async fn update_header(&self, thread: &ThreadId, update: HeaderUpdate) -> Result<(), CoreError> {
+                self.0.update_header(thread, update).await
             }
         }
         let services = services(data.path(), json!({}), Arc::default()).await;
@@ -509,6 +581,102 @@ async fn run_passes(passes: Passes) {
             assert_eq!(result.is_err(), i == 1, "{result:?}");
             assert_eq!(store.compaction_fork(&thread).is_some(), i != 2);
             assert_eq!(warm.0.load(Ordering::SeqCst), usize::from(i == 2));
+        }
+        return;
+    }
+
+    if let Passes::Unchanged = passes {
+        /// Hands the conversation back as it was; `Some` aborts the pass as it does.
+        struct Same(Option<Cancel>);
+        #[async_trait]
+        impl Compactor for Same {
+            fn estimate_tokens(&self, _: &[AgentMessage]) -> u64 {
+                0
+            }
+            async fn reduces(&self, _: &CompactRequest<'_>) -> bool {
+                true
+            }
+            async fn compact(&self, request: CompactRequest<'_>) -> Result<CompactOutput, CompactError> {
+                if let Some(cancel) = &self.0 {
+                    cancel.abort("stopped");
+                }
+                Ok(CompactOutput {
+                    messages: request.messages.to_vec(),
+                    usage: Some(mixdog_core_api::domain::provider::Usage { input_tokens: 5, ..Default::default() }),
+                    input_excludes_cache: false,
+                    dropped_count: 0,
+                    dropped: None,
+                    skipped: false,
+                    pipeline_ms: 1.0,
+                    summary_ms: None,
+                    summary_route: None,
+                })
+            }
+        }
+        #[async_trait]
+        impl CompactorSource for Same {
+            async fn compactor(&self, _: &ThreadId, _: &Header, _: &[Value], _: CompactorInput) -> Option<Arc<dyn Compactor>> {
+                Some(Arc::new(Same(self.0.clone())))
+            }
+        }
+        /// The session as it stands when the pass ends, the change its commit wrote and the one its failure did.
+        struct Live(Header, Vec<(ItemId, Value)>, Mutex<Option<HeaderChange>>, Mutex<Option<HeaderChange>>);
+        #[async_trait]
+        impl PassTranscript for Live {
+            async fn context(&self, _: &ThreadId) -> Result<Vec<(ItemId, Value)>, CoreError> {
+                Ok(self.1.clone())
+            }
+            async fn commit(
+                &self,
+                _: &ThreadId,
+                _: Vec<ItemId>,
+                compaction: Option<Compaction>,
+                header: CompactionHeader,
+                cancel: &Cancel,
+                _: (String, String),
+            ) -> Result<CompactionCommit, CoreError> {
+                assert!(compaction.is_none(), "nothing is replaced");
+                if cancel.is_aborted() {
+                    return Ok(CompactionCommit::Moved);
+                }
+                *self.2.lock().unwrap() = Some(header(&self.0, &[]));
+                Ok(CompactionCommit::Applied)
+            }
+            async fn update_header(&self, _: &ThreadId, update: HeaderUpdate) -> Result<(), CoreError> {
+                *self.3.lock().unwrap() = Some(update(&self.0));
+                Ok(())
+            }
+        }
+        let read = make_header("anthropic", true);
+        let mut live = read.clone();
+        live.extend(json!({ "totalInputTokens": 1_000, "lastContextTokens": 70, "compaction": { "compactCount": 3 } }).as_object().cloned().unwrap());
+        let rows = make_rows(&base_latest);
+        for aborts in [false, true] {
+            let cancel = Cancel::default();
+            host.parts.compactors = Arc::new(Same(aborts.then(|| cancel.clone())));
+            let tx = Live(live.clone(), rows.clone(), Mutex::new(None), Mutex::new(None));
+            let result = host.pass(&thread, "manual", false, true, make_snapshot(read.clone(), &rows), &tx, &cancel).await.unwrap().unwrap();
+            assert_eq!(result["changed"], json!(false), "{result}");
+            let written = tx.2.lock().unwrap().take();
+            assert_eq!((written.is_none(), result.get("error").is_some()), (aborts, aborts), "{result}");
+            if let Some(HeaderChange { set, .. }) = written {
+                assert_eq!((&set["totalInputTokens"], &set["lastContextTokens"]), (&json!(1_005), &json!(0)));
+                assert_eq!(set["compaction"]["compactCount"], json!(3));
+                assert!(!set.contains_key("cacheTailBook"), "no history was retired");
+            }
+        }
+        // One that ends on a session gone to another route writes none of its plan's figures there: the header its failure is
+        // written over decides, not one read before a route move that write waits behind.
+        for (model, recorded) in [("m", true), ("other", false)] {
+            let cancel = Cancel::default();
+            host.parts.compactors = Arc::new(Same(Some(cancel.clone())));
+            let mut now = live.clone();
+            now.insert("model".into(), json!(model));
+            host.parts.threads = Arc::new(Stored(live.clone(), Arc::default()));
+            let tx = Live(now, rows.clone(), Mutex::new(None), Mutex::new(None));
+            host.pass(&thread, "manual", false, true, make_snapshot(read.clone(), &rows), &tx, &cancel).await.unwrap().unwrap();
+            let written = tx.3.lock().unwrap().take().expect("the usage is counted").set;
+            assert_eq!((&written["totalInputTokens"], written.contains_key("compaction")), (&json!(1_005), recorded));
         }
         return;
     }
@@ -601,52 +769,6 @@ async fn run_passes(passes: Passes) {
                 *self.1.lock().unwrap() = Some(self.0.load(Ordering::SeqCst));
             }
         }
-        /// The source thread's stored header, all the heir's pass reads of it.
-        struct Stored(Header);
-        #[async_trait]
-        impl ThreadState for Stored {
-            async fn header(&self, _: &ThreadId) -> Result<Header, mixdog_tools::orch::util::PortError> {
-                Ok(self.0.clone())
-            }
-            async fn held_fields(
-                &self,
-                _: &ThreadId,
-                _: &'static [&'static str],
-            ) -> Result<serde_json::Map<String, Value>, mixdog_tools::orch::util::PortError> {
-                unreachable!("the heir's pass writes nothing")
-            }
-            async fn patch_header(&self, _: &ThreadId, _: serde_json::Map<String, Value>, _: Vec<String>) -> Result<(), mixdog_tools::orch::util::PortError> {
-                unreachable!("the heir's pass writes nothing")
-            }
-            async fn patch_header_if(
-                &self,
-                _: &ThreadId,
-                _: serde_json::Map<String, Value>,
-                _: serde_json::Map<String, Value>,
-                _: Vec<String>,
-            ) -> Result<Option<serde_json::Map<String, Value>>, mixdog_tools::orch::util::PortError> {
-                unreachable!("the heir's pass writes nothing")
-            }
-            async fn patch_header_at(
-                &self,
-                _: &ThreadId,
-                _: &mixdog_core_ports::ports::threads::RunFence,
-                _: serde_json::Map<String, Value>,
-                _: serde_json::Map<String, Value>,
-                _: Vec<String>,
-            ) -> Result<mixdog_core_ports::ports::threads::FencedPatch, mixdog_tools::orch::util::PortError> {
-                unreachable!("the heir's pass writes nothing")
-            }
-            async fn publish(&self, _: &ThreadId, _: mixdog_core_ports::ports::threads::Section) -> Result<(), mixdog_tools::orch::util::PortError> {
-                unreachable!("the heir's pass publishes nothing")
-            }
-            async fn store_header(&self, _: &ThreadId, _: mixdog_core_ports::ports::threads::HeaderWrite) -> mixdog_core_ports::ports::threads::HeaderStored {
-                unreachable!("the heir's pass writes nothing")
-            }
-            fn log_identity(&self, _: &ThreadId) -> Option<String> {
-                None
-            }
-        }
         let prep = Arc::new(mixdog_agent::compact::prep::SummaryPrep::new());
         host.parts.compactors = Arc::new(Compactors {
             world: None,
@@ -658,7 +780,8 @@ async fn run_passes(passes: Passes) {
             custom: false,
         });
         let header = make_header("anthropic", false);
-        host.parts.threads = Arc::new(Stored(header));
+        let written = Arc::new(Mutex::new(None));
+        host.parts.threads = Arc::new(Stored(header, written.clone()));
         let ended_after = Arc::new(Mutex::new(None));
         let writing = Writing(calls.clone(), ended_after.clone());
         assert!(prep.idle(thread.as_str(), &[], "anthropic", "m", Ok(()), &|| true, move |_| {
@@ -671,6 +794,7 @@ async fn run_passes(passes: Passes) {
         replies.lock().unwrap().push_back(CONCISE_SUMMARY.to_owned());
         let carried = host.compact_for_heir(&thread, &rows, 100_000, true, None).await.unwrap().expect("the carry is compacted");
         assert!(!carried.is_empty());
+        assert!(written.lock().unwrap().is_none(), "the source thread is not written");
         assert_eq!(calls.load(Ordering::SeqCst), 1, "the heir's pass wrote its own summary");
         assert_eq!(*ended_after.lock().unwrap(), Some(0), "the background summary ended before the heir's pass asked for its own");
         assert!(!prep.holds());

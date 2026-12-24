@@ -4,10 +4,10 @@ import {
   atWrittenOffset,
   classifyScrollKey,
   judgeScrollEvent,
-  jumpButtonVisible,
   keyUpRecent,
   moveArrivesNearEnd,
   pressOnScrollbar,
+  standsAtEnd,
   touchEndRecent,
   touchLiftNeedsJudgement,
   touchTravelled,
@@ -174,11 +174,10 @@ test('a finger lift is judged after a native scroll, or after a travelled or unw
   assert.equal(touchLiftNeedsJudgement({ ...lift, moved: true, top: 2_000 }), false, 'the offset did not move');
 });
 
-test('the jump control shows whenever the end is not kept and the view does not stand at it', () => {
+test('a view two pixels short of the end still stands at it, one three pixels short does not', () => {
   const at = (top) => ({ top, maxScrollTop: 1_000, viewportHeight: 600 });
-  assert.equal(jumpButtonVisible(at(1_000), false), false, 'at the end');
-  assert.equal(jumpButtonVisible(at(998), false), false, 'two pixels short still stands at the end');
-  assert.equal(jumpButtonVisible(at(997), false), true, 'three pixels short does not');
-  assert.equal(jumpButtonVisible(at(900), false), true, 'inside the band that takes follow back');
-  assert.equal(jumpButtonVisible(at(0), true), false, 'a kept end hides it however far');
+  assert.deepEqual(
+    [1_000, 998, 997, 900].map((top) => standsAtEnd(at(top))),
+    [true, true, false, false]
+  );
 });

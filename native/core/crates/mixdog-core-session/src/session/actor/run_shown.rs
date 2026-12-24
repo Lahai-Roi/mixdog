@@ -1,3 +1,4 @@
+use super::super::turn_draft::DraftWrite;
 use super::*;
 
 impl SessionActor {
@@ -46,9 +47,11 @@ impl SessionActor {
                 let ended = self.run.as_mut().and_then(|run| {
                     run.prompt.shown_settled();
                     run.journal.message_committed();
-                    run.journal
-                        .written()
-                        .then(|| super::super::turn_draft::DraftWrite::Append { rid: run.turn.as_str().to_owned(), body: run.journal.reset(&*marks, &self.id) })
+                    let (continues, rid) = (run.journal.continues(), run.turn.as_str().to_owned());
+                    run.journal.written().then(|| {
+                        let body = run.journal.reset(&*marks, &self.id);
+                        if continues { DraftWrite::Append { rid, body } } else { DraftWrite::Replace { rid, body, redacts: false } }
+                    })
                 });
                 match ended {
                     Some(ended) => self.accept_view_with(Change::Barrier, Vec::new(), vec![Effect::Draft(ended, Some(ack))]),

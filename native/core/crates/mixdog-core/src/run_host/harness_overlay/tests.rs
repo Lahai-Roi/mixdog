@@ -114,6 +114,50 @@ fn a_pinned_preset_keeps_its_mandatory_blocks_from_global_overrides_and_switches
     assert_eq!((unpinned_common.as_str(), unpinned_identity.as_str()), ("", ""), "unpinned, the user's switches stand");
 }
 
+/// Every enabled block a user preset holds itself, shared, role, route or named like a user's own rule, wins over the
+/// global file of its name; a block it leaves to the shipped rules or holds switched off, and the user's own rules, keep
+/// the global file.
+#[test]
+fn a_user_presets_own_blocks_win_over_global_files_of_the_same_name() {
+    let data = tempfile::tempdir().unwrap();
+    let plugin = plugin_root();
+    write(
+        data.path(),
+        &[
+            ("harness/presets/own/preset.json", r#"{"schemaVersion":1,"id":"own","label":"Own","base":"mixdog"}"#),
+            ("harness/presets/own/rules/shared/52-plan.md", "# Plan\n\n- Preset plan."),
+            ("harness/presets/own/rules/shared/user-both.md", "- Preset own rule."),
+            ("harness/presets/own/rules/routes/50-route.md", "- Preset route."),
+            ("harness/presets/own/rules/lead/identity.md", "You are Preset."),
+            ("rules/shared/52-plan.md", "# Plan\n\n- Global plan."),
+            ("rules/shared/54-research.md", "# Research\n\n- Global research."),
+            ("rules/shared/user-both.md", "- Global own rule."),
+            ("rules/shared/user-mine.md", "- Global custom rule."),
+            ("rules/routes/50-route.md", "- Global route."),
+            ("rules/lead/identity.md", "You are Global."),
+            ("rules/lead/LEAD.md", "# Lead\n\n- Global lead."),
+        ],
+    );
+    let overlay = OverlayFiles::new(&LiveFiles, &plugin, data.path(), "own");
+    assert!(!overlay.revision().is_empty(), "the preset resolves");
+    let [base, common, identity] = rule_texts_with(&overlay, &plugin, Some(data.path()));
+    for own in ["Preset plan.", "Preset own rule.", "Preset route."] {
+        assert_eq!(base.matches(own).count(), 1, "{own} {base}");
+    }
+    for replaced in ["Global plan.", "Global own rule.", "Global route."] {
+        assert!(!base.contains(replaced), "{replaced} {base}");
+    }
+    assert!(base.contains("Global research.") && base.contains("Global custom rule."), "{base}");
+    assert_eq!((common.as_str(), identity.as_str()), ("# Lead\n\n- Global lead.", "You are Preset."));
+    write(
+        data.path(),
+        &[("harness/presets/own/preset.json", r#"{"schemaVersion":1,"id":"own","label":"Own","base":"mixdog","rules":{"disabled":["shared/user-both"]}}"#)],
+    );
+    let overlay = OverlayFiles::new(&LiveFiles, &plugin, data.path(), "own");
+    let [base, _, _] = rule_texts_with(&overlay, &plugin, Some(data.path()));
+    assert!(base.contains("Global own rule.") && !base.contains("Preset own rule."), "{base}");
+}
+
 /// A preset on `mixdog` whose Lead file is the shipped one, unchanged, is valid: the shipped identity file carries the
 /// identity. Its legacy `rules.disabled` id is read as the renamed rule's, and its file on disk keeps what it says.
 #[test]

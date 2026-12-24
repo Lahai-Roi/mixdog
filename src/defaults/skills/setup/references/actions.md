@@ -289,6 +289,12 @@ definition actions, the texts themselves:
 - `save_harness_text` (`{group, id, body, expectedRevision}`): the revision just
   read is required; a text changed since is refused (`INSTRUCTION_FILE_CONFLICT`,
   nothing written): read again and re-apply the user's change.
+- Harness presets: a conversation pinned to a preset other than `mixdog` runs on
+  the preset's own texts where it replaces a `shared`, `role/lead`,
+  `role/lead-identity` or `role/lead-persona` one. Those are left out of the list (`note` names
+  them), read as the preset's own without a `revision`, and a save is refused:
+  tell the user to change the preset in Settings → Harness configuration →
+  Freedog presets (the shipped Freedog preset is read-only: clone it first).
 - Mixy: `read_definition` agent `lead` answers `body`/`revision` and
   `persona`/`personaRevision`; `save_definition` `{id: "lead", body | persona,
   expectedRevision}` saves one. She cannot be created, deleted or restored.

@@ -52,7 +52,7 @@ test('row sizes: a bounded number over every conversation, counted in the budget
   assert.deepEqual(sizes.transcriptVirtualCacheStats(), { sessions: 0, rows: 0 });
 });
 
-test('visualize cards: the conversations and versions remembered are bounded; idle keeps none nobody shows', () => {
+test('visualize cards: the conversations and versions remembered are bounded; idle keeps which card is the newest', () => {
   for (let session = 0; session < 200; session += 1) {
     const calls = Array.from({ length: 30 }, (_, index) => ({ id: `c${index}`, callId: `c${index}`, tabId: `t${index}` }));
     cards.noteVisualizeCards(`v${session}`, calls);
@@ -63,7 +63,8 @@ test('visualize cards: the conversations and versions remembered are bounded; id
   assert.ok(held.versions <= 64 * 30 && held.versions <= 2_000);
   assert.equal(cards.visualizeCardOwnVersion('v199', { id: 'c1', tabId: 't1' }, 0, false), 2, 'the newest is known');
   runIdleReclaim();
-  assert.deepEqual(cards.visualizeCardMemoryStats(), { sessions: 0, versions: 0, titles: 0, turns: 0 });
+  assert.deepEqual(cards.visualizeCardMemoryStats(), held, 'the rows on screen cannot tell it again');
+  cards.resetVisualizeCardMemory();
 });
 
 test('visualize controls: bounded declarations and values; idle drops the declarations, never a value', () => {

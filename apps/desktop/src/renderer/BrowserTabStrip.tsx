@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { ExternalLink, Globe, Plus, X } from 'lucide-react';
 import { ProgressSpinner } from './ProgressSpinner';
 import type { DesktopBrowserTab } from '../shared/contract';
+import { isEgoRemoteTabId } from '../shared/ego-remote';
 import type { BrowserStripTab } from './browser-pane-borrowed-tab';
 import { t } from './i18n';
 import { useBrowserSiteFavicon } from './browser-page-identity';
@@ -20,10 +21,10 @@ import './tab-strip.css';
 const ARROW_OFFSETS: Record<string, number> = { ArrowRight: 1, ArrowLeft: -1 };
 
 /** A page tab wears its site's icon once the browser has one; a popup keeps
- *  its popup mark. */
+ *  its popup mark, and an Ego Lite tab is not the browser's to know. */
 function BrowserTabGlyph({ tab }: { tab: DesktopBrowserTab }) {
   const [favicon, onFaviconError] = useLoadableFavicon(
-    useBrowserSiteFavicon(tab.kind === 'popup' ? undefined : tab.url)
+    useBrowserSiteFavicon(tab.kind === 'popup' || isEgoRemoteTabId(tab.id) ? undefined : tab.url)
   );
   if (tab.kind === 'popup') return <ExternalLink size={16} aria-hidden="true" />;
   if (favicon) {

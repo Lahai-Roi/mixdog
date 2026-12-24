@@ -10,6 +10,7 @@ import {
 import { paneLeaves, paneTabAcrossVisualBoundary, openTabInPaneLeaf } from './pane-layout.ts';
 import { navigationKey } from './text-format.ts';
 import { parsePaneLayout } from './pane-layout-parse.ts';
+import { readStoredPaneLayout } from './pane-workspace-storage.ts';
 
 const twoPaneStored = {
   layout: {
@@ -60,6 +61,15 @@ test('session validation keeps the persisted pane geometry on first paint', () =
     focusedLeafId: 'right',
   };
   assert.strictEqual(initialPaneWorkspaceState(stored, null), stored);
+});
+
+test('a stored layout with an id-less New task tab loads as it is', () => {
+  const stored = {
+    layout: { type: 'leaf', id: 'main', tabs: [{ kind: 'new' }], activeKey: 'new:default' },
+    focusedLeafId: 'main',
+  };
+  const loaded = readStoredPaneLayout({ getItem: () => JSON.stringify(stored) });
+  assert.deepEqual(JSON.parse(JSON.stringify(loaded)), stored);
 });
 
 test('legacy Browser tabs are dropped without discarding the surrounding layout', () => {

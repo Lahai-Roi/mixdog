@@ -261,7 +261,8 @@ async fn offload_text_pair(store: &dyn ArtifactStore, tool: &str, text: &str, li
     Some((compact(), None))
 }
 
-fn narrow_wide_pointer(tool: &str, text: &str) -> Option<String> {
+/// A pointer whose preview is wider than the shipped one, with that preview narrowed to it; `None` for any other text.
+pub fn narrow_wide_pointer(tool: &str, text: &str) -> Option<String> {
     if tool.eq_ignore_ascii_case("git") || carries_view(tool) || !is_offloaded(text) {
         return None;
     }
@@ -991,6 +992,16 @@ pub async fn offload_batch(store: &dyn ArtifactStore, entries: &mut [BatchEntry]
         let after = inline_len(&entries[index].content);
         total = (total as i64 + after as i64 - before as i64).max(0) as usize;
     }
+}
+
+/// The result of a call that went on in the background, on a route that limits a prompt. What else its prompt will carry
+/// (other such results, a replayed history) is known only when that is sent, so it comes as the shipped pointer unless it is
+/// already about as short as one.
+pub(crate) async fn offload_late_result(store: &dyn ArtifactStore, tool: &str, text: String) -> String {
+    if u16_len(&text) < MIN_PART {
+        return text;
+    }
+    offload_text(store, tool, &text, &OffloadLimits::default()).await.unwrap_or(text)
 }
 
 /// The ACP limit includes self-bounded tools and cache hits. Measure wire names, but choose previews

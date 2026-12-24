@@ -625,6 +625,30 @@ async fn a_large_prompt_round_trips_through_the_real_store() {
     assert_eq!(value["text"], text.as_str());
 }
 
+/// A body gone from the blob store is damage of the model context: no later read brings it back, and the read says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::disallowed_methods, reason = "the test empties the blob store")]
+async fn a_model_context_whose_stored_body_is_gone_reads_as_damaged() {
+    let data = tempfile::tempdir().expect("data dir");
+    let rig = Rig::new();
+    rig.set_script(Arc::new(|run| {
+        Box::pin(async move {
+            run.port.input_durable().await.expect("input durable");
+            run.port.compacted(compaction_record("sum1", 5, 300 << 10)).await.expect("the compaction");
+            RunOutcome::Completed(Default::default())
+        })
+    }));
+    let directory = SessionDirectory::new(rig.deps_on(real_store(data.path()).await));
+    let handle = start_thread(&directory).await;
+    turn(&handle, "first", "op-1").await;
+    eventually_on!(&[&handle.cell.stepped], || settled_idle(&handle).then_some(())).await;
+    let context = directory.model_context(&handle.id);
+    assert_eq!(context.read().await.expect("readable").len(), 1);
+    let blobs = data.path().join("blobs");
+    std::fs::rename(&blobs, data.path().join("gone")).expect("the bodies go");
+    assert!(matches!(context.read().await, Err(CoreError::StoreDamaged { thread_id, .. }) if thread_id == handle.id));
+}
+
 /// A fence `op/status` recorded is in the log: a thread that loads afterwards answers the fenced
 /// id `opFenced` and runs nothing (P §9.4).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

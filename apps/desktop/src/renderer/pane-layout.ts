@@ -53,6 +53,15 @@ export function paneActiveSelection(leaf: PaneLeaf): WorkspaceSelection | null {
   return leaf.tabs.find((tab) => navigationKey(tab) === leaf.activeKey) ?? leaf.tabs[0] ?? null;
 }
 
+/** What the focused group shows. */
+export function focusedPaneSelection(panes: {
+  leaves: readonly PaneLeaf[];
+  focusedLeafId: string;
+}): WorkspaceSelection | null {
+  const focused = panes.leaves.find((leaf) => leaf.id === panes.focusedLeafId);
+  return focused ? paneActiveSelection(focused) : null;
+}
+
 export function clampPaneRatio(value: number): number {
   if (!Number.isFinite(value)) return 0.5;
   return Math.min(PANE_MAX_RATIO, Math.max(PANE_MIN_RATIO, value));

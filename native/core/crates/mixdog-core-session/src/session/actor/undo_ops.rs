@@ -110,7 +110,7 @@ impl SessionActor {
                 .as_ref()
                 .and_then(|p| p.receipt.as_ref())
                 .is_some_and(|r| r.outcome == mixdog_app_protocol::v2::thread::UndoOutcome::Committed);
-            if !committed {
+            if !committed && !self.resume_owed_compaction() {
                 self.start_next_queued();
             }
         }
@@ -310,6 +310,8 @@ impl SessionActor {
         if let Some(deferred) = self.deferred_start.take() {
             self.refuse_start(deferred.reply, &undo_cancelled());
         }
+        let abort = mixdog_agent::cancel::Abort::runtime_abort(self.id.as_str(), super::super::undo_work::UNDO_CANCEL_REASON);
+        self.cell.abort_compaction(&abort);
         let mut in_flight_tools = self.cell.detached_tools_snapshot();
         if self.run.is_none() && !self.starting && !self.settling {
             if in_flight_tools.is_empty() {
@@ -335,7 +337,6 @@ impl SessionActor {
                 self.book.answer(aid, &interrupted);
                 self.resolve(aid, &turn, interrupted);
             }
-            let abort = mixdog_agent::cancel::Abort::runtime_abort(self.id.as_str(), super::super::undo_work::UNDO_CANCEL_REASON);
             let _ = self.cell.abort_first(&turn, &abort);
             let _ = self.cell.ctl_tx.try_send(Ctl::Abort { turn: turn.clone() });
             self.signal_attempts_stop_or_end(&turn);

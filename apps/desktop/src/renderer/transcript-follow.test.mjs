@@ -964,3 +964,44 @@ test('a scroll up chained on from an inline preview frame is the reader leaving,
     await harness.dispose();
   }
 });
+
+test('a finger lifted before the preview frame passes the drag on is not handed to the transcript', async () => {
+  const { forwardFrameGestures } = await import('./visualize-chat-frame-gestures.ts');
+  const harness = await tailHarness('frame-lift');
+  const frame = document.createElement('iframe');
+  harness.viewport.appendChild(frame);
+  const inner = frame.contentDocument;
+  const innerRoot = inner.scrollingElement ?? inner.documentElement;
+  for (const [key, value] of Object.entries({ scrollTop: 0, scrollHeight: 900, clientHeight: 300 })) {
+    Object.defineProperty(innerRoot, key, { configurable: true, value });
+  }
+  const down = new Set();
+  frame.addEventListener('touchstart', (event) => {
+    for (const touch of event.changedTouches) down.add(touch.identifier);
+  });
+  frame.addEventListener('touchend', (event) => {
+    for (const touch of event.changedTouches) down.delete(touch.identifier);
+  });
+  const finger = (identifier, clientY) => ({ identifier, clientX: 20 * identifier, clientY });
+  const touch = (type, touches, changedTouches) => {
+    const event = new frame.contentWindow.Event(type, { bubbles: true });
+    Object.defineProperties(event, {
+      touches: { value: touches },
+      targetTouches: { value: touches },
+      changedTouches: { value: changedTouches },
+    });
+    inner.body.dispatchEvent(event);
+  };
+  const stop = forwardFrameGestures(frame);
+  try {
+    touch('touchstart', [finger(1, 100), finger(2, 100)], [finger(1, 100), finger(2, 100)]);
+    touch('touchend', [finger(1, 100)], [finger(2, 100)]);
+    touch('touchmove', [finger(1, 140)], [finger(1, 140)]);
+    assert.deepEqual([...down], [1], 'only the finger still on the glass');
+    touch('touchend', [], [finger(1, 140)]);
+    assert.deepEqual([...down], []);
+  } finally {
+    stop();
+    await harness.dispose();
+  }
+});

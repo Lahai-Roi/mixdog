@@ -1125,6 +1125,32 @@ test('a long paste folded off the end by more than the room left below the view 
   assert.deepEqual(errors, []);
 });
 
+test('a paste folded over the room a shorter reply left under the reader puts them at the end, and it is followed', async (t) => {
+  const { page, errors } = await readingPaste(t, [...history, pasteMessage, reply('r0', 200, 1_100)]);
+  /** What stands empty under the last row. */
+  const under = () =>
+    page.evaluate(() => {
+      const space = document.querySelector('.transcript-virtual-space');
+      const last = [...space.querySelectorAll('.transcript-virtual-row')].at(-1);
+      return Math.round(space.getBoundingClientRect().bottom - last.getBoundingClientRect().bottom);
+    });
+  const rest = await under();
+  await page.evaluate(() => window.fixture.placePaste({ gap: 60 }));
+  await clickPaste(page, 'Show more');
+  await page.evaluate(() => window.fixture.placePaste({ gap: 60 }));
+  const shorter = [...history, pasteMessage, reply('r0', 30, 1_100)];
+  const over = (await page.evaluate((s) => window.fixture.step(s), { items: shorter, busy: false })).at(-1);
+  assert.ok(
+    !over.armed && over.jump,
+    'the reply is shorter by more than lay under the view: the reader is off its end'
+  );
+  assert.ok((await under()) > rest + 20, 'over room');
+  await clickPaste(page, 'Show less');
+  const view = await page.evaluate(() => window.fixture.sample());
+  assert.deepEqual([view.following, view.gap, view.jump, await under()], [true, 0, false, rest]);
+  assert.deepEqual(errors, []);
+});
+
 test('a paste folded with more taken away than lies above the view ends the view at the top, with no space left to scroll into', async (t) => {
   const { page, errors } = await readingPaste(t, [pasteMessage, reply('r0', 400, 1_100)]);
   await page.evaluate(() => window.fixture.placePaste({ top: 300 }));

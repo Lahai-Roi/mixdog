@@ -190,6 +190,9 @@ export function loadSandboxedPage(
     loads = 0;
     loadsToReveal = 2;
     frame.style.visibility = 'hidden';
+    clearTimeout(revealTimer);
+    revealTimer = armReveal();
+    fallbackTimer = armFallback(whole);
     frame.addEventListener('load', onLoad);
     frame.contentWindow?.location.replace(new URL(PREVIEW_FRAME_PATH, window.location.href).href);
   };
@@ -233,22 +236,25 @@ export function loadSandboxedPage(
     scriptless = true;
     onFallback?.();
   };
-  const fallbackTimer = setTimeout(() => {
-    if (sent) return;
-    sent = true;
-    // `rest` first, which tells why a page is not whole.
-    const complete = rest ? rest().then((html) => (whole ? whole() : html)) : whole?.();
-    if (!complete) {
-      showScriptless(srcdoc);
-      return;
-    }
-    // The frame has nothing to show until then.
-    clearTimeout(revealTimer);
-    void complete.then(
-      (html) => showScriptless(sandboxedPageDocument(html)),
-      () => showScriptless(srcdoc)
-    );
-  }, PREVIEW_READY_TIMEOUT_MS);
+  /** `read`: the whole page for the scriptless fallback, when `srcdoc` is not it. */
+  const armFallback = (read?: () => Promise<string>) =>
+    setTimeout(() => {
+      if (sent) return;
+      sent = true;
+      const complete = read?.();
+      if (!complete) {
+        showScriptless(srcdoc);
+        return;
+      }
+      // The frame has nothing to show until then.
+      clearTimeout(revealTimer);
+      void complete.then(
+        (html) => showScriptless(sandboxedPageDocument(html)),
+        () => showScriptless(srcdoc)
+      );
+    }, PREVIEW_READY_TIMEOUT_MS);
+  // `rest` first, which tells why a page is not whole.
+  let fallbackTimer = armFallback(rest ? () => rest().then((html) => (whole ? whole() : html)) : whole);
   window.addEventListener('message', onMessage);
   // The frame stays hidden (the panel's own background shows) until the page
   // itself has painted: the relay's blank /preview-frame page and a page not
@@ -278,7 +284,8 @@ export function loadSandboxedPage(
     loads += 1;
     if (loads >= loadsToReveal) reveal(scriptless);
   };
-  const revealTimer = setTimeout(() => reveal(false), PREVIEW_REVEAL_TIMEOUT_MS);
+  const armReveal = () => setTimeout(() => reveal(false), PREVIEW_REVEAL_TIMEOUT_MS);
+  let revealTimer = armReveal();
   frame.style.visibility = 'hidden';
   frame.addEventListener('load', onLoad);
   // A frame that already shows a page reloads in place by replacing its

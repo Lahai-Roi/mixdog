@@ -79,8 +79,10 @@ impl Reply<'_> {
 
     pub(super) async fn fit_answer(&mut self, name: &str, answer: &mut Value) {
         let max_bytes = self.session.preset.quirks.max_inline_text_bytes.filter(|b| *b > 0);
-        let artifacts = self.context.calls.as_ref().and_then(|calls| calls.artifacts());
-        crate::mcp::enforce_answer_runtime_budget(answer, name, self.batch_inline_chars, max_bytes, artifacts.as_deref()).await;
+        let calls = self.context.calls.as_ref();
+        let artifacts = calls.and_then(|calls| calls.artifacts());
+        let limits = calls.map(|calls| calls.offload_limits()).unwrap_or_default();
+        crate::mcp::enforce_answer_runtime_budget(answer, name, self.batch_inline_chars, &limits, max_bytes, artifacts.as_deref()).await;
     }
 
     pub(super) fn send_fitted_answer(&mut self, answer_tx: tokio::sync::oneshot::Sender<Value>, name: &str, answer: Value) -> bool {

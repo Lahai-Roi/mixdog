@@ -9,9 +9,13 @@ import { promptTitle } from '../shared/session-title.mjs';
 import { displaySessionTitle } from './session-display-title';
 import type { NavigationSelection } from './navigation';
 import type { PaneLeaf } from './pane-layout';
+import { isConversationTabSelection } from './app-shell-mobile-back';
 import { asRecord, navigationKey } from './text-format';
-import { noteDraftPromotion } from './composer-draft';
-import { submittedDraftRoute } from './draft-pane-prefs-store';
+import { composerScopeHasContent, noteDraftPromotion, subscribeComposerSettled } from './composer-draft';
+import { showErrorToast } from './desktop-toasts';
+import { t } from './i18n';
+import { getSessionTabMode } from './session-tab-mode';
+import { draftHasName, submittedDraftRoute } from './draft-pane-prefs-store';
 import type { ResolvedDraftPrefs } from './use-draft-pane-preferences';
 import { sendDraftWithWorktreeIntent } from './worktree-branch-model';
 
@@ -94,6 +98,38 @@ export function useAppSubmitRouting({
       settle(sessionId);
     };
   };
+  /** Single-tab mode keeps a draft behind the conversation opened over it only until what it runs settles: that
+   *  conversation then takes the tab of `draftKey`. */
+  const singleTabFrontOf = (leafId: string, draftKey: string): NavigationSelection | undefined => {
+    const leaf = paneLeavesRef.current.find((entry) => entry.id === leafId);
+    if (getSessionTabMode() !== 'single' || !leaf || leaf.activeKey === draftKey) return undefined;
+    const others = leaf.tabs.filter(
+      (tab): tab is NavigationSelection => isConversationTabSelection(tab) && navigationKey(tab) !== draftKey
+    );
+    return others.find((tab) => navigationKey(tab) === leaf.activeKey) ?? others.at(-1);
+  };
+  const draftSettled = (identity: string, refused: boolean) => {
+    if (!identity.startsWith('draft:')) return;
+    const draftId = identity.slice('draft:'.length);
+    const draft: NavigationSelection = { kind: 'new', draftId };
+    const draftKey = navigationKey(draft);
+    const leaf = paneLeavesRef.current.find((entry) => entry.tabs.some((tab) => navigationKey(tab) === draftKey));
+    if (refused) {
+      if (leaf) return;
+      // Its tab closed meanwhile: only this opens the draft the prompt waits in.
+      showErrorToast(t('The message was not sent. It has been kept for retry.'), undefined, {
+        groupKey: identity,
+        action: { label: t('Open'), run: () => activateSelection(draft, t('New task')) },
+      });
+      return;
+    }
+    const front = leaf && singleTabFrontOf(leaf.id, draftKey);
+    if (!leaf || !front || composerScopeHasContent(identity) || draftHasName(draftId)) return;
+    promoteSelectionInLeaf(leaf.id, front, draftKey);
+  };
+  const draftSettledRef = useRef(draftSettled);
+  draftSettledRef.current = draftSettled;
+  useEffect(() => subscribeComposerSettled((identity, refused) => draftSettledRef.current(identity, refused)), []);
   // Drafts whose session is minted; their mapping is retired once the draft tab leaves every pane.
   const endedDrafts = useRef(new Set<string>());
   useEffect(() => {
@@ -211,7 +247,9 @@ export function useAppSubmitRouting({
               // The ACK belongs to the pane/draft that dispatched it. A focus
               // change while it was in flight may not redirect the promotion or
               // pull the user back from the pane they moved to.
-              promoteSelectionInLeaf(draftLeafId(), sessionSelection, draftKey);
+              const leafId = draftLeafId();
+              const front = singleTabFrontOf(leafId, draftKey);
+              promoteSelectionInLeaf(leafId, front ?? sessionSelection, draftKey);
               registerWorkspaceSelection(sessionSelection, displaySessionTitle(title), draftKey);
             }
           }

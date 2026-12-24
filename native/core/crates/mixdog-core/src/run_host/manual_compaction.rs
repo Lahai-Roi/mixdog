@@ -33,13 +33,13 @@ use mixdog_core_api::CoreError;
 use mixdog_core_api::domain::tool::ToolIo;
 use mixdog_core_api::ids::{ItemId, ThreadId};
 use mixdog_core_base::support::failed;
-use mixdog_core_ports::ports::threads::ThreadState;
+use mixdog_core_ports::ports::threads::{HeaderUpdate, ThreadState};
 use mixdog_core_run::run_host::artifact::ToolResultArtifacts;
 use mixdog_core_session::session::StoredRows;
 use mixdog_core_session::session::route_session::ContextStatusCache;
 use mixdog_core_session::session::run::{Compaction, Dropped};
 use mixdog_core_session::session::thread_context::{ContextSnapshot, ContextWorld};
-use mixdog_core_session::session::turn_ops::{Books, CompactionCommit, CompactionHeader, ManualCompaction, OffloadCopies};
+use mixdog_core_session::session::turn_ops::{Books, CompactionCommit, CompactionHeader, ManualCompaction, OffloadCopies, route_of};
 use mixdog_store::schema::record::{Header, HeaderChange};
 use serde_json::{Value, json};
 
@@ -194,12 +194,6 @@ fn summarizing(header: &Header) -> Header {
 /// the rows-only pass a conversation under the threshold would get keeps every row and reduces nothing.
 fn pass_header(header: &Header, summarize: bool) -> Header {
     if summarize || header.contains_key(mixdog_core_session::session::turn_ops::AGENT_SESSION) { summarizing(header) } else { header.clone() }
-}
-
-/// The provider and model a thread's requests go out on, as a held summary is keyed by.
-fn route_of(header: &Header) -> (String, String) {
-    let field = |key: &str| header.get(key).and_then(Value::as_str).map_or_else(String::new, |value| mixdog_js::js_trim(value).to_owned());
-    (field("provider"), field("model"))
 }
 
 fn compact_request_trigger(trigger: &str, summarize: bool) -> CompactTrigger {
@@ -376,40 +370,54 @@ impl HostManualCompaction {
     }
 
     /// `recordFailedCompaction` and the save after it: the thread keeps its conversation; its
-    /// `compaction` record says what happened.
+    /// `compaction` record says what happened, computed over the header as it stands where it is written.
+    #[allow(clippy::too_many_arguments, reason = "one pass, its pieces as the caller holds them")]
     async fn record_failure(
         &self,
         thread: &ThreadId,
-        snapshot: &ContextSnapshot,
+        transcript: &dyn PassTranscript,
+        snapshot: &Arc<ContextSnapshot>,
         messages: &[AgentMessage],
         plan: &CompactionPlan,
         usage: Option<&Value>,
         errors: (&str, Option<&str>),
     ) -> Result<Value, CoreError> {
-        let (error, fresh_error) = errors;
+        let now = self.now();
+        let record = {
+            let (snapshot, messages, plan, usage) = (snapshot.clone(), messages.to_vec(), plan.clone(), usage.cloned());
+            let (error, fresh_error) = (errors.0.to_owned(), errors.1.map(str::to_owned));
+            Arc::new(move |header: &Header| {
+                let mut working = header.clone();
+                if let Some(usage) = &usage {
+                    working.extend(usage_totals(&working, usage, input_excludes_cache(&snapshot.provider)));
+                }
+                let outcome =
+                    with_status(&snapshot, &working, &messages, |status| failed_compaction(status, &plan, false, now, &error, fresh_error.as_deref()));
+                // The record holds the plan's figures, which are its route's: a session that left the route keeps its own.
+                if route_of(header) == route_of(&snapshot.header) {
+                    working.insert("compaction".into(), Value::Object(outcome.compaction));
+                }
+                working.insert("updatedAt".into(), number(now));
+                (header_change(header, &working), outcome.result)
+            })
+        };
+        let answer = Arc::new(Mutex::new(None));
+        let (slot, live) = (answer.clone(), record.clone());
+        let update: HeaderUpdate = Box::new(move |header| {
+            let (change, result) = live(header);
+            *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(result);
+            change
+        });
         // A session that closed, was deleted or shut down under the compaction (its abort is why this records a failure) is gone
         // from the directory: Node holds the session it loaded, its save is dropped by the close's generation, and the result
         // is returned all the same. So the pass's own snapshot of the header stands in, and nothing is stored.
-        let header = match self.parts.threads.header(thread).await {
-            Ok(header) => header,
-            Err(_) if self.session_ended(thread) => snapshot.header.clone(),
-            Err(e) => return Err(failed(DOMAIN, format!("{e:?}"))),
-        };
-        let now = self.now();
-        let mut working = header.clone();
-        if let Some(usage) = usage {
-            working.extend(usage_totals(&working, usage, input_excludes_cache(&snapshot.provider)));
-        }
-        let outcome = with_status(snapshot, &working, messages, |status| failed_compaction(status, plan, false, now, error, fresh_error));
-        working.insert("compaction".into(), Value::Object(outcome.compaction));
-        working.insert("updatedAt".into(), number(now));
-        let change = header_change(&header, &working);
-        match self.parts.threads.patch_header(thread, change.set, change.unset).await {
+        match transcript.update_header(thread, update).await {
             Ok(()) => {}
             Err(_) if self.session_ended(thread) => {}
             Err(e) => return Err(failed(DOMAIN, format!("{e:?}"))),
         }
-        Ok(outcome.result)
+        let written = answer.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
+        Ok(written.unwrap_or_else(|| record(&snapshot.header).1))
     }
 
     /// The thread was closed, deleted or shut down (it is no longer loaded, or is closed): the directory refuses it work.
@@ -422,14 +430,17 @@ impl HostManualCompaction {
 #[async_trait]
 pub(crate) trait PassTranscript: Send + Sync {
     async fn context(&self, thread: &ThreadId) -> Result<Vec<(ItemId, Value)>, CoreError>;
+    /// No `compaction`: the pass changed nothing, and only `header` is written. `route`: the one the pass planned on.
     async fn commit(
         &self,
         thread: &ThreadId,
         snapshot: Vec<ItemId>,
-        compaction: Compaction,
+        compaction: Option<Compaction>,
         header: CompactionHeader,
         cancel: &Cancel,
+        route: (String, String),
     ) -> Result<CompactionCommit, CoreError>;
+    async fn update_header(&self, thread: &ThreadId, update: HeaderUpdate) -> Result<(), CoreError>;
 }
 
 #[async_trait]
@@ -441,11 +452,15 @@ impl PassTranscript for mixdog_core_session::session::SessionDirectory {
         &self,
         thread: &ThreadId,
         snapshot: Vec<ItemId>,
-        compaction: Compaction,
+        compaction: Option<Compaction>,
         header: CompactionHeader,
         cancel: &Cancel,
+        route: (String, String),
     ) -> Result<CompactionCommit, CoreError> {
-        self.commit_compaction_unless_aborted(thread, snapshot, compaction, Some(header), Some(cancel.clone())).await
+        self.commit_compaction_unless_aborted(thread, snapshot, compaction, Some(header), Some(cancel.clone()), Some(route)).await
+    }
+    async fn update_header(&self, thread: &ThreadId, update: HeaderUpdate) -> Result<(), CoreError> {
+        Self::update_header(self, thread, update).await
     }
 }
 
@@ -589,7 +604,7 @@ impl HostManualCompaction {
         // An abort before PreCompact runs no hook for a pass that will not run.
         if cancel.is_aborted() {
             let message = cancel.reason();
-            return self.record_failure(thread, &snapshot, &session_messages, &plan, None, (&message, Some(&message))).await.map(Some);
+            return self.record_failure(thread, transcript, &snapshot, &session_messages, &plan, None, (&message, Some(&message))).await.map(Some);
         }
         parts.hooks.pre(thread, trigger).await;
         // `runFreshContextCompact`'s `signal.throwIfAborted()` and the summary send's signal: the session's abort ends the pass,
@@ -638,7 +653,7 @@ impl HostManualCompaction {
                     CompactError::Aborted if cancel.is_aborted() => cancel.reason(),
                     error => failure_message(error),
                 };
-                return self.record_failure(thread, &snapshot, &session_messages, &plan, None, (&message, Some(&message))).await.map(Some);
+                return self.record_failure(thread, transcript, &snapshot, &session_messages, &plan, None, (&message, Some(&message))).await.map(Some);
             }
         };
         if output.skipped {
@@ -673,17 +688,7 @@ impl HostManualCompaction {
         };
         // `!changed` (`compaction-runner.mjs:690-731`): Node keeps the transcript, the provider
         // continuation and the display as they are and writes only the header's compaction record.
-        let (mut working, result) = committed_header(&facts, &snapshot.header, &[]);
-        if result.get("changed") == Some(&Value::Bool(false)) {
-            manual_tail(&mut working, facts.now);
-            let change = header_change(&snapshot.header, &working);
-            self.parts
-                .threads
-                .patch_header(thread, change.set, change.unset)
-                .await
-                .map_err(|e| failed(DOMAIN, mixdog_core_api::domain::tool::ToolError::from(e).message_for_model))?;
-            return Ok(Some(result));
-        }
+        let changed = committed_header(&facts, &snapshot.header, &[]).1.get("changed") != Some(&Value::Bool(false));
         let answer = Arc::new(Mutex::new(None));
         let slot = answer.clone();
         let session = thread.as_str().to_owned();
@@ -697,16 +702,20 @@ impl HostManualCompaction {
             manual_tail(&mut working, facts.now);
             // The cache owner's evidence belongs to the retired history; the next turn writes the compacted base. The
             // rewrite rides the committed header, so a book this process never loaded records it too.
-            working.insert("cacheTailBook".into(), books.rebuilt(&session, header.get("cacheTailBook"), facts.now as i64));
+            if changed {
+                working.insert("cacheTailBook".into(), books.rebuilt(&session, header.get("cacheTailBook"), facts.now as i64));
+            }
             *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(result);
             header_change(header, &working)
         });
         let snapshot_ids: Vec<ItemId> = context.iter().map(|(iid, _)| iid.clone()).collect();
-        match transcript.commit(thread, snapshot_ids, compaction, header, cancel).await? {
+        match transcript.commit(thread, snapshot_ids, changed.then_some(compaction), header, cancel, route_of(&snapshot.header)).await? {
             CompactionCommit::Applied => {
-                compactor.adopted(&adopted).await;
-                // `compaction-runner.mjs:699`: `resetReadStateAfterCompaction` once the changed transcript is adopted.
-                self.parts.reuses.compacted(thread.as_str());
+                if changed {
+                    compactor.adopted(&adopted).await;
+                    // `compaction-runner.mjs:699`: `resetReadStateAfterCompaction` once the changed transcript is adopted.
+                    self.parts.reuses.compacted(thread.as_str());
+                }
                 let mut result = answer.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
                 if swapped && let Some(result) = result.as_mut().and_then(Value::as_object_mut) {
                     result.insert("preparedSummary".into(), Value::Bool(true));
@@ -718,7 +727,7 @@ impl HostManualCompaction {
             CompactionCommit::Moved => {
                 let reason = cancel.is_aborted().then(|| cancel.reason());
                 let message = reason.as_deref().unwrap_or(TRANSCRIPT_MOVED_ERROR);
-                self.record_failure(thread, &snapshot, &session_messages, &plan, usage.as_ref(), (message, None)).await.map(Some)
+                self.record_failure(thread, transcript, &snapshot, &session_messages, &plan, usage.as_ref(), (message, None)).await.map(Some)
             }
         }
     }

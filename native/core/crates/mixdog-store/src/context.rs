@@ -85,8 +85,8 @@ pub enum ContextError {
     Read(#[from] ReadError),
     #[error(transparent)]
     Blob(#[from] BlobError),
-    /// The frame an index row names does not hold that row's body: the index is not the
-    /// log's projection (rebuild it).
+    /// The frame an index row names does not hold that row's body (the index is not the log's projection: rebuild it), or
+    /// the body's file is gone or altered. No later read finds it either.
     #[error("context row {iid} at {pos:?}: {reason}")]
     Mismatch { iid: String, pos: FramePos, reason: String },
 }
@@ -251,7 +251,13 @@ pub(crate) fn read_frames(
     let mut reader = FrameReader::default();
     for row in &rows {
         if let Entry::Vacant(entry) = frames.entry((row.session.clone(), row.body.ordinal)) {
-            entry.insert(reader.checked(lane, &sessions.join(&row.session), row.body, row.frame_len)?);
+            let frame = reader.checked(lane, &sessions.join(&row.session), row.body, row.frame_len).map_err(|error| match error {
+                ReadError::Io(gone) if gone.source.kind() == std::io::ErrorKind::NotFound => {
+                    ContextError::Mismatch { iid: row.iid.clone(), pos: row.body, reason: gone.to_string() }
+                }
+                error => error.into(),
+            })?;
+            entry.insert(frame);
         }
     }
     Ok(ContextPage { rows, frames, next })
@@ -279,10 +285,10 @@ impl DecodedContext {
         self.messages.iter().any(|(_, _, p)| !matches!(p, Pending::Body(_)))
     }
 
-    fn blobs(&self) -> impl Iterator<Item = &BodyBlob> {
-        self.messages.iter().filter_map(|(_, _, p)| match p {
+    fn blobs(&self) -> impl Iterator<Item = (&str, FramePos, &BodyBlob)> {
+        self.messages.iter().filter_map(|(iid, pos, p)| match p {
             Pending::Body(_) => None,
-            Pending::Blob(b) | Pending::Entry(b, _) => Some(b),
+            Pending::Blob(b) | Pending::Entry(b, _) => Some((iid.as_str(), *pos, b)),
         })
     }
 
@@ -396,10 +402,14 @@ fn slot(s: Slot<Value>) -> Pending {
 /// Step 3 (interactive I/O): the out-of-line bodies of `page`, each read once and verified.
 pub fn read_context_blobs(lane: &InLane<InteractiveIo>, blobs: &BlobStore, page: &DecodedContext) -> Result<ContextBlobs, ContextError> {
     let mut out = ContextBlobs::default();
-    for b in page.blobs() {
+    for (iid, pos, b) in page.blobs() {
         let digest = &b.descriptor().digest;
         if !out.0.contains_key(digest.as_str()) {
-            out.0.insert(digest.as_str().to_owned(), blobs.read(lane, digest)?);
+            let bytes = blobs.read(lane, digest).map_err(|error| match error {
+                BlobError::Missing { .. } | BlobError::Corrupt { .. } => ContextError::Mismatch { iid: iid.to_owned(), pos, reason: error.to_string() },
+                error => error.into(),
+            })?;
+            out.0.insert(digest.as_str().to_owned(), bytes);
         }
     }
     Ok(out)

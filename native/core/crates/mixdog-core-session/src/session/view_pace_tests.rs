@@ -272,6 +272,65 @@ async fn a_streaming_reply_rebuilds_the_view_at_its_pace_and_every_reader_sees_a
     assert!(!handle.cell.view_behind.load(SeqCst));
 }
 
+/// A reply that stalled is shown with the time since its last text to whoever attaches later, though the frame that told of that
+/// text said it came just then: to a client whose snapshot is older than the text, and to one that comes back.
+#[tokio::test(start_paused = true)]
+async fn a_client_that_attaches_to_a_stalled_reply_is_told_how_long_it_has_been_silent() {
+    use mixdog_core_api::mock::{MockConnection, MockLimits};
+    use mixdog_core_api::sink::ConnectionSink;
+
+    let rig = Rig::new();
+    // The core's clock, which a frame's age is counted on when it is delivered.
+    rig.clock.0.store(super::spinner::core_now_ms() as u64, SeqCst);
+    let (go, go_rx) = mpsc::unbounded_channel::<()>();
+    let go_rx = Arc::new(Mutex::new(Some(go_rx)));
+    rig.set_script(Arc::new(move |run| {
+        let mut go = lock(&go_rx).take().expect("one run");
+        Box::pin(async move {
+            run.port.input_durable().await.expect("input durable");
+            let id = ItemId::from("reply");
+            run.port.item_started(empty_reply(&id)).await.expect("the reply starts");
+            run.port.delta(id.clone(), "one ".into()).await.expect("the reply streams");
+            go.recv().await;
+            run.port.delta(id, "two ".into()).await.expect("the reply streams");
+            std::future::pending::<RunOutcome>().await
+        })
+    }));
+    let (_directory, handle, feed) = noted_thread(rig.deps_parts(rig.store.clone())).await;
+    turn(&handle, "go", "op-1").await;
+    feed.streamed(1).await;
+    let (built, from) = (feed.views(), feed.position());
+    tokio::time::advance(super::spinner::STREAM_DELTA_PUBLISH).await;
+    let stalled_at = super::spinner::core_now_ms();
+    rig.clock.0.store(stalled_at as u64, SeqCst);
+    go.send(()).expect("the run waits");
+    feed.streamed(2).await;
+    assert_eq!(feed.views(), built, "the view lags the last text");
+    // The silence goes on past the frame that told of the text, on the core's clock itself.
+    let silent = super::spinner::core_now_ms() - stalled_at + 100;
+    while super::spinner::core_now_ms() < stalled_at + silent {
+        std::thread::yield_now();
+    }
+
+    let window = json!({ "lastItems": 10 });
+    for (id, resume_from) in [(1, None), (2, Some(from))] {
+        let resume = request("thread/resume", json!({ "threadId": handle.id, "window": window }), "op-resume");
+        let Reply::Subscribe(resumed) = handle.request(resume).await.expect("thread/resume") else { panic!("thread/resume subscribes") };
+        let client = MockConnection::new(ConnectionId(id), MockLimits::default());
+        let resume_from = resume_from.map(|position| ResumeFrom { position, window: resumed.window.clone(), positioned: None });
+        let attached = mixdog_core_api::feed::subscribe(&resumed.feed, SubscriptionId::from("client"), resumed.window, resume_from, &client).expect("attach");
+        client.send_control_release(bytes::Bytes::from_static(b"{}"), attached.release).expect("release");
+        let shown = |frames: &[String]| {
+            let mut frames = frames.iter().filter_map(|frame| serde_json::from_str::<Value>(&frame[frame.find('{')?..]).ok());
+            let update = frames.rfind(|frame| frame["method"] == "thread/runtime/updated")?;
+            Some(update["params"]["value"]["spinner"].clone()).filter(|spinner| spinner["lastStreamDeltaAt"] == json!(stalled_at))
+        };
+        let caught = awaiting(|| "the last text's stamp".to_owned(), client.drain_text_until(|frames| shown(frames).is_some())).await;
+        let age = shown(&caught).expect("the stamp")["lastStreamDeltaAgeMs"].as_i64().expect("an age");
+        assert!(age >= silent, "client {id} is told of {age} ms of silence, not of the {silent} ms and more there were");
+    }
+}
+
 /// The thread's list row is made from its whole header: a view rebuilt for anything else carries the row the last one had, and
 /// a changed header brings a new one.
 #[tokio::test(start_paused = true)]

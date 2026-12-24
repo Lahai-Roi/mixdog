@@ -292,8 +292,8 @@ impl Shared {
         self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Replays `(resume.seq, S]` into `lane` when P §6.3 conditions 1–3 hold and the frames'
-    /// bytes fit the connection's free event budget (condition 4).
+    /// Replays `(resume.seq, S]` into `lane` when P §6.3 conditions 1–3 hold and the frames, as this
+    /// lane is sent them, fit the connection's free event budget (condition 4).
     fn replay(&self, state: &State, lane: &dyn Lane, resume: &ResumeFrom, window: &Window) -> bool {
         if resume.position.epoch != self.epoch || resume.window != *window || matches!(window, Window::Positioned(_)) {
             return false;
@@ -301,18 +301,17 @@ impl Shared {
         let Some(replay) = state.ring.after(resume.position.seq, state.seq) else {
             return false;
         };
-        if outgrown(state, lane, window, replay.bytes) {
-            return false;
-        }
-        let Ok(mut reservation) = lane.try_reserve(replay.bytes) else {
-            return false;
-        };
+        // Given up at the first frame past the limit: a long gap is not projected whole for nothing.
+        let (mut frames, mut missed) = (Vec::new(), 0);
         for frame in replay {
-            let bytes = frame.for_lane(lane, None);
-            let part = reservation.split(bytes.len()).expect("the reservation holds the replay's byte sum");
-            lane.push(part, bytes.clone());
+            let bytes = state.view.at_replay(frame.for_lane(lane, None).clone());
+            missed += bytes.len();
+            if outgrown(state, lane, window, missed) {
+                return false;
+            }
+            frames.push(bytes);
         }
-        true
+        push_all(lane, frames)
     }
 
     /// Replays missed positioned frames `(resume.seq, S]` and unit deliveries `[resume.seq, S]`
@@ -339,7 +338,7 @@ impl Shared {
         for entry in entries {
             match entry {
                 PositionedEntry::Frame(frame) => {
-                    frames.push(frame.for_grant(Some(&grant)).clone());
+                    frames.push(state.view.at_replay(frame.for_grant(Some(&grant)).clone()));
                     tail = 0;
                 }
                 PositionedEntry::Deliver(delivered) if delivered.id >= retained.floor_deliver_id => {
@@ -473,7 +472,7 @@ impl FeedSource for CoreFeed {
                     let slot = SnapshotSlot::new(Box::new(Delivered { slot: lane.push_slot(reservation), lane: told, view: state.view.clone(), version }));
                     if let Some(frames) = catch_up {
                         let grant = positioned.as_ref().map(|p| &p.grant);
-                        if !push_all(lane.as_ref(), frames.map(|frame| frame.for_lane(lane.as_ref(), grant).clone()).collect()) {
+                        if !push_all(lane.as_ref(), frames.map(|frame| state.view.at_replay(frame.for_lane(lane.as_ref(), grant).clone())).collect()) {
                             lane.lag();
                         }
                     }

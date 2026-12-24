@@ -1,6 +1,7 @@
 import { type RefObject, useCallback, useEffect, useRef, useState } from 'react';
 import { isIOSWebSurface } from './mobile-surface';
 import {
+  asksTranscriptDown,
   type GestureScroller,
   IOS_TOUCH_SETTLE_MS,
   gestureScroller,
@@ -17,7 +18,7 @@ import type { FollowSignals } from './use-follow-signals';
 const TOUCH_RELEASE_SETTLE_MS = 150;
 
 /** The contacts a touch event started or ended (`changedTouches`). */
-export type TouchContacts = { changedTouches: ArrayLike<{ identifier: number }> };
+export type TouchContacts = { changedTouches: ArrayLike<{ identifier: number }>; type?: string };
 
 /** A touch keeps targeting its start element after it leaves the document, so
  *  its moves and end no longer bubble to the viewport; the target's own
@@ -35,7 +36,8 @@ function followDetachedTouch(
     onMove({ target, currentTarget: root, touches: (native as TouchEvent).touches });
   };
   const end = (native: Event) => {
-    if (target.isConnected === false) onEnd({ changedTouches: (native as TouchEvent).changedTouches });
+    if (target.isConnected === false)
+      onEnd({ changedTouches: (native as TouchEvent).changedTouches, type: native.type });
   };
   target.addEventListener('touchmove', move, { passive: true });
   target.addEventListener('touchend', end, { passive: true });
@@ -69,6 +71,8 @@ export function useFollowTouch({
 }) {
   const touchGesture = useRef<number | undefined>(undefined);
   const touchScroller = useRef<GestureScroller>(null);
+  // Where the touch's one finger is; null once the page told of another, on the transcript or off it.
+  const loneFinger = useRef<{ x: number; y: number } | null>(null);
   const touchLatched = useRef(false);
   // The identifiers of the contacts that started on the transcript: the page's
   // `touches` also lists fingers elsewhere (the composer), whose ends never
@@ -135,6 +139,7 @@ export function useFollowTouch({
 
   const handleTouchMove = useCallback(
     (event: TouchLike) => {
+      if (event.touches.length > 1) loneFinger.current = null;
       const point = event.touches[0];
       const next = point?.clientY;
       const previous = touchGesture.current;
@@ -143,6 +148,7 @@ export function useFollowTouch({
       const state = signals.current;
       const start = { x: state.touchStartX, y: state.touchStartY };
       const at = { x: point?.clientX ?? state.touchStartX, y: next };
+      if (loneFinger.current) loneFinger.current = at;
       if (touchTravelled(start, at)) state.touchMoved = true;
       // A sideways swipe traverses panes; its vertical drift is no scroll of the transcript.
       if (Math.abs(at.x - start.x) > Math.abs(at.y - start.y)) return;
@@ -178,9 +184,18 @@ export function useFollowTouch({
       // idle fallback is what closes it.
       touchScrollAt.current = Date.now();
       touchEndedAt.current = touchScrollAt.current;
+      const state = signals.current;
+      const start = { x: state.touchStartX, y: state.touchStartY };
+      const at = loneFinger.current;
+      state.touchAsksDown =
+        event.type !== 'touchcancel' &&
+        at !== null &&
+        at.y < start.y &&
+        touchTravelled(start, at) &&
+        asksTranscriptDown(touchScroller.current);
       onLift();
     },
-    [onLift, releaseDetached]
+    [onLift, releaseDetached, signals]
   );
 
   const handleTouchStart = useCallback(
@@ -205,6 +220,9 @@ export function useFollowTouch({
         // transcript (at an edge) gets no scrollend, so its latch would
         // otherwise reopen with every later tap's lift.
         touchLatched.current = false;
+        loneFinger.current = event.touches.length > 1 ? null : { x: state.touchStartX, y: state.touchStartY };
+      } else {
+        loneFinger.current = null;
       }
       for (const touch of Array.from(event.changedTouches)) contacts.current.add(touch.identifier);
       touchTarget.current = event.target as { isConnected?: boolean } | null;

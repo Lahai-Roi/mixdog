@@ -550,7 +550,8 @@ impl SharedServer {
             let retire = Self::take_retirement(&mut state);
             (held, removed, retire, already_retired)
         };
-        let prompted = !removed_prompts.is_empty();
+        // A prompt the session holds cancelled was told to the agent as it was cancelled.
+        let prompted = !removed_prompts.is_empty() && !session.holds_cancelled_prompt();
         for id in removed_prompts {
             self.connection.forget_sent(id);
         }
@@ -1469,6 +1470,50 @@ mod tests {
         .await
         .expect("detach must send session/cancel for dropped in-flight prompt");
         assert!(!killed.load(Ordering::SeqCst), "sibling keeps shared server alive");
+    }
+
+    /// Defect caught: a prompt the turn had cancelled was cancelled again as its session left the server.
+    #[tokio::test]
+    async fn a_session_leaving_with_a_prompt_already_cancelled_does_not_cancel_it_again() {
+        let _ = mixdog_rt::testing::tokens();
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        let processes: Arc<dyn mixdog_core_api::domain::process::ProcessManager> = Arc::new(SharedTestProcesses {
+            killed: Arc::default(),
+            gate_prompts: false,
+            prompt_started: Arc::default(),
+            drain_gate: Arc::default(),
+            delivered: delivered.clone(),
+            delivered_notify: Arc::default(),
+        });
+        let cwd = AbsPath::new(std::env::current_dir().expect("cwd")).expect("abs cwd");
+        let launch =
+            crate::connection::Launch { program: "fake".into(), args: Vec::new(), env: Vec::new(), env_remove: Vec::new(), cwd, no_child_processes: false };
+        let (connection, _rx) = Connection::start(processes.clone(), launch).await.expect("connection");
+        let agents = test_agents(processes);
+        let server = Arc::new(SharedServer {
+            connection,
+            capabilities: json!({}),
+            preset: "antigravity".into(),
+            epoch: 0,
+            agents: Arc::downgrade(&agents),
+            files: Arc::new(DummyFiles),
+            retiring: CancellationToken::new(),
+            state: Mutex::default(),
+        });
+        let sibling = AgentSession::test_shared_session_for(server.clone(), "sess-sibling");
+        server.register(&sibling);
+        let _sibling_use = server.enter_use().expect("active sibling keeps shared server alive");
+        for (name, cancelled) in [("sess-cancelled", true), ("sess-open", false)] {
+            let target = AgentSession::test_shared_session_for(server.clone(), name);
+            server.register(&target);
+            let prompt = target.prompt(vec![json!({ "type": "text", "text": "hello" })]).await.expect("prompt");
+            if cancelled {
+                target.cancel(Some(prompt));
+            }
+            target.end();
+            let cancels = delivered.lock().unwrap().iter().filter(|line| line.contains("\"session/cancel\"") && line.contains(name)).count();
+            assert_eq!(cancels, 1, "{name}");
+        }
     }
 
     /// Processes whose starts and input ends are told as they happen; none exits on its own.

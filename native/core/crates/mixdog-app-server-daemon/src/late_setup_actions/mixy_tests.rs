@@ -10,7 +10,6 @@ use mixdog_core_agents::agents::AgentDefinitions;
 use mixdog_core_agents::agents::AgentEffects;
 use mixdog_core_agents::agents::AgentEvidence;
 use mixdog_core_agents::setup::DefinitionSetup;
-use mixdog_core_api::ids::ThreadId;
 use mixdog_core_config::config::AgentRoutes;
 use mixdog_core_config::config::Config;
 use mixdog_core_config::tool_modules::ToolModulesError;
@@ -109,6 +108,15 @@ impl InstructionCalls for Direct {
     }
 }
 
+struct Unreadable;
+
+#[async_trait]
+impl PresetPins for Unreadable {
+    async fn pinned_preset(&self, _: &ThreadId) -> Result<Option<String>, String> {
+        Err("no record".to_owned())
+    }
+}
+
 async fn run(owner: &dyn SetupActions, args: Value) -> Result<Value, String> {
     let thread = ThreadId::from("sess_mixy");
     match owner.run(&SetupCall { action: args["action"].as_str().unwrap(), args: &args, thread: &thread }).await {
@@ -158,7 +166,8 @@ async fn a_revision_of_mixys_instructions_read_on_either_route_is_saved_on_the_o
     );
     let unused: Arc<dyn DomainService> = Arc::new(mixdog_core_api::mock::MockDomain::serving(&[]));
     let definitions = DefinitionSetup::new(agents, quiet, unused.clone(), unused, instructions.clone());
-    let harness = HarnessTextSetup::new(Direct(instructions));
+    // No preset lays over Mixy's text, so a pin that cannot be read does not stand in the way.
+    let harness = HarnessTextSetup::new(Direct(instructions), Unreadable);
     let read_text = json!({ "action": "read_harness_text", "harnessText": { "group": "role", "id": "mixy" } });
     let read_mixy = json!({ "action": "read_definition", "definitionKind": "agent", "name": "lead" });
     let save_mixy = |body: &str, revision: &Value| json!({ "action": "save_definition", "definitionKind": "agent", "definition": { "id": "lead", "body": body, "expectedRevision": revision } });

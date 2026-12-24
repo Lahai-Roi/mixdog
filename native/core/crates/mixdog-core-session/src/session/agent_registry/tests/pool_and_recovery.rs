@@ -206,13 +206,14 @@ fn is_active_worker_row_matches_js_regex_semantics() {
     }
 }
 
-/// A row left at `cancelled`/`cancelling` by a process that is gone reads confirmed after the restart's settlement: nothing is
-/// unwinding any more. One this process holds, and a cancel recorded as unconfirmed, stay as they are.
+/// A row left at `cancelled`/`cancelling` by a process that is gone reads confirmed after the restart's settlement, also when
+/// this process got that one's pid or the row names none: nothing is unwinding any more. A cancel this process wrote, and one
+/// recorded as unconfirmed, stay as they are.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restart_confirms_the_cancels_a_dead_process_left_unwinding() {
     let dir = tempfile::tempdir().unwrap();
     let core = Core::up(dir.path()).await;
-    let row = |id: &ThreadId, status: &str, pid: u64| {
+    let row = |id: &ThreadId, status: &str, pid: Option<u64>| {
         let map = worker_row(
             id.as_str(),
             id.as_str(),
@@ -220,29 +221,65 @@ async fn a_restart_confirms_the_cancels_a_dead_process_left_unwinding() {
         );
         obj(json!({ "worker": map }))
     };
-    let (dead, own, unconfirmed) =
-        (core.start("op-dead", json!({})).await, core.start("op-own", json!({})).await, core.start("op-unconfirmed", json!({})).await);
-    core.set_header(dead.as_str(), row(&dead, "cancelled", PID + 1)).await;
-    core.set_header(own.as_str(), row(&own, "cancelled", PID)).await;
-    core.set_header(unconfirmed.as_str(), row(&unconfirmed, "cancel-unconfirmed", PID + 1)).await;
+    let (dead, reused, unnamed) = (core.start("op-dead", json!({})).await, core.start("op-reused", json!({})).await, core.start("op-unnamed", json!({})).await);
+    let (own, unconfirmed) = (core.start("op-own", json!({})).await, core.start("op-unconfirmed", json!({})).await);
+    core.set_header(dead.as_str(), row(&dead, "cancelled", Some(PID + 1))).await;
+    core.set_header(reused.as_str(), row(&reused, "cancelled", Some(PID))).await;
+    core.set_header(unnamed.as_str(), row(&unnamed, "cancelled", None)).await;
+    core.set_header(unconfirmed.as_str(), row(&unconfirmed, "cancel-unconfirmed", Some(PID + 1))).await;
+    let cancelling = obj(json!({ "status": "cancelled", "stage": "cancelling", "runtimePid": PID }));
+    core.registry.upsert_worker_row(&session(own.as_str(), "own", &at(NOW - HOUR), json!({})), "own", &cancelling);
     core.written().await;
 
     let live = restart::Liveness { probe: &Dead, own_pid: PID, running: &|_| false, reap: &Hour, now_ms: NOW };
     for dead_only in [true, false] {
         let maps = WorkerStore::settlement_worker_maps(&*core.workers, dead_only, PID).await.unwrap();
-        assert!(maps.iter().any(|(id, _)| id == dead.as_str()), "dead_only={dead_only}: the stored read finds the row");
-        assert!(maps.iter().all(|(id, _)| id != own.as_str()), "dead_only={dead_only}: this process's row is not read");
+        for left in [&dead, &reused, &unnamed] {
+            assert!(maps.iter().any(|(id, _)| id == left.as_str()), "dead_only={dead_only}: the stored read finds the row");
+        }
     }
     assert!(core.registry.recover_stale_worker_rows(true, &live).await.unwrap());
     core.written().await;
     let maps: HashMap<String, Row> = WorkerStore::worker_maps(&*core.workers).await.unwrap().into_iter().collect();
     let shown = |id: &ThreadId| (maps[id.as_str()]["status"].clone(), maps[id.as_str()]["stage"].clone(), maps[id.as_str()]["finishedAt"].clone());
-    assert_eq!(shown(&dead), (json!("cancelled"), json!("cancelled"), json!(at(NOW - HOUR))));
-    assert_eq!(maps[dead.as_str()]["releasedAt"], json!(at(NOW - HOUR)), "the release stays");
+    for left in [&dead, &reused, &unnamed] {
+        assert_eq!(shown(left), (json!("cancelled"), json!("cancelled"), json!(at(NOW - HOUR))));
+        assert_eq!(maps[left.as_str()]["releasedAt"], json!(at(NOW - HOUR)), "the release stays");
+    }
     assert_eq!(shown(&own), (json!("cancelled"), json!("cancelling"), Value::Null));
     assert_eq!(shown(&unconfirmed), (json!("cancel-unconfirmed"), json!("cancelling"), Value::Null));
     assert!(!core.registry.recover_stale_worker_rows(true, &live).await.unwrap(), "settled once");
     core.directory.shutdown().await;
+}
+
+/// A session that runs a turn in this process is not failed for the turn a process that is gone lost, also when its turn starts
+/// while the sweep reads: a start behind the index's projection holds no rows yet, so the turn wrote none. The lost turn settles
+/// once this one has ended.
+#[tokio::test]
+async fn a_sweep_does_not_fail_a_session_whose_turn_runs_here() {
+    struct Starts(Arc<std::sync::atomic::AtomicBool>);
+    impl restart::ProcessProbe for Starts {
+        fn alive(&self, _: u64) -> bool {
+            self.0.store(true, Ordering::SeqCst);
+            false
+        }
+    }
+    let rig = Rig::new();
+    let left = worker_row("s-a", "a", json!({ "status": "running", "stage": "tool_running", "runtimePid": PID + 1, "updatedAt": at(NOW - HOUR) }));
+    rig.store.write("s-a", Some(left.clone()));
+    let registry = rig.registry();
+    let turn = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let running = |id: &str| id == "s-a" && turn.load(Ordering::SeqCst);
+    let live = restart::Liveness { probe: &Starts(turn.clone()), own_pid: PID, running: &running, reap: &Hour, now_ms: NOW };
+    for when in ["its turn starts while the sweep reads", "its turn ran before"] {
+        for dead_only in [true, false] {
+            let changed = registry.recover_stale_worker_rows(dead_only, &live).await.unwrap();
+            assert_eq!((changed, rig.store.map("s-a")), (false, Some(left.clone())), "{when}, dead_only={dead_only}");
+        }
+    }
+    let ended = restart::Liveness { probe: &Dead, own_pid: PID, running: &|_| false, reap: &Hour, now_ms: NOW };
+    assert!(registry.recover_stale_worker_rows(true, &ended).await.unwrap());
+    assert_eq!(rig.store.map("s-a").expect("the row")["failureReason"], json!("process-restart"));
 }
 
 /// A worker resumed here after a sweep read its row, and before the sweep writes what it settled, keeps the row its new turn wrote.

@@ -3,7 +3,7 @@ import { useCallback, useEffect, useState } from 'react';
 import type { DesktopModelSelection, DesktopWorkflowState, SessionSnapshot } from '../../shared/contract';
 import { sessionDisplayTitle } from '../session-display-title';
 import type { NavigationSelection, WorkspaceTab } from '../navigation';
-import { canSplitPaneSize, type PaneLeaf } from '../pane-layout';
+import { canSplitPaneSize, focusedPaneSelection, type PaneLeaf } from '../pane-layout';
 import { sessionOpenReplaceKey, type usePaneWorkspace } from '../pane-workspace-state';
 import { defaultSessionLaneStore } from '../session-lane-store';
 import { t } from '../i18n';
@@ -418,13 +418,12 @@ export function useAppTaskLifecycle({
         { kind: 'project', path: actualProject },
         project?.alias?.trim() || project?.name?.trim() || displayProject(actualProject).name || 'Project'
       );
-    } else if (actualSessionId) {
-      activateSelection({ kind: 'new' }, t('New task'));
-      clearNewTaskPreferences();
     } else {
-      activateSelection({ kind: 'new' }, t('New task'));
+      const shown = focusedPaneSelection(paneNow());
+      activateSelection(shown?.kind === 'new' ? shown : newDraftSelection(), t('New task'));
+      if (actualSessionId) clearNewTaskPreferences();
     }
-  }, [activateSelection, applySnapshot, clearNewTaskPreferences, projects, sessions]);
+  }, [activateSelection, applySnapshot, clearNewTaskPreferences, paneNow, projects, sessions]);
 
   const conversationNewTask = useStableEvent(() => startTask());
   const conversationClearToNewTask = useStableEvent(clearSessionToNewTask);

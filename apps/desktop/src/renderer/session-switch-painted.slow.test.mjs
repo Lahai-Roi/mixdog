@@ -99,7 +99,7 @@ async function paintedSwitch(p, { from, to, act, at = {}, count = 40, held = tru
 
 /** Every composited frame from the switch on shows one conversation as described above; a loading frame only past the
  *  spinner's delay, which slow frames can take any switch past. `settles`: the incoming one changes after it is shown (a
- *  dock band opening under it), so its frames are not compared with the one it rests at. */
+ *  dock band opening under it, its strip filled), so its frames are not compared with the one it rests at. */
 function assertPaintedOne(t, painted, label, { settles = false } = {}) {
   t.diagnostic(`${label}: ${painted.map((frame) => frame.label).join('; ')}`);
   for (const frame of painted) {
@@ -136,6 +136,12 @@ function movesAfterShown(frames, to) {
   }
   return { shown: index + 1, moves };
 }
+
+/** Display → Composer → Git segments, switched on (off unless a reader asks): the strip lists what the Files read answers. */
+const showGitSegments = () => {
+  localStorage.setItem('mixdog.desktop.island-git-segments.v1', 'shown');
+  dispatchEvent(new Event('mixdog:island-git-segments-changed'));
+};
 
 const step = ({ core }) => {
   core.release();
@@ -191,9 +197,11 @@ test('a session whose tail does not fill the pane: A as it was until B is shown 
 });
 
 // The dock's reads of the core (the session's changes, its Git state, its branch) are no part of the entry: the session
-// is shown once its own transcript rests, and a band whose read answers later opens under it, its end kept in view over
-// the dock. Here they answer well after the lane's steps.
+// is shown once its own transcript rests, and what they answer later fills the strip that always stands over the composer.
+// Here they answer well after the lane's steps, and a band opens over the composer later still: a command queued from
+// another device, the end kept in view over the dock.
 const ANSWER_FRAME = 30;
+const BAND_FRAME = 40;
 
 /** The first rAF that shows `to`'s rows, and the moves after it of its reading position (its last row, and how far that
  *  row's bottom is above the dock) and its composer: a dock band opening under a reader at the end moves the rows with
@@ -217,8 +225,9 @@ function endMovesAfterShown(frames, to) {
   return { shown: index + 1, moves };
 }
 
-test('a cold session with rich rows, its dock reads answered well after its rows: shown before they answer, and the band opening then keeps its end in view', async (t) => {
+test('a cold session with rich rows, its dock reads answered well after its rows: shown before they answer, no height changed by them, and a band opening later keeps its end in view', async (t) => {
   const p = await docked(t);
+  await p.act(showGitSegments);
   await p.act(() => {
     for (const id of ['A', 'B']) {
       window.rig.core.seed(id, 30, { tools: 1, rich: true });
@@ -232,15 +241,24 @@ test('a cold session with rich rows, its dock reads answered well after its rows
     from: 'A',
     to: 'B',
     act: (rig) => rig.ws.open(rig.ws.session('B')),
-    at: { ...steps(3, 6, 9, 12, 15, 18), [ANSWER_FRAME]: ({ core }) => core.answerReviews() },
-    count: 60,
+    at: {
+      ...steps(3, 6, 9, 12, 15, 18),
+      [ANSWER_FRAME]: ({ core }) => core.answerReviews(),
+      [BAND_FRAME]: ({ core }) => {
+        core.release();
+        core.queue('B', ['/compact']);
+      },
+    },
+    count: 70,
   });
   assertDrawnOne(frames, 'cold B');
   assertPaintedOne(t, painted, 'cold B', { settles: true });
   const seen = endMovesAfterShown(frames, 'B');
   t.diagnostic(`cold B: shown in frame ${seen.shown}, its dock reads answered in frame ${ANSWER_FRAME}`);
   assert.ok(seen.shown > 0 && seen.shown < ANSWER_FRAME, `B does not wait for its dock reads (frame ${seen.shown})`);
-  assert.ok(frames.at(-1).dock < frames[seen.shown - 1].dock, 'the band opened once its read answered');
+  const [entered, answered] = [frames[seen.shown - 1], frames[BAND_FRAME - 2]];
+  assert.deepEqual([answered.dock, answered.shown], [entered.dock, entered.shown], 'the reads answered move nothing');
+  assert.ok(frames.at(-1).dock < answered.dock, 'the band opened once the command was queued');
   assert.deepEqual(seen.moves, [], 'the end B reads stays in view over the dock in every frame');
 });
 
@@ -255,22 +273,26 @@ const islandShown = (p) =>
       .map((segment) => segment.className)
   );
 
-// From a session with no island (and no island height remembered for any session) to a cold one whose Files read is
-// still out: B is shown once its rows rest, whatever that read answers later. Changes listed: the band opens under B,
-// its end kept in view over the dock. None: no band, nothing moves, and B reads in the same height as A.
+/** What the strip shows of a session with no work and no changes. */
+const STRIP = ['composer-island-seg composer-island-seg-agents', 'composer-island-seg composer-island-seg-shell'];
+
+// From a session whose strip stands at zero (and no other strip's height remembered) to a cold one whose Files read is
+// still out: B is shown once its rows rest, whatever that read answers later. Changes listed or none, the strip has its
+// room from the first frame: nothing moves, and B reads in the same height as A.
 for (const [what, listed] of [
   ['lists the session changes', true],
   ['lists none', false],
 ]) {
-  test(`a cold session whose Files read ${what} after it is shown, opened from one with no island: its end stays in view, no composer moving`, async (t) => {
+  test(`a cold session whose Files read ${what} after it is shown, opened from one whose strip stands at zero: nothing of it moves, no composer moving`, async (t) => {
     const p = await docked(t);
+    await p.act(showGitSegments);
     await p.act((changes) => {
       for (const id of ['A', 'B']) window.rig.core.seed(id, 30, { tools: 1, rich: true });
       if (changes) window.rig.core.sessionChanges('B', 243);
       window.rig.ws.open(window.rig.ws.session('A'));
     }, listed);
     const [fromA] = await p.act(() => {});
-    assert.deepEqual(await islandShown(p), [], 'A shows no island');
+    assert.deepEqual(await islandShown(p), STRIP, "A's strip stands at zero");
     await p.run(() => window.rig.core.holdReviews());
     t.after(() => p.run(() => window.rig.core.answerReviews()).catch(() => {}));
     const { frames, painted } = await paintedSwitch(p, {
@@ -283,19 +305,18 @@ for (const [what, listed] of [
     });
     assertDrawnOne(frames, `B ${what}`);
     assertPaintedOne(t, painted, `B ${what}`, { settles: listed });
-    const seen = listed ? endMovesAfterShown(frames, 'B') : movesAfterShown(frames, 'B');
+    const seen = movesAfterShown(frames, 'B');
     const island = await islandShown(p);
     const rest = frames.at(-1);
     t.diagnostic(
       `B ${what}: shown in frame ${seen.shown}, its Files read answered in frame 6; the island shows ${island.join(', ') || 'nothing'}; reading area ${fromA.viewport.height}→${rest.viewport.height}`
     );
     assert.ok(seen.shown > 0 && seen.shown < 6, `B does not wait for its Files read (frame ${seen.shown})`);
-    assert.deepEqual(seen.moves, [], 'the end B reads stays in view, the composer where it is');
-    assert.equal(island.length > 0, listed, 'the dock shows what the read listed');
-    if (!listed) {
-      assert.equal(rest.viewport.height, fromA.viewport.height, 'no blank band: B reads in the height A does');
-      assert.equal(rest.composer?.top, fromA.composer?.top, 'the composer where it is under A');
-    }
+    assert.deepEqual(seen.moves, [], 'nothing of B moves, the composer where it is');
+    assert.equal(island.length > STRIP.length, listed, 'the strip shows what the read listed');
+    assert.equal(rest.viewport.height, fromA.viewport.height, 'no blank band: B reads in the height A does');
+    assert.equal(rest.dock, fromA.dock, 'under a dock as high as A’s');
+    assert.equal(rest.composer?.top, fromA.composer?.top, 'the composer where it is under A');
   });
 }
 test('a session opened cold at a record outside its tail: from the first frame it is shown, the record stands where it rests', async (t) => {

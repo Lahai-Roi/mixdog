@@ -1,3 +1,4 @@
+import { foldAttachmentTokens } from './composer-attachment-restore';
 import type { ParkedPayload, ParkedPayloadStore } from './composer-parked-payloads';
 import type { ComposerAttachment } from './composer-support';
 import type { PendingPromptItem } from './conversation-prompt-items';
@@ -14,9 +15,18 @@ let recoverySequence = 0;
 type ComposerSubmissionRecovery = {
   id: string;
   scope: string;
+  /** The conversation the prompt was typed in: a pane's drafts and the session one of them became share `scope`, and a
+   *  draft shown again has a new one. */
+  identity?: string;
   text: string;
   attachments: ComposerAttachment[];
+  /** The message as it may have landed: a resend of it unchanged keeps its id. */
+  submission?: SubmissionRetry;
 };
+
+/** A message that went out under `id` and came back: how it stands in the draft (`text`, and `chips` attachments), and
+ *  the key a resend of it unchanged works out. */
+export type SubmissionRetry = { id: string; text: string; chips: number; key: string | Promise<string> };
 
 type StoredComposerSubmissionRecovery = ComposerSubmissionRecovery & {
   sessionId?: string;
@@ -25,12 +35,83 @@ type StoredComposerSubmissionRecovery = ComposerSubmissionRecovery & {
   sending?: { prompt: PendingPromptItem; result: Promise<unknown> };
 };
 
-const composerSubmissionRecoveries = new Map<string, StoredComposerSubmissionRecovery>();
-const refusalListeners = new Set<(scope: string) => void>();
+// The session each promoted draft scope became: what is parked for the draft from then on is that session's.
+const draftOwners = new Map<string, string>();
 
-export function subscribeComposerRefusals(listener: (scope: string) => void): () => void {
-  refusalListeners.add(listener);
-  return () => refusalListeners.delete(listener);
+function composerOwner(scope: string): string {
+  return draftOwners.get(scope) ?? scope;
+}
+
+/** A composer opens the draft `scope` for typing: a draft that became a session under the same id is not this one. */
+export function openDraftScope(scope: string): void {
+  draftOwners.delete(scope);
+  promotedDraftSessions.delete(scope);
+}
+
+/** The conversation a prompt typed under `identity` belongs to; without one, the recovery scope stands for it. */
+function recoveryOwner(scope: string, identity = ''): string {
+  return identity ? composerOwner(identity) : scope;
+}
+
+// By conversation, the messages back in its draft that went out before.
+const submissionRetries = new Map<string, SubmissionRetry[]>();
+
+function keepSubmissionRetry(owner: string, retry: SubmissionRetry): void {
+  // Until its key is known, and for good when it cannot be worked out, the message matches no send.
+  const kept: SubmissionRetry = { ...retry, key: typeof retry.key === 'string' ? retry.key : '' };
+  if (typeof retry.key !== 'string') {
+    void retry.key.then(
+      (key) => {
+        kept.key = key;
+      },
+      () => undefined
+    );
+  }
+  submissionRetries.set(owner, [...(submissionRetries.get(owner) ?? []), kept]);
+}
+
+/** The draft of the conversation shown now: a message no longer in it gives up its id, so the same words typed later are a
+ *  message of their own. */
+export function keepSubmissionIdsIn(
+  scope: string,
+  identity: string | undefined,
+  draft: { text: string; chips: number }
+): void {
+  const owner = recoveryOwner(scope, identity);
+  const retries = submissionRetries.get(owner);
+  if (!retries) return;
+  const kept = retries.filter((retry) => draft.text.includes(retry.text) && draft.chips >= retry.chips);
+  if (kept.length) submissionRetries.set(owner, kept);
+  else submissionRetries.delete(owner);
+}
+
+/** The id the message of `key` went out under in this conversation before. The send that takes it spends it: failing, it
+ *  brings the id back with its prompt. */
+export function takeSubmissionId(scope: string, identity: string | undefined, key: string): string | undefined {
+  const owner = recoveryOwner(scope, identity);
+  const retries = submissionRetries.get(owner);
+  const match = retries?.find((retry) => retry.key === key);
+  if (!retries || !match) return undefined;
+  if (retries.length === 1) submissionRetries.delete(owner);
+  else
+    submissionRetries.set(
+      owner,
+      retries.filter((retry) => retry !== match)
+    );
+  return match.id;
+}
+
+const composerSubmissionRecoveries = new Map<string, StoredComposerSubmissionRecovery>();
+const settledListeners = new Set<(identity: string, refused: boolean) => void>();
+
+/** Tells of each prompt or command that settles, with the conversation it was typed in: refused, it waits to come back. */
+export function subscribeComposerSettled(listener: (identity: string, refused: boolean) => void): () => void {
+  settledListeners.add(listener);
+  return () => settledListeners.delete(listener);
+}
+
+function tellSettled(identity: string, refused: boolean): void {
+  for (const listener of settledListeners) listener(identity, refused);
 }
 
 // Payloads of chips nobody shows go to disk once written there; null keeps them in memory (the remote surface). The
@@ -141,9 +222,15 @@ export function parkedPayloadChars(): number {
 }
 
 export function retainComposerSubmissionRecovery(recovery: ComposerSubmissionRecovery, sessionId?: string): void {
+  const identity = composerOwner(recovery.identity ?? '');
+  if (forgottenComposerScopes.has(identity || (sessionId ?? ''))) {
+    discardParkedPayloads(recovery.attachments);
+    return;
+  }
   const previous = composerSubmissionRecoveries.get(recovery.id);
   composerSubmissionRecoveries.set(recovery.id, {
     ...recovery,
+    identity,
     sessionId,
     attachments: [...recovery.attachments],
     rejected: false,
@@ -164,13 +251,16 @@ export function sendingPromptsFor(sessionId: string) {
 }
 
 /** A refused submission waits for its conversation to be shown again: its payloads go to the store meanwhile. */
-export function rejectComposerSubmissionRecovery(id: string): boolean {
+export function rejectComposerSubmissionRecovery(id: string, submission?: SubmissionRetry): boolean {
   const recovery = composerSubmissionRecoveries.get(id);
   if (!recovery || recovery.rejected) return false;
   delete recovery.sending;
   recovery.rejected = true;
+  if (submission) recovery.submission = submission;
+  // The page has gone to the background already, and may end there with no further event.
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') persistComposerDrafts();
   parkPayloads(recovery.attachments, () => composerSubmissionRecoveries.get(id) === recovery);
-  for (const listener of refusalListeners) listener(recovery.scope);
+  tellSettled(recovery.identity ?? '', true);
   return true;
 }
 
@@ -179,14 +269,25 @@ export function rejectComposerSubmissionRecovery(id: string): boolean {
 export function resolveComposerSubmissionRecovery(id: string): void {
   const recovery = composerSubmissionRecoveries.get(id);
   composerSubmissionRecoveries.delete(id);
-  if (recovery) discardParkedPayloads(recovery.attachments);
+  if (!recovery) return;
+  discardParkedPayloads(recovery.attachments);
+  tellSettled(recovery.identity ?? '', false);
 }
 
-export function takeRejectedComposerSubmissionRecoveries(scope: string): ComposerSubmissionRecovery[] {
+/** Whether the prompt of `recovery` belongs to the composer showing `identity` under `scope`. */
+function recoveryBelongsTo(recovery: ComposerSubmissionRecovery, scope: string, identity: string): boolean {
+  if (recovery.identity && identity) return recovery.identity === composerOwner(identity);
+  return recovery.scope === scope;
+}
+
+export function takeRejectedComposerSubmissionRecoveries(scope: string, identity = ''): ComposerSubmissionRecovery[] {
   const recoveries = [...composerSubmissionRecoveries.values()]
-    .filter((recovery) => recovery.rejected && recovery.scope === scope)
+    .filter((recovery) => recovery.rejected && recoveryBelongsTo(recovery, scope, identity))
     .sort((left, right) => left.sequence - right.sequence);
-  for (const recovery of recoveries) composerSubmissionRecoveries.delete(recovery.id);
+  for (const recovery of recoveries) {
+    composerSubmissionRecoveries.delete(recovery.id);
+    if (recovery.submission) keepSubmissionRetry(recoveryOwner(scope, identity), recovery.submission);
+  }
   return recoveries.map(({ id, scope: recoveryScope, text, attachments }) => ({
     id,
     scope: recoveryScope,
@@ -233,18 +334,38 @@ function loadPersistedDrafts(): void {
   }
 }
 
+// Conversations whose stored text holds a prompt that waited for them.
+const storedReturns = new Set<string>();
+
+/** The parked drafts, each with the text of the prompts waiting to come back to it in front. */
+function draftsToStore(): Map<string, string> {
+  const drafts = new Map(composerDraftsByScope);
+  const returns = new Map<string, string[]>();
+  storedReturns.clear();
+  for (const { rejected, identity, text, attachments } of composerSubmissionRecoveries.values()) {
+    if (!rejected || !identity) continue;
+    const shown = attachments.length ? foldAttachmentTokens(text, attachments).text : text;
+    if (shown.trim()) returns.set(identity, [...(returns.get(identity) ?? []), shown]);
+  }
+  for (const [scope, texts] of returns) {
+    const parked = drafts.get(scope) ?? '';
+    drafts.delete(scope);
+    drafts.set(scope, [...texts, parked].filter(Boolean).join('\n'));
+    storedReturns.add(scope);
+  }
+  return drafts;
+}
+
 /** Writes every parked draft to storage, newest last, bounded. False when some text could not be stored. */
 export function persistComposerDrafts(): boolean {
   loadPersistedDrafts();
+  const drafts = draftsToStore();
   try {
-    globalThis.localStorage.setItem(
-      PERSISTED_DRAFTS_KEY,
-      JSON.stringify([...composerDraftsByScope].slice(-PERSISTED_DRAFTS_LIMIT))
-    );
+    globalThis.localStorage.setItem(PERSISTED_DRAFTS_KEY, JSON.stringify([...drafts].slice(-PERSISTED_DRAFTS_LIMIT)));
     return true;
   } catch {
     /* storage full or blocked: the in-memory stash still serves tab switches */
-    return composerDraftsByScope.size === 0;
+    return drafts.size === 0;
   }
 }
 
@@ -254,7 +375,8 @@ if (typeof window !== 'undefined') window.addEventListener('pagehide', persistCo
 const forgottenComposerScopes = new Set<string>();
 const FORGOTTEN_SCOPES_LIMIT = 500;
 
-export function stashComposerDraft(scope: string, text: string): void {
+export function stashComposerDraft(identityScope: string, text: string): void {
+  const scope = composerOwner(identityScope);
   loadPersistedDrafts();
   composerDraftsByScope.delete(scope);
   if (forgottenComposerScopes.has(scope)) return;
@@ -263,14 +385,16 @@ export function stashComposerDraft(scope: string, text: string): void {
 
 export function stashedComposerDraft(scope: string): string {
   loadPersistedDrafts();
-  return composerDraftsByScope.get(scope) ?? '';
+  return composerDraftsByScope.get(composerOwner(scope)) ?? '';
 }
 
-/** Text that was sent or cleared, or that a draft held when it became a session,
- *  stays parked nowhere. Storage is rewritten now: a restart may come before any hide. */
-export function dropComposerDraft(scope: string): void {
+/** Text that was sent or cleared, or that the composer took along when its draft
+ *  became a session, stays parked nowhere. Storage is rewritten now: a restart may come before any hide. */
+export function dropComposerDraft(identityScope: string): void {
+  const scope = composerOwner(identityScope);
   loadPersistedDrafts();
-  if (composerDraftsByScope.delete(scope)) persistComposerDrafts();
+  const storedReturn = storedReturns.delete(scope);
+  if (composerDraftsByScope.delete(scope) || storedReturn) persistComposerDrafts();
 }
 
 const composerAttachmentsByScope = new Map<string, ComposerAttachment[]>();
@@ -317,7 +441,8 @@ registerBudgetedCache({
   trim: () => {},
 });
 
-export function stashComposerAttachments(scope: string, attachments: readonly ComposerAttachment[]): void {
+export function stashComposerAttachments(identityScope: string, attachments: readonly ComposerAttachment[]): void {
+  const scope = composerOwner(identityScope);
   const previous = dropParkedAttachments(scope) ?? [];
   if (forgottenComposerScopes.has(scope)) {
     discardParkedPayloads(attachments);
@@ -339,7 +464,7 @@ export function stashComposerAttachments(scope: string, attachments: readonly Co
 /** Hands the parked chips back once; the live composer owns them again. A chip whose payload is in the store comes back
  *  as its descriptor (`parked`, empty `data`), and the composer reads the payload back. */
 export function takeStashedComposerAttachments(scope: string): ComposerAttachment[] {
-  return [...(dropParkedAttachments(scope) ?? [])];
+  return [...(dropParkedAttachments(composerOwner(scope)) ?? [])];
 }
 
 /** Room members tagged with `@` per composer identity, parked the same way
@@ -368,7 +493,8 @@ registerBudgetedCache({
   trim: () => {},
 });
 
-export function stashComposerTags(scope: string, memberIds: readonly string[]): void {
+export function stashComposerTags(identityScope: string, memberIds: readonly string[]): void {
+  const scope = composerOwner(identityScope);
   dropParkedTags(scope);
   if (!memberIds.length || forgottenComposerScopes.has(scope)) return;
   const copy = [...memberIds];
@@ -448,10 +574,14 @@ export function forgetComposerScope(scope: string): void {
   // A send can outlive both its session and the cached draft-to-transcript namespace.
   const recoveryScopes = new Set([scope, transcriptRowNamespace(scope)]);
   for (const [id, recovery] of composerSubmissionRecoveries) {
-    if (recovery.sessionId === scope || recoveryScopes.has(recovery.scope)) resolveComposerSubmissionRecovery(id);
+    const own = recovery.identity
+      ? recovery.identity === scope
+      : recovery.sessionId === scope || recoveryScopes.has(recovery.scope);
+    if (own) resolveComposerSubmissionRecovery(id);
   }
   dropParkedTags(scope);
   appliedPromptRestores.delete(scope);
+  submissionRetries.delete(scope);
   appliedPromptRestoreSubmissionIds.get(appliedPromptRestores)?.delete(scope);
   forgottenComposerScopes.add(scope);
   if (forgottenComposerScopes.size > FORGOTTEN_SCOPES_LIMIT) {
@@ -459,7 +589,8 @@ export function forgetComposerScope(scope: string): void {
   }
 }
 
-export function takeStashedComposerTags(scope: string): string[] {
+export function takeStashedComposerTags(identityScope: string): string[] {
+  const scope = composerOwner(identityScope);
   const parked = composerTagsByScope.get(scope) ?? [];
   dropParkedTags(scope);
   return parked;
@@ -475,16 +606,28 @@ export function noteComposerContent(scope: string, hasContent: boolean): void {
 }
 
 export function composerScopeHasContent(scope: string): boolean {
+  const owner = composerOwner(scope);
+  // A New task still being sent has no session yet: its tab is the only way back to a prompt that fails.
+  const sendingCounts = composerScopeOpensFreshDraft(scope);
   return (
     composerScopesWithContent.has(scope) ||
     Boolean(stashedComposerDraft(scope).trim()) ||
-    composerAttachmentsByScope.has(scope)
+    composerAttachmentsByScope.has(owner) ||
+    [...composerSubmissionRecoveries.values()].some(
+      (recovery) => recovery.identity === owner && (recovery.rejected || sendingCounts)
+    )
   );
 }
 
-// The rest of a draft is in memory alone on the remote surface.
+// The rest of a draft is in memory alone on the remote surface. The text of a prompt waiting to come back is stored as a
+// parked draft's is.
 holdsUnsentInput(
-  () => composerAttachmentsByScope.size > 0 || composerTagsByScope.size > 0 || composerSubmissionRecoveries.size > 0
+  () =>
+    composerAttachmentsByScope.size > 0 ||
+    composerTagsByScope.size > 0 ||
+    [...composerSubmissionRecoveries.values()].some(
+      (recovery) => !recovery.rejected || !recovery.identity || recovery.attachments.length > 0
+    )
 );
 // Text is stored as the page goes, unless storage refuses it. A mounted composer's own is asked of that composer, as are
 // the attachments that share its entry.
@@ -528,9 +671,42 @@ function remember(record: Map<string, string>, scope: string, sessionId: string)
 export function noteDraftPromotion(draftId: string, sessionId: string): void {
   if (!sessionId) return;
   const scope = `draft:${draftId || 'default'}`;
-  dropComposerDraft(scope);
+  const text = stashedComposerDraft(scope);
+  composerDraftsByScope.delete(scope);
+  const attachments = takeStashedComposerAttachments(scope);
+  const tags = takeStashedComposerTags(scope);
   remember(promotedDraftSessions, scope, sessionId);
   remember(draftSessions, scope, sessionId);
+  remember(draftOwners, scope, sessionId);
+  // A draft not shown now waits as its session's; a composer showing it takes its own content along instead.
+  if (text) stashComposerDraft(sessionId, text);
+  if (attachments.length) stashComposerAttachments(sessionId, attachments);
+  if (tags.length) stashComposerTags(sessionId, tags);
+  for (const recovery of composerSubmissionRecoveries.values()) {
+    if (recovery.identity === scope) recovery.identity = sessionId;
+  }
+  const retries = submissionRetries.get(scope);
+  if (retries) {
+    submissionRetries.delete(scope);
+    submissionRetries.set(sessionId, [...(submissionRetries.get(sessionId) ?? []), ...retries]);
+  }
+  const restores = appliedPromptRestores.get(scope);
+  if (restores) {
+    appliedPromptRestores.delete(scope);
+    appliedPromptRestores.set(sessionId, { ...restores, ...appliedPromptRestores.get(sessionId) });
+    const tracked = appliedPromptRestoreSubmissionIds.get(appliedPromptRestores);
+    const ids = tracked?.get(scope);
+    tracked?.delete(scope);
+    if (ids) tracked?.set(sessionId, { ...ids, ...tracked.get(sessionId) });
+  }
+  // Once all of it is the session's: storage names the draft no more.
+  if (text || storedReturns.has(scope)) persistComposerDrafts();
+}
+
+/** The conversation whose prompt hand-backs a composer of `identityScope` records: its session, or the draft it still
+ *  is. */
+export function promptRestoreOwner(sessionId: string, identityScope: string): string {
+  return sessionId || composerOwner(identityScope);
 }
 
 /** The session the draft `scope` (`draft:<id>`) became on its first message; '' for none. */

@@ -870,7 +870,7 @@ export interface DesktopApi {
   rendererReady?(): void;
   /** The running version's What's new notice was shown (or has no notes): main retires its pending announcement. */
   acknowledgeWhatsNew?(version: string): void;
-  /** Reloads this window's interface as the tray's "Reload interface" does (this PC's app windows only). */
+  /** Reloads this window's interface once its unsaved state is stored (this PC's app windows only). */
   reloadInterface?(): void;
   /** The pane layout's main-process copy in the profile (Chromium can lose the
    *  localStorage one): the text last written, or null. Synchronous so the

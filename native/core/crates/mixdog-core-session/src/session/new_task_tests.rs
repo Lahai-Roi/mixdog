@@ -8,14 +8,18 @@ use std::sync::atomic::Ordering;
 use mixdog_core_api::CoreError;
 use mixdog_core_api::Reply;
 use mixdog_core_api::ThreadDirectory;
+use mixdog_core_api::ThreadHandle;
 use mixdog_core_api::call::CallContext;
 use mixdog_core_api::call::CoreRequest;
 use mixdog_core_api::ids::ConnectionId;
 use mixdog_core_api::ids::Method;
 use mixdog_core_api::ids::OpId;
+use mixdog_core_api::ids::ThreadId;
 use mixdog_rt::CancellationToken;
 use mixdog_statefile::new_task_receipt::Phase;
 use mixdog_statefile::new_task_receipt::Receipt;
+use mixdog_store::schema::record::Record;
+use mixdog_store::schema::record::RunPhase;
 use serde_json::Value;
 use serde_json::json;
 use sha2::Digest;
@@ -25,6 +29,7 @@ use super::SessionDirectory;
 use super::new_task::NewTaskReceipts;
 use super::seams::RunOutcome;
 use super::testing::Rig;
+use crate::eventually_on;
 
 const REUSED: &str = "Submission id was reused for different content.";
 
@@ -628,4 +633,314 @@ async fn a_new_tasks_draft_applies_its_workflow_then_mode_and_a_deleted_workflow
     let directory = SessionDirectory::new(Arc::new(deps));
     submit(&directory, "op-1", "sub-draft", "go", json!({ "workflowId": " gone ", "orchestrationMode": "swarm" })).await.expect("started");
     assert_eq!(*settings.calls.lock().unwrap(), ["workflow:gone", "workflow:default", "mode:swarm"]);
+}
+
+/// The draft's worktree step fails as long as `fails` holds.
+struct FailsWorktree(std::sync::atomic::AtomicBool);
+
+#[async_trait::async_trait]
+impl super::NewThreadPlace for FailsWorktree {
+    async fn projects(&self) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
+
+    async fn touch_project(&self, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn enter_worktree(&self, _: &mixdog_core_api::ids::ThreadId, _: &Value, _: Option<&Value>, _: &CancellationToken) -> Result<(), CoreError> {
+        if self.0.load(Ordering::SeqCst) { Err(mixdog_core_base::support::failed("worktree", "large repository")) } else { Ok(()) }
+    }
+}
+
+/// A named draft whose worktree step fails, once or at each retry, leaves no session of its name; the retry that enters starts one.
+#[tokio::test(start_paused = true)]
+async fn a_named_task_whose_worktree_fails_leaves_no_session() {
+    let rig = Rig::new();
+    let runs = counting(&rig);
+    rig.store.listed.store(true, Ordering::SeqCst);
+    let place = Arc::new(FailsWorktree(true.into()));
+    let mut deps = rig.deps_parts(rig.store.clone());
+    deps.new_place = place.clone();
+    let directory = SessionDirectory::new(Arc::new(deps));
+    let draft = || json!({ "title": "Release plan", "worktree": { "branch": "b" } });
+    let mut address = derived("sub-tree");
+    for op in ["op-1", "op-2"] {
+        let refused = within("the worktree's refusal", submit(&directory, op, "sub-tree", "go", draft())).await;
+        assert!(matches!(&refused, Err(CoreError::DomainError { message: Some(message), .. }) if message.contains("large repository")), "{refused:?}");
+        assert!(super::testing::lock(&rig.deletes.0).contains(&format!("thread/deleted:{address}")), "{op} left its empty session");
+        assert!(directory.loaded_ids().is_empty());
+        address = stored(&rig, "sub-tree").expect("receipt").session_id().to_owned();
+    }
+    place.0.store(false, Ordering::SeqCst);
+    let started = within("the retry's answer", submit(&directory, "op-3", "sub-tree", "go", draft())).await.expect("started");
+    assert_eq!(directory.loaded_ids(), [mixdog_core_api::ids::ThreadId::from(started)]);
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+}
+
+/// A draft renamed after a send whose reply was lost is resent under its new name: the same task, renamed, each time it is. No
+/// resend takes back the name the user gave the session itself.
+#[tokio::test(start_paused = true)]
+async fn a_renamed_draft_resent_after_a_lost_reply_renames_its_task() {
+    let rig = Rig::new();
+    let runs = counting(&rig);
+    let (directory, _) = directory_over(&rig);
+    let send = |op: &'static str, name: &'static str| within("the answer", submit(&directory, op, "sub-name", "go", json!({ "title": name })));
+    let title = |id: &str| directory.handle(&mixdog_core_api::ids::ThreadId::from(id)).expect("loaded").cell.header.load().get("title").cloned();
+    let first = send("op-1", "Release plan").await.expect("first");
+    rig.clock.0.fetch_add(5, Ordering::SeqCst);
+    let retry = send("op-2", "Launch plan").await.expect("retry");
+    assert_eq!(retry, first);
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "one prompt");
+    assert_eq!(title(&first), Some(json!("Launch plan")));
+    send("op-3", "Launch day").await.expect("second retry");
+    assert_eq!(title(&first), Some(json!("Launch day")), "a draft renamed again");
+    let own = directory.handle(&ThreadId::from(first.clone())).expect("loaded");
+    own.request(client("thread/name/set", json!({ "threadId": own.id, "opId": "op-own", "title": "My own name" }), "op-own")).await.expect("renamed");
+    send("op-4", "Launch day two").await.expect("replay");
+    assert_eq!(title(&first), Some(json!("My own name")), "the user's own rename stays");
+}
+
+/// The user renames the session itself while the draft's new name is on its way: decided before the user's rename is stored, the
+/// draft's name does not take it back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resent_drafts_name_never_overwrites_a_rename_the_user_just_made() {
+    let rig = Rig::new();
+    counting(&rig);
+    let (directory, _) = directory_over(&rig);
+    let send = |op: &'static str, name: &'static str| within("the answer", submit(&directory, op, "sub-own", "go", json!({ "title": name })));
+    let first = send("op-1", "Release plan").await.expect("first");
+    rig.clock.0.fetch_add(5, Ordering::SeqCst);
+    let handle = directory.handle(&ThreadId::from(first)).expect("loaded");
+    let (arrived, go) = rig.store.hold_title("My own name");
+    let renamed = tokio::spawn({
+        let handle = handle.clone();
+        async move { handle.request(client("thread/name/set", json!({ "threadId": handle.id, "opId": "op-own", "title": "My own name" }), "op-own")).await }
+    });
+    within("the rename reaching the store", arrived.notified()).await;
+    let retry = send("op-2", "Launch plan");
+    tokio::pin!(retry);
+    // The resend decides while the rename is unstored, whether it then waits for the store or not.
+    let early = tokio::time::timeout(std::time::Duration::from_millis(200), retry.as_mut()).await;
+    go.send(()).expect("held");
+    within("the rename's answer", renamed).await.expect("joined").expect("renamed");
+    match early {
+        Ok(answered) => answered,
+        Err(_) => retry.await,
+    }
+    .expect("retry");
+    assert_eq!(handle.cell.header.load().get("title"), Some(&json!("My own name")));
+}
+
+/// An automatic title of the same text as the draft's name is not the user's: the name is still given, and locked.
+#[tokio::test(start_paused = true)]
+async fn a_draft_name_equal_to_the_automatic_title_is_locked_as_the_users() {
+    let rig = Rig::new();
+    counting(&rig);
+    let (directory, _) = directory_over(&rig);
+    let first = within("the first answer", submit(&directory, "op-1", "sub-same", "go", json!({}))).await.expect("first");
+    let handle = directory.handle(&ThreadId::from(first)).expect("loaded");
+    let automatic = CoreRequest {
+        method: Method("thread/header/patch"),
+        params: json!({ "threadId": handle.id, "set": { "title": "Release plan", "titleUpdatedAt": 2_000 } }),
+        op: None,
+        ctx: CallContext::internal("test"),
+    };
+    handle.request(automatic).await.expect("titled");
+    within("the retry's answer", submit(&directory, "op-2", "sub-same", "go", json!({ "title": "Release plan" }))).await.expect("retry");
+    let header = handle.cell.header.load_full();
+    assert_eq!((header.get("titleLocked"), header.get("titleSource")), (Some(&json!(true)), Some(&json!("user"))));
+}
+
+/// The draft's worktree step, held until released, then failed.
+struct HeldWorktree {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Semaphore,
+}
+
+#[async_trait::async_trait]
+impl super::NewThreadPlace for HeldWorktree {
+    async fn projects(&self) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
+
+    async fn touch_project(&self, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn enter_worktree(&self, _: &ThreadId, _: &Value, _: Option<&Value>, _: &CancellationToken) -> Result<(), CoreError> {
+        self.entered.notify_one();
+        self.release.acquire().await.expect("open").forget();
+        Err(mixdog_core_base::support::failed("worktree", "large repository"))
+    }
+}
+
+/// A prompt's attachment intake, held until released: the prompt has not reached the session's actor.
+struct HeldIntake {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Semaphore,
+}
+
+#[async_trait::async_trait]
+impl super::PromptIntake for HeldIntake {
+    async fn admit(&self, _: &ThreadId, _: &str, _: &Value) -> Result<(), String> {
+        self.entered.notify_one();
+        self.release.acquire().await.expect("open").forget();
+        Ok(())
+    }
+}
+
+/// A request of another window.
+fn client(method: &'static str, params: Value, op: &'static str) -> CoreRequest {
+    CoreRequest {
+        method: Method(method),
+        params,
+        op: Some(OpId::from(op)),
+        ctx: CallContext::connection(ConnectionId(2), mixdog_protocol::Origin::Local, CancellationToken::new()),
+    }
+}
+
+/// A new task whose worktree step is held, its session already listed.
+struct Attempt {
+    rig: Rig,
+    directory: Arc<SessionDirectory>,
+    place: Arc<HeldWorktree>,
+    handle: Arc<super::SessionHandle>,
+    answer: tokio::task::JoinHandle<Result<String, CoreError>>,
+    /// One permit lets one run end; each run that ended whole adds one to `ended`.
+    go: Arc<tokio::sync::Semaphore>,
+    ended: Arc<tokio::sync::Semaphore>,
+}
+
+impl Attempt {
+    async fn held(intake: Option<Arc<HeldIntake>>) -> Self {
+        let rig = Rig::new();
+        rig.store.listed.store(true, Ordering::SeqCst);
+        let [go, ended] = std::array::from_fn(|_| Arc::new(tokio::sync::Semaphore::new(0)));
+        rig.set_script({
+            let (go, ended) = (go.clone(), ended.clone());
+            Arc::new(move |_run| {
+                let (go, ended) = (go.clone(), ended.clone());
+                Box::pin(async move {
+                    go.acquire().await.expect("open").forget();
+                    ended.add_permits(1);
+                    RunOutcome::Completed(Default::default())
+                })
+            })
+        });
+        let place = Arc::new(HeldWorktree { entered: tokio::sync::Notify::new(), release: tokio::sync::Semaphore::new(0) });
+        let mut deps = rig.deps_parts(rig.store.clone());
+        deps.new_place = place.clone();
+        if let Some(intake) = intake {
+            deps.prompt_intake = intake;
+        }
+        let directory = Arc::new(SessionDirectory::new(Arc::new(deps)));
+        let answer = tokio::spawn({
+            let directory = directory.clone();
+            async move { submit(&directory, "op-1", "sub-held", "go", json!({ "title": "Release plan", "worktree": { "branch": "b" } })).await }
+        });
+        within("the worktree step", place.entered.notified()).await;
+        let handle = directory.handle(&ThreadId::from(derived("sub-held"))).expect("the listed session");
+        Self { rig, directory, place, handle, answer, go, ended }
+    }
+
+    fn prompt(&self, op: &'static str) -> tokio::task::JoinHandle<Result<Reply, CoreError>> {
+        let handle = self.handle.clone();
+        let request = client("turn/start", json!({ "threadId": handle.id, "opId": op, "input": { "prompt": op } }), op);
+        tokio::spawn(async move { handle.request(request).await })
+    }
+
+    async fn fail(&mut self) {
+        self.place.release.add_permits(1);
+        let refused = within("the worktree's refusal", &mut self.answer).await.expect("joined");
+        assert!(matches!(&refused, Err(CoreError::DomainError { message: Some(message), .. }) if message.contains("large repository")), "{refused:?}");
+    }
+
+    /// The attempt fails while the store holds a save; `save` then lets it through. A delete that asks nobody waits for that save.
+    async fn fail_before(&mut self, save: std::sync::mpsc::Sender<()>) {
+        self.place.release.add_permits(1);
+        let early = tokio::time::timeout(std::time::Duration::from_millis(200), &mut self.answer).await;
+        save.send(()).expect("held");
+        match early {
+            Ok(answered) => answered,
+            Err(_) => within("the worktree's refusal", &mut self.answer).await,
+        }
+        .expect("joined")
+        .expect_err("refused");
+    }
+
+    fn deleted(&self) -> bool {
+        super::testing::lock(&self.rig.deletes.0).contains(&format!("thread/deleted:{}", self.handle.id))
+    }
+
+    /// The session stays open and its `runs` prompts run to their end.
+    async fn kept(&self, runs: u32) {
+        assert!(!self.deleted(), "the session another window uses was deleted");
+        assert_eq!(self.directory.loaded_ids(), [self.handle.id.clone()]);
+        self.go.add_permits(runs as usize);
+        within("the prompts' runs", self.ended.acquire_many(runs)).await.expect("open").forget();
+    }
+}
+
+/// The prompt runs and its row is not yet stored: no stored history tells the session is used.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_worktree_keeps_the_session_another_windows_prompt_runs_in() {
+    let mut attempt = Attempt::held(None).await;
+    let (saving, save) = attempt.rig.store.hold_record(|record| matches!(record, Record::Run(run) if run.phase == RunPhase::Started));
+    let started = attempt.prompt("op-a");
+    within("the prompt row's save", saving.notified()).await;
+    attempt.fail_before(save).await;
+    attempt.kept(1).await;
+    within("the prompt's answer", started).await.expect("joined").expect("started");
+}
+
+/// As above, with a second prompt queued behind the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_worktree_keeps_the_session_another_windows_prompt_is_queued_in() {
+    let mut attempt = Attempt::held(None).await;
+    let (saving, save) = attempt.rig.store.hold_record(|record| matches!(record, Record::Run(run) if run.phase == RunPhase::Started));
+    let started = attempt.prompt("op-a");
+    within("the prompt row's save", saving.notified()).await;
+    let queued = attempt.prompt("op-b");
+    eventually_on!(&[&attempt.handle.cell.stepped], || attempt.handle.cell.queue_holds_work.load(Ordering::SeqCst).then_some(())).await;
+    attempt.fail_before(save).await;
+    attempt.kept(2).await;
+    within("the first prompt's answer", started).await.expect("joined").expect("started");
+    within("the second prompt's answer", queued).await.expect("joined").expect("queued");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_worktree_keeps_the_session_another_windows_prompt_is_arriving_in() {
+    let intake = Arc::new(HeldIntake { entered: tokio::sync::Notify::new(), release: tokio::sync::Semaphore::new(0) });
+    let mut attempt = Attempt::held(Some(intake.clone())).await;
+    let arriving = attempt.prompt("op-a");
+    within("the prompt's intake", intake.entered.notified()).await;
+    attempt.fail().await;
+    intake.release.add_permits(1);
+    within("the prompt's answer", arriving).await.expect("joined").expect("started");
+    attempt.kept(1).await;
+}
+
+/// The rename is accepted and not yet stored as the attempt fails: only the thread's own admission sees it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_worktree_keeps_the_session_another_window_is_renaming() {
+    let mut attempt = Attempt::held(None).await;
+    let (arrived, go) = attempt.rig.store.hold_title("My own name");
+    let renamed = tokio::spawn({
+        let handle = attempt.handle.clone();
+        async move { handle.request(client("thread/name/set", json!({ "threadId": handle.id, "opId": "op-own", "title": "My own name" }), "op-own")).await }
+    });
+    within("the rename reaching the store", arrived.notified()).await;
+    attempt.fail_before(go).await;
+    within("the rename's answer", renamed).await.expect("joined").expect("renamed");
+    attempt.kept(0).await;
+    assert_eq!(attempt.handle.cell.header.load().get("title"), Some(&json!("My own name")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_worktree_discards_the_session_nobody_used() {
+    let mut attempt = Attempt::held(None).await;
+    attempt.fail().await;
+    assert!(attempt.deleted());
+    assert!(attempt.directory.loaded_ids().is_empty());
 }

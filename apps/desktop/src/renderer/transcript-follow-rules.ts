@@ -245,12 +245,6 @@ export function standsAtEnd(metrics: ScrollMetrics): boolean {
   return distanceFromBottom(metrics) <= END_TOLERANCE_PX;
 }
 
-/** The jump control says the view is not kept at the end: it shows whenever the end is not kept (follow off, or held
- *  by a selection) and the view does not stand at it. */
-export function jumpButtonVisible(metrics: ScrollMetrics, endKept: boolean): boolean {
-  return !endKept && !standsAtEnd(metrics);
-}
-
 /** Does a scroller own this delta, or has it reached its boundary and handed
  *  the gesture to the transcript? Pure geometry so it can be checked without a
  *  live layout. */
@@ -354,16 +348,73 @@ const CONTAINS_OVERSCROLL = /^(contain|none)$/;
 
 /** The scroller inside the transcript that a gesture beginning over `target` reaches first: the innermost element
  *  between them that scrolls and has room to. Null when there is none. */
-export type GestureScroller = { element: Element; contained: boolean } | null;
+export type GestureScroller = {
+  element: Element;
+  contained: boolean;
+  /** Neither it nor one around it had anything left below to scroll to as the gesture began. */
+  spent: boolean;
+} | null;
+
+// Where each scroller was last heard to stand: a block has already scrolled by the time a wheel notch over it is heard.
+const heardTops = new WeakMap<Element, number>();
+export function noteScrolled(element: Element): void {
+  heardTops.set(element, element.scrollTop);
+}
+
+/** Had `element` room left below before the event now heard? One never heard to scroll stands at its top. */
+export function hadRoomBelow(element: Element): boolean {
+  const { scrollHeight, clientHeight } = element;
+  return !boundaryGestureReached({ scrollTop: heardTops.get(element) ?? 0, scrollHeight, clientHeight }, 1);
+}
+
+/** The frame whose event is being handed on, its own document having had room left below as that gesture began. */
+let begunInFrame: Element | null = null;
+export function handOnFromFrame(frame: Element, event: Event, begunInside: boolean): void {
+  begunInFrame = begunInside ? frame : null;
+  frame.dispatchEvent(event);
+  begunInFrame = null;
+}
+
+/** The element an event was aimed at, told by the target alone: null for a text node or the window. */
+const elementOf = (target: EventTarget | null): Element | null =>
+  (target as Node | null)?.nodeType === 1 ? (target as Element) : null;
 
 /** Read once, where the gesture begins: the browser latches a gesture to one scroller. */
 export function gestureScroller(root: Element, target: EventTarget | null): GestureScroller {
-  for (let node = target instanceof Element ? target : null; node && node !== root; node = node.parentElement) {
+  let inner: GestureScroller = null;
+  const start = elementOf(target);
+  const inFrame = start !== null && begunInFrame === start;
+  for (let node = start; node && node !== root; node = node.parentElement) {
     const style = node.ownerDocument.defaultView?.getComputedStyle(node);
     if (!style || !SCROLLS.test(style.overflowY) || boundaryGestureReached(node, 0)) continue;
-    return { element: node, contained: CONTAINS_OVERSCROLL.test(style.overscrollBehaviorY) };
+    const contained = CONTAINS_OVERSCROLL.test(style.overscrollBehaviorY);
+    const spent = !inFrame && !contained && !hadRoomBelow(node);
+    inner ??= { element: node, contained, spent };
+    inner.spent &&= spent;
+    if (!inner.spent) break;
   }
-  return null;
+  return inner ?? (inFrame ? { element: start, contained: false, spent: false } : null);
+}
+
+/** Is a gesture down over `scroller` the transcript's? One larger than the room a block has left is still the block's. */
+export function asksTranscriptDown(scroller: GestureScroller): boolean {
+  return scroller === null || (scroller.spent && !scrollerTakes(scroller, 1));
+}
+
+/** The controls that answer End themselves, and those of them that page too. */
+const PAGED_CONTROLS = '[role="listbox"], [role="combobox"][aria-expanded="true"], audio, video';
+const END_CONTROLS = `${PAGED_CONTROLS}, [role="menu"], [role="tree"], [role="tablist"]`;
+
+/** Does the control `target` stands in answer this paging key itself? */
+export function controlTakesKey(target: Element, key: string): boolean {
+  return target.closest(key === 'Home' || key === 'End' ? END_CONTROLS : PAGED_CONTROLS) !== null;
+}
+
+/** Is a paging key pressed on `target`, inside `root`, the transcript's: no control and no block that scrolls takes it? */
+export function pagesTranscript(root: Element, target: EventTarget | null, key: string): boolean {
+  const element = elementOf(target);
+  if (!element || !root.contains(element)) return false;
+  return !controlTakesKey(element, key) && gestureScroller(root, element) === null;
 }
 
 /** Does the gesture's scroller take this vertical delta? It moves while it has room in the delta's direction, and one

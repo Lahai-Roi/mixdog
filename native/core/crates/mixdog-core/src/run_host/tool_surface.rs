@@ -1067,7 +1067,7 @@ pub(super) fn rendered_manifest(session: &Value) -> String {
 
 /// The sentences of the upstream `shell` description a pinned preset's rules govern instead: each runs from its opening
 /// words to the next `. `.
-const SHELL_HARNESS_DROPPED: [&str; 2] = ["Never use shell for dedicated-tool work:", "Keep output small:"];
+const SHELL_HARNESS_DROPPED: [&str; 2] = ["Never use for dedicated-tool work:", "Keep output small:"];
 
 /// `shell` and `task` described for a conversation pinned to a Freedog-based preset ([`HarnessKnobs::neutral_wording`]): the
 /// shell restrictions the preset's rules replace
@@ -1124,6 +1124,18 @@ pub(crate) fn grouped(n: u64) -> String {
         out.push(digit);
     }
     out
+}
+
+/// The `shell` definitions the product embeds, as registered: one per shell kind, with background tasks and without.
+#[cfg(test)]
+pub(super) fn registered_shells() -> [Value; 4] {
+    [
+        include_str!("../../../mixdog-tools/src/exec/specs/shell.posix.json"),
+        include_str!("../../../mixdog-tools/src/exec/specs/shell.powershell.json"),
+        include_str!("../../../mixdog-tools/src/exec/specs/shell.posix.foreground.json"),
+        include_str!("../../../mixdog-tools/src/exec/specs/shell.powershell.foreground.json"),
+    ]
+    .map(|definition| serde_json::from_str(definition).expect("a definition"))
 }
 
 #[cfg(test)]
@@ -1660,31 +1672,32 @@ mod tests {
         }
     }
 
-    /// The pinned wording leaves out the shell restrictions the preset's rules replace and states the delivery cap in place
-    /// of `task`'s 6,000; it is the same applied twice, and other tools and knobs without a cap keep their text.
+    /// The pinned wording leaves out of every registered `shell` text the two sentences the preset's rules replace, and
+    /// states the delivery cap in place of `task`'s 6,000; it is the same applied twice, and other tools and knobs without a
+    /// cap keep their text.
     #[test]
     fn the_pinned_shell_and_task_wording_is_neutral_and_idempotent() {
-        let shell = json!({
-            "name": "shell",
-            "description": "Run programs. Never use shell for dedicated-tool work: cat→read; file changes→edit/apply_patch. Git runs here. Keep output small: status -sb; diff --stat, then -U1 -- <paths>; failed job logs only. Plain diff omits untracked files.",
-        });
+        let knobs = HarnessKnobs { delivery_shell_chars: Some(24_000), ..HarnessKnobs::default() };
+        for shell in registered_shells() {
+            let registered = shell["description"].as_str().expect("text").to_owned();
+            let (replaced, kept): (Vec<&str>, Vec<&str>) =
+                registered.split(". ").partition(|sentence| sentence.contains("dedicated-tool work") || sentence.starts_with("Keep output small"));
+            assert_eq!(replaced.len(), 2, "{registered}");
+            let once = harness_described(shell, &knobs);
+            let cap = "Output up to 24,000 chars is delivered whole; longer output keeps its head and tail and names the full log.";
+            assert_eq!(once["description"], format!("{} {cap}", kept.join(". ")));
+            assert_eq!(harness_described(once.clone(), &knobs), once);
+        }
         let task = json!({
             "name": "task",
             "description": "Manage tasks.",
             "inputSchema": { "type": "object", "properties": { "output": { "type": "string", "description": "read/wait only. Up to 6,000 chars shared across stdout/stderr; full logs preserved." } } },
         });
-        let knobs = HarnessKnobs { delivery_shell_chars: Some(24_000), ..HarnessKnobs::default() };
-        let once = harness_described(shell.clone(), &knobs);
-        assert_eq!(
-            once["description"],
-            "Run programs. Git runs here. Plain diff omits untracked files. Output up to 24,000 chars is delivered whole; longer output keeps its head and tail and names the full log."
-        );
-        assert_eq!(harness_described(once.clone(), &knobs), once);
         let described = harness_described(task.clone(), &knobs);
         assert_eq!(described["inputSchema"]["properties"]["output"]["description"], "read/wait only. Up to 24,000 chars shared across stdout/stderr; full logs preserved.");
         assert_eq!(harness_described(described.clone(), &knobs), described);
         assert_eq!(harness_described(task.clone(), &HarnessKnobs::default()), task);
-        let read = json!({ "name": "read", "description": "Never use shell for dedicated-tool work: x. " });
+        let read = json!({ "name": "read", "description": registered_shells()[0]["description"] });
         assert_eq!(harness_described(read.clone(), &knobs), read);
         assert_eq!((grouped(6000), grouped(999), grouped(1_234_567)), ("6,000".to_owned(), "999".to_owned(), "1,234,567".to_owned()));
     }

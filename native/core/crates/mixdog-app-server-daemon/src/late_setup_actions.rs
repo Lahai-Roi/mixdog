@@ -11,9 +11,12 @@ use mixdog_core_api::CoreRequest;
 use mixdog_core_api::Reply;
 use mixdog_core_api::ids::ConnectionId;
 use mixdog_core_api::ids::Method;
+use mixdog_core_api::ids::ThreadId;
 use mixdog_core_api::service::Admit;
 use mixdog_core_api::service::DomainService;
+use mixdog_core_config::harness::HEADER_PRESET;
 use mixdog_core_domains::domains::instructions::setup_actions::InstructionCalls;
+use mixdog_core_domains::domains::instructions::setup_actions::PresetPins;
 use mixdog_core_ports::ports::setup_actions::SetupActions;
 use mixdog_core_ports::ports::setup_actions::SetupCall;
 use mixdog_core_session::session::route_setup::CoreCalls;
@@ -21,6 +24,8 @@ use mixdog_tools::orch::util::PortError;
 use serde_json::Value;
 
 use crate::compose_domains::LateDomains;
+use crate::compose_mcp::CallerSessions;
+use crate::late_session::LateCallerSessions;
 
 pub struct LateSetupActions {
     actions: &'static [&'static str],
@@ -72,6 +77,14 @@ impl InstructionCalls for DomainCoreCalls {
     }
 }
 
+#[async_trait]
+impl PresetPins for LateCallerSessions {
+    async fn pinned_preset(&self, thread: &ThreadId) -> Result<Option<String>, String> {
+        let header = self.header(thread).await.ok_or("the conversation's record is not readable")?;
+        Ok(header.get(HEADER_PRESET).and_then(Value::as_str).map(str::to_owned))
+    }
+}
+
 /// The same lane as the service `DefinitionSetup` calls for Mixy's instructions. It is only called, never registered,
 /// so it serves no methods of its own.
 #[async_trait]
@@ -94,7 +107,6 @@ mod mixy_tests;
 
 #[cfg(test)]
 mod tests {
-    use mixdog_core_api::ids::ThreadId;
     use serde_json::json;
 
     use super::*;
@@ -123,5 +135,23 @@ mod tests {
         cell.bind(Arc::new(Owner)).unwrap();
         assert_eq!(cell.run(&call).await.unwrap(), json!({ "ran": "set_route" }));
         assert!(cell.bind(Arc::new(Owner)).is_err());
+    }
+
+    /// The pin is the one the stored header names; no directory yet or no such thread is an error, never "no preset".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_pinned_preset_is_the_one_the_session_header_names() {
+        let rig = mixdog_core_session::session::testing::Rig::new();
+        let directory = Arc::new(mixdog_core_session::session::SessionDirectory::new(rig.deps()));
+        let late = Arc::new(mixdog_core::run_host::compose_parts::LateDirectory::default());
+        let pins = LateCallerSessions(late.clone());
+        let (pinned, plain) = (ThreadId::from("sess_pinned"), ThreadId::from("sess_plain"));
+        assert!(pins.pinned_preset(&pinned).await.is_err());
+        late.bind(&directory);
+        let header = serde_json::Map::from_iter([(HEADER_PRESET.to_owned(), json!("freedog"))]);
+        directory.create_with_id(pinned.clone(), header, json!({})).await.expect("the pinned thread");
+        directory.create_with_id(plain.clone(), serde_json::Map::new(), json!({})).await.expect("the plain thread");
+        assert_eq!(pins.pinned_preset(&pinned).await, Ok(Some("freedog".to_owned())));
+        assert_eq!(pins.pinned_preset(&plain).await, Ok(None));
+        assert!(pins.pinned_preset(&ThreadId::from("sess_unknown")).await.is_err());
     }
 }

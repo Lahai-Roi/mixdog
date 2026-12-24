@@ -257,7 +257,7 @@ test('a send still in flight keeps the conversation', async (t) => {
   await c.settle();
 });
 
-test('a submission id kept for retry after a transport error keeps the conversation, even emptied', async (t) => {
+test('a prompt restored after a transport error keeps the conversation until the user clears it', async (t) => {
   const c = await conversation(t, {
     submit: async () => {
       throw new Error('transport closed');
@@ -271,6 +271,7 @@ test('a submission id kept for retry after a transport error keeps the conversat
   });
   await c.settle();
   assert.equal(c.textarea().value, 'send me', 'the failed send is restored');
+  assert.equal(c.gate.mayRelease(), false);
   await c.type('');
-  assert.equal(c.gate.mayRelease(), false, 'the kept retry id still holds it');
+  assert.equal(c.gate.mayRelease(), true);
 });

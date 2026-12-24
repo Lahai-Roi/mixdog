@@ -45,6 +45,7 @@ export interface TabRename {
  *  New task draft takes a name before its first prompt (a blank one drops it):
  *  the returned function gives each tab its rename, null for a tab that cannot. */
 export function useTabRename(
+  tabs: readonly WorkspaceTab[],
   onRenameSession: ((sessionId: string, title: string) => unknown) | undefined,
   onRenameDraft?: (draft: Extract<WorkspaceTab['selection'], { kind: 'new' }>, title: string) => void
 ): (tab: WorkspaceTab) => TabRename | null {
@@ -74,6 +75,11 @@ export function useTabRename(
     },
     [onRenameSession, onRenameDraft]
   );
+  // A field left open when its tab went must not reopen on a later tab of the same key.
+  const orphaned = renaming !== null && !tabs.some((tab) => tab.key === renaming.key);
+  useLayoutEffect(() => {
+    if (orphaned) cancelRename();
+  }, [orphaned, cancelRename]);
   // One identity for the rename actions: the memoised tab cells compare the
   // draft alone (sameTabCell).
   const renameActions = useMemo(

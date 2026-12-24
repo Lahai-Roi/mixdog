@@ -188,6 +188,26 @@ test('text parked by a composer that is closed is stored as the page goes, not h
   assert.deepEqual(JSON.parse(localStorage.getItem('mixdog.composer-drafts')), [['s-closed', 'for later']]);
 });
 
+test('a prompt waiting to come back is stored as parked text is; one of a deleted session is gone', async () => {
+  const { forgetComposerScope, takeRejectedComposerSubmissionRecoveries } = await import('./composer-draft.ts');
+  const { parkComposerRecovery } = await import('./use-composer-submission.ts');
+  const chip = { id: 1, name: 'a.txt', kind: 'text', mimeType: 'text/plain', data: 'a', token: '[File #1: a.txt]' };
+  parkComposerRecovery('s-waits', 'read [File #1: a.txt]', [chip], 's-waits');
+  assert.equal(hasUnsentInput(), true, 'its chip is in memory alone');
+  fire(window, 'pagehide');
+  const stored = () => Object.fromEntries(JSON.parse(localStorage.getItem('mixdog.composer-drafts')));
+  assert.equal(stored()['s-waits'], 'read');
+  takeRejectedComposerSubmissionRecoveries('s-waits', 's-waits');
+  parkComposerRecovery('s-waits', 'words alone', [], 's-waits');
+  assert.equal(hasUnsentInput(), false);
+  fire(window, 'pagehide');
+  assert.equal(stored()['s-waits'], 'words alone');
+  forgetComposerScope('s-waits');
+  parkComposerRecovery('s-waits', 'too late', [chip], 's-waits');
+  assert.equal(hasUnsentInput(), false);
+  assert.deepEqual(takeRejectedComposerSubmissionRecoveries('s-waits', 's-waits'), []);
+});
+
 test('a shared payload is held until a composer takes it', async () => {
   const { claimSharedIntake, publishSharedIntake } = await import('./share-target-intake.ts');
   publishSharedIntake({ files: [new File(['bytes'], 'shot.png', { type: 'image/png' })], text: '' });

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import React, { act, useRef, useState } from 'react';
+import React, { act, useCallback, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 
 import { installTestDom } from './test-support/test-dom.mjs';
@@ -8,7 +8,7 @@ import { installTestDom } from './test-support/test-dom.mjs';
 installTestDom(null, {
   html: '<html><body></body></html>',
   jsdom: { url: 'https://mixdog.test/' },
-  expose: ['sessionStorage', 'navigator'],
+  expose: ['sessionStorage', 'navigator', 'Element'],
 });
 
 const { _runIdleReclaimForTest } = await import('./idle-reclaim.ts');
@@ -141,7 +141,8 @@ test('a Stop of a submission whose input read is pending puts the prompt back on
     draftRef.current = draft;
     const textarea = useRef(null);
     const [promptRestore, setPromptRestore] = useState(null);
-    useComposerPromptRestore({ promptRestore, sessionId: 's1', setDraft, draftRef, textarea });
+    const giveBack = useCallback((text) => setDraft((held) => [text, held].filter(Boolean).join('\n')), []);
+    useComposerPromptRestore({ promptRestore, sessionId: 's1', giveBack, textarea });
     current = {
       draft,
       setPromptRestore,
@@ -156,7 +157,6 @@ test('a Stop of a submission whose input read is pending puts the prompt back on
         transitioningRef: useRef(false),
         composingRef: useRef(false),
         submittingRef: useRef(false),
-        submissionRetryRef: useRef(null),
         mountedRef: useRef(true),
         historyNavigation: useRef({ index: -1, seed: '' }),
         setDraft,
@@ -169,8 +169,6 @@ test('a Stop of a submission whose input read is pending puts the prompt back on
           if (message) errors.push(message);
         },
         removeAttachments() {},
-        mergeRestoredAttachments: (_attachments, text) => text,
-        restoredAttachments: (_value, text) => ({ attachments: [], text }),
         executeSlash: async () => false,
         rememberPrompt() {},
         // The core published the Stop's hand-back for this device, then refused the start with the typed stop outcome.

@@ -553,10 +553,12 @@ async fn supervise(
     // order: the group is signalled before anything can reap the leader.
     drop(containment);
     drop(child);
+    *ended.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason.clone());
+    // The pipes may outlast the process: nothing sent from here on has a reader.
+    shutdown.cancel();
     drain_readers(reader, stderr_reader, grace).await;
     let stderr_tail = tail.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    *ended.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason.clone());
-    // The writer lets the send queue go at stdin's close: once the supervisor is done, a send is refused and says the reason.
+    // The writer lets the send queue go at stdin's close.
     close_stdin.cancel();
     if let Some(writer) = writer {
         let _ = writer.await;
@@ -714,7 +716,15 @@ impl Transport for StdioTransport {
         let (started, receipt) = oneshot::channel();
         let line = Outgoing { bytes, queued: Instant::now(), deadline: liveness.head_deadline(), started };
         self.outgoing.send(line).map_err(|_| closed())?;
-        liveness.bound_head(receipt).await.map_err(crate::deadlines::expired)?.map_err(|_| closed())?.map_err(crate::deadlines::expired)
+        // The writer holds the queue as long as stdin, past the end of what it writes: the wait ends with the transport.
+        let taken = async {
+            tokio::select! {
+                biased;
+                taken = receipt => taken.ok(),
+                () = self.shutdown.cancelled() => None,
+            }
+        };
+        liveness.bound_head(taken).await.map_err(crate::deadlines::expired)?.ok_or_else(closed)?.map_err(crate::deadlines::expired)
     }
 
     async fn close(&self) {
@@ -974,6 +984,75 @@ mod tests {
             close.cancel();
         };
         mixdog_rt::time::timeout(Duration::from_secs(10), async { tokio::join!(exercise, writer) }).await.unwrap();
+    }
+
+    /// The defect this catches: the writer keeps the queue as long as stdin, so a send after the transport's end, or one
+    /// queued behind a stalled write, waited until the stop let stdin go.
+    #[tokio::test(start_paused = true)]
+    async fn a_send_past_the_transports_end_fails_at_once_while_stdin_is_still_held() {
+        let _runtime = mixdog_rt::testing::tokens();
+        for stalled in [false, true] {
+            let (stdin, mut reader) = tokio::io::duplex(1);
+            let (outgoing, rx) = mpsc::unbounded_channel();
+            let close = CancellationToken::new();
+            let transport =
+                StdioTransport { outgoing, shutdown: CancellationToken::new(), stopped: CancellationToken::new(), tail: Arc::default(), ended: Arc::default() };
+            let writer = write_loop(stdin, rx, close.clone(), transport.shutdown.clone());
+            let exercise = async {
+                if stalled {
+                    transport.send(Value::from("never read"), Liveness::cancel_only()).await.unwrap();
+                    let mut queued = transport.send(Value::from("queued"), Liveness::cancel_only());
+                    assert!(futures::poll!(&mut queued).is_pending());
+                    transport.shutdown.cancel();
+                    assert!(matches!(queued.await, Err(TransportError::Closed)));
+                } else {
+                    transport.shutdown.cancel();
+                }
+                assert!(matches!(transport.send(Value::from("late"), Liveness::cancel_only()).await, Err(TransportError::Closed)));
+                if !stalled {
+                    assert!(futures::poll!(std::pin::pin!(reader.read_u8())).is_pending(), "stdin closed before the stop let it go");
+                }
+                close.cancel();
+                let mut written = Vec::new();
+                reader.read_to_end(&mut written).await.unwrap();
+                assert_eq!(written, if stalled { &b"\""[..] } else { b"" });
+            };
+            mixdog_rt::time::timeout(Duration::from_secs(10), async { tokio::join!(exercise, writer) }).await.expect("the send waited for the stop");
+        }
+    }
+
+    /// The defect this catches: a pipe a descendant still held kept sends accepted after the process had ended.
+    #[tokio::test]
+    async fn an_ended_process_ends_the_sends_before_its_pipes_are_drained() {
+        #[cfg(windows)]
+        let mut command = Command::new("cmd");
+        #[cfg(windows)]
+        command.args(["/d", "/c", "exit 7"]);
+        #[cfg(unix)]
+        let mut command = Command::new("sh");
+        #[cfg(unix)]
+        command.args(["-c", "exit 7"]);
+        let Ok((child, containment)) = spawn_contained(command, "gone", std::process::Stdio::null()) else { panic!("the start failed") };
+        let io = mixdog_rt::testing::tokens().spawn_io;
+        let (shutdown, close_stdin) = (CancellationToken::new(), CancellationToken::new());
+        let ended = Arc::new(Mutex::new(None));
+        let held_pipe = mixdog_rt::spawn("test.held-pipe", TaskClass::Work, std::future::pending());
+        let (tx, _incoming) = mpsc::unbounded_channel();
+        let mut supervising = std::pin::pin!(supervise(
+            child,
+            containment,
+            (io, shutdown.clone(), close_stdin.clone()),
+            Duration::from_secs(600),
+            (Some(held_pipe), None, None),
+            (Arc::default(), ended.clone()),
+            tx,
+        ));
+        tokio::select! {
+            () = &mut supervising => panic!("the held pipe is still being drained"),
+            waited = mixdog_rt::time::timeout(Duration::from_secs(30), shutdown.cancelled()) => waited.expect("the exit ends the sends in 30 s"),
+        }
+        assert!(!close_stdin.is_cancelled());
+        assert!(ended.lock().unwrap().as_ref().is_some_and(|reason: &String| reason.contains('7')));
     }
 
     #[tokio::test]

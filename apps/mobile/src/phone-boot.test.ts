@@ -804,8 +804,10 @@ test('suspending dispatches mixdog:idle-reclaim and native memory trim throttles
   const identity = await generateRelayE2EEServerIdentity();
   let clock = 10_000;
   let reclaims = 0;
-  window.addEventListener('mixdog:idle-reclaim', () => {
+  let visible: unknown;
+  window.addEventListener('mixdog:idle-reclaim', (event) => {
     reclaims += 1;
+    visible = (event as CustomEvent<{ visible: boolean }>).detail.visible;
   });
   const sockets: Array<ReturnType<typeof readyRelaySocket>> = [];
   const boot = bootPhone(makeCtx(identity), {
@@ -828,10 +830,11 @@ test('suspending dispatches mixdog:idle-reclaim and native memory trim throttles
     emitWith('mixdognativememorytrim', { detail: { level: 10, severe: false } });
     assert.equal(reclaims, 0);
 
-    // Severe trim triggers idle-reclaim and throttles rapid repeats (including suspend within cooldown).
+    // A severe trim in front asks only for what is not in use, and rapid repeats are throttled.
     emitWith('mixdognativememorytrim', { detail: { level: 80, severe: true } });
     emitWith('mixdognativememorytrim', { detail: { level: 80, severe: true } });
     assert.equal(reclaims, 1);
+    assert.equal(visible, true);
 
     clock += MEMORY_TRIM_THROTTLE_MS;
     // Pending send defers suspend and native memory trim reclaim until the send finishes.
@@ -843,6 +846,7 @@ test('suspending dispatches mixdog:idle-reclaim and native memory trim throttles
     assert.equal(reclaims, 1, 'suspend waits for pending send');
     send.abort();
     assert.equal(reclaims, 2, 'suspend dispatches idle-reclaim once pending send settles');
+    assert.equal(visible, false);
 
     // Background trim respects throttle then fires again after cooldown.
     emitWith('mixdognativememorytrim', { detail: { level: 40, severe: false } });
@@ -857,12 +861,20 @@ test('suspending dispatches mixdog:idle-reclaim and native memory trim throttles
     await boot.synced();
     assert.equal(boot.sendLink().live(), true);
 
-    // Suspend immediately after a severe trim within cooldown is throttled cleanly.
+    // Each stay in the background drops once, however soon it follows another drop.
     clock += MEMORY_TRIM_THROTTLE_MS;
     emitWith('mixdognativememorytrim', { detail: { level: 80, severe: true } });
     assert.equal(reclaims, 4);
     emit(windowListeners, NATIVE_BACKGROUND_EVENT);
-    assert.equal(reclaims, 4, 'suspend within throttle window does not double-fire idle-reclaim');
+    assert.equal(reclaims, 5, 'the partial drop in front does not stand for the stay');
+    assert.equal(visible, false);
+    emitWith('mixdognativememorytrim', { detail: { level: 20, severe: false } });
+    assert.equal(reclaims, 5, 'the system event that follows does not repeat it');
+    emit(windowListeners, NATIVE_FOREGROUND_EVENT);
+    emit(windowListeners, NATIVE_BACKGROUND_EVENT);
+    assert.equal(reclaims, 6, 'leaving again at once is a stay of its own');
+    emitWith('mixdognativememorytrim', { detail: { level: 20, severe: false } });
+    assert.equal(reclaims, 6);
     assert.equal(HIDDEN_IDLE_RECLAIM_MS, 20_000);
   } finally {
     boot.resetPairing();
@@ -936,6 +948,12 @@ test('paired desktop browser never runs mobile background/hidden idle-reclaim, w
     assert.equal(mobileReclaims, 0);
     t.mock.timers.tick(1);
     assert.equal(mobileReclaims, 1, 'plain mobile tab reclaims after 20s hidden once pending send settles');
+
+    const later = new AbortController();
+    mobileBoot.sendLink().pending?.(later.signal);
+    later.abort();
+    t.mock.timers.tick(HIDDEN_IDLE_RECLAIM_MS + 1);
+    assert.equal(mobileReclaims, 1, 'a send that settles later in the same stay does not drop again');
   } finally {
     mobileBoot.resetPairing();
     resetPage();

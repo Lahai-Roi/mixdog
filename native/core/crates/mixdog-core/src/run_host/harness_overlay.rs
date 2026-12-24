@@ -5,8 +5,9 @@
 //!
 //! A Lead block that carries the Freedog-contract identity line gives that line to the Lead identity slot
 //! (`lead/identity.md`) and keeps the rest, so the identity is composed once. The mandatory blocks a preset provides (the
-//! security contract, the Lead and its identity) are its own: a user's global override file of the same name
-//! (`<data>/rules/...`) and a `harness.json` switch that turns them off do not reach them.
+//! security contract, the Lead and its identity) and every enabled block a user preset holds itself are the preset's: a
+//! user's global override file of the same name (`<data>/rules/...`) does not reach them. A `harness.json` switch reaches
+//! all but the mandatory ones.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -107,7 +108,7 @@ fn role_slot(id: &str) -> Option<&'static str> {
 pub(super) struct OverlayFiles<'a> {
     inner: &'a dyn PromptFiles,
     dirs: Vec<Dir>,
-    /// The user's global override files of the mandatory blocks the preset provides: never read.
+    /// The user's global override files of the mandatory blocks and of a user preset's own enabled blocks: never read.
     shadowed: Vec<PathBuf>,
     /// `harness.json`, and the switches in it that would turn a mandatory block the preset provides off.
     meta: PathBuf,
@@ -158,7 +159,14 @@ impl<'a> OverlayFiles<'a> {
                     mandatory.push(LEAD_IDENTITY_BLOCK);
                 }
                 let user_rules = data_dir.join("rules");
-                let shadowed = mandatory.iter().filter_map(|id| block_file(id)).map(|(dir, name)| user_rules.join(dir).join(name)).collect();
+                let own = loaded.chain.iter().position(|layer| !layer.shipped);
+                let own_blocks = loaded.blocks.iter().filter(|block| !block.disabled && own.is_some() && block.layer == own);
+                let shadowed = mandatory
+                    .iter()
+                    .filter_map(|id| block_file(id))
+                    .chain(own_blocks.map(|block| (block.dir, block.name.clone())))
+                    .map(|(dir, name)| user_rules.join(dir).join(name))
+                    .collect();
                 let shielded = mandatory.iter().map(|id| role_slot(id).map_or_else(|| (*id).to_owned(), str::to_owned)).collect();
                 Self { inner, dirs, shadowed, meta, shielded, revision: loaded.content_revision }
             }

@@ -234,7 +234,7 @@ function UpdatePanel({
       {typeof update.autoUpdate === 'boolean' ? (
         <ToggleRow
           title={t('Auto-update')}
-          description={t('Auto-downloads updates; you choose when to install.')}
+          description={t('Auto-checks for updates and tells you; it never downloads or installs them.')}
           showDescription
           checked={update.autoUpdate}
           disabled={Boolean(pending) || updaterState.status === 'disabled'}

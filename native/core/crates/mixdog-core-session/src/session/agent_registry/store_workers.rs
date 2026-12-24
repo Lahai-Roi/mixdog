@@ -1291,12 +1291,8 @@ impl WorkerStore for StoreWorkers {
             if is_lead_pool_agent(row.get("agent")) {
                 return false;
             }
-            let left_behind = truthy(row.get("awaitingUser")) || is_unwinding_cancel(row);
-            if dead_only {
-                (is_active_worker_row(row) || left_behind) && runtime_pid_may_be_foreign(row.get("runtimePid"), own_pid)
-            } else {
-                is_active_worker_row(row) || (left_behind && runtime_pid_may_be_foreign(row.get("runtimePid"), own_pid))
-            }
+            let foreign = runtime_pid_may_be_foreign(row.get("runtimePid"), own_pid);
+            is_unwinding_cancel(row) || (is_active_worker_row(row) && (foreign || !dead_only)) || (truthy(row.get("awaitingUser")) && foreign)
         })
         .await
     }

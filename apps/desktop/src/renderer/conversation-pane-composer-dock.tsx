@@ -225,7 +225,7 @@ function ComposerSessionContext({
 }) {
   const groups = useMemo(() => groupProjectSessions(projects, []), [projects]);
   // The session panel's Info row reads the project the same way.
-  const livePath = workspace?.projectPath ?? routeProject;
+  const livePath = workspace?.projectPath ?? (routeProject || null);
   const liveKey = projectIdentity(livePath);
   const label = livePath == null ? listedLabel : (groups.find((group) => group.key === liveKey)?.name ?? '');
   const name = label || t('No project');

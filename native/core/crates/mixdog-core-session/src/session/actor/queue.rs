@@ -111,7 +111,7 @@ impl SessionActor {
             // A user's `/compact` asked mid-turn runs now: the turn and every queued follow-up are done, no command holds the
             // session and its visible queue is empty (`scheduleCompactForTurnEnd`'s check). It runs as the command does
             // (`compactCommand`: `runtime.compact({ recoverAgent: true })`).
-            if self.manual_compact_due && !self.ui_busy() && self.compactions == 0 && self.projected.queued_rows().is_empty() {
+            if self.manual_compact_due && !self.compaction_blocked() && self.compactions == 0 && self.projected.queued_rows().is_empty() {
                 self.manual_compact_due = false;
                 // Nobody waits on the answer: the request was answered when it was scheduled.
                 let (tx, _answered) = oneshot::channel();

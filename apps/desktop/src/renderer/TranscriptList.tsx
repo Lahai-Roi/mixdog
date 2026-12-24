@@ -69,6 +69,7 @@ import {
 import { registerTranscriptWidthSync } from './transcript-list-resize-patch';
 import { useLiveArrivals } from './transcript-list-arrivals';
 import { ROW_STEP_ATTRIBUTES, renderFlowRow } from './transcript-list-flow-row';
+import { announceDisclosureToggle } from './transcript-disclosure-toggle';
 import { bindDisclosureToggleAnchor, type OpenedHeader } from './transcript-list-disclosure-anchor';
 import { BODY_PENDING, mountedRowsReadiness } from './transcript-list-layout-readiness';
 import { useLeavingRows } from './transcript-list-leaving-rows';
@@ -450,7 +451,8 @@ export function TranscriptList({
   /** Keeps under a reader off the end as much of the height laid out now as their view takes: rows that shrink below it
    *  then give the browser no lower end to move the view up to. Let go at the top, and where the rows end above the view:
    *  it would stand on nothing. Asked once the view is where it stays; true when the floor changed. `start`: the reader
-   *  moved here, so one is laid where none stands; the rows of a list just mounted are still taking their heights. */
+   *  moved here, so one is laid where none stands, down to the rows' end for the scrolls that follow to write none; the
+   *  rows of a list just mounted are still taking their heights. */
   const settleReadingFloor = useCallback(
     (start = false): boolean => {
       if (!start && heldContentFloorRef.current <= 0) return false;
@@ -462,8 +464,12 @@ export function TranscriptList({
       const top = root.scrollTop + deviation.amount();
       let floor = 0;
       if (top > 1 && inset + model.totalExtent(0) > top + Math.min(root.clientHeight, READING_ROWS_LEFT_PX)) {
-        const laidOut = Math.max(space.offsetHeight, contentExtent());
-        floor = Math.max(0, Math.min(Math.ceil(top + root.clientHeight - inset), laidOut) - bottomInset.current);
+        const held = heldContentFloorRef.current;
+        const needed = Math.ceil(top + root.clientHeight - inset) - bottomInset.current;
+        const rowsEnd = contentExtent() - bottomInset.current;
+        if (held > 0 && held >= needed && held <= rowsEnd) return false;
+        const laidOut = Math.max(space.offsetHeight - bottomInset.current, rowsEnd);
+        floor = Math.max(0, start && needed <= rowsEnd ? rowsEnd : Math.min(needed, laidOut));
       }
       heldContentFloorRef.current = floor;
       return writeContentFloor();
@@ -1031,7 +1037,8 @@ export function TranscriptList({
   // scroll event fired.
   const compensateReadingAnchor = useCallback(
     (forceNative = false, widthChanged = false) => {
-      if (followingRef.current) return;
+      // A view on its way to a place is not the anchor's any more.
+      if (followingRef.current || pendingPlaceRef.current) return;
       if (landOwedPlaceRef.current()) return;
       const candidates = anchorRef.current;
       const element = viewport.current;
@@ -1123,6 +1130,8 @@ export function TranscriptList({
         return;
       }
       const before = point.getBoundingClientRect().top;
+      // Told of the view, not of the row: the point is what is kept in place here.
+      const landed = announceDisclosureToggle(element, false);
       // What the reader closes themselves leaves no room under it.
       if (heldContentFloorRef.current > 0) {
         heldContentFloorRef.current = 0;
@@ -1142,6 +1151,7 @@ export function TranscriptList({
       }
       settleReadingFloor(true);
       captureLiveAnchor();
+      landed();
     },
     [captureLiveAnchor, deviation, scrollReaderBy, settleReadingFloor, viewport, writeContentFloor]
   );
@@ -1188,6 +1198,9 @@ export function TranscriptList({
         return null;
       }
       deviation.drop();
+      // A place is reached over the rows there are, never over the room kept under the one before it.
+      const floored = heldContentFloorRef.current > 0;
+      heldContentFloorRef.current = 0;
       measureMountedRows();
       applySpacers();
       const viewRect = element.getBoundingClientRect();
@@ -1239,6 +1252,7 @@ export function TranscriptList({
       const reached = Math.abs(settledRect.top - viewRect.top - targetViewportOffset) < 0.5;
       owedPlaceRef.current = awaitsMatch ? { key, index, top, find } : reached ? null : { key, index, top };
       if (!owedPlaceRef.current) settleOwedPlaceRef.current();
+      settleReadingFloor(floored);
       return top;
     },
     owesReaderPlace: () => owedPlaceRef.current !== null,

@@ -94,3 +94,37 @@ test('a page tab wears its site icon, and falls back to the globe when the icon 
     delete dom.window.mixdogDesktop;
   }
 });
+
+test('an Ego Lite tab wears no site icon and asks the in-app browser for none', async () => {
+  const { resetBrowserPageIdentityCache } = await import('./browser-page-identity.ts');
+  const asked = [];
+  dom.window.mixdogDesktop = {
+    browserPageIdentity: async (url) => {
+      asked.push(url);
+      return { url, favicon: 'data:image/png;base64,AAAA' };
+    },
+  };
+  resetBrowserPageIdentityCache();
+  const host = document.createElement('main');
+  document.body.append(host);
+  const root = createRoot(host);
+  try {
+    await act(async () =>
+      root.render(
+        React.createElement(BrowserTabStrip, {
+          tabs: [{ id: 'main-browser-ego-a', title: 'A', url: 'https://a.test/x', active: true, loading: false }],
+          onSelect: async () => {},
+          onClose: async () => {},
+        })
+      )
+    );
+    await act(async () => {});
+    assert.deepEqual(asked, []);
+    assert.ok(host.querySelector('[role="tab"] svg.lucide-globe'));
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    resetBrowserPageIdentityCache();
+    delete dom.window.mixdogDesktop;
+  }
+});

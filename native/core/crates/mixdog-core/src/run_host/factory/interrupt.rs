@@ -199,19 +199,9 @@ pub(super) fn crashed_rows(run: mixdog_core_session::session::CrashedRun) -> mix
             Ok(None)
         }
     }
-    let mut known: Vec<(ItemId, AgentMessage)> = Vec::with_capacity(run.context.len());
-    for (iid, body) in &run.context {
-        match message_of(body) {
-            Ok(message) => known.push((iid.clone(), message)),
-            Err(error) => {
-                tracing::error!("[turn-checkpoint] the crashed turn is not finalized: its context holds a row this build cannot read: {error}");
-                return CrashedRows::default();
-            }
-        }
-    }
-    let input = run.input.as_ref().and_then(|input| known.iter().position(|(iid, _)| iid == input));
+    let input = run.input.as_ref().and_then(|input| run.context.iter().position(|(iid, _)| iid == input));
     // The turn's own rows follow its input row: any of them is output (`responseStarted`).
-    let answered = input.is_some_and(|at| at + 1 < known.len());
+    let answered = input.is_some_and(|at| at + 1 < run.context.len());
     let sealed = answered
         && run
             .context
@@ -228,6 +218,16 @@ pub(super) fn crashed_rows(run: mixdog_core_session::session::CrashedRun) -> mix
             rows: vec![ItemCommit { iid: new_item_id(), role: Some("assistant".to_owned()), model: true, visible: true, body: row, prompt: None }],
             ..CrashedRows::default()
         };
+    }
+    let mut known: Vec<(ItemId, AgentMessage)> = Vec::with_capacity(run.context.len());
+    for (iid, body) in &run.context {
+        match message_of(body) {
+            Ok(message) => known.push((iid.clone(), message)),
+            Err(error) => {
+                tracing::error!("[turn-checkpoint] the crashed turn is not finalized: its context holds a row this build cannot read: {error}");
+                return CrashedRows::default();
+            }
+        }
     }
     // A recovery whose rows landed but whose end record did not (the process died again in between) left the restart line
     // closing the turn: finalized again, the turn is rebuilt with that line at the same place, which is kept, not added again.

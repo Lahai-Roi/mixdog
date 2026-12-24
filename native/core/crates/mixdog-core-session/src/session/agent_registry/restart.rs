@@ -104,6 +104,11 @@ impl Liveness<'_> {
         positive_int(row.get("runtimePid")).is_some() && !self.alive(row.get("runtimePid"))
     }
 
+    /// The row names no process but this one, whose pid may have been the last one's, or none: what wrote it tells whose it is.
+    fn names_no_other(&self, row: &Row) -> bool {
+        !runtime_pid_may_be_foreign(row.get("runtimePid"), self.own_pid)
+    }
+
     /// `isStaleApprovalWait(row)`.
     fn stale_wait(&self, row: &Row) -> bool {
         truthy(row.get("awaitingUser")) && !self.alive(row.get("runtimePid"))
@@ -172,26 +177,22 @@ impl Liveness<'_> {
     }
 }
 
-/// `recoverStaleWorkerRows({ deadOnly })` over the rows of every session: the rows that change (by
-/// session id) and whether anything was stale.
-pub fn settle_rows(rows: &[(String, Row)], dead_only: bool, live: &Liveness<'_>) -> (Vec<(String, Row)>, bool) {
-    let mut any = false;
+/// `recoverStaleWorkerRows({ deadOnly })` over the rows of every session: the rows that change, by
+/// session id. `written`: whether this process wrote the session's row.
+pub fn settle_rows(rows: &[(String, Row)], dead_only: bool, live: &Liveness<'_>, written: &dyn Fn(&str) -> bool) -> Vec<(String, Row)> {
     let mut changed = Vec::new();
     for (session, row) in rows {
         let stale = if dead_only { is_active_worker_row(row) && live.died(row) } else { live.stale_active(row) };
         if stale {
-            any = true;
             let elsewhere = positive_int(row.get("runtimePid")).is_some_and(|pid| pid != live.own_pid);
             let next = if elsewhere { live.failed_row(row, PROCESS_RESTART_FAILURE, false) } else { live.idle_row(row, false) };
             // `idle_row` (and `failed_row`) already clears `awaitingUser`.
             if next != *row {
                 changed.push((session.clone(), next));
             }
-        } else if is_unwinding_cancel(row) && live.died(row) {
-            any = true;
+        } else if is_unwinding_cancel(row) && (live.died(row) || live.names_no_other(row) && !written(session)) {
             changed.push((session.clone(), live.confirmed_row(row)));
         } else if live.stale_wait(row) {
-            any = true;
             let mut next = row.clone();
             next.shift_remove("awaitingUser");
             if next != *row {
@@ -199,7 +200,7 @@ pub fn settle_rows(rows: &[(String, Row)], dead_only: bool, live: &Liveness<'_>)
             }
         }
     }
-    (changed, any)
+    changed
 }
 
 /// `isUnnotifiedRestartFailure(row)`.
@@ -217,7 +218,7 @@ impl AgentRegistry {
     }
 
     /// `recoverStaleWorkerRows({ deadOnly })`: settles what is stale and writes the changed rows;
-    /// `Ok(false)` when nothing was stale.
+    /// `Ok(false)` when it changed none.
     pub async fn recover_stale_worker_rows(&self, dead_only: bool, live: &Liveness<'_>) -> Result<bool, String> {
         self.worker_rows_open().await?;
         self.settle_stale_rows(dead_only, live).await
@@ -242,12 +243,14 @@ impl AgentRegistry {
     async fn settle_stale_rows(&self, dead_only: bool, live: &Liveness<'_>) -> Result<bool, String> {
         let before = self.before_read();
         let rows = Self::pool_rows(self.store.settlement_worker_maps(dead_only, live.own_pid).await?);
-        let (changed, any) = settle_rows(&rows, dead_only, live);
+        let changed = settle_rows(&rows, dead_only, live, &|session| self.lock().wrote.contains_key(session));
         let watchdog = self.watchdog_exit.get();
+        let mut any = false;
         let mut st = self.lock();
         for (session, mut row) in changed {
             let read = rows.iter().find(|(id, _)| *id == session).map(|(_, read)| read);
-            if read.is_some_and(|read| self.written_since(&st, &session, read, &before)) {
+            // A session whose turn runs here settles with a sweep after it: the turn may have written nothing on the row.
+            if read.is_some_and(|read| self.written_since(&st, &session, read, &before) || (is_active_worker_row(read) && (live.running)(&session))) {
                 continue;
             }
             if let Some((pid, cause)) = watchdog
@@ -258,6 +261,7 @@ impl AgentRegistry {
                 row.insert(RESTART_CAUSE.into(), serde_json::json!({ "for": ended, "text": cause }));
             }
             self.write_read_row(&mut st, &session, row);
+            any = true;
         }
         Ok(any)
     }

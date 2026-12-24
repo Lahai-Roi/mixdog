@@ -784,6 +784,72 @@ test("a finished agent's worked time reads the pool's kept lastTurnStartedAt bef
   assert.doesNotMatch(instantRow.textContent, /14:5\d/);
 });
 
+test('an agent row draws a worked time only for a turn whose start is known, and no separator before nothing', async (t) => {
+  const { AgentsPanel } = await import('./island-agent-list.tsx');
+  const { islandAgentRows } = await import('./agent-activity-model.ts');
+  const { root, document } = mount(t);
+  const baseNow = Date.now();
+  const usage = {
+    agentTokens: null,
+    cacheHitRate: null,
+    costUsd: null,
+    costFloor: false,
+    agentsFloor: false,
+    agentRowTokens: new Map(),
+    agentRowFloors: new Set(),
+  };
+  const show = (workers) =>
+    act(async () =>
+      root.render(
+        React.createElement(AgentsPanel, {
+          sessionId: 'lead-a',
+          agents: islandAgentRows([lead, ...workers], 'lead-a'),
+          shellKeys: null,
+          usage,
+          onClose() {},
+        })
+      )
+    );
+  const row = (tag) => document.querySelector(`.agent-pool-row[data-agent-tag="${tag}"]`);
+  const working = (tag, turnStartedAt) =>
+    worker(tag, {
+      status: 'running',
+      stage: 'running',
+      idleSince: null,
+      settledAt: null,
+      provider: 'anthropic',
+      model: 'claude-opus',
+      startedAt: baseNow - 900_000,
+      turnStartedAt,
+    });
+  const finished = (tag, extra) =>
+    worker(tag, {
+      startedAt: baseNow - 900_000,
+      turnStartedAt: null,
+      settledAt: iso(baseNow - 10_000),
+      idleSince: iso(baseNow - 10_000),
+      ...extra,
+    });
+
+  await show([
+    working('told-unknown', baseNow - 130_000),
+    working('older-core', baseNow - 130_000),
+    working('no-start', null),
+  ]);
+  assert.ok(row('told-unknown').querySelector('.agent-row-meta-sep'), 'before a clock');
+  assert.equal(row('no-start').querySelector('.agent-activity-elapsed').textContent, '');
+  assert.equal(row('no-start').querySelector('.agent-row-meta-sep'), null);
+
+  await show([
+    finished('told-unknown', { lastTurnStartedAt: null }),
+    finished('older-core', {}),
+    finished('older-core-unseen', {}),
+  ]);
+  assert.equal(row('told-unknown').querySelector('.agent-row-worked'), null);
+  assert.equal(row('older-core').querySelector('.agent-row-worked').textContent, '2:00', 'the remembered start');
+  assert.equal(row('older-core-unseen').querySelector('.agent-row-worked').textContent, '14:50', 'the spawn time');
+});
+
 test('the live status line picks up spinner.response transitions and clearing on the lane without outer snapshot rerenders', async (t) => {
   const aborted = [];
   const { root, document, window } = mount(t, {

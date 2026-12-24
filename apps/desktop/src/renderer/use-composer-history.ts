@@ -1,6 +1,15 @@
 // Prompt history for the composer: the persisted per-scope list merged with
 // the engine-provided history, plus the Up/Down navigation cursor.
-import { type RefObject, useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import {
+  type Dispatch,
+  type RefObject,
+  type SetStateAction,
+  useCallback,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { discardReplacedPayloads } from './composer-draft';
 import {
   MAX_PERSISTED_PROMPT_HISTORY,
@@ -27,38 +36,58 @@ export function leavePromptHistory(
   navigation.current = { index: -1, seed: '' };
 }
 
-/** Ends the history walk of a composer going away, and gives what it parks: the draft itself — while walking, the seed
- *  Down would return to (its chips and their stored copies with it), not the recalled prompt. */
+/** Ends the history walk for a change that is no edit of the recalled prompt. A draft waiting behind it comes back in
+ *  its place (true); with none waiting, the recalled prompt stays as the draft. */
+export function resumeWalkedDraft({
+  navigation,
+  draftRef,
+  setDraft,
+  replaceAttachments,
+}: {
+  navigation: RefObject<PromptHistoryNavigation>;
+  draftRef: RefObject<string>;
+  setDraft: Dispatch<SetStateAction<string>>;
+  replaceAttachments(attachments: ComposerAttachment[]): void;
+}): boolean {
+  const { index, seed, seedAttachments = [] } = navigation.current;
+  navigation.current = { index: -1, seed: '' };
+  if (index < 0 || (!seed.trim() && !seedAttachments.length)) return false;
+  replaceAttachments([...seedAttachments]);
+  draftRef.current = seed;
+  setDraft(seed);
+  return true;
+}
+
+/** The text that is the user's draft: while walking, the seed Down would return to, not the recalled prompt `text`. */
+export function draftTextOf({ index, seed }: PromptHistoryNavigation, text: string): string {
+  return index >= 0 ? seed : text;
+}
+
+/** Ends the history walk of a composer going away, and gives what it parks: the draft itself, with the chips of the
+ *  seed and their stored copies while walking. */
 export function draftToPark(
   navigation: RefObject<PromptHistoryNavigation>,
   text: string,
   live: readonly ComposerAttachment[]
 ): { text: string; attachments: readonly ComposerAttachment[] } {
-  const { index, seed, seedAttachments } = navigation.current;
+  const walk = navigation.current;
   navigation.current = { index: -1, seed: '' };
-  return index >= 0 ? { text: seed, attachments: seedAttachments ?? [] } : { text, attachments: live };
+  return { text: draftTextOf(walk, text), attachments: walk.index >= 0 ? (walk.seedAttachments ?? []) : live };
 }
 
 export function useComposerHistory({
   historyScope,
   promptHistoryList,
-  liveAttachments,
 }: {
   historyScope: string;
   promptHistoryList?: unknown[];
-  /** The composer's chips, read when the walk ends. */
-  liveAttachments(): readonly ComposerAttachment[];
 }) {
   const [persistedHistory, setPersistedHistory] = useState(() => readPromptHistory(historyScope));
   const navigation = useRef<PromptHistoryNavigation>({ index: -1, seed: '' });
   // Prompt history keys on historyScope, which can move WITHOUT the pane
   // identity changing (staging a project on the same draft turns
   // new-task:local into new-task:<path>) — refresh it independently.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: the walk ends with the scope; the chips are read then
-  useLayoutEffect(() => {
-    setPersistedHistory(readPromptHistory(historyScope));
-    leavePromptHistory(navigation, liveAttachments());
-  }, [historyScope]);
+  useLayoutEffect(() => setPersistedHistory(readPromptHistory(historyScope)), [historyScope]);
   const entries = useMemo<ComposerHistoryEntry[]>(() => {
     const engineHistory: ComposerHistoryEntry[] = (Array.isArray(promptHistoryList) ? promptHistoryList : [])
       .map((entry) => ({

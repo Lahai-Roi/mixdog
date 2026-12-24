@@ -9,7 +9,9 @@ import { usePaneTabClose } from './use-pane-tab-close.ts';
 const session = (id) => ({ kind: 'session', id });
 const file = (rel) => ({ kind: 'file', project: '/p', rel });
 const key = (selection) =>
-  selection.kind === 'file' ? `file:${selection.project}:${selection.rel}` : `${selection.kind}:${selection.id}`;
+  selection.kind === 'file'
+    ? `file:${selection.project}:${selection.rel}`
+    : `${selection.kind}:${selection.id ?? selection.draftId}`;
 
 /** The group without the tab; the active tab's close activates its nearest neighbour (closeTabInPaneLeaf). */
 function withoutTab(entry, tabKey) {
@@ -47,6 +49,9 @@ async function mounted({ leaves, focusedLeafId = 'a', dirtyFileKeys = new Set(),
     now: () => ({ ...panes }),
     closeTab: (leafId, tabKey) => {
       calls.push(['closeTab', leafId, tabKey]);
+      // A sole New task stays (closeTabState).
+      if (panes.leaves.length === 1 && panes.leaves[0].tabs.length === 1 && panes.leaves[0].tabs[0].kind === 'new')
+        return;
       panes.leaves = panes.leaves
         .map((entry) => (entry.id === leafId ? withoutTab(entry, tabKey) : entry))
         .filter((entry) => entry.tabs.length > 0);
@@ -202,14 +207,15 @@ test('closing the only tab resets to a new task and forgets the last session', a
   });
 });
 
-test('closing the only New task tab forgets the name given to its draft', async () => {
+test('closing the only New task tab forgets the name given to its draft and stays on that draft', async () => {
   const draft = { kind: 'new', draftId: 'd1' };
-  await mounted({ leaves: [leaf('a', [draft])] }, async ({ control, calls }) => {
+  await mounted({ leaves: [leaf('a', [draft])] }, async ({ control, calls, refs }) => {
     await act(async () => control.hook.closeTab('a', tabOf(draft)));
     assert.ok(
       calls.some((call) => call[0] === 'forgetDraftName' && call[1] === 'd1'),
       JSON.stringify(calls)
     );
+    assert.deepEqual(refs.selection.current, draft, 'the pane still shows it');
   });
 });
 

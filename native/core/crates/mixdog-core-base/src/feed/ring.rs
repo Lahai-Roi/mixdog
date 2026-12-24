@@ -1,8 +1,7 @@
 //! A feed's ring of encoded frames and positioned unit deliveries, bounded by bytes (P §6.5 "Rings"):
 //! frames and positioned deliveries keep independent `ring_bytes` budgets so positioned delivery
 //! retention never reduces plain frame replay coverage. Each deque evicts its oldest whole entries,
-//! so the eviction watermarks only advance. Each frame keeps the running plain byte total through
-//! itself, so plain replay's byte sum is O(1) after binary search.
+//! so the eviction watermarks only advance.
 
 use std::collections::VecDeque;
 use std::collections::vec_deque;
@@ -14,11 +13,9 @@ use mixdog_core_api::feed::FeedFrame;
 
 pub(super) struct Ring {
     limit: usize,
-    frames: VecDeque<RingFrame>,
+    frames: VecDeque<FeedFrame>,
     /// Encoded frame bytes held: Σ `frame.held_bytes()`, ≤ `limit` between pushes.
     frame_held: usize,
-    /// Cumulative plain bytes (`frame.bytes.len()`) of every frame ever pushed.
-    plain_total: u64,
     /// Highest `seq` of any evicted or dropped frame.
     evicted_frame_seq: Option<u64>,
     deliveries: VecDeque<DeliveredEntry>,
@@ -26,12 +23,6 @@ pub(super) struct Ring {
     deliver_held: usize,
     /// Highest `(seq, id)` of any evicted or dropped delivery.
     evicted_deliver: Option<(u64, u64)>,
-}
-
-struct RingFrame {
-    frame: FeedFrame,
-    /// Cumulative plain bytes through this frame.
-    end: u64,
 }
 
 pub(super) struct DeliveredEntry {
@@ -56,24 +47,10 @@ pub(super) enum PositionedEntry<'a> {
     Deliver(&'a DeliveredEntry),
 }
 
-/// The ring frames after a resume position, with their plain encoded byte total.
-pub(super) struct Replay<'a> {
-    pub bytes: usize,
-    entries: vec_deque::Iter<'a, RingFrame>,
-}
-
-impl<'a> Iterator for Replay<'a> {
-    type Item = &'a FeedFrame;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.entries.next().map(|entry| &entry.frame)
-    }
-}
-
 /// Frames `(after, head]` and deliveries `[after, head]` merged in chronological order
 /// (`Frame(seq)` always precedes deliveries standing at `seq`).
 pub(super) struct PositionedReplay<'a> {
-    frames: Peekable<vec_deque::Iter<'a, RingFrame>>,
+    frames: Peekable<vec_deque::Iter<'a, FeedFrame>>,
     deliveries: Peekable<vec_deque::Iter<'a, DeliveredEntry>>,
 }
 
@@ -83,13 +60,13 @@ impl<'a> Iterator for PositionedReplay<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         match (self.frames.peek(), self.deliveries.peek()) {
             (Some(frame), Some(delivered)) => {
-                if frame.frame.seq <= delivered.seq {
-                    Some(PositionedEntry::Frame(&self.frames.next()?.frame))
+                if frame.seq <= delivered.seq {
+                    Some(PositionedEntry::Frame(self.frames.next()?))
                 } else {
                     Some(PositionedEntry::Deliver(self.deliveries.next()?))
                 }
             }
-            (Some(_), None) => Some(PositionedEntry::Frame(&self.frames.next()?.frame)),
+            (Some(_), None) => Some(PositionedEntry::Frame(self.frames.next()?)),
             (None, Some(_)) => Some(PositionedEntry::Deliver(self.deliveries.next()?)),
             (None, None) => None,
         }
@@ -102,7 +79,6 @@ impl Ring {
             limit,
             frames: VecDeque::new(),
             frame_held: 0,
-            plain_total: 0,
             evicted_frame_seq: None,
             deliveries: VecDeque::new(),
             deliver_held: 0,
@@ -121,13 +97,12 @@ impl Ring {
 
     /// Appends `frame` (the feed's next seq) and evicts the oldest frames above `limit`.
     pub fn push(&mut self, frame: FeedFrame) {
-        self.plain_total += frame.bytes.len() as u64;
         self.frame_held += frame.held_bytes();
-        self.frames.push_back(RingFrame { frame, end: self.plain_total });
+        self.frames.push_back(frame);
         while self.frame_held > self.limit {
             let evicted = self.frames.pop_front().expect("the ring holds the counted bytes");
-            self.record_evicted_frame(evicted.frame.seq);
-            self.frame_held -= evicted.frame.held_bytes();
+            self.record_evicted_frame(evicted.seq);
+            self.frame_held -= evicted.held_bytes();
         }
     }
 
@@ -145,10 +120,10 @@ impl Ring {
 
     /// Drops entries through `seq` and advances the eviction watermarks.
     pub fn drop_through(&mut self, seq: u64) {
-        while self.frames.front().is_some_and(|entry| entry.frame.seq <= seq) {
+        while self.frames.front().is_some_and(|frame| frame.seq <= seq) {
             let dropped = self.frames.pop_front().expect("the front was just seen");
-            self.record_evicted_frame(dropped.frame.seq);
-            self.frame_held -= dropped.frame.held_bytes();
+            self.record_evicted_frame(dropped.seq);
+            self.frame_held -= dropped.held_bytes();
         }
         while self.deliveries.front().is_some_and(|entry| entry.seq <= seq) {
             let dropped = self.deliveries.pop_front().expect("the front was just seen");
@@ -166,13 +141,12 @@ impl Ring {
 
     /// The frames `(after, head]` when every one of them is still held (P §6.3 condition 2):
     /// `after ≤ head` and no frame after `after` has been evicted.
-    pub fn after(&self, after: u64, head: u64) -> Option<Replay<'_>> {
+    pub fn after(&self, after: u64, head: u64) -> Option<vec_deque::Iter<'_, FeedFrame>> {
         if after > head || self.evicted_frame_seq.is_some_and(|evicted| after < evicted) {
             return None;
         }
-        let skip = self.frames.partition_point(|entry| entry.frame.seq <= after);
-        let bytes = self.frames.get(skip).map_or(0, |first| (self.plain_total - (first.end - first.frame.bytes.len() as u64)) as usize);
-        Some(Replay { bytes, entries: self.frames.range(skip..) })
+        let skip = self.frames.partition_point(|frame| frame.seq <= after);
+        Some(self.frames.range(skip..))
     }
 
     /// Frames `(after, head]` and deliveries `[after, head]` in chronological order when every
@@ -184,7 +158,7 @@ impl Ring {
         if self.evicted_deliver.is_some_and(|(ev_seq, ev_id)| ev_seq >= after && ev_id >= floor_deliver_id) {
             return None;
         }
-        let frame_skip = self.frames.partition_point(|entry| entry.frame.seq <= after);
+        let frame_skip = self.frames.partition_point(|frame| frame.seq <= after);
         let deliver_skip = self.deliveries.partition_point(|entry| entry.seq < after);
         Some(PositionedReplay { frames: self.frames.range(frame_skip..).peekable(), deliveries: self.deliveries.range(deliver_skip..).peekable() })
     }

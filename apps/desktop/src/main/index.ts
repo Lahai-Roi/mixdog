@@ -66,6 +66,7 @@ import { readDesktopModelBootstrapSnapshot } from './model-bootstrap';
 import { AgentAwakeService } from './agent-awake';
 import { createBackgroundWindow } from './background-window';
 import { createDesktopTray, type DesktopTray } from './desktop-tray';
+import { createWindowReload } from './editor-backup-flush';
 import { createDesktopQuitSequence, stopCoreForQuit } from './quit-sequence';
 import { loginShellOverrides, readLoginShellEnvironment, withHomebrewPath } from './login-shell-environment';
 import { createTurnAttention, type TurnAttention } from './turn-attention';
@@ -3353,7 +3354,7 @@ async function createWindow(connection: DesktopConnection): Promise<void> {
     reloadRequested = false;
     return requested;
   });
-  // A reload the user asked for. A hung renderer loads nothing, so a live one is ended and the recovery above loads the
+  // The tray's reload. A hung renderer loads nothing, so a live one is ended and the recovery above loads the
   // interface in a new one; one that already ended is loaded again as it is.
   const reloadInterface = () => {
     if (appQuitting() || window.isDestroyed() || window.webContents.isDestroyed()) return;
@@ -3366,12 +3367,13 @@ async function createWindow(connection: DesktopConnection): Promise<void> {
   };
   interfaceReloads.set(window, reloadInterface);
   installRendererHangRecovery(window);
-  // The title bar's reload, from this window's own page only.
+  // The title bar's reload, from this window's own page only: a page that asks is running, and is not ended.
+  const reloadLivePage = createWindowReload(window, reloadRenderer);
   const onReloadRequest = (event: Electron.IpcMainEvent): void => {
     if (window.isDestroyed() || event.sender !== window.webContents) return;
     if (event.senderFrame !== window.webContents.mainFrame) return;
     diagnostics?.write('renderer-reload-from-titlebar');
-    reloadInterface();
+    reloadLivePage();
   };
   ipcMain.on(DESKTOP_IPC.reloadInterface, onReloadRequest);
   window.once('closed', () => ipcMain.removeListener(DESKTOP_IPC.reloadInterface, onReloadRequest));

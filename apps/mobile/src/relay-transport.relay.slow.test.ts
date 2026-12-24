@@ -556,7 +556,7 @@ for (const { runtime, present } of runtimes) {
 }
 
 test('the Rust relay serves the release the Android updater reads', { timeout: 60_000 }, async (t) => {
-  const url = 'https://github.com/tribgames/mixdog/releases/download/mobile-v1.2.3/mixdog-1.2.3.apk';
+  const url = 'https://github.com/Lahai-Roi/mixdog/releases/download/mobile-v1.5.9a/Freedog-1.5.9a.apk';
   const relay = await startRelay('rust', { mobileRelease: { androidUrl: url } });
   t.after(() => relay.stop());
   const reply = await http(relay, 'GET', '/app/latest.json');
@@ -564,7 +564,7 @@ test('the Rust relay serves the release the Android updater reads', { timeout: 6
   assert.equal(reply.headers['content-type'], 'application/json; charset=utf-8');
   assert.equal(reply.headers['cache-control'], 'no-store');
   assert.equal(reply.headers['x-content-type-options'], 'nosniff');
-  assert.deepEqual(reply.json(), { version: '1.2.3', url });
+  assert.deepEqual(reply.json(), { version: '1.5.9a', url });
   const head = await http(relay, 'HEAD', '/app/latest.json');
   assert.equal(head.status, 200);
   assert.equal(head.text, '');

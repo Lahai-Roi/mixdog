@@ -866,3 +866,46 @@ async fn switching_to_an_agent_route_replaces_a_prior_turns_context_window() {
     );
     directory.shutdown().await;
 }
+
+/// A compaction committed while a route move waits for its figures is judged on the route the move ends on: written when that is the
+/// one it was planned on, refused when it is another.
+#[tokio::test]
+async fn a_compaction_committed_beside_a_pending_route_move_waits_for_it() {
+    use super::turn_ops::CompactionCommit;
+    let recorded = recorded_moves().into_iter().find(|m| m.read.is_some()).expect("a read move");
+    for stays in [true, false] {
+        let rig = Rig::new();
+        let status = GatedStatus::new();
+        let (directory, handle) = gated_thread(&rig, &status, &recorded.before).await;
+        let planned = super::turn_ops::route_of(&handle.live_header().header());
+        let (read, ready) = tokio::sync::oneshot::channel();
+        let (resume, gate) = tokio::sync::oneshot::channel();
+        handle.inbox.send(super::actor::Inbox::GateCompactionRead(read, gate)).await.expect("gate");
+        let commit = tokio::spawn({
+            let (directory, id) = (directory.clone(), handle.id.clone());
+            let summary = (mixdog_core_api::ids::ItemId::from("sum1".to_owned()), json!({ "role": "user", "content": "summary" }));
+            let compaction = super::run::Compaction { replacement: vec![summary], at: 5, dropped_count: 1, dropped: None };
+            async move { directory.commit_compaction_unless_aborted(&id, Vec::new(), Some(compaction), None, None, Some(planned)).await }
+        });
+        awaiting(|| "the context read".to_owned(), ready).await.expect("read");
+        let mut after = recorded.after.clone();
+        if stays {
+            after = recorded.before.clone();
+            after["contextWindow"] = json!(123_456);
+        }
+        let switch = tokio::spawn({
+            let handle = handle.clone();
+            async move { move_to(&handle, &after).await }
+        });
+        held(&handle, &status, 1).await;
+        resume.send(()).expect("the commit waits");
+        for _ in 0..4 {
+            super::tests::caught_up(&handle).await;
+        }
+        assert!(!commit.is_finished(), "it waits behind the move");
+        status.let_through(recorded.read.clone());
+        awaiting(|| "the move to answer".to_owned(), switch).await.expect("joined").expect("moved");
+        let committed = awaiting(|| "the commit to answer".to_owned(), commit).await.expect("joined").expect("answered");
+        assert_eq!(committed, if stays { CompactionCommit::Applied } else { CompactionCommit::Moved });
+    }
+}

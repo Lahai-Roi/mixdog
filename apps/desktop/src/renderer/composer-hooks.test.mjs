@@ -10,7 +10,7 @@ const { dom } = installTestDom(null, {
   jsdom: {
     url: 'https://mixdog.test/',
   },
-  expose: ['navigator'],
+  expose: ['navigator', 'Element'],
 });
 dom.window.HTMLElement.prototype.attachEvent ??= () => {};
 dom.window.HTMLElement.prototype.detachEvent ??= () => {};
@@ -111,7 +111,7 @@ test('attachment hook keeps state, refs, draft tokens, and reset in sync', async
   }
 });
 
-test('submission hook commits accepted text and restores interrupted text', async () => {
+test('submission hook commits accepted text and hands interrupted text back', async () => {
   let current;
   let submitted;
   function Harness() {
@@ -125,7 +125,6 @@ test('submission hook commits accepted text and restores interrupted text', asyn
     const transitioningRef = useRef(false);
     const composingRef = useRef(false);
     const submittingRef = useRef(false);
-    const submissionRetryRef = useRef(null);
     const mountedRef = useRef(true);
     const historyNavigation = useRef({ index: -1, seed: '' });
     current = {
@@ -144,7 +143,6 @@ test('submission hook commits accepted text and restores interrupted text', asyn
         transitioningRef,
         composingRef,
         submittingRef,
-        submissionRetryRef,
         mountedRef,
         historyNavigation,
         setDraft,
@@ -153,8 +151,6 @@ test('submission hook commits accepted text and restores interrupted text', asyn
         clearNotice() {},
         setAttachmentError() {},
         removeAttachments() {},
-        mergeRestoredAttachments: (_attachments, text) => text,
-        restoredAttachments: (_value, text) => ({ attachments: [], text }),
         executeSlash: async () => true,
         rememberPrompt() {},
         submit: async (content, options) => {
@@ -180,7 +176,10 @@ test('submission hook commits accepted text and restores interrupted text', asyn
     await act(async () => {
       await current.stop();
     });
-    assert.equal(current.draft, 'interrupted');
+    assert.deepEqual(
+      takeRejectedComposerSubmissionRecoveries('session-submit').map(({ text }) => text),
+      ['interrupted']
+    );
   } finally {
     await mounted.cleanup();
   }
@@ -211,7 +210,6 @@ async function mountStopComposer() {
         transitioningRef: useRef(false),
         composingRef: useRef(false),
         submittingRef: useRef(false),
-        submissionRetryRef: useRef(null),
         mountedRef: useRef(true),
         historyNavigation: useRef({ index: -1, seed: '' }),
         setDraft,
@@ -221,8 +219,6 @@ async function mountStopComposer() {
         showNotice: (message, tone = 'info') => notices.push([message, tone]),
         setAttachmentError() {},
         removeAttachments() {},
-        mergeRestoredAttachments: (_attachments, text) => text,
-        restoredAttachments: (_value, text) => ({ attachments: [], text }),
         executeSlash: async () => true,
         rememberPrompt() {},
         submit: async () => true,
@@ -296,7 +292,7 @@ test("the core's could-not-stop reason has its own notice and rides in the recor
   }
 });
 
-test('a Stop that hands a queued prompt back restores the draft without a notice', async () => {
+test('a Stop that hands a queued prompt back hands it to its conversation without a notice', async () => {
   const composer = await mountStopComposer();
   try {
     const seen = await composer.stopWith(
@@ -307,7 +303,10 @@ test('a Stop that hands a queued prompt back restores the draft without a notice
     assert.equal(seen.record.stopOutcome, 'restored');
     assert.equal(seen.record.targeted, true);
     assert.deepEqual(seen.notices, []);
-    assert.equal(composer.draft(), 'queued text');
+    assert.deepEqual(
+      takeRejectedComposerSubmissionRecoveries('session-stop').map(({ text }) => text),
+      ['queued text']
+    );
   } finally {
     await composer.cleanup();
   }
@@ -373,7 +372,6 @@ test('an ambiguous failure restored onto a colliding chip id is renumbered and r
         transitioningRef,
         composingRef: useRef(false),
         submittingRef: useRef(false),
-        submissionRetryRef: useRef(null),
         mountedRef: useRef(true),
         historyNavigation,
         setDraft,
@@ -382,8 +380,6 @@ test('an ambiguous failure restored onto a colliding chip id is renumbered and r
         clearNotice() {},
         setAttachmentError() {},
         removeAttachments: attachments.removeAttachments,
-        mergeRestoredAttachments: attachments.mergeRestoredAttachments,
-        restoredAttachments: attachments.restoredAttachments,
         executeSlash: async () => true,
         rememberPrompt() {},
         submit: (content, options) => {
@@ -576,7 +572,6 @@ function sendingComposer(sends, initialDraft) {
         transitioningRef,
         composingRef: useRef(false),
         submittingRef: useRef(false),
-        submissionRetryRef: useRef(null),
         mountedRef: useRef(true),
         historyNavigation,
         setDraft,
@@ -585,8 +580,6 @@ function sendingComposer(sends, initialDraft) {
         clearNotice() {},
         setAttachmentError() {},
         removeAttachments: attachments.removeAttachments,
-        mergeRestoredAttachments: attachments.mergeRestoredAttachments,
-        restoredAttachments: attachments.restoredAttachments,
         executeSlash: async () => true,
         rememberPrompt() {},
         submit: async (content, options) => {
@@ -788,7 +781,6 @@ test('a send pressed while an attachment is still loading is handed back to the 
         transitioningRef: useRef(false),
         composingRef: useRef(false),
         submittingRef: useRef(false),
-        submissionRetryRef: useRef(null),
         mountedRef: useRef(true),
         historyNavigation: useRef({ index: -1, seed: '' }),
         setDraft,
@@ -797,8 +789,6 @@ test('a send pressed while an attachment is still loading is handed back to the 
         clearNotice() {},
         setAttachmentError: (message) => message && errors.push(message),
         removeAttachments() {},
-        mergeRestoredAttachments: (_attachments, text) => text,
-        restoredAttachments: (_value, text) => ({ attachments: [], text }),
         executeSlash: async () => true,
         rememberPrompt() {},
         submit: async (content, options) => {
@@ -847,6 +837,7 @@ async function mountKeyboardComposer({ mentionMatch = { start: 0, end: 0, query:
     const newline = useRef({ pending: null, done: false });
     current = {
       draft,
+      draftRef,
       setDraft,
       textarea,
       ...useComposerKeyboard({
@@ -971,6 +962,19 @@ test('keyboard hook: selecting a mention inserts it into the draft', async () =>
   try {
     await act(async () => composer.view().selectMention('src/App.tsx'));
     assert.equal(composer.view().draft, '@src/App.tsx ');
+  } finally {
+    await composer.cleanup();
+  }
+});
+
+test('keyboard hook: a mention is in the field and the live draft at once', async () => {
+  const composer = await mountKeyboardComposer();
+  try {
+    await act(async () => {
+      composer.view().selectMention('src/App.tsx');
+      assert.equal(composer.textarea.value, '@src/App.tsx ');
+      assert.equal(composer.view().draftRef.current, '@src/App.tsx ');
+    });
   } finally {
     await composer.cleanup();
   }

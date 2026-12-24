@@ -1441,6 +1441,26 @@ impl SessionDirectory {
     pub(super) async fn discard(&self, id: &ThreadId) {
         let _ = super::delete::delete_session(&self.inner, id.as_str(), None).await;
     }
+
+    /// Ends a thread nobody used or claimed: its record and everything that follows it (`thread/delete`). The thread's own admission
+    /// asks again as it closes; any use, and any doubt, keeps the thread.
+    pub(super) async fn discard_unused(&self, id: &ThreadId) {
+        let Ok(Some(header)) = self.try_stored_header(id).await else { return };
+        if super::new_task::renamed_by_user(&header)
+            || super::delete::sidebar_flag(&header, "favoriteAt")
+            || self.holds_user_conversation(id).await.unwrap_or(true)
+        {
+            return;
+        }
+        let guard = super::control::DeleteGuard {
+            activity: super::sub_agent_retention::activity_at(&header),
+            cancel: CancellationToken::new(),
+            peers: Vec::new(),
+            opens: 0,
+            unused: Some(header),
+        };
+        let _ = super::delete::delete_session(&self.inner, id.as_str(), Some((guard, None))).await;
+    }
 }
 fn invalid(path: &str) -> CoreError {
     CoreError::InvalidParams { path: path.into(), expected: "a shorter value".into() }
@@ -2096,7 +2116,7 @@ impl SessionDirectory {
         judged: Option<mixdog_store::archive_state::ArchiveEntry>,
     ) -> Result<bool, CoreError> {
         let peers = peers.iter().map(|(peer, at)| (ThreadId::from(peer.as_str()), *at)).collect();
-        let guard = super::control::DeleteGuard { activity, cancel: cancel.clone(), peers, opens: 0 };
+        let guard = super::control::DeleteGuard { activity, cancel: cancel.clone(), peers, opens: 0, unused: None };
         super::delete::delete_session(&self.inner, id, Some((guard, judged))).await
     }
 
@@ -2124,7 +2144,7 @@ impl SessionDirectory {
     /// its tombstone landed. Admitted exactly as [`delete_stored`](Self::delete_stored) is (see
     /// `close::close_idle`); any refusal is `false`.
     pub async fn close_stored(&self, id: &str, activity: f64, cancel: &CancellationToken) -> Result<bool, CoreError> {
-        let guard = super::control::DeleteGuard { activity, cancel: cancel.clone(), peers: Vec::new(), opens: 0 };
+        let guard = super::control::DeleteGuard { activity, cancel: cancel.clone(), peers: Vec::new(), opens: 0, unused: None };
         super::close::close_idle(&self.inner, id, guard).await
     }
 
