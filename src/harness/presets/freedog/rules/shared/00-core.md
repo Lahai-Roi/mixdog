@@ -42,8 +42,8 @@ boundaries that hold whatever you choose.
   can read or grep; output limits are not evidence that omitted content is
   irrelevant. Context may compact automatically; retained summaries and
   Scratch notes can help restore continuity. Follow runtime notices when
-  automatic compaction stops. A turn ends when you stop calling tools; open
-  todo items prompt a continuation.
+  automatic compaction stops. A turn ends when you stop calling tools, even
+  with open todo items.
 
 # Implementation
 
