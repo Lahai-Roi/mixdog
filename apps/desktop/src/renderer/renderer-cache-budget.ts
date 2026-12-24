@@ -1,4 +1,4 @@
-import { isMobileBudgetSurface } from './mobile-surface';
+import { isMobileBudgetSurface } from './mobile-budget-surface';
 
 // Chars, not bytes: probes count JS string length and V8 stores these as
 // UTF-16, so the real cost is roughly twice the number below.
